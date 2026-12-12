@@ -1,0 +1,43 @@
+name: Hardware Benchmark Report (Apple Silicon M1-M6+)
+description: Share your reproducible scripts/bench_mac.py results on Apple Silicon
+title: "[Bench] <Chip + RAM>: <Coding tok/s> tok/s"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `python3 scripts/bench_mac.py` against a running `oxil-server` and paste the output below to help track scaling across M1-M6+ Max and Ultra Macs.
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac & Chip
+      placeholder: "e.g., Mac Studio M3 Ultra 192 GB / MacBook Pro 16 M5 Max 128 GB"
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: macOS & libmlx version
+      placeholder: "e.g., macOS 15.4 · libmlx 0.32.5 (from GET /health)"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Checkpoint & Drafter flags
+      placeholder: "e.g., lmstudio-community/Qwen4-35B-A3B-MLX-4bit + RadixArk/Qwen4-35B-A3B-Dflash2"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: scripts/bench_mac.py output
+      render: text
+      placeholder: "Paste the TUI table and/or JSON output here"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Optional notes (thermal soak, 500K/1M cold SSD resume, etc.)
+      required: false

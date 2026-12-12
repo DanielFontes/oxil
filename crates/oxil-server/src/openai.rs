@@ -1,0 +1,396 @@
+//! `OpenAI`-compatible `POST /v1/chat/completions` handler (JSON + SSE + `tool_calls`).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use oxil_engine::{ChatInferenceRequest, EngineError, FinishReason, GenerationEvent, UsageStats};
+use oxil_models::{
+    ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind, ReasoningEffort,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::routes::{ApiError, AppState};
+use crate::schema::{
+    AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse, ChatCompletionRequest,
+    ChatCompletionResponse, ChatDelta, OpenAiContent, OpenAiFunctionCallOut, OpenAiMessage,
+    OpenAiToolCallDelta, OpenAiToolCallOut, OpenAiUsage, PromptTokensDetails, StopParam,
+};
+use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_timestamp_secs};
+
+/// Handles `POST /v1/chat/completions` in JSON or SSE streaming mode.
+pub(crate) async fn chat_completions_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Result<Response, ApiError> {
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| ApiError(EngineError::ModelNotFound("no model loaded".into())))?;
+
+    let model_name = if req.model.is_empty() {
+        engine.model_info().model_id.clone()
+    } else {
+        req.model.clone()
+    };
+    let req_id = next_request_id();
+    let completion_id = format!("chatcmpl-oxil-{}", req_id.0);
+    let created = unix_timestamp_secs();
+    let cancel = CancellationToken::new();
+
+    let messages = convert_messages(&req.messages)?;
+    let tools = if req.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
+        Vec::new()
+    } else {
+        req.tools
+    };
+    let effort = state.defaults.resolve_effort(
+        req.enable_thinking,
+        req.reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::from_label),
+    );
+    let stop_sequences = match req.stop {
+        Some(StopParam::Single(s)) => vec![s],
+        Some(StopParam::List(v)) => v,
+        None => Vec::new(),
+    };
+    let sampling = state.defaults.resolve_sampling(
+        effort,
+        req.temperature,
+        req.top_p,
+        req.top_k,
+        req.seed,
+        stop_sequences,
+    );
+    let rx = engine
+        .submit_chat_async(ChatInferenceRequest {
+            id: req_id,
+            messages,
+            tools,
+            reasoning_effort: effort,
+            max_tokens: req.max_tokens.unwrap_or(16_384),
+            sampling,
+            cancel: cancel.clone(),
+        })
+        .await
+        .map_err(ApiError)?;
+
+    if req.stream {
+        Ok(build_sse_response(
+            rx,
+            cancel,
+            completion_id,
+            created,
+            model_name,
+        ))
+    } else {
+        collect_json_response(rx, completion_id, created, model_name).await
+    }
+}
+
+fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError> {
+    let mut out = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let role = match m.role.as_str() {
+            "system" => ChatRole::System,
+            "developer" => ChatRole::Developer,
+            "user" => ChatRole::User,
+            "assistant" => ChatRole::Assistant,
+            "tool" => ChatRole::Tool,
+            other => {
+                return Err(ApiError(EngineError::Model(
+                    oxil_models::ModelError::InvalidShape(format!(
+                        "unsupported chat role: {other}"
+                    )),
+                )));
+            }
+        };
+        let (content, parts) = match m.content.as_ref() {
+            Some(OpenAiContent::Text(s)) => (s.clone(), Vec::new()),
+            Some(OpenAiContent::Parts(raw_parts)) => {
+                let mut structured = Vec::with_capacity(raw_parts.len());
+                let mut has_media = false;
+                let mut text_acc = String::new();
+                for p in raw_parts {
+                    if let Some(url) = p
+                        .image_url
+                        .as_ref()
+                        .map(super::schema::OpenAiMediaUrl::as_str)
+                        .or(p.image.as_deref())
+                    {
+                        has_media = true;
+                        structured.push(ContentPart::Media(MediaInput {
+                            kind: MediaKind::Image,
+                            source: url.to_owned(),
+                        }));
+                    } else if let Some(url) = p
+                        .video_url
+                        .as_ref()
+                        .map(super::schema::OpenAiMediaUrl::as_str)
+                        .or(p.video.as_deref())
+                    {
+                        has_media = true;
+                        structured.push(ContentPart::Media(MediaInput {
+                            kind: MediaKind::Video,
+                            source: url.to_owned(),
+                        }));
+                    } else if let Some(tx) = p.text.as_deref() {
+                        text_acc.push_str(tx);
+                        structured.push(ContentPart::Text(tx.to_owned()));
+                    }
+                }
+                if has_media {
+                    (String::new(), structured)
+                } else {
+                    (text_acc, Vec::new())
+                }
+            }
+            None => (String::new(), Vec::new()),
+        };
+        let tool_calls = m
+            .tool_calls
+            .iter()
+            .map(|tc| ChatToolCall {
+                id: tc.id.clone(),
+                name: tc.function.name.clone(),
+                arguments: tc.function.arguments.clone(),
+            })
+            .collect();
+        out.push(ChatMessage {
+            role,
+            content,
+            parts,
+            reasoning_content: m.reasoning_content.clone(),
+            tool_calls,
+            tool_call_id: m.tool_call_id.clone(),
+        });
+    }
+    Ok(out)
+}
+
+const fn openai_finish_reason(reason: &FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop | FinishReason::StopSequence(_) => "stop",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::Length => "length",
+    }
+}
+
+const fn build_usage(u: UsageStats) -> OpenAiUsage {
+    OpenAiUsage {
+        prompt_tokens: u.prompt_tokens,
+        completion_tokens: u.completion_tokens,
+        total_tokens: u.prompt_tokens + u.completion_tokens,
+        prompt_tokens_details: PromptTokensDetails {
+            cached_tokens: u.cached_tokens,
+        },
+    }
+}
+
+async fn collect_json_response(
+    mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
+    id: String,
+    created: u64,
+    model: String,
+) -> Result<Response, ApiError> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut finish_reason = FinishReason::Length;
+    let mut usage = UsageStats::default();
+    let mut metrics = oxil_engine::InferenceMetrics::default();
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            GenerationEvent::Delta {
+                content: c,
+                reasoning: r,
+            } => {
+                content.push_str(&c);
+                reasoning.push_str(&r);
+            }
+            GenerationEvent::ToolCall(tc) => {
+                tool_calls.push(OpenAiToolCallOut {
+                    id: tc.id,
+                    kind: "function",
+                    function: OpenAiFunctionCallOut {
+                        name: tc.name,
+                        arguments: tc.arguments_json,
+                    },
+                });
+            }
+            GenerationEvent::Finished {
+                finish_reason: fr,
+                usage: u,
+                metrics: m,
+            } => {
+                finish_reason = fr;
+                usage = u;
+                metrics = m;
+                break;
+            }
+            GenerationEvent::Error(err) => return Err(ApiError(err)),
+        }
+    }
+
+    let content_opt = if content.is_empty() && !tool_calls.is_empty() {
+        None
+    } else {
+        Some(content)
+    };
+    let body = ChatCompletionResponse {
+        id,
+        object: "chat.completion",
+        created,
+        model,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: AssistantMessageOut {
+                role: "assistant",
+                content: content_opt,
+                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                tool_calls,
+            },
+            finish_reason: openai_finish_reason(&finish_reason),
+        }],
+        usage: build_usage(usage),
+        x_oxil: OxilMetricsJson::from(metrics),
+    };
+    Ok(Json(body).into_response())
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_sse_response(
+    mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
+    cancel: CancellationToken,
+    id: String,
+    created: u64,
+    model: String,
+) -> Response {
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+    tokio::spawn(async move {
+        let mut sent_role = false;
+        let mut tc_index = 0usize;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta { content, reasoning } => {
+                    let role = if sent_role {
+                        None
+                    } else {
+                        sent_role = true;
+                        Some("assistant")
+                    };
+                    let chunk = ChatChunkResponse {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatDelta {
+                                role,
+                                content: (!content.is_empty()).then_some(content),
+                                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                        x_oxil: None,
+                    };
+                    if let Ok(json) = serde_json::to_string(&chunk)
+                        && sse_tx.send(Ok(Event::default().data(json))).is_err()
+                    {
+                        break;
+                    }
+                }
+                GenerationEvent::ToolCall(tc) => {
+                    let role = if sent_role {
+                        None
+                    } else {
+                        sent_role = true;
+                        Some("assistant")
+                    };
+                    let chunk = ChatChunkResponse {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatDelta {
+                                role,
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: Some(vec![OpenAiToolCallDelta {
+                                    index: tc_index,
+                                    id: tc.id,
+                                    kind: "function",
+                                    function: OpenAiFunctionCallOut {
+                                        name: tc.name,
+                                        arguments: tc.arguments_json,
+                                    },
+                                }]),
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                        x_oxil: None,
+                    };
+                    tc_index += 1;
+                    if let Ok(json) = serde_json::to_string(&chunk)
+                        && sse_tx.send(Ok(Event::default().data(json))).is_err()
+                    {
+                        break;
+                    }
+                }
+                GenerationEvent::Finished {
+                    finish_reason,
+                    usage,
+                    metrics,
+                } => {
+                    let final_chunk = ChatChunkResponse {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatDelta {
+                                role: (!sent_role).then_some("assistant"),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: None,
+                            },
+                            finish_reason: Some(openai_finish_reason(&finish_reason)),
+                        }],
+                        usage: Some(build_usage(usage)),
+                        x_oxil: Some(OxilMetricsJson::from(metrics)),
+                    };
+                    if let Ok(json) = serde_json::to_string(&final_chunk) {
+                        let _ = sse_tx.send(Ok(Event::default().data(json)));
+                    }
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                    break;
+                }
+                GenerationEvent::Error(err) => {
+                    let payload = serde_json::json!({ "error": { "message": err.to_string() } });
+                    let _ = sse_tx.send(Ok(Event::default().data(payload.to_string())));
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                    break;
+                }
+            }
+        }
+    });
+
+    Sse::new(CancelOnDropSseStream::new(sse_rx, cancel))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}

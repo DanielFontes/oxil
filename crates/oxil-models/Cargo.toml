@@ -1,0 +1,24 @@
+[package]
+name = "oxil-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Composable hybrid MoE text + vision loaders, tokenizer, M-RoPE, and DFlash2/MTP for MLX safetensors."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+image.workspace = true
+oxil-backend.workspace = true
+oxil-kv.workspace = true
+regex-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

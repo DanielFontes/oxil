@@ -1,0 +1,286 @@
+//! HTTP route handlers and deterministic `OpenAI`/Anthropic error responses.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use oxil_backend::ByteBudget;
+use oxil_engine::{
+    EngineError, InferenceEngine, MemoryGuard, MemoryPressureLevel, current_phys_footprint,
+};
+use oxil_models::{
+    KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, discover_model_dirs,
+};
+use serde::Serialize;
+
+use crate::anthropic::{count_tokens_handler, messages_handler};
+use crate::openai::chat_completions_handler;
+
+/// Default sampling and reasoning presets applied when a client omits optional fields.
+///
+/// When left unset (`None`), `oxil-server` applies the official `Qwen4-35B-A3B` sampling presets
+/// (`temperature=1.0, top_p=0.95, top_k=20` with thinking enabled; `0.7 / 0.8 / 20` without),
+/// avoiding greedy repetition loops while still honoring explicit client `temperature: 0.0`.
+#[derive(Debug, Clone, Default)]
+pub struct ServerDefaults {
+    /// Optional default sampling temperature override.
+    pub temperature: Option<f32>,
+    /// Optional default nucleus `top_p` override.
+    pub top_p: Option<f32>,
+    /// Optional default `top_k` override.
+    pub top_k: Option<usize>,
+    /// Optional default reasoning effort when client sends neither `enable_thinking` nor `reasoning_effort`.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl ServerDefaults {
+    /// Resolves effective reasoning effort from request parameters and server defaults.
+    #[must_use]
+    pub fn resolve_effort(
+        &self,
+        enable_thinking: Option<bool>,
+        req_effort: Option<ReasoningEffort>,
+    ) -> ReasoningEffort {
+        if enable_thinking.is_none()
+            && req_effort.is_none()
+            && let Some(default_effort) = self.reasoning_effort
+        {
+            return default_effort;
+        }
+        ReasoningEffort::resolve(enable_thinking, req_effort)
+    }
+
+    /// Resolves `SamplingParams` using client overrides -> server defaults -> `Qwen4` official presets.
+    #[must_use]
+    pub fn resolve_sampling(
+        &self,
+        effort: ReasoningEffort,
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        top_k: Option<usize>,
+        seed: Option<u64>,
+        stop_sequences: Vec<String>,
+    ) -> oxil_engine::SamplingParams {
+        let thinking = effort != ReasoningEffort::Off;
+        let qwen_temp = if thinking { 1.0 } else { 0.7 };
+        let qwen_top_p = if thinking { 0.95 } else { 0.8 };
+        oxil_engine::SamplingParams {
+            temperature: temperature.or(self.temperature).unwrap_or(qwen_temp),
+            top_p: top_p.or(self.top_p).unwrap_or(qwen_top_p),
+            top_k: top_k.or(self.top_k).unwrap_or(20),
+            seed,
+            stop_sequences,
+        }
+    }
+}
+
+/// Shared immutable server state passed to Axum handlers.
+pub struct AppState {
+    /// Directory scanned for local MLX checkpoints (or the loaded model directory).
+    pub model_dir: PathBuf,
+    /// Process memory guard evaluating Jetsam footprint.
+    pub memory_guard: MemoryGuard,
+    /// MLX runtime version string captured at startup.
+    pub mlx_version: String,
+    /// Optional live single-thread Metal inference engine (`None` in discovery-only mode).
+    pub engine: Option<InferenceEngine>,
+    /// Default sampling & reasoning settings applied when requests omit fields.
+    pub defaults: ServerDefaults,
+}
+
+/// JSON payload returned by `GET /health`.
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    /// Fixed status label (`"ok"` or `"degraded"`).
+    pub status: &'static str,
+    /// Version of `oxil-server`.
+    pub version: &'static str,
+    /// Underlying `libmlx` version string.
+    pub mlx_version: String,
+    /// Active loaded model identifier when serving inference.
+    pub loaded_model: Option<String>,
+    /// Whether native `Lightning MTP` speculative decode is active.
+    pub mtp_loaded: bool,
+    /// Whether `DFlash2` (`L = 8`) block-diffusion speculative decode is active.
+    pub dflash_loaded: bool,
+    /// Whether native `Qwen4VisionTower` (photos + videos) is active.
+    pub vision_loaded: bool,
+    /// Active live KV quantization mode (`"tq4"` or `"bf16"`).
+    pub kv_mode: Option<&'static str>,
+    /// Maximum native context window of the active loaded model.
+    pub max_context_tokens: Option<usize>,
+    /// Current Darwin `phys_footprint` in bytes.
+    pub phys_footprint_bytes: u64,
+    /// Active Metal GPU memory in bytes.
+    pub gpu_active_bytes: u64,
+    /// Current memory pressure state.
+    pub memory_pressure: &'static str,
+}
+
+/// Single entry inside `GET /v1/models`.
+#[derive(Debug, Serialize)]
+pub struct ModelSummary {
+    /// Model identifier.
+    pub id: String,
+    /// `OpenAI` object tag (`"model"`).
+    pub object: &'static str,
+    /// Detected architecture name.
+    pub architecture: String,
+    /// Whether the model uses hybrid `GatedDeltaNet` + Full Attention layers.
+    pub hybrid_gdn: bool,
+    /// Maximum supported context window in tokens.
+    pub context_length: usize,
+}
+
+/// `OpenAI`-compatible list response for `GET /v1/models`.
+#[derive(Debug, Serialize)]
+pub struct ModelsListResponse {
+    /// `OpenAI` object tag (`"list"`).
+    pub object: &'static str,
+    /// Discovered local models.
+    pub data: Vec<ModelSummary>,
+}
+
+/// Maps typed [`EngineError`] values onto standard HTTP status codes and headers.
+pub struct ApiError(pub EngineError);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, retry_after) = match &self.0 {
+            EngineError::ContextOverflow { .. } => (StatusCode::BAD_REQUEST, None),
+            EngineError::ModelNotFound(_) => (StatusCode::NOT_FOUND, None),
+            EngineError::Cancelled(_) => (StatusCode::CONFLICT, None),
+            EngineError::MemoryPressure {
+                retry_after_secs, ..
+            } => (StatusCode::SERVICE_UNAVAILABLE, Some(*retry_after_secs)),
+            EngineError::Kv(_) | EngineError::Model(_) | EngineError::Backend(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, None)
+            }
+        };
+
+        let body = serde_json::json!({
+            "error": {
+                "message": self.0.to_string(),
+                "code": status.as_u16(),
+            }
+        });
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
+    }
+}
+
+/// Builds the Axum HTTP router for `oxil-server` (64 MiB JSON cap for base64 images/videos).
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/models", get(list_models_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/messages", post(messages_handler))
+        .route("/v1/messages/count_tokens", post(count_tokens_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(state)
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let phys = current_phys_footprint();
+    let gpu = state
+        .engine
+        .as_ref()
+        .map_or(ByteBudget(0), InferenceEngine::gpu_active_bytes);
+    let pressure = state.memory_guard.evaluate(gpu, phys);
+    let pressure_label = match pressure {
+        MemoryPressureLevel::Ok => "ok",
+        MemoryPressureLevel::Soft => "soft",
+        MemoryPressureLevel::Hard => "hard",
+    };
+    let (loaded_model, mtp_loaded, dflash_loaded, vision_loaded, kv_mode, max_context_tokens) =
+        match state.engine.as_ref() {
+            Some(eng) => {
+                let info = eng.model_info();
+                let kv = match info.kv_mode {
+                    KvQuantMode::TurboQuant4 => "tq4",
+                    KvQuantMode::Bf16 => "bf16",
+                };
+                (
+                    Some(info.model_id.clone()),
+                    info.mtp_loaded,
+                    info.dflash_loaded,
+                    info.vision_loaded,
+                    Some(kv),
+                    Some(info.max_context_tokens),
+                )
+            }
+            None => (None, false, false, false, None, None),
+        };
+
+    Json(HealthResponse {
+        status: if pressure == MemoryPressureLevel::Hard {
+            "degraded"
+        } else {
+            "ok"
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        mlx_version: state.mlx_version.clone(),
+        loaded_model,
+        mtp_loaded,
+        dflash_loaded,
+        vision_loaded,
+        kv_mode,
+        max_context_tokens,
+        phys_footprint_bytes: phys.as_bytes(),
+        gpu_active_bytes: gpu.as_bytes(),
+        memory_pressure: pressure_label,
+    })
+}
+
+async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsListResponse> {
+    if let Some(eng) = state.engine.as_ref() {
+        let info = eng.model_info();
+        return Json(ModelsListResponse {
+            object: "list",
+            data: vec![ModelSummary {
+                id: info.model_id.clone(),
+                object: "model",
+                architecture: info.architecture.clone(),
+                hybrid_gdn: true,
+                context_length: info.max_context_tokens,
+            }],
+        });
+    }
+
+    let dirs = discover_model_dirs(&state.model_dir);
+    let data = dirs
+        .into_iter()
+        .filter_map(|dir| ModelConfig::from_dir(&dir).ok())
+        .map(|cfg| {
+            let hybrid_gdn = cfg.is_hybrid_gdn();
+            let (architecture, context_length) = match cfg.architecture {
+                ModelArchitecture::Qwen4Moe(q) => {
+                    ("qwen4_moe".to_owned(), q.max_position_embeddings)
+                }
+                ModelArchitecture::Unsupported { model_type } => (model_type, 0),
+            };
+            ModelSummary {
+                id: cfg.model_id,
+                object: "model",
+                architecture,
+                hybrid_gdn,
+                context_length,
+            }
+        })
+        .collect();
+
+    Json(ModelsListResponse {
+        object: "list",
+        data,
+    })
+}

@@ -1,0 +1,397 @@
+//! `oxil`: unified Apple Silicon CLI and coding-agent launcher for `oxil-server`.
+
+mod agent_kind;
+mod agents;
+mod ask;
+mod bench;
+mod cache;
+mod client;
+mod configs;
+mod configs_extra;
+mod discover;
+mod doctor;
+mod models;
+mod plan;
+mod server;
+mod sse;
+mod stats;
+mod user_config;
+mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::ask::AskOpts;
+use crate::server::ServerConfig;
+
+/// Unified CLI for managing `oxil-server` and launching coding agents against it.
+#[derive(Debug, Parser)]
+#[command(
+    name = "oxil",
+    version,
+    about = "Apple Silicon LLM/VLM server manager & coding-agent launcher"
+)]
+struct Cli {
+    /// Common server connection / model options.
+    #[command(flatten)]
+    common: CommonOpts,
+
+    /// Action to perform.
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Args)]
+struct CommonOpts {
+    /// Bind host (default: `$OXIL_HOST` or `127.0.0.1`).
+    #[arg(long)]
+    host: Option<String>,
+    /// Bind port (default: `$OXIL_PORT` or `8080`).
+    #[arg(long)]
+    port: Option<u16>,
+    /// MLX model directory override (default: `$OXIL_MODEL_DIR` or auto-discovered).
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Optional `DFlash2` draft checkpoint override (default: `$OXIL_DFLASH_DIR` or auto-discovered).
+    #[arg(long)]
+    dflash_dir: Option<PathBuf>,
+    /// Disable `DFlash2` auto-discovery.
+    #[arg(long)]
+    no_dflash: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start `oxil-server` in the background and wait until `/health` is ready.
+    #[command(about = "Start oxil-server in the background and wait until /health is ready")]
+    Start {
+        /// Extra flags forwarded verbatim to `oxil-server`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
+    /// Gracefully stop the background `oxil-server` (flushing `NVMe` SSD cache).
+    #[command(about = "Gracefully stop the background oxil-server (flushing NVMe SSD cache)")]
+    Stop,
+    /// Restart the background `oxil-server`.
+    #[command(about = "Restart the background oxil-server")]
+    Restart {
+        /// Extra flags forwarded verbatim to `oxil-server`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
+    /// Show live status, loaded model, KV mode, drafter, and RAM usage.
+    #[command(about = "Show live status, loaded model, KV mode, drafter, and RAM usage")]
+    Status {
+        /// Live refreshing TUI dashboard (`Ctrl+C` to quit).
+        #[arg(long, short = 'w')]
+        watch: bool,
+        /// Refresh interval in seconds for `--watch` (default: `1`).
+        #[arg(long, default_value_t = 1)]
+        interval: u64,
+        /// Render one `--watch` TUI frame and exit (useful for snapshots/scripts).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Tail `oxil-server` logs (`~/.cache/oxil-hypic/server.log`).
+    #[command(about = "Tail oxil-server logs (~/.cache/oxil-hypic/server.log)")]
+    Logs,
+    /// Summarize recent request latency and decode throughput from `telemetry.jsonl`.
+    #[command(about = "Summarize recent latency and decode throughput from telemetry.jsonl")]
+    Stats {
+        /// Number of recent requests to summarize.
+        #[arg(default_value_t = 50)]
+        limit: usize,
+    },
+    /// Run `oxil-server` directly in the foreground.
+    #[command(about = "Run oxil-server directly in the foreground")]
+    Serve {
+        /// Extra flags forwarded verbatim to `oxil-server`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
+    /// Run Apple Silicon pre-flight diagnostics (chip, RAM, `libmlx`, models, port, disk).
+    #[command(about = "Check Apple Silicon prerequisites, libmlx, checkpoints, port, and cache")]
+    Doctor,
+    /// Discover, switch, or download local `Qwen4` and `DFlash2` MLX checkpoints.
+    #[command(about = "List, switch, or download local Qwen4 / DFlash2 MLX checkpoints")]
+    Models {
+        /// Model action (`list`, `use`, `pull`). Defaults to `list`.
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+    /// Inspect or clear the `NVMe` SSD `HYPIC-Qwen4` KV cache.
+    #[command(about = "Inspect or clear the NVMe SSD HYPIC KV cache")]
+    Cache {
+        /// Cache action (`status`, `clear`). Defaults to `status`.
+        #[command(subcommand)]
+        action: Option<CacheAction>,
+    },
+    /// Send a streaming text/vision prompt directly from the terminal (supports piped `stdin`).
+    #[command(about = "Stream a quick prompt (or piped stdin / --image) directly in the terminal")]
+    Ask {
+        /// Local image file(s) attached as base64 `image_url`.
+        #[arg(long = "image", short = 'i')]
+        images: Vec<PathBuf>,
+        /// Local video file(s) attached as `video_url`.
+        #[arg(long = "video")]
+        videos: Vec<PathBuf>,
+        /// Optional system instruction.
+        #[arg(long, short = 's')]
+        system: Option<String>,
+        /// Reasoning effort (`off`, `low`, `high`, `xhigh`).
+        #[arg(long, short = 'r')]
+        reasoning: Option<String>,
+        /// Optional sampling temperature override.
+        #[arg(long, short = 't')]
+        temperature: Option<f32>,
+        /// Optional max completion tokens.
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Print only visible assistant text to stdout (no `<think>`, no stats line).
+        #[arg(long)]
+        raw: bool,
+        /// Prompt text (optional when piping via `stdin`).
+        prompt: Vec<String>,
+    },
+    /// Run the standardized Apple Silicon benchmark and print a shareable card.
+    #[command(about = "Run the standardized Apple Silicon benchmark and print a shareable card")]
+    Bench {
+        /// Fast ~10s 4-gate smoke benchmark instead of the full 6-gate 16K/HYPIC suite.
+        #[arg(long)]
+        quick: bool,
+        /// Also print a ready-to-paste Markdown table for GitHub Hardware Benchmark issues.
+        #[arg(long)]
+        markdown: bool,
+        /// Optional path to save structured JSON results.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    /// Start `oxil-server` (if stopped) and launch a coding agent or desktop app wired to it.
+    #[command(
+        about = "Start oxil-server (if stopped) and launch a coding agent or app wired to it"
+    )]
+    Launch {
+        /// Print the resolved command and environment without launching the agent.
+        #[arg(long)]
+        dry_run: bool,
+        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
+        tool: String,
+        /// Additional arguments forwarded verbatim to the launched agent.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Shorthand for `oxil launch opencode [dir] [args...]`.
+    #[command(about = "Shorthand for: oxil launch opencode [dir] [args...]")]
+    Code {
+        /// Print the resolved command without launching `OpenCode`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional project directory and extra arguments forwarded to `OpenCode`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `openclaw`, `hermes`).
+    #[command(about = "Remove oxil from a configured tool (opencode, openclaw, hermes)")]
+    Disconnect {
+        /// Tool name (`opencode`, `openclaw`, `hermes`).
+        tool: String,
+    },
+    /// View or modify persistent `oxil` settings (`~/.config/oxil/config.json`).
+    #[command(about = "View or modify persistent oxil model & server settings")]
+    Config {
+        /// Config action (`show`, `set`, `unset`, `reset`, `path`). Defaults to `show`.
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsAction {
+    /// List all discovered local `Qwen4` and `DFlash2` MLX checkpoints.
+    #[command(about = "List all discovered local Qwen4 and DFlash2 checkpoints")]
+    List,
+    /// Select the active model or `DFlash2` drafter (persists to `config.json` and restarts if running).
+    #[command(about = "Switch active model or DFlash2 drafter by name, substring, or path")]
+    Use {
+        /// Model name, substring (e.g. `mlx-4bit`, `oq4e`, `dflash2`), or checkpoint path.
+        model: String,
+        /// Save the selection without restarting a running `oxil-server`.
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Download a preset (`qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+    #[command(about = "Download a preset (qwen4, dflash2, qwen4-mtp) or HuggingFace org/repo")]
+    Pull {
+        /// Preset (`qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo`.
+        target: String,
+        /// Destination directory override (defaults to `~/models/<repo>`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print resolved repo and command without downloading.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Show `NVMe` SSD HYPIC cache size, chunk count, quota usage, and file ages.
+    #[command(about = "Show NVMe SSD HYPIC cache usage and chunk counts")]
+    Status,
+    /// Purge cached `chunks/` and `boundaries/` while keeping logs and telemetry.
+    #[command(about = "Purge cached NVMe chunks & boundaries (preserves logs & telemetry)")]
+    Clear {
+        /// Stop `oxil-server`, clear cache, and restart cleanly if currently running.
+        #[arg(long)]
+        restart: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print all active settings, their values, and their source (`default`, `config`, `env`).
+    #[command(about = "Show all active settings and their source")]
+    Show,
+    /// Save a persistent setting override in `~/.config/oxil/config.json`.
+    #[command(about = "Set a persistent setting (e.g. oxil config set reasoning high)")]
+    Set {
+        /// Setting key (see `oxil config show`).
+        key: String,
+        /// Setting value.
+        value: String,
+    },
+    /// Remove a single setting override back to auto/default.
+    #[command(about = "Clear a setting override back to auto/default")]
+    Unset {
+        /// Setting key to clear.
+        key: String,
+    },
+    /// Reset all settings back to defaults.
+    #[command(about = "Reset all settings back to defaults")]
+    Reset,
+    /// Print the path to `oxil`'s config file.
+    #[command(about = "Print the path to ~/.config/oxil/config.json")]
+    Path,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let cfg = ServerConfig::from_env(
+        cli.common.host,
+        cli.common.port,
+        cli.common.model_dir,
+        cli.common.dflash_dir,
+        cli.common.no_dflash,
+    );
+
+    let res = dispatch(&cfg, cli.command);
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            if msg != "stopped" {
+                eprintln!("oxil: {msg}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
+    match command {
+        Commands::Start { extra } => server::cmd_start(cfg, &extra, false),
+        Commands::Stop => {
+            server::cmd_stop(cfg);
+            Ok(())
+        }
+        Commands::Restart { extra } => {
+            server::cmd_stop(cfg);
+            server::cmd_start(cfg, &extra, false)
+        }
+        Commands::Status {
+            watch: true,
+            interval,
+            once,
+        } => watch::cmd_watch(cfg, interval, once),
+        Commands::Status {
+            once: true,
+            interval,
+            ..
+        } => watch::cmd_watch(cfg, interval, true),
+        Commands::Status { .. } => server::cmd_status(cfg),
+        Commands::Logs => server::cmd_logs(cfg),
+        Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
+        Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
+        Commands::Doctor => doctor::cmd_doctor(cfg),
+        Commands::Models { action } => match action.unwrap_or(ModelsAction::List) {
+            ModelsAction::List => {
+                models::cmd_list(cfg);
+                Ok(())
+            }
+            ModelsAction::Use { model, no_restart } => models::cmd_use(cfg, &model, no_restart),
+            ModelsAction::Pull {
+                target,
+                dir,
+                dry_run,
+            } => models::cmd_pull(&target, dir.as_deref(), dry_run),
+        },
+        Commands::Cache { action } => match action.unwrap_or(CacheAction::Status) {
+            CacheAction::Status => {
+                cache::cmd_status(cfg);
+                Ok(())
+            }
+            CacheAction::Clear { restart } => cache::cmd_clear(cfg, restart),
+        },
+        Commands::Ask {
+            images,
+            videos,
+            system,
+            reasoning,
+            temperature,
+            max_tokens,
+            raw,
+            prompt,
+        } => ask::cmd_ask(
+            cfg,
+            &AskOpts {
+                prompt,
+                images,
+                videos,
+                system,
+                reasoning,
+                temperature,
+                max_tokens,
+                raw,
+            },
+        ),
+        Commands::Bench {
+            quick,
+            markdown,
+            out_json,
+        } => bench::cmd_bench(cfg, quick, markdown, out_json.as_deref()),
+        Commands::Launch {
+            dry_run,
+            tool,
+            rest,
+        } => agents::cmd_launch(cfg, &tool, &rest, dry_run),
+        Commands::Code { dry_run, rest } => agents::cmd_launch(cfg, "opencode", &rest, dry_run),
+        Commands::Disconnect { tool } => agents::cmd_disconnect(&tool),
+        Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
+            ConfigAction::Show => {
+                user_config::cmd_show(cfg);
+                Ok(())
+            }
+            ConfigAction::Set { key, value } => user_config::cmd_set(&key, &value),
+            ConfigAction::Unset { key } => user_config::cmd_unset(&key),
+            ConfigAction::Reset => user_config::cmd_reset(),
+            ConfigAction::Path => {
+                println!("{}", user_config::config_path().display());
+                Ok(())
+            }
+        },
+    }
+}

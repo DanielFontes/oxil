@@ -1,0 +1,168 @@
+//! O(1) hot-session cache state snapshots and batched graph materialization (zero MLX graph leaks).
+
+use oxil_backend::{MlxBackend, Tensor};
+
+use crate::ModelError;
+use crate::qwen4::cache::{LayerCache, Qwen4Cache};
+use crate::qwen4::decode::{AttnRollbackSnap, restore_attn_cache_exact, snapshot_attn_cache};
+use crate::qwen4::dflash_config::DFlashKvRing;
+use crate::qwen4::hot_mtp::HotMtpState;
+
+struct GdnHotSnap {
+    conv_state: Option<Tensor>,
+    recurrent_state: Option<Tensor>,
+    ple_conv_state: Option<Tensor>,
+    ple_token_history: Vec<i64>,
+}
+
+enum LayerHotSnap {
+    Gdn(GdnHotSnap),
+    Attention(AttnRollbackSnap),
+}
+
+/// Lightweight (`~62 MB` GDN states + `0` KV copy) snapshot enabling `< 1 ms` exact rewind
+/// of a live [`Qwen4Cache`] back to a previous turn or prefill boundary.
+pub struct HotSessionSnapshot {
+    layers: Vec<LayerHotSnap>,
+}
+
+impl Qwen4Cache {
+    /// Materializes every live tensor in this cache (GDN states, KV, pooled keys, `quest_bounds`,
+    /// and `raw_index_tail`) in one batched MLX eval, detaching all lazy ancestor computation
+    /// graphs so multi-turn hot sessions never leak GPU active memory.
+    pub fn materialize(&self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let mut batch = backend.eval_batch();
+        let mut count = 0usize;
+        for slot in &self.layers {
+            match slot {
+                LayerCache::Gdn(g) => {
+                    let gdn_tensors = [
+                        g.conv_state.as_ref(),
+                        g.recurrent_state.as_ref(),
+                        g.ple_conv_state.as_ref(),
+                    ];
+                    for t in gdn_tensors.into_iter().flatten() {
+                        batch.push(t);
+                        count += 1;
+                    }
+                }
+                LayerCache::Attention(a) => {
+                    let attn_tensors = [
+                        a.keys.as_ref(),
+                        a.values.as_ref(),
+                        a.raw_index_tail.as_ref(),
+                        a.pooled_index_keys.as_ref(),
+                        a.quest_bounds.as_ref(),
+                    ];
+                    for t in attn_tensors.into_iter().flatten() {
+                        batch.push(t);
+                        count += 1;
+                    }
+                    for tq in [a.k_tq4.as_ref(), a.v_tq4.as_ref()].into_iter().flatten() {
+                        batch.push(&tq.codes);
+                        batch.push(&tq.scales);
+                        count += 2;
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            batch.eval()?;
+        }
+        Ok(())
+    }
+
+    /// Materializes lazy `quest_bounds` across all QSA layers so long `< 131K` decodes never
+    /// accumulate unevaluated super-page update chains while direct exact scoring is active.
+    pub fn materialize_quest(&self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let mut batch = backend.eval_batch();
+        let mut count = 0usize;
+        for slot in &self.layers {
+            if let LayerCache::Attention(a) = slot
+                && let Some(q) = a.quest_bounds.as_ref()
+            {
+                batch.push(q);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            batch.eval()?;
+        }
+        Ok(())
+    }
+
+    /// Captures an O(1) snapshot of recurrent GDN states and QSA metadata pointers (`0` KV copy).
+    #[must_use]
+    pub fn snapshot_hot(&self) -> HotSessionSnapshot {
+        let layers = self
+            .layers
+            .iter()
+            .map(|slot| match slot {
+                LayerCache::Gdn(g) => LayerHotSnap::Gdn(GdnHotSnap {
+                    conv_state: g.conv_state.clone(),
+                    recurrent_state: g.recurrent_state.clone(),
+                    ple_conv_state: g.ple_conv_state.clone(),
+                    ple_token_history: g.ple_token_history.clone(),
+                }),
+                LayerCache::Attention(a) => LayerHotSnap::Attention(snapshot_attn_cache(a)),
+            })
+            .collect();
+        HotSessionSnapshot { layers }
+    }
+
+    /// Rewinds this live cache back to `snap` in `< 1 ms` without reallocating KV buffers.
+    pub fn restore_hot(&mut self, snap: &HotSessionSnapshot) {
+        for (slot, saved) in self.layers.iter_mut().zip(&snap.layers) {
+            match (slot, saved) {
+                (LayerCache::Gdn(g), LayerHotSnap::Gdn(s)) => {
+                    g.conv_state.clone_from(&s.conv_state);
+                    g.recurrent_state.clone_from(&s.recurrent_state);
+                    g.ple_conv_state.clone_from(&s.ple_conv_state);
+                    g.ple_token_history.clone_from(&s.ple_token_history);
+                }
+                (LayerCache::Attention(a), LayerHotSnap::Attention(s)) => {
+                    restore_attn_cache_exact(a, s.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sets the 3D `M-RoPE` position delta on every softmax attention layer in this cache.
+    pub fn set_mrope_position_delta(&mut self, delta: i32) {
+        for slot in &mut self.layers {
+            if let LayerCache::Attention(a) = slot {
+                a.mrope_position_delta = delta;
+            }
+        }
+    }
+
+    /// Returns the active 3D `M-RoPE` position delta (`0` for pure-text caches).
+    #[must_use]
+    pub fn mrope_position_delta(&self) -> i32 {
+        self.layers
+            .iter()
+            .find_map(|slot| match slot {
+                LayerCache::Attention(a) => Some(a.mrope_position_delta),
+                LayerCache::Gdn(_) => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Materializes target `Qwen4Cache`, `HotMtpState`, and `DFlashKvRing` together.
+pub(super) fn materialize_hot_states(
+    backend: &MlxBackend,
+    cache: &Qwen4Cache,
+    mtp_state: Option<&HotMtpState>,
+    dflash_ring: Option<&DFlashKvRing>,
+) -> Result<(), ModelError> {
+    cache.materialize(backend)?;
+    if let Some(ms) = mtp_state {
+        ms.materialize(backend)?;
+    }
+    if let Some(ring) = dflash_ring {
+        ring.materialize(backend)?;
+    }
+    Ok(())
+}

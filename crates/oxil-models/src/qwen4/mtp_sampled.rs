@@ -1,0 +1,389 @@
+//! Exact lossless stochastic speculative decoding (`Lightning MTP k = 1`, Leviathan et al. 2023)
+//! preserving the exact target `temperature / top_k / top_p` marginal distribution.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+
+use crate::ModelError;
+use crate::qwen4::Qwen4MoeModel;
+use crate::qwen4::cache::Qwen4Cache;
+use crate::qwen4::hot_mtp::HotMtpState;
+use crate::qwen4::mtp::{MtpDraftModel, to_i32};
+use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
+
+/// Stochastic sampling controls for lossless speculative `Lightning MTP` decoding.
+#[derive(Debug, Clone, Copy)]
+pub struct MtpSampleConfig {
+    /// Positive temperature (`> 0.0`).
+    pub temperature: f32,
+    /// Nucleus probability threshold in `(0.0, 1.0]`.
+    pub top_p: f32,
+    /// Top-K truncation limit (`0` disables truncation).
+    pub top_k: usize,
+    /// Optional deterministic PRNG seed.
+    pub seed: Option<u64>,
+}
+
+pub(super) struct SplitMixRng(u64);
+
+impl SplitMixRng {
+    pub(super) fn from_seed(seed: Option<u64>) -> Self {
+        let s = seed.unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos());
+            #[allow(clippy::cast_possible_truncation)]
+            let low = nanos as u64;
+            low ^ 0xA076_1D64_78BD_642F
+        });
+        Self(s)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn next_unit(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// Sparse filtered probability distribution (`(token_id, prob)` sorted descending by prob).
+pub(super) struct SparseDist {
+    entries: Vec<(u32, f64)>,
+}
+
+impl SparseDist {
+    pub(super) fn from_pairs(ids: &[u32], probs: &[f32]) -> Self {
+        let entries = ids
+            .iter()
+            .zip(probs.iter())
+            .map(|(&id, &p)| (id, f64::from(p.max(0.0))))
+            .collect();
+        Self { entries }
+    }
+
+    fn from_candidates(mut kept: Vec<(u32, f32)>, cfg: MtpSampleConfig) -> Self {
+        if kept.is_empty() {
+            return Self {
+                entries: vec![(0, 1.0)],
+            };
+        }
+        let inv_temp = 1.0 / cfg.temperature.max(1e-5);
+        let top_p = f64::from(cfg.top_p.clamp(1e-4, 1.0));
+        if cfg.top_k > 0 && cfg.top_k < kept.len() {
+            kept.select_nth_unstable_by(cfg.top_k, |a, b| b.1.total_cmp(&a.1));
+            kept.truncate(cfg.top_k);
+        }
+        kept.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let raw_max = kept[0].1;
+        let mut sum = 0.0_f64;
+        let mut probs: Vec<(u32, f64)> = Vec::with_capacity(kept.len());
+        for &(id, raw) in &kept {
+            let p = f64::from(((raw - raw_max) * inv_temp).exp());
+            sum += p;
+            probs.push((id, p));
+        }
+        if sum <= 0.0 {
+            return Self {
+                entries: vec![(probs[0].0, 1.0)],
+            };
+        }
+        Self::truncate_top_p(probs, sum, top_p)
+    }
+
+    pub(super) fn from_tensor_rows(
+        backend: &MlxBackend,
+        logits: &Tensor,
+        expected_rows: usize,
+        cfg: MtpSampleConfig,
+    ) -> Result<Vec<Self>, ModelError> {
+        let cutoff = 14.0 * cfg.temperature.max(1e-5);
+        let pruned = backend.logits_tail_pruned(logits, cutoff, cfg.top_k)?;
+        // Any token excluded by `max_v - 14 * T` has relative weight `< exp(-14) = 8.3e-7`
+        // (far below bf16 quantization noise), so `r.len() < cfg.top_k` simply means fewer than
+        // `top_k` tokens carry non-negligible probability mass; only overflow (`pruned.is_empty()`)
+        // or an empty row falls back to full-vocab CPU transfer.
+        let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
+        if usable {
+            return Ok(pruned
+                .into_iter()
+                .map(|r| Self::from_candidates(r, cfg))
+                .collect());
+        }
+        let flat = logits.to_vec_f32()?;
+        let vocab = flat.len() / expected_rows.max(1);
+        Ok((0..expected_rows)
+            .map(|r| Self::from_logits(&flat[r * vocab..(r + 1) * vocab], cfg))
+            .collect())
+    }
+
+    fn from_logits(logits: &[f32], cfg: MtpSampleConfig) -> Self {
+        if logits.is_empty() {
+            return Self {
+                entries: vec![(0, 1.0)],
+            };
+        }
+        let kept: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (u32::try_from(i).unwrap_or(0), v))
+            .collect();
+        Self::from_candidates(kept, cfg)
+    }
+
+    fn truncate_top_p(mut probs: Vec<(u32, f64)>, sum: f64, top_p: f64) -> Self {
+        let mut cum = 0.0_f64;
+        let mut keep = probs.len();
+        for (i, (_, p)) in probs.iter_mut().enumerate() {
+            *p /= sum;
+            cum += *p;
+            if cum >= top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let norm: f64 = probs.iter().map(|(_, p)| *p).sum();
+        if norm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= norm;
+            }
+        }
+        Self { entries: probs }
+    }
+
+    pub(super) fn prob(&self, id: u32) -> f64 {
+        self.entries
+            .iter()
+            .find_map(|&(t, p)| (t == id).then_some(p))
+            .unwrap_or(0.0)
+    }
+
+    pub(super) fn sample(&self, rng: &mut SplitMixRng) -> u32 {
+        let draw = rng.next_unit();
+        let mut acc = 0.0_f64;
+        for &(id, p) in &self.entries {
+            acc += p;
+            if draw <= acc {
+                return id;
+            }
+        }
+        self.entries.first().map_or(0, |&(id, _)| id)
+    }
+
+    /// Samples from `normalize(max(0, target - draft))` for exact Leviathan rejection recovery.
+    pub(super) fn sample_residual(&self, draft: &Self, rng: &mut SplitMixRng) -> u32 {
+        let mut residuals: Vec<(u32, f64)> = Vec::with_capacity(self.entries.len());
+        let mut total = 0.0_f64;
+        for &(id, p_t) in &self.entries {
+            let diff = (p_t - draft.prob(id)).max(0.0);
+            if diff > 0.0 {
+                total += diff;
+                residuals.push((id, diff));
+            }
+        }
+        if total <= 0.0 {
+            return self.sample(rng);
+        }
+        let draw = rng.next_unit() * total;
+        let mut acc = 0.0_f64;
+        for &(id, w) in &residuals {
+            acc += w;
+            if draw <= acc {
+                return id;
+            }
+        }
+        residuals.first().map_or(0, |&(id, _)| id)
+    }
+}
+
+impl MtpDraftModel {
+    /// Streams lossless stochastic speculative decoding (`k = 1`, exact Leviathan rejection sampling)
+    /// token-by-token via `on_token`, recording exact tokens committed into `target_cache`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn decode_sampled_streaming<F>(
+        &self,
+        model: &Qwen4MoeModel,
+        backend: &MlxBackend,
+        target_cache: &mut Qwen4Cache,
+        mtp_state: &mut HotMtpState,
+        first_token: TokenId,
+        first_hidden: Tensor,
+        max_new_tokens: usize,
+        cfg: MtpSampleConfig,
+        committed_tokens: &mut Vec<TokenId>,
+        mut on_token: F,
+    ) -> Result<MtpDecodeStats, ModelError>
+    where
+        F: FnMut(TokenId) -> bool,
+    {
+        let width = to_i32(self.hc_count * self.hidden_size)?;
+        mtp_state.reserve(
+            backend,
+            model,
+            mtp_state.cache.offset + max_new_tokens.min(4_096) + 16,
+        )?;
+        let mut rng = SplitMixRng::from_seed(cfg.seed);
+
+        let mut cur_tok = first_token;
+        let mut pending_h = first_hidden;
+        let mut pending_toks = vec![first_token];
+        let mut verify_steps = 0usize;
+        let mut proposed_drafts = 0usize;
+        let mut accepted_drafts = 0usize;
+        let mut produced = 0usize;
+        let mut draft_secs = 0.0_f64;
+        let mut verify_secs = 0.0_f64;
+        let mut commit_secs = 0.0_f64;
+        let t_start = Instant::now();
+
+        while produced < max_new_tokens {
+            let remaining = max_new_tokens - produced;
+            if remaining == 1 {
+                let tv = Instant::now();
+                let logits = model.forward(backend, &[cur_tok], target_cache)?;
+                committed_tokens.push(cur_tok);
+                let dists = SparseDist::from_tensor_rows(backend, &logits, 1, cfg)?;
+                let next_tok = TokenId(dists[0].sample(&mut rng));
+                verify_secs += tv.elapsed().as_secs_f64();
+                verify_steps += 1;
+                produced += 1;
+                mtp_state.tail_hidden = None;
+                let _ = on_token(next_tok);
+                break;
+            }
+
+            let td = Instant::now();
+            let (draft_logits, _) = self.draft_step_logits(
+                model,
+                backend,
+                &pending_h,
+                &pending_toks,
+                &mut mtp_state.cache,
+                false,
+            )?;
+            let mut q_rows = SparseDist::from_tensor_rows(backend, &draft_logits, 1, cfg)?;
+            let q_dist = q_rows.swap_remove(0);
+            let draft_tok = TokenId(q_dist.sample(&mut rng));
+            draft_secs += td.elapsed().as_secs_f64();
+
+            let tv = Instant::now();
+            let verify_toks = [cur_tok, draft_tok];
+            let (target_logits, target_hiddens, verify_state) =
+                model.forward_verify_batch_logits(backend, &verify_toks, target_cache)?;
+            let p_rows = SparseDist::from_tensor_rows(backend, &target_logits, 2, cfg)?;
+            let (p0, p1) = (&p_rows[0], &p_rows[1]);
+            verify_secs += tv.elapsed().as_secs_f64();
+
+            let tc = Instant::now();
+            let q_d = q_dist.prob(draft_tok.0).max(1e-12);
+            let p_d = p0.prob(draft_tok.0);
+            let accepted = rng.next_unit() * q_d <= p_d;
+            let (keep, bonus_or_fix) = if accepted {
+                (2usize, TokenId(p1.sample(&mut rng)))
+            } else {
+                (1usize, TokenId(p0.sample_residual(&q_dist, &mut rng)))
+            };
+            model.commit_verify_state(backend, target_cache, verify_state, keep)?;
+            committed_tokens.push(cur_tok);
+            if accepted {
+                committed_tokens.push(draft_tok);
+            }
+            commit_secs += tc.elapsed().as_secs_f64();
+
+            verify_steps += 1;
+            proposed_drafts += 1;
+            if accepted {
+                accepted_drafts += 1;
+            }
+            if verify_steps.is_multiple_of(64) {
+                target_cache.materialize_quest(backend)?;
+                mtp_state.materialize_quest(backend)?;
+            }
+
+            let mut keep_going = true;
+            if accepted {
+                produced += 1;
+                keep_going = on_token(draft_tok);
+            }
+            if keep_going {
+                produced += 1;
+                keep_going = on_token(bonus_or_fix);
+            }
+            if !keep_going || produced >= max_new_tokens {
+                let acc = if accepted { &[draft_tok][..] } else { &[] };
+                mtp_state.finalize_after_verify(self, model, backend, &target_hiddens, acc)?;
+                break;
+            }
+
+            pending_h = backend.slice(&target_hiddens, &[0, 0, 0], &[1, to_i32(keep)?, width])?;
+            pending_toks.clear();
+            if accepted {
+                pending_toks.push(draft_tok);
+            }
+            pending_toks.push(bonus_or_fix);
+            cur_tok = bonus_or_fix;
+        }
+
+        backend.synchronize()?;
+        Ok(build_mtp_stats(
+            1,
+            verify_steps,
+            produced,
+            proposed_drafts,
+            accepted_drafts,
+            t_start.elapsed().as_secs_f64(),
+            draft_secs,
+            verify_secs,
+            commit_secs,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn leviathan_rejection_sampling_preserves_exact_target_distribution() {
+        let cfg = MtpSampleConfig {
+            temperature: 0.7,
+            top_p: 1.0,
+            top_k: 0,
+            seed: Some(12345),
+        };
+        let target_logits = [2.2_f32, 1.5, 0.4, -0.3, 1.1];
+        let draft_logits = [1.4_f32, 2.3, 0.9, 0.2, 0.1];
+        let p = SparseDist::from_logits(&target_logits, cfg);
+        let q = SparseDist::from_logits(&draft_logits, cfg);
+
+        let mut rng = SplitMixRng::from_seed(cfg.seed);
+        let mut counts = [0u64; 5];
+        let draws = 200_000u64;
+        for _ in 0..draws {
+            let d = q.sample(&mut rng);
+            let out = if rng.next_unit() * q.prob(d).max(1e-12) <= p.prob(d) {
+                d
+            } else {
+                p.sample_residual(&q, &mut rng)
+            };
+            counts[usize::try_from(out).unwrap_or(0)] += 1;
+        }
+        let mut tvd = 0.0_f64;
+        for (i, &c) in counts.iter().enumerate() {
+            let emp = (c as f64) / (draws as f64);
+            tvd += (emp - p.prob(u32::try_from(i).unwrap_or(0))).abs();
+        }
+        tvd *= 0.5;
+        assert!(
+            tvd < 0.005,
+            "stochastic MTP marginal diverged from exact target: TVD={tvd:.5}"
+        );
+    }
+}

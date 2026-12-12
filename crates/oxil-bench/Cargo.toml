@@ -1,0 +1,23 @@
+[package]
+name = "oxil-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Reproducible accuracy, roofline, KLD, and long-context benchmark harness for oxil."
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+oxil-backend.workspace = true
+oxil-engine.workspace = true
+oxil-kv.workspace = true
+oxil-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true

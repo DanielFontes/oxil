@@ -1,0 +1,227 @@
+//! Deterministic process & environment launch plans for every supported agent and desktop app.
+
+use std::path::{Path, PathBuf};
+
+use crate::agent_kind::AgentKind;
+use crate::client::ServerEndpoint;
+use crate::configs::ClineIsolation;
+
+/// Concrete process execution plan constructed before calling `exec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    /// Target executable path.
+    pub program: PathBuf,
+    /// Arguments passed to `program`.
+    pub args: Vec<String>,
+    /// Environment variables set for the launched agent.
+    pub env_set: Vec<(String, String)>,
+    /// Cloud/conflicting environment variables removed for local routing.
+    pub env_remove: Vec<String>,
+}
+
+/// Optional isolated config path or strategy returned by `prepare_agent_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IsolatedConfig {
+    /// Isolated `KILO_CONFIG` file path.
+    KiloFile(PathBuf),
+    /// Isolated `Cline` profile (`--config` flag on v2+, `CLINE_DIR` on v1).
+    Cline(ClineIsolation),
+}
+
+/// Builds the exact command & environment plan for launching `kind` against `ep`.
+pub fn build_launch_plan(
+    kind: AgentKind,
+    exe: &Path,
+    ep: &ServerEndpoint,
+    rest: &[String],
+    isolated: Option<&IsolatedConfig>,
+) -> LaunchPlan {
+    let base_v1 = format!("{}/v1", ep.base_url);
+    let mut env_set = Vec::new();
+    let mut env_remove = Vec::new();
+    let mut args = Vec::new();
+
+    match kind {
+        AgentKind::Claude => {
+            push_claude_env(ep, &mut env_set, &mut env_remove);
+            args.extend(rest.iter().cloned());
+        }
+        AgentKind::Aider => push_aider_plan(&base_v1, ep, rest, &mut args, &mut env_set),
+        AgentKind::Cline => {
+            if let Some(IsolatedConfig::Cline(iso)) = isolated {
+                match iso {
+                    ClineIsolation::ConfigFlag(dir) => {
+                        args.extend(["--config".to_owned(), dir.to_string_lossy().into_owned()]);
+                    }
+                    ClineIsolation::EnvDir(dir) => {
+                        env_set.push(("CLINE_DIR".to_owned(), dir.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            args.extend(rest.iter().cloned());
+        }
+        AgentKind::Kilo => {
+            if let Some(IsolatedConfig::KiloFile(cfg_file)) = isolated {
+                env_set.push((
+                    "KILO_CONFIG".to_owned(),
+                    cfg_file.to_string_lossy().into_owned(),
+                ));
+            }
+            args.extend(rest.iter().cloned());
+        }
+        AgentKind::Openhands => {
+            for (k, v) in [
+                ("LLM_MODEL", format!("openai/{}", ep.model_id)),
+                ("LLM_BASE_URL", base_v1),
+                ("LLM_API_KEY", "oxil".to_owned()),
+                ("OPENHANDS_SUPPRESS_BANNER", "1".to_owned()),
+            ] {
+                env_set.push((k.to_owned(), v));
+            }
+            args.push("--override-with-envs".to_owned());
+            args.extend(rest.iter().cloned());
+        }
+        AgentKind::OpenWebui => push_open_webui_plan(&base_v1, rest, &mut args, &mut env_set),
+        AgentKind::OpencodeDesktop
+        | AgentKind::Openwork
+        | AgentKind::CherryStudio
+        | AgentKind::Msty => {
+            args.extend(["-a".to_owned(), exe.to_string_lossy().into_owned()]);
+            args.extend(rest.iter().cloned());
+        }
+        AgentKind::Opencode | AgentKind::Openclaw | AgentKind::Hermes | AgentKind::Editor => {
+            args.extend(rest.iter().cloned());
+        }
+    }
+
+    let program = if kind.macos_app_names().is_empty() {
+        exe.to_path_buf()
+    } else {
+        PathBuf::from("/usr/bin/open")
+    };
+
+    let no_proxy = merged_loopback_no_proxy();
+    env_set.push(("NO_PROXY".to_owned(), no_proxy.clone()));
+    env_set.push(("no_proxy".to_owned(), no_proxy));
+
+    LaunchPlan {
+        program,
+        args,
+        env_set,
+        env_remove,
+    }
+}
+
+fn push_claude_env(
+    ep: &ServerEndpoint,
+    env_set: &mut Vec<(String, String)>,
+    env_remove: &mut Vec<String>,
+) {
+    for k in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        env_remove.push(k.to_owned());
+    }
+    for (k, v) in [
+        ("ANTHROPIC_BASE_URL", ep.base_url.clone()),
+        ("ANTHROPIC_AUTH_TOKEN", "oxil".to_owned()),
+        ("ANTHROPIC_MODEL", ep.model_id.clone()),
+        ("ANTHROPIC_SMALL_FAST_MODEL", ep.model_id.clone()),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", ep.model_id.clone()),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", ep.model_id.clone()),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", ep.model_id.clone()),
+        (
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            ep.context_length.to_string(),
+        ),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()),
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_owned()),
+        ("API_TIMEOUT_MS", "3600000".to_owned()),
+    ] {
+        env_set.push((k.to_owned(), v));
+    }
+}
+
+fn push_aider_plan(
+    base_v1: &str,
+    ep: &ServerEndpoint,
+    rest: &[String],
+    args: &mut Vec<String>,
+    env_set: &mut Vec<(String, String)>,
+) {
+    for (k, v) in [
+        ("OPENAI_BASE_URL", base_v1.to_owned()),
+        ("OPENAI_API_BASE", base_v1.to_owned()),
+        ("OPENAI_API_KEY", "oxil".to_owned()),
+    ] {
+        env_set.push((k.to_owned(), v));
+    }
+    args.extend([
+        "--model".to_owned(),
+        format!("openai/{}", ep.model_id),
+        "--no-show-model-warnings".to_owned(),
+        "--edit-format".to_owned(),
+        "diff".to_owned(),
+        "--set-env".to_owned(),
+        format!("OPENAI_BASE_URL={base_v1}"),
+        "--set-env".to_owned(),
+        format!("OPENAI_API_BASE={base_v1}"),
+        "--set-env".to_owned(),
+        "OPENAI_API_KEY=oxil".to_owned(),
+    ]);
+    args.extend(rest.iter().cloned());
+}
+
+fn push_open_webui_plan(
+    base_v1: &str,
+    rest: &[String],
+    args: &mut Vec<String>,
+    env_set: &mut Vec<(String, String)>,
+) {
+    for (k, v) in [
+        ("OPENAI_API_BASE_URL", base_v1.to_owned()),
+        ("OPENAI_API_KEY", "oxil".to_owned()),
+        ("ENABLE_OPENAI_API", "True".to_owned()),
+        ("ENABLE_OLLAMA_API", "False".to_owned()),
+    ] {
+        env_set.push((k.to_owned(), v));
+    }
+    let has_subcmd = rest
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "serve" | "dev" | "main"));
+    if !has_subcmd {
+        args.push("serve".to_owned());
+        if !rest.iter().any(|a| a == "--host") {
+            args.extend(["--host".to_owned(), "127.0.0.1".to_owned()]);
+        }
+        if !rest.iter().any(|a| a == "--port" || a == "-p") {
+            args.extend(["--port".to_owned(), "3000".to_owned()]);
+        }
+    }
+    args.extend(rest.iter().cloned());
+}
+
+/// Ensures loopback traffic (`127.0.0.1`, `localhost`, `::1`) bypasses any corporate `HTTP_PROXY`.
+fn merged_loopback_no_proxy() -> String {
+    let existing = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("no_proxy").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let mut entries: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+            entries.push(required.to_owned());
+        }
+    }
+    entries.join(",")
+}

@@ -1,0 +1,22 @@
+[package]
+name = "oxil-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "ComputeBackend trait and C++20 cxx bridge over libmlx and custom Metal primitives."
+links = "mlx"
+
+[lints]
+workspace = true
+
+[dependencies]
+cxx.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cxx-build.workspace = true

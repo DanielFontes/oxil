@@ -1,0 +1,419 @@
+//! Sharded `.safetensors` loader and quantized / dense projection primitives.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use oxil_backend::{MlxBackend, QuantArgs, SafetensorsShard, Tensor};
+use serde::Deserialize;
+
+use crate::ModelError;
+use crate::config::{QuantizationMap, QuantizationSpec};
+pub use crate::weights_fuse::SwitchLinearWeights;
+
+#[derive(Debug, Deserialize)]
+struct SafetensorsIndex {
+    weight_map: HashMap<String, String>,
+}
+
+/// Lazy sharded `.safetensors` repository moving tensors directly into model layers.
+pub struct WeightStore {
+    model_dir: PathBuf,
+    weight_map: HashMap<String, String>,
+    shards: HashMap<String, SafetensorsShard>,
+    backend: MlxBackend,
+}
+
+impl WeightStore {
+    /// Opens a checkpoint directory containing either `model.safetensors.index.json`
+    /// or a single `model.safetensors` file.
+    pub fn open(model_dir: &Path) -> Result<Self, ModelError> {
+        let backend = MlxBackend::new()?;
+        let index_path = model_dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let raw = fs::read_to_string(&index_path).map_err(|source| ModelError::ConfigIo {
+                path: index_path.clone(),
+                source,
+            })?;
+            let index: SafetensorsIndex = serde_json::from_str(&raw)?;
+            return Ok(Self {
+                model_dir: model_dir.to_path_buf(),
+                weight_map: index.weight_map,
+                shards: HashMap::new(),
+                backend,
+            });
+        }
+
+        let single_name = "model.safetensors".to_owned();
+        let single_path = model_dir.join(&single_name);
+        let shard = SafetensorsShard::load(&single_path)?;
+        let mut weight_map = HashMap::new();
+        for key in shard.keys() {
+            weight_map.insert(key, single_name.clone());
+        }
+        let mut shards = HashMap::new();
+        shards.insert(single_name, shard);
+        Ok(Self {
+            model_dir: model_dir.to_path_buf(),
+            weight_map,
+            shards,
+            backend,
+        })
+    }
+
+    /// Returns `true` if `key` exists in the checkpoint index.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.weight_map.contains_key(key)
+    }
+
+    /// Loads the owning shard on demand and moves `key` out (zero copy).
+    pub fn take_tensor(&mut self, key: &str) -> Result<Tensor, ModelError> {
+        let shard_name = self
+            .weight_map
+            .get(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?
+            .clone();
+        if !self.shards.contains_key(&shard_name) {
+            let shard_path = self.model_dir.join(&shard_name);
+            let loaded = SafetensorsShard::load(&shard_path)?;
+            self.shards.insert(shard_name.clone(), loaded);
+        }
+        let shard = self
+            .shards
+            .get_mut(&shard_name)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        Ok(shard.take(key)?)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_optional_quant(
+        &mut self,
+        prefix: &str,
+        quant_map: &QuantizationMap,
+    ) -> Result<(Tensor, Option<(Tensor, Option<Tensor>, QuantizationSpec)>), ModelError> {
+        let weight = self.take_tensor(&format!("{prefix}.weight"))?;
+        let scales_key = format!("{prefix}.scales");
+        if !self.contains(&scales_key) {
+            return Ok((weight, None));
+        }
+        let spec = resolve_or_default(quant_map, prefix);
+        let raw_scales = self.take_tensor(&scales_key)?;
+        let scales = if spec.mode == "affine" {
+            self.backend.cast_bf16(&raw_scales)?
+        } else {
+            raw_scales
+        };
+        let biases_key = format!("{prefix}.biases");
+        let biases = if self.contains(&biases_key) {
+            let raw_b = self.take_tensor(&biases_key)?;
+            Some(if spec.mode == "affine" {
+                self.backend.cast_bf16(&raw_b)?
+            } else {
+                raw_b
+            })
+        } else {
+            None
+        };
+        Ok((weight, Some((scales, biases, spec))))
+    }
+
+    /// Loads either a quantized or dense linear projection under `prefix`.
+    pub fn take_linear(
+        &mut self,
+        prefix: &str,
+        quant_map: &QuantizationMap,
+    ) -> Result<LinearWeights, ModelError> {
+        let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
+        Ok(match q {
+            Some((scales, biases, spec)) => LinearWeights::Quantized {
+                weight,
+                scales,
+                biases,
+                bits: i32::from(spec.bits),
+                group_size: i32::from(spec.group_size),
+                mode: spec.mode,
+            },
+            None => LinearWeights::Dense(weight),
+        })
+    }
+
+    /// Loads a quantized or dense embedding table under `prefix`.
+    pub fn take_embedding(
+        &mut self,
+        prefix: &str,
+        quant_map: &QuantizationMap,
+    ) -> Result<EmbeddingWeights, ModelError> {
+        let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
+        Ok(match q {
+            Some((scales, biases, spec)) => EmbeddingWeights::Quantized {
+                weight,
+                scales,
+                biases,
+                bits: i32::from(spec.bits),
+                group_size: i32::from(spec.group_size),
+                mode: spec.mode,
+            },
+            None => EmbeddingWeights::Dense(weight),
+        })
+    }
+
+    /// Loads a stacked `MoE` expert projection (`SwitchLinear`, quantized or dense) under `prefix`.
+    pub fn take_switch_linear(
+        &mut self,
+        prefix: &str,
+        quant_map: &QuantizationMap,
+    ) -> Result<SwitchLinearWeights, ModelError> {
+        let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
+        Ok(match q {
+            Some((scales, biases, spec)) => SwitchLinearWeights::Quantized {
+                weight,
+                scales,
+                biases,
+                bits: i32::from(spec.bits),
+                group_size: i32::from(spec.group_size),
+                mode: spec.mode,
+            },
+            None => SwitchLinearWeights::Dense(weight),
+        })
+    }
+
+    /// Loads an unquantized stacked `MoE` expert tensor by exact key (e.g., `*.experts.gate_up_proj`).
+    pub fn take_switch_linear_dense(
+        &mut self,
+        key: &str,
+    ) -> Result<SwitchLinearWeights, ModelError> {
+        Ok(SwitchLinearWeights::Dense(self.take_tensor(key)?))
+    }
+}
+
+fn resolve_or_default(quant_map: &QuantizationMap, prefix: &str) -> QuantizationSpec {
+    quant_map
+        .resolve(prefix)
+        .cloned()
+        .unwrap_or(QuantizationSpec {
+            bits: 4,
+            group_size: 64,
+            mode: "affine".to_owned(),
+        })
+}
+
+/// Linear projection supporting both full-precision and MLX quantized weights.
+pub enum LinearWeights {
+    /// Unquantized weight matrix `[out_features, in_features]`.
+    Dense(Tensor),
+    /// Quantized weight matrix with per-group `scales` and optional affine `biases`.
+    Quantized {
+        /// Packed quantized weights.
+        weight: Tensor,
+        /// Per-group scale factors.
+        scales: Tensor,
+        /// Optional affine zero-point biases.
+        biases: Option<Tensor>,
+        /// Bit-width per element.
+        bits: i32,
+        /// Quantization group size.
+        group_size: i32,
+        /// Quantization mode string.
+        mode: String,
+    },
+}
+
+impl LinearWeights {
+    /// Returns the number of output rows (`out_features`) of this linear projection.
+    #[must_use]
+    pub fn out_rows(&self) -> usize {
+        match self {
+            Self::Dense(w) | Self::Quantized { weight: w, .. } => {
+                w.shape().first().copied().unwrap_or(0)
+            }
+        }
+    }
+
+    /// Returns the dense weight tensor if this linear layer is unquantized.
+    #[must_use]
+    pub const fn as_dense(&self) -> Option<&Tensor> {
+        match self {
+            Self::Dense(w) => Some(w),
+            Self::Quantized { .. } => None,
+        }
+    }
+
+    /// Returns `(weight, scales, biases, bits, group_size)` if affine-quantized with biases.
+    #[must_use]
+    pub fn as_quantized_affine(&self) -> Option<(&Tensor, &Tensor, &Tensor, i32, i32)> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases: Some(b),
+                bits,
+                group_size,
+                mode,
+            } if mode == "affine" => Some((weight, scales, b, *bits, *group_size)),
+            _ => None,
+        }
+    }
+
+    /// Applies the linear projection to `x`.
+    pub fn forward(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
+        match self {
+            Self::Dense(w) => Ok(backend.linear_dense(x, w)?),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+                mode,
+            } => {
+                if let Some(b) = biases.as_ref()
+                    && mode == "affine"
+                    && *group_size == 64
+                    && *bits == 6
+                    && let [1, 2, k] = x.shape().as_slice()
+                    && k % 512 == 0
+                    && self.out_rows().is_multiple_of(8)
+                {
+                    return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
+                }
+                let q = QuantArgs {
+                    group_size: *group_size,
+                    bits: *bits,
+                    mode,
+                };
+                Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
+            }
+        }
+    }
+}
+
+/// Embedding table supporting both dense and MLX quantized checkpoints.
+pub enum EmbeddingWeights {
+    /// Unquantized embedding matrix `[vocab, dims]`.
+    Dense(Tensor),
+    /// Quantized embedding matrix dequantized row-wise on lookup.
+    Quantized {
+        /// Packed quantized rows.
+        weight: Tensor,
+        /// Per-group scales.
+        scales: Tensor,
+        /// Optional affine biases.
+        biases: Option<Tensor>,
+        /// Bit-width per element.
+        bits: i32,
+        /// Quantization group size.
+        group_size: i32,
+        /// Quantization mode string.
+        mode: String,
+    },
+}
+
+impl EmbeddingWeights {
+    /// Number of rows stored in this embedding table.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        match self {
+            Self::Dense(w) | Self::Quantized { weight: w, .. } => {
+                w.shape().first().copied().unwrap_or(0)
+            }
+        }
+    }
+
+    /// Looks up rows specified by integer `indices`.
+    pub fn forward(&self, backend: &MlxBackend, indices: &Tensor) -> Result<Tensor, ModelError> {
+        match self {
+            Self::Dense(w) => Ok(backend.take_axis(w, indices, 0)?),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+                mode,
+            } => Ok(backend.quantized_embedding(
+                indices,
+                weight,
+                scales,
+                biases.as_ref(),
+                QuantArgs {
+                    group_size: *group_size,
+                    bits: *bits,
+                    mode,
+                },
+            )?),
+        }
+    }
+
+    /// Looks up a single row via zero-copy `mx::slice` + `dequantize`, avoiding MLX's 50 MB
+    /// command-buffer flush on large embedding tables during 1-token decode.
+    pub fn forward_single(&self, backend: &MlxBackend, row_idx: i32) -> Result<Tensor, ModelError> {
+        match self {
+            Self::Dense(w) => {
+                let cols = i32::try_from(w.shape().get(1).copied().unwrap_or(0))
+                    .map_err(|_| ModelError::InvalidShape("embedding dim overflows i32".into()))?;
+                Ok(backend.slice(w, &[row_idx, 0], &[row_idx + 1, cols])?)
+            }
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+                mode,
+            } => {
+                let args = QuantArgs {
+                    group_size: *group_size,
+                    bits: *bits,
+                    mode,
+                };
+                Ok(backend.quantized_embedding_single_row(
+                    row_idx,
+                    weight,
+                    scales,
+                    biases.as_ref(),
+                    args,
+                )?)
+            }
+        }
+    }
+
+    /// Slices one quantized row `(w_row, s_row, b_row, group_size, bits, mode)` without
+    /// dequantizing so multi-shard PLE lookups can batch all 16 rows into one `dequantize`.
+    #[allow(clippy::type_complexity)]
+    pub fn slice_quantized_row(
+        &self,
+        backend: &MlxBackend,
+        row_idx: i32,
+    ) -> Result<Option<(Tensor, Tensor, Option<Tensor>, i32, i32, &str)>, ModelError> {
+        let Self::Quantized {
+            weight,
+            scales,
+            biases,
+            bits,
+            group_size,
+            mode,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let wc = i32::try_from(weight.shape().get(1).copied().unwrap_or(0))
+            .map_err(|_| ModelError::InvalidShape("weight cols overflow i32".into()))?;
+        let sc = i32::try_from(scales.shape().get(1).copied().unwrap_or(0))
+            .map_err(|_| ModelError::InvalidShape("scales cols overflow i32".into()))?;
+        let w_row = backend.slice(weight, &[row_idx, 0], &[row_idx + 1, wc])?;
+        let s_row = backend.slice(scales, &[row_idx, 0], &[row_idx + 1, sc])?;
+        let b_row = match biases {
+            Some(b) => Some(backend.slice(b, &[row_idx, 0], &[row_idx + 1, sc])?),
+            None => None,
+        };
+        Ok(Some((
+            w_row,
+            s_row,
+            b_row,
+            *group_size,
+            *bits,
+            mode.as_str(),
+        )))
+    }
+}

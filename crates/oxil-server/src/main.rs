@@ -1,0 +1,272 @@
+//! CLI entrypoint for `oxil-server`.
+
+use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Parser, ValueEnum};
+use oxil_backend::{ByteBudget, ComputeBackend, MlxBackend};
+use oxil_engine::{
+    EngineConfig, InferenceEngine, MemoryGuard, MemoryGuardConfig, default_hot_pool_bytes,
+    default_memory_ceiling, physical_memory_bytes,
+};
+use oxil_models::{
+    KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, discover_model_dirs,
+};
+use oxil_server::{AppState, ServerDefaults, build_router};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KvQuantArg {
+    Tq4,
+    Bf16,
+}
+
+#[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools)]
+#[command(
+    name = "oxil-server",
+    about = "Headless Apple Silicon inference server (OpenAI + Anthropic SSE, HYPIC NVMe, TQ4, MTP)"
+)]
+struct Cli {
+    /// Model checkpoint directory (containing `config.json`) or parent directory to scan.
+    #[arg(long, default_value = "~/.lmstudio/models")]
+    model_dir: PathBuf,
+
+    /// Bind host address.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    /// Bind port.
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// Process memory ceiling in GiB (auto-detected ~85% of unified RAM if omitted; 0 disables).
+    #[arg(long)]
+    memory_ceiling_gib: Option<u64>,
+
+    /// Permit local filesystem / `file://` media paths even when binding a non-loopback address.
+    #[arg(long, default_value_t = false)]
+    allow_local_media: bool,
+
+    /// Live KV cache quantization mode (`tq4` recommended for 500K-1M context, or `bf16`).
+    #[arg(long, value_enum, default_value_t = KvQuantArg::Tq4)]
+    kv_quant: KvQuantArg,
+
+    /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks.
+    #[arg(long)]
+    ssd_cache_dir: Option<PathBuf>,
+
+    /// Maximum `NVMe` SSD cache size in GiB before LRU eviction (`0` disables cap).
+    #[arg(long, default_value_t = 12)]
+    ssd_max_gb: u64,
+
+    /// Maximum tokens per semantic chunk when splitting oversized messages (`>= 512`).
+    #[arg(long, default_value_t = 4096)]
+    chunk_tokens: usize,
+
+    /// Disable native `Lightning MTP` (`k = 1`) lossless speculative decoding.
+    #[arg(long, default_value_t = false)]
+    no_mtp: bool,
+
+    /// Optional `DFlash2` companion draft checkpoint directory (e.g. `Qwen4-35B-A3B-Dflash2`).
+    #[arg(long)]
+    dflash_dir: Option<PathBuf>,
+
+    /// Keep `DFlash2` draft projections in BF16 instead of on-the-fly affine Q8 quantization.
+    #[arg(long, default_value_t = false)]
+    no_dflash_q8: bool,
+
+    /// Discovery-only mode: start `/health` and `/v1/models` without loading model weights.
+    #[arg(long, default_value_t = false)]
+    no_load: bool,
+
+    /// Default sampling temperature when requests omit `temperature` (default: Qwen4 official 1.0 thinking / 0.7 direct).
+    #[arg(long)]
+    default_temperature: Option<f32>,
+
+    /// Default nucleus `top_p` when requests omit `top_p` (default: Qwen4 official 0.95 thinking / 0.8 direct).
+    #[arg(long)]
+    default_top_p: Option<f32>,
+
+    /// Default `top_k` when requests omit `top_k` (default: 20).
+    #[arg(long)]
+    default_top_k: Option<usize>,
+
+    /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags.
+    #[arg(long)]
+    default_reasoning: Option<String>,
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
+    if root.join("config.json").is_file() {
+        let cfg = ModelConfig::from_dir(root)
+            .map_err(|e| format!("invalid checkpoint at {}: {e}", root.display()))?;
+        return match cfg.architecture {
+            ModelArchitecture::Qwen4Moe(_) => Ok(root.to_path_buf()),
+            ModelArchitecture::Unsupported { model_type } => Err(format!(
+                "unsupported architecture `{model_type}` at {}. oxil v0.1 supports `qwen4_moe` MLX checkpoints (e.g. `hf download lmstudio-community/Qwen4-35B-A3B-MLX-4bit`).",
+                root.display()
+            )),
+        };
+    }
+    let mut skipped = Vec::new();
+    for dir in discover_model_dirs(root) {
+        if let Ok(cfg) = ModelConfig::from_dir(&dir) {
+            match cfg.architecture {
+                ModelArchitecture::Qwen4Moe(_) => return Ok(dir),
+                ModelArchitecture::Unsupported { model_type } => {
+                    skipped.push(format!("{} ({model_type})", cfg.model_id));
+                }
+            }
+        }
+    }
+    let skipped_note = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" Found non-Qwen4 models: {}.", skipped.join(", "))
+    };
+    Err(format!(
+        "no `qwen4_moe` checkpoint found under {}.{} Download one via `hf download lmstudio-community/Qwen4-35B-A3B-MLX-4bit` and pass `--model-dir <path>`.",
+        root.display(),
+        skipped_note
+    ))
+}
+
+fn build_server_defaults(cli: &Cli) -> ServerDefaults {
+    ServerDefaults {
+        temperature: cli.default_temperature,
+        top_p: cli.default_top_p,
+        top_k: cli.default_top_k,
+        reasoning_effort: cli
+            .default_reasoning
+            .as_deref()
+            .and_then(ReasoningEffort::from_label),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let model_root = expand_tilde(&cli.model_dir);
+    let ssd_cache_dir = cli.ssd_cache_dir.as_deref().map(expand_tilde);
+    let dflash_dir = cli.dflash_dir.as_deref().map(expand_tilde);
+    let phys_ram = physical_memory_bytes();
+    let ceiling = match cli.memory_ceiling_gib {
+        Some(gib) => ByteBudget::from_gib(gib),
+        None => default_memory_ceiling(phys_ram),
+    };
+    let hot_pool_bytes = default_hot_pool_bytes(phys_ram);
+    let loopback = is_loopback_host(&cli.host);
+    let allow_local_media = loopback || cli.allow_local_media;
+    if !loopback {
+        warn!(
+            host = %cli.host,
+            allow_local_media,
+            "oxil-server is bound to a non-loopback interface without built-in authentication; place an authenticating reverse proxy in front of it"
+        );
+    }
+    if phys_ram > 0 && phys_ram < 42 * 1024 * 1024 * 1024 {
+        warn!(
+            system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+            "Qwen4-35B-A3B 4-bit weights require ~32.7 GiB GPU RAM; 48 GiB+ unified memory is recommended"
+        );
+    }
+    let memory_guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ceiling));
+    let kv_mode = match cli.kv_quant {
+        KvQuantArg::Tq4 => KvQuantMode::TurboQuant4,
+        KvQuantArg::Bf16 => KvQuantMode::Bf16,
+    };
+
+    let (engine, mlx_version) = if cli.no_load {
+        let backend = MlxBackend::new()?;
+        (None, backend.version())
+    } else {
+        let ckpt = resolve_checkpoint_dir(&model_root)?;
+        info!(
+            checkpoint = %ckpt.display(),
+            ?kv_mode,
+            ?ssd_cache_dir,
+            system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+            memory_ceiling_gib = ceiling.as_bytes() / (1024 * 1024 * 1024),
+            hot_pool_gib = hot_pool_bytes / (1024 * 1024 * 1024),
+            allow_local_media,
+            "loading Qwen4 model + Metal shader warmup"
+        );
+        if dflash_dir.is_none() {
+            info!(
+                "DFlash2 not configured; pass --dflash-dir <path-to-Qwen4-35B-A3B-Dflash2> for ~2x lossless speculative decode"
+            );
+        }
+        let eng = InferenceEngine::start(EngineConfig {
+            model_dir: ckpt,
+            kv_mode,
+            ssd_cache_dir,
+            ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
+            chunk_tokens: cli.chunk_tokens,
+            enable_mtp: !cli.no_mtp,
+            dflash_dir,
+            dflash_q8: !cli.no_dflash_q8,
+            allow_local_media,
+            hot_pool_bytes,
+            memory_guard,
+        })?;
+        let info_meta = eng.model_info();
+        info!(
+            model = %info_meta.model_id,
+            load_secs = format!("{:.2}", info_meta.load_secs),
+            dflash = info_meta.dflash_loaded,
+            mtp = info_meta.mtp_loaded,
+            max_context = info_meta.max_context_tokens,
+            "model loaded and Quest Metal shaders pre-warmed"
+        );
+        let ver = info_meta.mlx_version.clone();
+        (Some(eng), ver)
+    };
+
+    let defaults = build_server_defaults(&cli);
+
+    let state = Arc::new(AppState {
+        model_dir: model_root,
+        memory_guard,
+        mlx_version: mlx_version.clone(),
+        engine,
+        defaults,
+    });
+
+    let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    info!(%addr, %mlx_version, "oxil-server listening (OpenAI /v1/chat/completions + Anthropic /v1/messages)");
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

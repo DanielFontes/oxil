@@ -1,0 +1,67 @@
+//! Inference scheduler, admission control, and Apple Silicon memory safety for `oxil`.
+
+mod decode_dispatch;
+mod emitter;
+mod hot_pool;
+mod hot_prefill;
+mod media_cache;
+mod media_predecode;
+mod memory;
+mod runtime;
+mod sampler;
+mod telemetry;
+mod types;
+mod worker;
+
+pub use memory::{
+    MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_phys_footprint,
+    default_hot_pool_bytes, default_memory_ceiling, physical_memory_bytes,
+};
+pub use sampler::{SamplingParams, StopSequenceFilter, ThinkStreamSplitter, TokenSampler};
+pub use types::{
+    ChatInferenceRequest, DecodeStepInput, EngineConfig, EngineError, FinishReason,
+    GenerationEvent, GenerationRequest, InferenceMetrics, LoadedModelInfo, RequestId, UsageStats,
+};
+pub use worker::InferenceEngine;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxil_backend::ByteBudget;
+
+    #[test]
+    fn darwin_phys_footprint_is_non_zero() {
+        let footprint = current_phys_footprint();
+        #[cfg(target_os = "macos")]
+        assert!(footprint.as_bytes() > 0);
+        #[cfg(not(target_os = "macos"))]
+        let _ = footprint;
+    }
+
+    #[test]
+    fn memory_guard_enforces_soft_and_hard_watermarks() {
+        let guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget::from_gib(10)));
+
+        assert_eq!(
+            guard.evaluate(ByteBudget::from_gib(5), ByteBudget::from_gib(6)),
+            MemoryPressureLevel::Ok
+        );
+        assert_eq!(
+            guard.evaluate(ByteBudget::from_gib(4), ByteBudget::from_gib(9)),
+            MemoryPressureLevel::Soft
+        );
+        assert_eq!(
+            guard.evaluate(ByteBudget::from_gib(10), ByteBudget::from_gib(8)),
+            MemoryPressureLevel::Hard
+        );
+
+        let admission = guard.check_admission(ByteBudget::from_gib(9), ByteBudget::from_gib(1));
+        assert!(matches!(
+            admission,
+            Err(EngineError::MemoryPressure {
+                retry_after_secs: 2,
+                ..
+            })
+        ));
+    }
+}

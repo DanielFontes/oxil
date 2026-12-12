@@ -1,0 +1,366 @@
+//! Unit tests for `oxil-cli` launch plans, reversible configs, and backup parsers.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+use clap::Parser;
+
+use crate::agent_kind::AgentKind;
+use crate::client::ServerEndpoint;
+use crate::configs::{
+    ClineIsolation, disconnect_opencode, opencode_config_path, setup_kilo, setup_opencode,
+};
+use crate::configs_extra::{parse_hermes_model_yaml, read_openclaw_backup_primary};
+use crate::plan::{IsolatedConfig, build_launch_plan};
+use crate::{Cli, Commands};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn sample_ep() -> ServerEndpoint {
+    ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Qwen4-35B-A3B-MLX-4bit".to_owned(),
+        context_length: 1_048_576,
+        vision_loaded: true,
+    }
+}
+
+#[test]
+fn claude_plan_strips_cloud_keys_and_sets_anthropic_vars() {
+    let ep = sample_ep();
+    let plan = build_launch_plan(
+        AgentKind::Claude,
+        Path::new("/usr/local/bin/claude"),
+        &ep,
+        &["-p".to_owned(), "hello".to_owned()],
+        None,
+    );
+    assert!(plan.env_remove.contains(&"ANTHROPIC_API_KEY".to_owned()));
+    assert!(
+        plan.env_remove
+            .contains(&"CLAUDE_CODE_USE_BEDROCK".to_owned())
+    );
+    assert!(plan.env_set.contains(&(
+        "ANTHROPIC_BASE_URL".to_owned(),
+        "http://127.0.0.1:8080".to_owned()
+    )));
+    assert!(plan.env_set.contains(&(
+        "ANTHROPIC_MODEL".to_owned(),
+        "Qwen4-35B-A3B-MLX-4bit".to_owned()
+    )));
+    assert!(plan.env_set.contains(&(
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS".to_owned(),
+        "1048576".to_owned()
+    )));
+    assert!(
+        plan.env_set
+            .contains(&("CLAUDE_CODE_ATTRIBUTION_HEADER".to_owned(), "0".to_owned()))
+    );
+    assert!(
+        plan.env_set
+            .iter()
+            .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1") && v.contains("localhost"))
+    );
+    assert_eq!(plan.args, vec!["-p", "hello"]);
+}
+
+#[test]
+fn aider_plan_sets_diff_format_and_override_env_flags() {
+    let ep = sample_ep();
+    let plan = build_launch_plan(
+        AgentKind::Aider,
+        Path::new("/opt/homebrew/bin/aider"),
+        &ep,
+        &["--message".to_owned(), "fix".to_owned()],
+        None,
+    );
+    assert!(
+        plan.args
+            .contains(&"openai/Qwen4-35B-A3B-MLX-4bit".to_owned())
+    );
+    assert!(plan.args.contains(&"diff".to_owned()));
+    assert!(
+        plan.args
+            .contains(&"OPENAI_BASE_URL=http://127.0.0.1:8080/v1".to_owned())
+    );
+    assert_eq!(plan.args.last().map(String::as_str), Some("fix"));
+}
+
+#[test]
+fn cline_kilo_openhands_webui_and_desktop_plans_stay_clean() {
+    let ep = sample_ep();
+    let cline_v2 = build_launch_plan(
+        AgentKind::Cline,
+        Path::new("/usr/local/bin/cline"),
+        &ep,
+        &[],
+        Some(&IsolatedConfig::Cline(ClineIsolation::ConfigFlag(
+            Path::new("/tmp/oxil-cline").to_path_buf(),
+        ))),
+    );
+    assert_eq!(cline_v2.args, vec!["--config", "/tmp/oxil-cline"]);
+
+    let cline_v1 = build_launch_plan(
+        AgentKind::Cline,
+        Path::new("/usr/local/bin/cline"),
+        &ep,
+        &[],
+        Some(&IsolatedConfig::Cline(ClineIsolation::EnvDir(
+            Path::new("/tmp/oxil-cline").to_path_buf(),
+        ))),
+    );
+    assert_eq!(cline_v1.args, Vec::<String>::new());
+    assert!(
+        cline_v1
+            .env_set
+            .contains(&("CLINE_DIR".to_owned(), "/tmp/oxil-cline".to_owned()))
+    );
+
+    let kilo = build_launch_plan(
+        AgentKind::Kilo,
+        Path::new("/usr/local/bin/kilo"),
+        &ep,
+        &[],
+        Some(&IsolatedConfig::KiloFile(
+            Path::new("/tmp/kilo.json").to_path_buf(),
+        )),
+    );
+    assert!(
+        kilo.env_set
+            .contains(&("KILO_CONFIG".to_owned(), "/tmp/kilo.json".to_owned()))
+    );
+
+    let oh = build_launch_plan(
+        AgentKind::Openhands,
+        Path::new("/usr/local/bin/openhands"),
+        &ep,
+        &[],
+        None,
+    );
+    assert_eq!(oh.args, vec!["--override-with-envs"]);
+    assert!(oh.env_set.contains(&(
+        "LLM_MODEL".to_owned(),
+        "openai/Qwen4-35B-A3B-MLX-4bit".to_owned()
+    )));
+
+    let webui = build_launch_plan(
+        AgentKind::OpenWebui,
+        Path::new("/usr/local/bin/open-webui"),
+        &ep,
+        &[],
+        None,
+    );
+    assert_eq!(
+        webui.args,
+        vec!["serve", "--host", "127.0.0.1", "--port", "3000"]
+    );
+    assert!(webui.env_set.contains(&(
+        "OPENAI_API_BASE_URL".to_owned(),
+        "http://127.0.0.1:8080/v1".to_owned()
+    )));
+
+    let desk = build_launch_plan(
+        AgentKind::OpencodeDesktop,
+        Path::new("/Applications/OpenCode.app"),
+        &ep,
+        &[],
+        None,
+    );
+    assert_eq!(desk.program, Path::new("/usr/bin/open"));
+    assert_eq!(desk.args, vec!["-a", "/Applications/OpenCode.app"]);
+
+    let cherry = build_launch_plan(
+        AgentKind::CherryStudio,
+        Path::new("/Applications/Cherry Studio.app"),
+        &ep,
+        &[],
+        None,
+    );
+    assert_eq!(cherry.program, Path::new("/usr/bin/open"));
+    assert_eq!(cherry.args, vec!["-a", "/Applications/Cherry Studio.app"]);
+
+    let msty = build_launch_plan(
+        AgentKind::Msty,
+        Path::new("/Applications/Msty.app"),
+        &ep,
+        &[],
+        None,
+    );
+    assert_eq!(msty.program, Path::new("/usr/bin/open"));
+    assert_eq!(msty.args, vec!["-a", "/Applications/Msty.app"]);
+}
+
+#[test]
+fn openclaw_and_hermes_backup_parsers_extract_prior_settings() {
+    let tmp = std::env::temp_dir().join(format!("oxil-claw-bak-{}.json", std::process::id()));
+    assert!(
+        fs::write(
+            &tmp,
+            r#"{"agents":{"defaults":{"model":{"primary":"anthropic/claude-sonnet-4"}}}}"#
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        read_openclaw_backup_primary(&tmp).as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
+    let _ = fs::remove_file(&tmp);
+
+    let yaml = "model:\n  provider: openrouter\n  base_url: https://openrouter.ai/api/v1\n  default: anthropic/claude\nother:\n  provider: ignored\n";
+    let parsed = parse_hermes_model_yaml(yaml);
+    assert_eq!(
+        parsed.get("provider").map(String::as_str),
+        Some("openrouter")
+    );
+    assert_eq!(
+        parsed.get("default").map(String::as_str),
+        Some("anthropic/claude")
+    );
+}
+
+#[test]
+fn opencode_connect_and_disconnect_restores_original_user_config() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil-cli-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let state = tmp.join("state");
+    // SAFETY: Serialized by `ENV_LOCK` within this test module.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("HOME", &tmp);
+        std::env::set_var("OXIL_STATE_DIR", &state);
+    }
+
+    let cfg_path = opencode_config_path();
+    assert!(fs::create_dir_all(cfg_path.parent().unwrap_or(&tmp)).is_ok());
+    assert!(
+        fs::write(
+            &cfg_path,
+            r#"{"provider":{"anthropic":{"name":"Anthropic"}},"model":"anthropic/claude-sonnet"}"#
+        )
+        .is_ok()
+    );
+
+    let ep = sample_ep();
+    assert!(setup_opencode(&ep).is_ok());
+    let connected = fs::read_to_string(&cfg_path).unwrap_or_default();
+    assert!(connected.contains("oxil/Qwen4-35B-A3B-MLX-4bit"));
+    assert!(connected.contains("1048576"));
+    assert!(connected.contains("Anthropic"));
+
+    let kilo_path = setup_kilo(&ep);
+    assert!(kilo_path.is_ok_and(|p| p.is_file()));
+
+    let changed = disconnect_opencode().unwrap_or_default();
+    assert_ne!(changed, Vec::<String>::new());
+    let restored = fs::read_to_string(&cfg_path).unwrap_or_default();
+    assert!(restored.contains("anthropic/claude-sonnet"));
+    assert!(!restored.contains("\"oxil\""));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn user_config_set_load_unset_and_reset_roundtrip() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil-usercfg-{}.json", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    // SAFETY: Serialized by `ENV_LOCK` within this test module.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("OXIL_CONFIG_PATH", &tmp);
+    }
+
+    assert!(crate::user_config::cmd_set("kv_quant", "bf16").is_ok());
+    assert!(crate::user_config::cmd_set("reasoning", "high").is_ok());
+    assert!(crate::user_config::cmd_set("temperature", "0.85").is_ok());
+    assert!(crate::user_config::cmd_set("kv_quant", "invalid").is_err());
+
+    let loaded = crate::user_config::load();
+    assert_eq!(loaded.kv_quant.as_deref(), Some("bf16"));
+    assert_eq!(loaded.reasoning.as_deref(), Some("high"));
+    assert!(loaded.temperature.is_some_and(|t| (t - 0.85).abs() < 1e-5));
+
+    assert!(crate::user_config::cmd_unset("temperature").is_ok());
+    assert!(crate::user_config::load().temperature.is_none());
+
+    assert!(crate::user_config::cmd_reset().is_ok());
+    assert!(!tmp.exists());
+    // SAFETY: Serialized by `ENV_LOCK`.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::remove_var("OXIL_CONFIG_PATH");
+    }
+}
+
+#[test]
+fn launch_preserves_trailing_tool_flags_without_swallowing_port() {
+    let parsed = Cli::try_parse_from([
+        "oxil",
+        "--port",
+        "8081",
+        "launch",
+        "open-webui",
+        "--port",
+        "13000",
+    ]);
+    assert!(parsed.is_ok());
+    if let Ok(cli) = parsed {
+        assert_eq!(cli.common.port, Some(8081));
+        match cli.command {
+            Commands::Launch { tool, rest, .. } => {
+                assert_eq!(tool, "open-webui");
+                assert_eq!(rest, vec!["--port", "13000"]);
+            }
+            other => assert_eq!(format!("{other:?}"), "Launch"),
+        }
+    }
+}
+
+#[test]
+fn parses_doctor_models_cache_ask_bench_and_watch_subcommands() {
+    assert!(Cli::try_parse_from(["oxil", "doctor"]).is_ok());
+    assert!(Cli::try_parse_from(["oxil", "models"]).is_ok());
+    assert!(Cli::try_parse_from(["oxil", "models", "use", "oq4e", "--no-restart"]).is_ok());
+    assert!(Cli::try_parse_from(["oxil", "models", "pull", "qwen4", "--dry-run"]).is_ok());
+    assert!(Cli::try_parse_from(["oxil", "cache"]).is_ok());
+    assert!(Cli::try_parse_from(["oxil", "cache", "clear", "--restart"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["oxil", "status", "--watch", "--interval", "2", "--once"]).is_ok()
+    );
+    assert!(Cli::try_parse_from(["oxil", "bench", "--quick", "--markdown"]).is_ok());
+    let ask = Cli::try_parse_from([
+        "oxil",
+        "ask",
+        "--reasoning",
+        "high",
+        "--image",
+        "screen.png",
+        "--raw",
+        "explain",
+        "this",
+    ]);
+    assert!(ask.is_ok());
+    if let Ok(cli) = ask {
+        match cli.command {
+            Commands::Ask {
+                images,
+                reasoning,
+                raw,
+                prompt,
+                ..
+            } => {
+                assert_eq!(images.len(), 1);
+                assert_eq!(reasoning.as_deref(), Some("high"));
+                assert!(raw);
+                assert_eq!(prompt, vec!["explain", "this"]);
+            }
+            other => assert_eq!(format!("{other:?}"), "Ask"),
+        }
+    }
+}

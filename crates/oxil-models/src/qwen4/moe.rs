@@ -1,0 +1,236 @@
+//! Qwen4 sparse `MoE` block with fused `gate+up` weights and `SwiGLU` Metal kernel.
+
+use oxil_backend::{ComputeBackend, MlxBackend, MoeDecodeWeights, Tensor};
+
+use crate::ModelError;
+use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::weights::{LinearWeights, SwitchLinearWeights, WeightStore};
+use crate::weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_rows};
+
+/// Sparse `MoE` block combining top-k routed experts with a sigmoid-gated shared expert.
+pub struct SparseMoeLayer {
+    top_k: usize,
+    norm_topk_prob: bool,
+    router: LinearWeights,
+    /// Fused `[switch_mlp.gate_proj ; switch_mlp.up_proj]` (`[256, 1024, 256]` Q4 gs=64).
+    switch_gate_up: SwitchLinearWeights,
+    switch_down: SwitchLinearWeights,
+    /// Fused `[shared_expert.gate_proj ; shared_expert.up_proj]` (`Q8 gs=128`).
+    shared_gate_up: LinearWeights,
+    shared_down_proj: LinearWeights,
+    shared_expert_gate: LinearWeights,
+}
+
+impl SparseMoeLayer {
+    /// Loads `mlp.*` weights and fuses `gate + up` projections for routed and shared experts.
+    pub fn load(
+        backend: &MlxBackend,
+        store: &mut WeightStore,
+        prefix: &str,
+        config: &Qwen4MoeTextConfig,
+        quant: &QuantizationMap,
+    ) -> Result<Self, ModelError> {
+        let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
+        let (switch_gate_up, switch_down, eval_switch_gate_up) = if store
+            .contains(&fused_experts_key)
+        {
+            let gu = store.take_switch_linear_dense(&fused_experts_key)?;
+            let dn = store.take_switch_linear_dense(&format!("{prefix}.experts.down_proj"))?;
+            (gu, dn, true)
+        } else {
+            let switch_gate =
+                store.take_switch_linear(&format!("{prefix}.switch_mlp.gate_proj"), quant)?;
+            let switch_up =
+                store.take_switch_linear(&format!("{prefix}.switch_mlp.up_proj"), quant)?;
+            let gu = fuse_switch_linears_along_rows(backend, switch_gate, switch_up)?;
+            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
+            (gu, dn, false)
+        };
+
+        let shared_gate = store.take_linear(&format!("{prefix}.shared_expert.gate_proj"), quant)?;
+        let shared_up = store.take_linear(&format!("{prefix}.shared_expert.up_proj"), quant)?;
+        let shared_gate_up = fuse_linears_along_rows(backend, vec![shared_gate, shared_up])?;
+
+        let router = store.take_linear(&format!("{prefix}.gate"), quant)?;
+        let shared_down_proj =
+            store.take_linear(&format!("{prefix}.shared_expert.down_proj"), quant)?;
+        let shared_expert_gate =
+            store.take_linear(&format!("{prefix}.shared_expert_gate"), quant)?;
+        let mut ev = backend.eval_batch();
+        if eval_switch_gate_up {
+            switch_gate_up.push_eval(&mut ev);
+        }
+        router.push_eval(&mut ev);
+        switch_down.push_eval(&mut ev);
+        shared_down_proj.push_eval(&mut ev);
+        shared_expert_gate.push_eval(&mut ev);
+        ev.eval()?;
+
+        Ok(Self {
+            top_k: config.num_experts_per_tok,
+            norm_topk_prob: config.norm_topk_prob,
+            router,
+            switch_gate_up,
+            switch_down,
+            shared_gate_up,
+            shared_down_proj,
+            shared_expert_gate,
+        })
+    }
+
+    /// Runs sparse top-k expert routing and merges with the shared expert branch.
+    ///
+    /// Takes the 3-launch fused Metal decode kernel (binding `[:1]` one-expert views to avoid
+    /// MLX's 50 MB command-buffer commits) whenever `B = 1, L = 1` and weights are Q4/Q8 affine.
+    pub fn forward(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
+        let shape = x.shape();
+        let batch_usize = shape.first().copied().unwrap_or(1);
+        let seq_usize = shape.get(1).copied().unwrap_or(1);
+        if batch_usize == 1
+            && (1..=8).contains(&seq_usize)
+            && self.norm_topk_prob
+            && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
+        {
+            return Ok(fused_out);
+        }
+
+        let top_k = i32::try_from(self.top_k)
+            .map_err(|_| ModelError::InvalidShape("top_k overflows i32".into()))?;
+        let gates = backend.softmax(&self.router.forward(backend, x)?, -1, true)?;
+        let indices = backend.topk_indices(&gates, top_k)?;
+        let raw_scores = backend.take_along_axis(&gates, &indices, -1)?;
+        let scores = if self.norm_topk_prob {
+            let denom = backend.sum_axis(&raw_scores, -1, true)?;
+            backend.div(&raw_scores, &denom)?
+        } else {
+            raw_scores
+        };
+
+        let shared_gu = self.shared_gate_up.forward(backend, x)?;
+        let shared_act = backend.swiglu_split(&shared_gu)?;
+        let shared_out = self.shared_down_proj.forward(backend, &shared_act)?;
+        let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
+
+        let total_routes = batch_usize * seq_usize * self.top_k;
+        if total_routes >= 64 {
+            let (sorted_x, sorted_idx, inv_order) =
+                backend.moe_sort_tokens_with_inv(x, &indices)?;
+            let gate_up = self
+                .switch_gate_up
+                .forward(backend, &sorted_x, &sorted_idx, true)?;
+            let routed_act = backend.swiglu_split(&gate_up)?;
+            let sorted_y = self
+                .switch_down
+                .forward(backend, &routed_act, &sorted_idx, true)?;
+            return Ok(backend.moe_unsort_combine_prefill(
+                &sorted_y,
+                &inv_order,
+                &scores,
+                &shared_out,
+                &shared_gate_logit,
+            )?);
+        }
+
+        let x_exp = backend.expand_dims(&backend.expand_dims(x, -2)?, -3)?;
+        let gate_up = self
+            .switch_gate_up
+            .forward(backend, &x_exp, &indices, false)?;
+        let routed_act = backend.swiglu_split(&gate_up)?;
+        let routed_out = backend.squeeze(
+            &self
+                .switch_down
+                .forward(backend, &routed_act, &indices, false)?,
+            -2,
+        )?;
+
+        let weighted = backend.mul(&routed_out, &backend.expand_dims(&scores, -1)?)?;
+        let routed = backend.sum_axis(&weighted, -2, false)?;
+        let shared_scale = backend.sigmoid(&shared_gate_logit)?;
+        let shared = backend.mul(&shared_scale, &shared_out)?;
+
+        Ok(backend.add(&routed, &shared)?)
+    }
+
+    fn try_forward_decode_fused(
+        &self,
+        backend: &MlxBackend,
+        x: &Tensor,
+    ) -> Result<Option<Tensor>, ModelError> {
+        let valid_q = |bits: i32, gs: i32| matches!(bits, 4 | 8) && matches!(gs, 32 | 64 | 128);
+        let (router_w, router_quant) = if let Some(w) = self.router.as_dense() {
+            (w, None)
+        } else if let Some((w, s, b, bits, gs)) = self.router.as_quantized_affine()
+            && valid_q(bits, gs)
+        {
+            (w, Some((s, b, bits, gs)))
+        } else {
+            return Ok(None);
+        };
+        let (
+            Some((rgu_w, rgu_s, rgu_b, rgu_bits, routed_gu_gs)),
+            Some((rdn_w, rdn_s, rdn_b, rdn_bits, routed_dn_gs)),
+            Some((sgu_w, sgu_s, sgu_b, sgu_bits, shared_gu_gs)),
+            Some((sdn_w, sdn_s, sdn_b, sdn_bits, shared_dn_gs)),
+            Some((gate_w, gate_s, gate_b, gate_bits, gate_group_size)),
+        ) = (
+            self.switch_gate_up.as_quantized_affine(),
+            self.switch_down.as_quantized_affine(),
+            self.shared_gate_up.as_quantized_affine(),
+            self.shared_down_proj.as_quantized_affine(),
+            self.shared_expert_gate.as_quantized_affine(),
+        )
+        else {
+            return Ok(None);
+        };
+        if rgu_bits != rdn_bits
+            || routed_gu_gs != routed_dn_gs
+            || sgu_bits != sdn_bits
+            || shared_gu_gs != shared_dn_gs
+            || !valid_q(rgu_bits, routed_gu_gs)
+            || !valid_q(sgu_bits, shared_gu_gs)
+            || !valid_q(gate_bits, gate_group_size)
+        {
+            return Ok(None);
+        }
+        let ne = router_w.shape().first().copied().unwrap_or(0);
+        let k = x.shape().last().copied().unwrap_or(0);
+        let ni = rgu_w.shape().get(1).copied().unwrap_or(0) / 2;
+        let ns = sgu_w.shape().first().copied().unwrap_or(0) / 2;
+        let routed_align = if rgu_bits == 4 { 512 } else { 256 };
+        let shared_align = if sgu_bits == 4 { 512 } else { 256 };
+        if ne % 128 != 0 || k % 512 != 0 || ni % routed_align != 0 || ns % shared_align != 0 {
+            return Ok(None);
+        }
+        let top_k = i32::try_from(self.top_k)
+            .map_err(|_| ModelError::InvalidShape("top_k overflows i32".into()))?;
+        Ok(Some(backend.moe_decode_fused(
+            x,
+            &MoeDecodeWeights {
+                router_w,
+                router_quant,
+                routed_gate_up_w: rgu_w,
+                routed_gate_up_s: rgu_s,
+                routed_gate_up_b: rgu_b,
+                routed_down_w: rdn_w,
+                routed_down_s: rdn_s,
+                routed_down_b: rdn_b,
+                shared_gate_up_w: sgu_w,
+                shared_gate_up_s: sgu_s,
+                shared_gate_up_b: sgu_b,
+                shared_down_w: sdn_w,
+                shared_down_s: sdn_s,
+                shared_down_b: sdn_b,
+                shared_gate_w: gate_w,
+                shared_gate_s: gate_s,
+                shared_gate_b: gate_b,
+                top_k,
+                bits_routed: rgu_bits,
+                gs_routed: routed_gu_gs,
+                bits_shared: sgu_bits,
+                gs_shared: shared_gu_gs,
+                bits_gate: gate_bits,
+                gs_gate: gate_group_size,
+            },
+        )?))
+    }
+}

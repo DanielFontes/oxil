@@ -1,0 +1,213 @@
+//! Minimal zero-dependency HTTP/1.1 client for probing a local `oxil-server`.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+/// Subset of `GET /health` consumed by `oxil status`, `doctor`, `bench`, and `launch`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HealthInfo {
+    /// Underlying `libmlx` version string.
+    #[serde(default)]
+    pub mlx_version: Option<String>,
+    /// Loaded model identifier, if inference engine is active.
+    pub loaded_model: Option<String>,
+    /// Whether bundled `Lightning MTP` is loaded.
+    #[serde(default)]
+    pub mtp_loaded: bool,
+    /// Whether `DFlash2` block-diffusion drafter is loaded.
+    #[serde(default)]
+    pub dflash_loaded: bool,
+    /// Whether native `Qwen4VisionTower` is loaded.
+    #[serde(default)]
+    pub vision_loaded: bool,
+    /// Active KV quantization mode (`"tq4"` or `"bf16"`).
+    pub kv_mode: Option<String>,
+    /// Native context window of the active loaded model.
+    pub max_context_tokens: Option<usize>,
+    /// Current Darwin `phys_footprint` in bytes.
+    #[serde(default)]
+    pub phys_footprint_bytes: u64,
+    /// Active Metal GPU memory in bytes.
+    #[serde(default)]
+    pub gpu_active_bytes: u64,
+    /// Current memory pressure label (`"Normal"`, `"Warn"`, `"Critical"`).
+    #[serde(default)]
+    pub memory_pressure: Option<String>,
+}
+
+/// Single model entry returned by `GET /v1/models`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelEntry {
+    /// Model identifier.
+    pub id: String,
+    /// Supported context window in tokens (defaults to `1_048_576` for older servers).
+    #[serde(default = "default_context_length")]
+    pub context_length: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsEnvelope {
+    data: Vec<ModelEntry>,
+}
+
+const fn default_context_length() -> usize {
+    1_048_576
+}
+
+/// Resolved endpoint metadata of a live `oxil-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEndpoint {
+    /// Base URL without trailing slash (e.g., `http://127.0.0.1:8080`).
+    pub base_url: String,
+    /// Active loaded model identifier.
+    pub model_id: String,
+    /// Active context window in tokens.
+    pub context_length: usize,
+    /// Whether image/video vision inputs are enabled.
+    pub vision_loaded: bool,
+}
+
+/// Queries `GET /health` on `host:port`.
+pub fn get_health(host: &str, port: u16) -> Result<HealthInfo, String> {
+    let body = http_get_json(host, port, "/health", Duration::from_secs(2))?;
+    serde_json::from_str(&body).map_err(|e| format!("invalid /health JSON: {e}"))
+}
+
+/// Queries `GET /v1/models` on `host:port`.
+pub fn get_models(host: &str, port: u16) -> Result<Vec<ModelEntry>, String> {
+    let body = http_get_json(host, port, "/v1/models", Duration::from_secs(2))?;
+    let env: ModelsEnvelope =
+        serde_json::from_str(&body).map_err(|e| format!("invalid /v1/models JSON: {e}"))?;
+    Ok(env.data)
+}
+
+/// Resolves the live server endpoint, loaded model ID, context length, and vision capability.
+pub fn resolve_endpoint(host: &str, port: u16) -> Result<ServerEndpoint, String> {
+    let health = get_health(host, port)?;
+    let models = get_models(host, port).unwrap_or_default();
+    let model_id = health
+        .loaded_model
+        .or_else(|| models.first().map(|m| m.id.clone()))
+        .ok_or_else(|| "oxil-server is running without a loaded model".to_owned())?;
+    let context_length = health
+        .max_context_tokens
+        .or_else(|| models.first().map(|m| m.context_length))
+        .filter(|&n| n > 0)
+        .unwrap_or(default_context_length());
+    Ok(ServerEndpoint {
+        base_url: format!("http://{host}:{port}"),
+        model_id,
+        context_length,
+        vision_loaded: health.vision_loaded,
+    })
+}
+
+fn http_get_json(host: &str, port: u16, path: &str, timeout: Duration) -> Result<String, String> {
+    let addr = resolve_addr(host, port)?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+
+    let mut raw = Vec::with_capacity(1024);
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read failed: {e}"))?;
+    parse_http_body(&raw)
+}
+
+pub(crate) fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let target = if host == "0.0.0.0" {
+        "127.0.0.1"
+    } else if host == "::" {
+        "::1"
+    } else {
+        host
+    };
+    (target, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {target}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address resolved for {target}:{port}"))
+}
+
+fn parse_http_body(raw: &[u8]) -> Result<String, String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_owned())?;
+    let headers = std::str::from_utf8(&raw[..sep]).map_err(|e| format!("invalid headers: {e}"))?;
+    let status_line = headers.lines().next().unwrap_or_default();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        return Err(format!("HTTP {code} ({status_line})"));
+    }
+    let body_bytes = &raw[sep + 4..];
+    let is_chunked = headers.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    if is_chunked {
+        decode_chunked(body_bytes)
+    } else {
+        String::from_utf8(body_bytes.to_vec()).map_err(|e| format!("invalid UTF-8 body: {e}"))
+    }
+}
+
+fn decode_chunked(mut src: &[u8]) -> Result<String, String> {
+    let mut out = Vec::new();
+    while let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") {
+        let len_str = std::str::from_utf8(&src[..crlf])
+            .map_err(|e| format!("invalid chunk header: {e}"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let len = usize::from_str_radix(len_str, 16).map_err(|e| format!("bad chunk size: {e}"))?;
+        src = &src[crlf + 2..];
+        if len == 0 {
+            break;
+        }
+        if src.len() < len {
+            return Err("truncated chunked response".to_owned());
+        }
+        out.extend_from_slice(&src[..len]);
+        src = &src[len..];
+        if src.starts_with(b"\r\n") {
+            src = &src[2..];
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 chunked body: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_chunked_http_responses() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
+        assert_eq!(parse_http_body(plain).as_deref(), Ok("{\"status\":\"ok\"}"));
+
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        assert_eq!(parse_http_body(chunked).as_deref(), Ok("{\"a\":1}"));
+
+        let err = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
+        assert!(parse_http_body(err).is_err());
+    }
+}

@@ -1,0 +1,179 @@
+//! Model definitions, configuration parsing, and MLX checkpoint loading for `oxil`.
+
+mod chat_template;
+mod config;
+mod media;
+mod media_video;
+mod pretokenize;
+mod qwen4;
+mod token_cache;
+mod tokenizer;
+mod tokenizer_hf;
+mod tool_call;
+mod vision_config;
+mod weights;
+mod weights_fuse;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use oxil_backend::BackendError;
+use thiserror::Error;
+
+pub use chat_template::{
+    ChatMessage, ChatRole, EncodeSegment, ReasoningEffort, chunk_qwen4_chat,
+    chunk_qwen4_chat_multimodal, chunk_qwen4_chat_with_tools, chunk_raw_tokens,
+    collect_message_media, encode_qwen4_chat, encode_qwen4_chat_with_tools,
+    render_qwen4_turn_segments, render_qwen4_turn_segments_with_tools,
+};
+pub use config::{
+    LayerKind, ModelArchitecture, ModelConfig, QuantizationMap, QuantizationSpec,
+    Qwen4MoeTextConfig, RopeParameters,
+};
+pub use media::{
+    ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,
+    preprocess_media, smart_resize,
+};
+pub use media_video::MediaExpansion;
+pub use pretokenize::Utf8StreamDecoder;
+pub use qwen4::{
+    AttentionLayerCache, DFlash2DraftModel, DFlashConfig, DFlashKvRing, DFlashKvSnap,
+    DFlashTapMode, GdnLayerCache, HotMtpSnap, HotMtpState, HotSessionSnapshot, HypicPrefillReport,
+    HypicRecordStats, KvQuantMode, LayerCache, MropePositions, MtpDecodeStats, MtpDraftModel,
+    MtpSampleConfig, Qwen4Cache, Qwen4MoeModel, Qwen4VisionTower, ServingPrefillOutput, VisualGrid,
+    VisualSpan, build_mrope_positions, compute_interleaved_mrope_cos_sin,
+    decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
+};
+pub use token_cache::TurnTokenCache;
+pub use tokenizer::Qwen4Tokenizer;
+pub use tool_call::{
+    ChatToolCall, ParsedToolCall, normalize_tool_schema, parse_qwen4_tool_call_body,
+};
+pub use vision_config::{VisionConfig, VisionSpecialTokens};
+pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
+
+/// Errors encountered while reading, validating, or running model checkpoints.
+#[derive(Debug, Error)]
+pub enum ModelError {
+    /// Failed to read `config.json` or index file from disk.
+    #[error("failed to read model config at {path}: {source}")]
+    ConfigIo {
+        /// Path that failed to open or read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// `config.json` or safetensors index could not be parsed.
+    #[error("invalid model config JSON: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+
+    /// Expected weight tensor was absent from the checkpoint.
+    #[error("missing required weight tensor: {0}")]
+    MissingWeight(String),
+
+    /// Checkpoint architecture is not supported by this loader.
+    #[error("unsupported model architecture: {0}")]
+    UnsupportedArchitecture(String),
+
+    /// Tensor shape or dimension invariant was violated.
+    #[error("invalid tensor shape: {0}")]
+    InvalidShape(String),
+
+    /// Underlying backend error.
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+
+    /// Underlying KV cache error.
+    #[error(transparent)]
+    Kv(#[from] oxil_kv::KvError),
+}
+
+/// Discovers model directories (flat or `<org>/<model>`) containing a `config.json`.
+#[must_use]
+pub fn discover_model_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("config.json").is_file() {
+            found.push(path);
+            continue;
+        }
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if sub_path.is_dir() && sub_path.join("config.json").is_file() {
+                    found.push(sub_path);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxil_backend::LayerIdx;
+
+    #[test]
+    fn parses_qwen4_moe_with_mixed_precision_overrides() -> Result<(), ModelError> {
+        let sample = r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "hc_count": 4,
+                "indexer_budget": 2048,
+                "max_position_embeddings": 1048576,
+                "ple_layer_ids": [2],
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "vocab_size": 248320
+            },
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine",
+                "language_model.lm_head": { "bits": 8, "group_size": 64, "mode": "affine" }
+            }
+        }"#;
+
+        let cfg = ModelConfig::from_json_str("Qwen4-35B-A3B", sample)?;
+        assert!(cfg.is_hybrid_gdn());
+        assert_eq!(cfg.quantization.resolve("lm_head").map(|q| q.bits), Some(8));
+        assert_eq!(
+            cfg.quantization.resolve("layers.0.q_proj").map(|q| q.bits),
+            Some(4)
+        );
+
+        let ModelArchitecture::Qwen4Moe(text) = cfg.architecture else {
+            return Err(ModelError::UnsupportedArchitecture(
+                "expected qwen4_moe".into(),
+            ));
+        };
+        assert_eq!(text.linear_layer_count(), 3);
+        assert_eq!(text.full_attention_layer_count(), 1);
+        assert_eq!(text.rotary_dim(), 64);
+        assert_eq!(text.layer_kind(LayerIdx(3)), Some(LayerKind::FullAttention));
+        Ok(())
+    }
+}

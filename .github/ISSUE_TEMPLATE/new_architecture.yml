@@ -1,0 +1,25 @@
+name: New Model Architecture Proposal
+description: Propose or coordinate support for another MoE / hybrid architecture (Qwen3, Llama, DeepSeek MLA, etc.)
+title: "[Arch] Support for <Model Architecture>"
+labels: ["architecture", "enhancement"]
+body:
+  - type: input
+    id: arch
+    attributes:
+      label: Target model family & Hugging Face checkpoint
+      placeholder: "e.g., DeepSeek-V3 / Qwen3-MoE / Llama-4 Scout (MLX safetensors)"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Key architectural differences vs Qwen4-35B-A3B
+      placeholder: "Attention type (GQA/MLA/QSA), linear recurrence (GDN/Mamba/none), MoE routing, tokenizer format, vision tower"
+    validations:
+      required: true
+  - type: checkboxes
+    id: contributor
+    attributes:
+      label: Contribution intent
+      options:
+        - label: I am interested in implementing or co-authoring a PR for this architecture

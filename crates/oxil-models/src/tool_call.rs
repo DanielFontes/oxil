@@ -1,0 +1,318 @@
+//! Official `Qwen4` tool-calling protocol encoder (`encoding_qwen4.py`) and XML-ish response parser.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value};
+
+use crate::chat_template::{ChatMessage, ChatRole, EncodeSegment};
+
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+
+/// Historical or outgoing assistant function call stored on a [`ChatMessage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatToolCall {
+    /// Call identifier linking assistant invocation to subsequent `tool` result messages.
+    pub id: String,
+    /// Invoked function name.
+    pub name: String,
+    /// JSON-encoded argument object string (e.g. `{"path":"src/main.rs"}`).
+    pub arguments: String,
+}
+
+/// Parsed tool invocation extracted from a `<tool_call>...</tool_call>` model emission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    /// Generated call ID (`call_oxil_<req>_<idx>`).
+    pub id: String,
+    /// Invoked function name.
+    pub name: String,
+    /// Parsed JSON object of typed arguments (`Anthropic` `input`).
+    pub arguments: Value,
+    /// Canonical JSON string of arguments (`OpenAI` `function.arguments`).
+    pub arguments_json: String,
+}
+
+/// Normalizes a raw `OpenAI` or Anthropic tool schema JSON into `Qwen4`'s canonical
+/// `{"type":"function","function":{...}}` form matching `Qwen4ChatEncoder._normalize_tools`.
+#[must_use]
+pub fn normalize_tool_schema(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    if obj.get("type").and_then(Value::as_str) == Some("function") && obj.contains_key("function") {
+        return Some(raw.clone());
+    }
+    if let Some(func) = obj.get("function") {
+        return Some(serde_json::json!({ "type": "function", "function": func }));
+    }
+    // Anthropic tool definition: `{ name, description, input_schema }` -> OpenAI function schema.
+    if obj.contains_key("name") && obj.contains_key("input_schema") {
+        let mut func = Map::new();
+        if let Some(n) = obj.get("name") {
+            func.insert("name".to_owned(), n.clone());
+        }
+        if let Some(d) = obj.get("description") {
+            func.insert("description".to_owned(), d.clone());
+        }
+        if let Some(p) = obj.get("input_schema") {
+            func.insert("parameters".to_owned(), p.clone());
+        }
+        return Some(serde_json::json!({ "type": "function", "function": Value::Object(func) }));
+    }
+    Some(serde_json::json!({ "type": "function", "function": raw }))
+}
+
+/// Renders the `# Tools` system instruction block matching `Qwen4ChatEncoder._render_tools_block`.
+pub(crate) fn append_tools_block_segments(segs: &mut Vec<EncodeSegment>, tools: &[Value]) {
+    if tools.is_empty() {
+        return;
+    }
+    segs.push(EncodeSegment::special(
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>\n",
+    ));
+    for tool in tools {
+        let rendered = serde_json::to_string(tool).unwrap_or_default();
+        segs.push(EncodeSegment::data(rendered));
+        segs.push(EncodeSegment::special("\n"));
+    }
+    segs.push(EncodeSegment::special(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    ));
+    segs.push(EncodeSegment::special(format!("{TOOL_CALL_OPEN}\n")));
+    segs.push(EncodeSegment::data(
+        "<function={function-name}>\n\
+         <parameter={parameter-name}>\n\
+         {parameter-value}\n\
+         </parameter>\n\
+         </function>\n",
+    ));
+    segs.push(EncodeSegment::special(TOOL_CALL_CLOSE));
+}
+
+/// Renders one historical assistant [`ChatToolCall`] matching `Qwen4ChatEncoder._tool_call_segments`.
+pub(crate) fn append_tool_call_segments(segs: &mut Vec<EncodeSegment>, tc: &ChatToolCall) {
+    let mut body = String::with_capacity(tc.name.len() + tc.arguments.len() + 64);
+    body.push_str("<function=");
+    body.push_str(&tc.name);
+    body.push_str(">\n");
+
+    let pairs = normalize_arguments(&tc.arguments);
+    for (k, v) in pairs {
+        body.push_str("<parameter=");
+        body.push_str(&k);
+        body.push_str(">\n");
+        body.push_str(&value_as_text(&v));
+        body.push_str("\n</parameter>\n");
+    }
+    body.push_str("</function>\n");
+
+    segs.push(EncodeSegment::special(format!("{TOOL_CALL_OPEN}\n")));
+    segs.push(EncodeSegment::data(body));
+    segs.push(EncodeSegment::special(TOOL_CALL_CLOSE));
+}
+
+fn normalize_arguments(raw: &str) -> Vec<(String, Value)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => map.into_iter().collect(),
+        Ok(Value::Array(items)) => {
+            let mut pairs = Vec::new();
+            for item in items {
+                if let Value::Object(map) = item {
+                    pairs.extend(map);
+                }
+            }
+            pairs
+        }
+        Ok(other) => vec![(String::new(), other)],
+        Err(_) => vec![(String::new(), Value::String(raw.to_owned()))],
+    }
+}
+
+fn value_as_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Reorders consecutive `tool` turns to match the preceding assistant's `tool_calls` order by
+/// `tool_call_id` (matching `Qwen4ChatEncoder._reorder_tool_results`).
+#[must_use]
+pub(crate) fn reorder_tool_results(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut id_pos: HashMap<String, usize> = HashMap::new();
+    let mut i = 0usize;
+
+    while i < messages.len() {
+        let msg = &messages[i];
+        if msg.role == ChatRole::Assistant {
+            id_pos.clear();
+            for (pos, tc) in msg.tool_calls.iter().enumerate() {
+                if !tc.id.is_empty() {
+                    id_pos.entry(tc.id.clone()).or_insert(pos);
+                }
+            }
+            out.push(msg.clone());
+            i += 1;
+            continue;
+        }
+        if msg.role != ChatRole::Tool {
+            out.push(msg.clone());
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        while i < messages.len() && messages[i].role == ChatRole::Tool {
+            i += 1;
+        }
+        let run = &messages[start..i];
+        let mut keyed: Vec<(usize, usize, &ChatMessage)> = Vec::with_capacity(run.len());
+        let mut all_resolved = true;
+        for (off, tm) in run.iter().enumerate() {
+            if let Some(cid) = tm.tool_call_id.as_deref()
+                && let Some(&pos) = id_pos.get(cid)
+            {
+                keyed.push((pos, off, tm));
+            } else {
+                all_resolved = false;
+                break;
+            }
+        }
+        if all_resolved {
+            keyed.sort_by_key(|&(pos, off, _)| (pos, off));
+            for (_, _, tm) in keyed {
+                out.push(tm.clone());
+            }
+        } else {
+            out.extend(run.iter().cloned());
+        }
+    }
+    out
+}
+
+/// Parses the inner text between `<tool_call>` and `</tool_call>` control tokens matching
+/// `encoding_qwen4.py::_TOOLCALL_RE` and `_parse_parameters`.
+#[must_use]
+pub fn parse_qwen4_tool_call_body(inner: &str, call_id: String) -> Option<ParsedToolCall> {
+    let trimmed = inner.trim_matches(['\r', '\n']);
+    let after_open = trimmed.strip_prefix("<function=")?;
+    let name_end = after_open.find('>')?;
+    let name = after_open[..name_end].trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = &after_open[name_end + 1..];
+    let body_raw = after_name.trim_start_matches(['\r', '\n']);
+    let fn_close = body_raw.rfind("</function>")?;
+    let params_body = &body_raw[..fn_close];
+
+    let args_map = parse_parameters(params_body);
+    let arguments = Value::Object(args_map);
+    let arguments_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+    Some(ParsedToolCall {
+        id: call_id,
+        name,
+        arguments,
+        arguments_json,
+    })
+}
+
+fn parse_parameters(body: &str) -> Map<String, Value> {
+    let mut args = Map::new();
+    let mut cursor = body;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_tag = &cursor[p_start + "<parameter=".len()..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let key = after_tag[..gt].to_owned();
+        let mut val_start = &after_tag[gt + 1..];
+        if let Some(rest) = val_start.strip_prefix("\r\n") {
+            val_start = rest;
+        } else if let Some(rest) = val_start.strip_prefix('\n') {
+            val_start = rest;
+        }
+
+        let Some(close_idx) = val_start.find("</parameter>") else {
+            break;
+        };
+        let mut raw_val = &val_start[..close_idx];
+        if let Some(stripped) = raw_val.strip_suffix("\r\n") {
+            raw_val = stripped;
+        } else if let Some(stripped) = raw_val.strip_suffix('\n') {
+            raw_val = stripped;
+        }
+        let parsed = serde_json::from_str::<Value>(raw_val)
+            .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+        args.insert(key, parsed);
+        cursor = &val_start[close_idx + "</parameter>".len()..];
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_param_typed_and_zero_param_qwen4_tool_calls() {
+        let body = "\n<function=edit_file>\n\
+                    <parameter=path>\nsrc/main.rs\n</parameter>\n\
+                    <parameter=line>\n42\n</parameter>\n\
+                    <parameter=dry_run>\nfalse\n</parameter>\n\
+                    <parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n\
+                    </function>\n";
+        let parsed = parse_qwen4_tool_call_body(body, "call_1".to_owned());
+        assert!(parsed.is_some(), "expected valid parsed tool call");
+        if let Some(tc) = parsed {
+            assert_eq!(tc.id, "call_1");
+            assert_eq!(tc.name, "edit_file");
+            assert_eq!(tc.arguments["path"], "src/main.rs");
+            assert_eq!(tc.arguments["line"], 42);
+            assert_eq!(tc.arguments["dry_run"], false);
+            assert_eq!(tc.arguments["tags"], serde_json::json!(["a", "b"]));
+        }
+
+        let empty = parse_qwen4_tool_call_body("\n<function=ping>\n</function>\n", "call_2".into());
+        assert_eq!(
+            empty.map(|t| (t.name, t.arguments_json)),
+            Some(("ping".to_owned(), "{}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn normalizes_anthropic_tool_schema_to_qwen4_function_format() {
+        let anthropic = serde_json::json!({
+            "name": "read_file",
+            "description": "Reads a file",
+            "input_schema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        });
+        let norm = normalize_tool_schema(&anthropic);
+        assert_eq!(
+            norm,
+            Some(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Reads a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }
+                }
+            }))
+        );
+    }
+}

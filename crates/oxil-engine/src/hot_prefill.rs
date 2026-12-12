@@ -1,0 +1,367 @@
+//! Multi-checkpoint in-RAM hot session cache bridging consecutive agentic turns, cancellations,
+//! and last-message edits at zero re-stitch cost, with on-the-fly `NVMe` SSD chunk recording and
+//! automatic fallback to tiered `HYPIC-Qwen4` stitching.
+
+use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+use oxil_kv::{ChunkReuseMode, HypicStore};
+use oxil_models::{
+    DFlash2DraftModel, DFlashKvRing, DFlashKvSnap, HotMtpSnap, HotMtpState, HotSessionSnapshot,
+    KvQuantMode, MtpDraftModel, Qwen4Cache, Qwen4MoeModel,
+};
+
+use crate::hot_pool::{HotSessionPool, PoolDecision};
+use crate::types::EngineError;
+
+/// Extra KV tokens pre-reserved on hot sessions to avoid reallocations across consecutive turns.
+pub(crate) const HOT_SESSION_HEADROOM: usize = 2_048;
+/// Cap on per-turn output pre-reservation (`max_tokens` can be 131K in `OpenCode`; buffers auto-grow).
+pub(crate) const PRE_RESERVE_OUTPUT_CAP: usize = 4_096;
+/// Maximum lightweight (`~62 MB` GDN + `0` KV copy) rewind checkpoints kept inside [`HotSession`].
+const MAX_HOT_CHECKPOINTS: usize = 4;
+
+pub(crate) struct HotCheckpoint {
+    pub(crate) token_len: usize,
+    pub(crate) snap: HotSessionSnapshot,
+    pub(crate) mtp_snap: Option<HotMtpSnap>,
+    pub(crate) dflash_snap: Option<DFlashKvSnap>,
+}
+
+pub(crate) struct PrefillSnap {
+    pub(crate) cache: HotSessionSnapshot,
+    pub(crate) mtp: Option<HotMtpSnap>,
+    pub(crate) dflash: Option<DFlashKvSnap>,
+}
+
+pub(crate) struct HotSession {
+    pub(crate) cache: Qwen4Cache,
+    pub(crate) mtp_state: Option<HotMtpState>,
+    pub(crate) dflash_ring: Option<DFlashKvRing>,
+    pub(crate) live_tokens: Vec<TokenId>,
+    pub(crate) checkpoints: Vec<HotCheckpoint>,
+}
+
+pub(crate) struct PrefillRun {
+    pub(crate) logits: Tensor,
+    pub(crate) last_hidden: Tensor,
+    pub(crate) cache: Qwen4Cache,
+    pub(crate) mtp_state: Option<HotMtpState>,
+    pub(crate) dflash_ring: Option<DFlashKvRing>,
+    pub(crate) prefix_reused: usize,
+    pub(crate) stitched: usize,
+    pub(crate) recomputed: usize,
+    pub(crate) ssd_hydrated: usize,
+    pub(crate) ssd_recorded: usize,
+    pub(crate) ssd_hydrate_ms: f64,
+    pub(crate) hot_hit: bool,
+    pub(crate) preserve_existing_hot: bool,
+    pub(crate) hot_rewind_tokens: usize,
+    pub(crate) cache_mode: &'static str,
+    pub(crate) hot_miss_reason: &'static str,
+    pub(crate) diverged_at: Option<usize>,
+    pub(crate) prior_checkpoints: Vec<HotCheckpoint>,
+}
+
+impl PrefillRun {
+    pub(crate) fn snapshot(&self) -> PrefillSnap {
+        PrefillSnap {
+            cache: self.cache.snapshot_hot(),
+            mtp: self.mtp_state.as_ref().map(HotMtpState::snapshot),
+            dflash: self.dflash_ring.as_ref().map(DFlashKvRing::snapshot),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn run_adaptive_prefill(
+    backend: &MlxBackend,
+    model: &Qwen4MoeModel,
+    mtp: Option<&MtpDraftModel>,
+    dflash: Option<&DFlash2DraftModel>,
+    model_id: &str,
+    kv_mode: KvQuantMode,
+    store: &mut HypicStore,
+    hot_pool: &mut HotSessionPool,
+    chunks: &[Vec<TokenId>],
+    flat_tokens: &[TokenId],
+    max_tokens: usize,
+) -> Result<PrefillRun, EngineError> {
+    let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
+    let reserve_total =
+        flat_tokens.len() + max_tokens.min(PRE_RESERVE_OUTPUT_CAP) + HOT_SESSION_HEADROOM;
+    let ssd_prefix_tokens = planned_ssd_prefix_tokens(store, model_id, &chunk_refs);
+
+    let (preserve_existing_hot, hot_miss_reason, diverged_at) =
+        match hot_pool.decide(flat_tokens, ssd_prefix_tokens) {
+            PoolDecision::HotLive { slot_idx } => {
+                let hot = hot_pool.take_slot(slot_idx);
+                let matched = hot.live_tokens.len();
+                return finish_hot_delta(
+                    backend,
+                    model,
+                    mtp,
+                    dflash,
+                    model_id,
+                    kv_mode,
+                    store,
+                    hot,
+                    &chunk_refs,
+                    flat_tokens.len(),
+                    matched,
+                    reserve_total,
+                    0,
+                    "hot_live",
+                    None,
+                );
+            }
+            PoolDecision::HotRewind {
+                slot_idx,
+                cp_idx,
+                diverged_at: lcp,
+            } => {
+                let mut hot = hot_pool.take_slot(slot_idx);
+                let matched = hot.checkpoints[cp_idx].token_len;
+                let rewind_tokens = hot.live_tokens.len().saturating_sub(matched);
+                hot.cache.restore_hot(&hot.checkpoints[cp_idx].snap);
+                if let (Some(ms), Some(ms_snap)) = (
+                    hot.mtp_state.as_mut(),
+                    hot.checkpoints[cp_idx].mtp_snap.as_ref(),
+                ) {
+                    ms.restore(ms_snap);
+                }
+                if let (Some(ring), Some(df_snap)) = (
+                    hot.dflash_ring.as_mut(),
+                    hot.checkpoints[cp_idx].dflash_snap.as_ref(),
+                ) {
+                    ring.restore(df_snap);
+                }
+                hot.checkpoints.truncate(cp_idx + 1);
+                return finish_hot_delta(
+                    backend,
+                    model,
+                    mtp,
+                    dflash,
+                    model_id,
+                    kv_mode,
+                    store,
+                    hot,
+                    &chunk_refs,
+                    flat_tokens.len(),
+                    matched,
+                    reserve_total,
+                    rewind_tokens,
+                    "hot_rewind",
+                    Some(lcp),
+                );
+            }
+            PoolDecision::Miss {
+                diverged_at,
+                parked_side,
+                reason,
+            } => {
+                if !parked_side && hot_pool.evict_for_new_slot(flat_tokens.len()) {
+                    backend.clear_cache();
+                }
+                (parked_side, reason, diverged_at)
+            }
+        };
+
+    let prefill =
+        model.prefill_for_serving(backend, model_id, &chunk_refs, store, kv_mode, mtp, dflash)?;
+    let cache_mode = if preserve_existing_hot {
+        "parked_side"
+    } else if prefill.report.stitched_tokens > 0 {
+        "hypic_stitch"
+    } else if prefill.report.prefix_reused_tokens > 0 {
+        "prefix_restore"
+    } else {
+        "cold"
+    };
+    Ok(PrefillRun {
+        logits: prefill.logits,
+        last_hidden: prefill.last_hidden,
+        cache: prefill.cache,
+        mtp_state: prefill.mtp_state,
+        dflash_ring: prefill.dflash_ring,
+        prefix_reused: prefill.report.prefix_reused_tokens,
+        stitched: prefill.report.stitched_tokens,
+        recomputed: prefill.report.recomputed_tokens,
+        ssd_hydrated: prefill.ssd_hydrated_chunks,
+        ssd_recorded: prefill.ssd_recorded_chunks,
+        ssd_hydrate_ms: prefill.ssd_hydrate_ms,
+        hot_hit: false,
+        preserve_existing_hot,
+        hot_rewind_tokens: 0,
+        cache_mode,
+        hot_miss_reason,
+        diverged_at,
+        prior_checkpoints: Vec::new(),
+    })
+}
+
+fn push_checkpoint(
+    checkpoints: &mut Vec<HotCheckpoint>,
+    token_len: usize,
+    snap: HotSessionSnapshot,
+    mtp_snap: Option<HotMtpSnap>,
+    dflash_snap: Option<DFlashKvSnap>,
+) {
+    if token_len == 0 {
+        return;
+    }
+    if let Some(existing) = checkpoints.iter_mut().find(|c| c.token_len == token_len) {
+        existing.snap = snap;
+        existing.mtp_snap = mtp_snap;
+        existing.dflash_snap = dflash_snap;
+        return;
+    }
+    checkpoints.push(HotCheckpoint {
+        token_len,
+        snap,
+        mtp_snap,
+        dflash_snap,
+    });
+    checkpoints.sort_by_key(|c| c.token_len);
+    if checkpoints.len() > MAX_HOT_CHECKPOINTS {
+        let drop_n = checkpoints.len() - MAX_HOT_CHECKPOINTS;
+        checkpoints.drain(..drop_n);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_hot_session(
+    backend: &MlxBackend,
+    hot_pool: &mut HotSessionPool,
+    preserve_existing_hot: bool,
+    mut cache: Qwen4Cache,
+    mut mtp_state: Option<HotMtpState>,
+    mut dflash_ring: Option<DFlashKvRing>,
+    mut checkpoints: Vec<HotCheckpoint>,
+    live_tokens: Vec<TokenId>,
+    prefill_tokens: Vec<TokenId>,
+    prefill_snap: PrefillSnap,
+    rewind_to_prefill: bool,
+) -> Result<(), EngineError> {
+    if preserve_existing_hot {
+        return Ok(());
+    }
+    let PrefillSnap {
+        cache: cache_snap,
+        mtp: mtp_snap,
+        dflash: dflash_snap,
+    } = prefill_snap;
+    if rewind_to_prefill {
+        cache.restore_hot(&cache_snap);
+        if let (Some(ms), Some(snap)) = (mtp_state.as_mut(), mtp_snap.as_ref()) {
+            ms.restore(snap);
+        }
+        if let (Some(ring), Some(snap)) = (dflash_ring.as_mut(), dflash_snap.as_ref()) {
+            ring.restore(snap);
+        }
+    }
+    cache.materialize(backend)?;
+    if let Some(ms) = mtp_state.as_ref() {
+        ms.materialize(backend)?;
+    }
+    if let Some(ring) = dflash_ring.as_ref() {
+        ring.materialize(backend)?;
+    }
+    let prefill_len = prefill_tokens.len();
+    let final_tokens = if rewind_to_prefill {
+        prefill_tokens
+    } else {
+        live_tokens
+    };
+    checkpoints.retain(|c| c.token_len <= final_tokens.len());
+    push_checkpoint(
+        &mut checkpoints,
+        prefill_len,
+        cache_snap,
+        mtp_snap,
+        dflash_snap,
+    );
+    if !rewind_to_prefill && final_tokens.len() > prefill_len {
+        let end_snap = cache.snapshot_hot();
+        let end_mtp = mtp_state.as_ref().map(HotMtpState::snapshot);
+        let end_dflash = dflash_ring.as_ref().map(DFlashKvRing::snapshot);
+        push_checkpoint(
+            &mut checkpoints,
+            final_tokens.len(),
+            end_snap,
+            end_mtp,
+            end_dflash,
+        );
+    }
+    hot_pool.push_mru(HotSession {
+        cache,
+        mtp_state,
+        dflash_ring,
+        live_tokens: final_tokens,
+        checkpoints,
+    });
+    Ok(())
+}
+
+fn planned_ssd_prefix_tokens(store: &HypicStore, model_id: &str, chunks: &[&[TokenId]]) -> usize {
+    if chunks.len() <= 1 {
+        return 0;
+    }
+    let plan = store.plan(model_id, chunks);
+    plan[..plan.len() - 1]
+        .iter()
+        .zip(chunks.iter())
+        .take_while(|(p, _)| p.mode == ChunkReuseMode::ExactPrefixBoundary)
+        .map(|(_, c)| c.len())
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_hot_delta(
+    backend: &MlxBackend,
+    model: &Qwen4MoeModel,
+    mtp: Option<&MtpDraftModel>,
+    dflash: Option<&DFlash2DraftModel>,
+    model_id: &str,
+    kv_mode: KvQuantMode,
+    store: &mut HypicStore,
+    mut hot: HotSession,
+    chunk_refs: &[&[TokenId]],
+    total_tokens: usize,
+    matched: usize,
+    reserve_total: usize,
+    hot_rewind_tokens: usize,
+    cache_mode: &'static str,
+    diverged_at: Option<usize>,
+) -> Result<PrefillRun, EngineError> {
+    let (logits, last_hidden, recorded) = model.prefill_hot_delta_recording(
+        backend,
+        model_id,
+        chunk_refs,
+        matched,
+        &mut hot.cache,
+        mtp.zip(hot.mtp_state.as_mut()),
+        dflash.zip(hot.dflash_ring.as_mut()),
+        store,
+        kv_mode,
+        reserve_total,
+    )?;
+    Ok(PrefillRun {
+        logits,
+        last_hidden,
+        cache: hot.cache,
+        mtp_state: hot.mtp_state,
+        dflash_ring: hot.dflash_ring,
+        prefix_reused: matched,
+        stitched: 0,
+        recomputed: total_tokens - matched,
+        ssd_hydrated: 0,
+        ssd_recorded: recorded,
+        ssd_hydrate_ms: 0.0,
+        hot_hit: true,
+        preserve_existing_hot: false,
+        hot_rewind_tokens,
+        cache_mode,
+        hot_miss_reason: "none",
+        diverged_at,
+        prior_checkpoints: hot.checkpoints,
+    })
+}

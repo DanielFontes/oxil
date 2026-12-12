@@ -1,0 +1,309 @@
+//! Configuration parser and constant-size sliding-window KV ring for `DFlash2` draft models.
+
+use std::fs;
+use std::path::Path;
+
+use oxil_backend::{MlxBackend, Tensor};
+use serde::Deserialize;
+
+use crate::ModelError;
+
+/// Which Qwen4 target hidden-state reduction is captured at each `target_layer_ids[i]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DFlashTapMode {
+    /// Mean across the 4 target Hyper-Connection streams immediately after layer `k`
+    /// (`SpecForge` `"layer_output_mean"`).
+    LayerOutputMean,
+    /// Mixed single stream produced by layer `k + 1`'s `attn_hyper_connection`
+    /// (`SpecForge` `"post_next_hc_mix"`, default for `Qwen4-35B-A3B-Dflash2`).
+    #[default]
+    PostNextHcMix,
+}
+
+/// Parsed configuration for a `DFlash2DraftModel` checkpoint directory.
+#[derive(Debug, Clone)]
+pub struct DFlashConfig {
+    /// Draft transformer hidden dimension (`2048` on Qwen4-35B-A3B).
+    pub hidden_size: usize,
+    /// Shared target vocabulary size (`248320`).
+    pub vocab_size: usize,
+    /// Number of causal sliding-window draft decoder layers (`5`).
+    pub num_hidden_layers: usize,
+    /// Dense `SwiGLU` MLP intermediate width (`6144`).
+    pub intermediate_size: usize,
+    /// Number of query attention heads (`16`).
+    pub num_attention_heads: usize,
+    /// Number of key/value attention heads (`2`).
+    pub num_key_value_heads: usize,
+    /// Per-head dimension (`128`).
+    pub head_dim: usize,
+    /// Sliding window length for draft self-attention (`2048`).
+    pub sliding_window: usize,
+    /// Whether draft self-attention uses a causal mask (`true` on Qwen4 `DFlash2`).
+    pub is_causal: bool,
+    /// Rotary embedding theta base (`10_000_000.0`).
+    pub rope_theta: f32,
+    /// `RMSNorm` epsilon (`1e-6`).
+    pub rms_norm_eps: f32,
+    /// Total verification block width including anchor (`8` = 1 anchor + 7 proposals).
+    pub block_size: usize,
+    /// Target model decoder layer indices tapped for context features (`[19, 23, 27, 31, 35]`).
+    pub target_layer_ids: Vec<usize>,
+    /// Mask token ID filling proposal slots `1..block_size` (`248077` = `<|MASK|>`).
+    pub mask_token_id: u32,
+    /// Grouped causal convolution tap count (`2`, or `0` to disable).
+    pub conv_kernel_size: usize,
+    /// Channels per dynamic convolution group (`16`).
+    pub conv_group_size: usize,
+    /// Low-rank dimension of the `CandidateSelector` codebooks (`256`).
+    pub selector_rank: usize,
+    /// Number of unary top-k candidates scored per proposal slot (`16`).
+    pub selector_top_k: usize,
+    /// Scalar multiplier applied to unary logits before selector scoring (`1.0`).
+    pub output_multiplier: f32,
+    /// Optional softcap `tanh(x / cap) * cap` applied to unary logits.
+    pub final_logit_softcapping: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDFlashConfig {
+    hidden_size: usize,
+    vocab_size: usize,
+    num_hidden_layers: usize,
+    intermediate_size: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    #[serde(default = "default_sliding_window")]
+    sliding_window: usize,
+    #[serde(default = "default_true")]
+    is_causal: bool,
+    #[serde(default = "default_rope_theta")]
+    rope_theta: f32,
+    #[serde(default = "default_rms_eps")]
+    rms_norm_eps: f32,
+    #[serde(default)]
+    block_size: Option<usize>,
+    dflash_config: RawDFlashInner,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDFlashInner {
+    block_size: Option<usize>,
+    target_layer_ids: Vec<usize>,
+    mask_token_id: u32,
+    #[serde(default)]
+    conv_kernel_size: usize,
+    #[serde(default = "default_conv_group")]
+    conv_group_size: usize,
+    #[serde(default)]
+    selector_rank: usize,
+    #[serde(default = "default_selector_topk")]
+    selector_top_k: usize,
+    #[serde(default = "default_one")]
+    output_multiplier: f32,
+    #[serde(default)]
+    final_logit_softcapping: Option<f32>,
+}
+
+const fn default_sliding_window() -> usize {
+    2048
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_rope_theta() -> f32 {
+    10_000_000.0
+}
+const fn default_rms_eps() -> f32 {
+    1e-6
+}
+const fn default_conv_group() -> usize {
+    16
+}
+const fn default_selector_topk() -> usize {
+    16
+}
+const fn default_one() -> f32 {
+    1.0
+}
+
+impl DFlashConfig {
+    /// Parses `<dflash_dir>/config.json` and validates structural invariants.
+    pub fn from_dir(dflash_dir: &Path) -> Result<Self, ModelError> {
+        let path = dflash_dir.join("config.json");
+        let raw = fs::read_to_string(&path).map_err(|source| ModelError::ConfigIo {
+            path: path.clone(),
+            source,
+        })?;
+        let parsed: RawDFlashConfig = serde_json::from_str(&raw)?;
+        let block_size = parsed
+            .dflash_config
+            .block_size
+            .or(parsed.block_size)
+            .unwrap_or(8);
+        if !(2..=8).contains(&block_size) {
+            return Err(ModelError::InvalidShape(format!(
+                "DFlash2 block_size {block_size} must be in 2..=8"
+            )));
+        }
+        if parsed.dflash_config.target_layer_ids.is_empty() {
+            return Err(ModelError::InvalidShape(
+                "DFlash2 target_layer_ids must not be empty".into(),
+            ));
+        }
+        if parsed.dflash_config.conv_kernel_size > 0
+            && (parsed.dflash_config.conv_group_size == 0
+                || !parsed
+                    .hidden_size
+                    .is_multiple_of(parsed.dflash_config.conv_group_size))
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "DFlash2 hidden_size {} not divisible by conv_group_size {}",
+                parsed.hidden_size, parsed.dflash_config.conv_group_size
+            )));
+        }
+        Ok(Self {
+            hidden_size: parsed.hidden_size,
+            vocab_size: parsed.vocab_size,
+            num_hidden_layers: parsed.num_hidden_layers,
+            intermediate_size: parsed.intermediate_size,
+            num_attention_heads: parsed.num_attention_heads,
+            num_key_value_heads: parsed.num_key_value_heads,
+            head_dim: parsed.head_dim,
+            sliding_window: parsed.sliding_window,
+            is_causal: parsed.is_causal,
+            rope_theta: parsed.rope_theta,
+            rms_norm_eps: parsed.rms_norm_eps,
+            block_size,
+            target_layer_ids: parsed.dflash_config.target_layer_ids,
+            mask_token_id: parsed.dflash_config.mask_token_id,
+            conv_kernel_size: parsed.dflash_config.conv_kernel_size,
+            conv_group_size: parsed.dflash_config.conv_group_size,
+            selector_rank: parsed.dflash_config.selector_rank,
+            selector_top_k: parsed.dflash_config.selector_top_k,
+            output_multiplier: parsed.dflash_config.output_multiplier,
+            final_logit_softcapping: parsed.dflash_config.final_logit_softcapping,
+        })
+    }
+
+    /// Number of drafted proposal tokens per verification block (`block_size - 1`).
+    #[must_use]
+    pub const fn num_proposals(&self) -> usize {
+        self.block_size - 1
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct LayerKvSlot {
+    pub(super) keys: Option<Tensor>,
+    pub(super) values: Option<Tensor>,
+}
+
+/// Constant-size (`<= 10.5 MB` BF16) sliding-window context KV ring for `DFlash2DraftModel`.
+#[derive(Clone)]
+pub struct DFlashKvRing {
+    pub(super) layers: Vec<LayerKvSlot>,
+    pub(super) max_ctx_tokens: usize,
+    pub(super) seq_pos: usize,
+    pub(super) ctx_len: usize,
+}
+
+/// Exact `O(1)` rewind snapshot of [`DFlashKvRing`] for `HotCheckpoint` cancel/edit recovery.
+#[derive(Clone)]
+pub struct DFlashKvSnap {
+    inner: DFlashKvRing,
+}
+
+impl DFlashKvRing {
+    /// Allocates an empty sliding-window ring matching `cfg`.
+    #[must_use]
+    pub fn new(cfg: &DFlashConfig) -> Self {
+        let max_ctx_tokens = cfg.sliding_window.saturating_sub(cfg.block_size).max(1);
+        Self {
+            layers: vec![
+                LayerKvSlot {
+                    keys: None,
+                    values: None,
+                };
+                cfg.num_hidden_layers
+            ],
+            max_ctx_tokens,
+            seq_pos: 0,
+            ctx_len: 0,
+        }
+    }
+
+    /// Global target sequence position corresponding to the next unverified anchor token.
+    #[must_use]
+    pub const fn seq_pos(&self) -> usize {
+        self.seq_pos
+    }
+
+    /// Number of committed context tokens currently resident in the sliding window.
+    #[must_use]
+    pub const fn ctx_len(&self) -> usize {
+        self.ctx_len
+    }
+
+    /// Maximum context tokens kept inside the sliding window (`sliding_window - block_size`).
+    #[must_use]
+    pub const fn max_ctx_tokens(&self) -> usize {
+        self.max_ctx_tokens
+    }
+
+    /// Advances `seq_pos` without appending KVs for prefix spans older than the sliding window.
+    ///
+    /// Clears any previously resident KV slices so the ring never bridges an un-appended `RoPE` gap.
+    pub fn advance_skipped_prefix(&mut self, skipped_tokens: usize) {
+        if skipped_tokens == 0 {
+            return;
+        }
+        for slot in &mut self.layers {
+            slot.keys = None;
+            slot.values = None;
+        }
+        self.ctx_len = 0;
+        self.seq_pos = self.seq_pos.saturating_add(skipped_tokens);
+    }
+
+    /// Captures an exact `O(1)` snapshot (shallow clones of 5 small `<= 1 MB` KV tensors).
+    #[must_use]
+    pub fn snapshot(&self) -> DFlashKvSnap {
+        DFlashKvSnap {
+            inner: self.clone(),
+        }
+    }
+
+    /// Restores the ring to an earlier `HotCheckpoint` snapshot in `O(1)`.
+    pub fn restore(&mut self, snap: &DFlashKvSnap) {
+        *self = snap.inner.clone();
+    }
+
+    /// Evaluates all resident KV tensors in a single `EvalBatch` (prevents lazy graph retention).
+    pub fn materialize(&self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let mut ev = backend.eval_batch();
+        for slot in &self.layers {
+            if let Some(k) = slot.keys.as_ref() {
+                ev.push(k);
+            }
+            if let Some(v) = slot.values.as_ref() {
+                ev.push(v);
+            }
+        }
+        ev.eval()?;
+        Ok(())
+    }
+
+    /// Total live GPU bytes currently held by this sliding-window ring.
+    #[must_use]
+    pub fn nbytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|s| {
+                s.keys.as_ref().map_or(0, |t| t.nbytes().as_bytes())
+                    + s.values.as_ref().map_or(0, |t| t.nbytes().as_bytes())
+            })
+            .sum()
+    }
+}

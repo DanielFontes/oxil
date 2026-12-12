@@ -1,0 +1,387 @@
+//! Pre-flight Apple Silicon environment diagnostic (`oxil doctor`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::cache;
+use crate::client;
+use crate::discover::{
+    find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
+    macos_version, sysctl_string, unified_ram_bytes,
+};
+use crate::server::{self, ServerConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    Ok,
+    Warn,
+    Fail,
+}
+
+struct CheckRow {
+    sev: Severity,
+    label: &'static str,
+    detail: String,
+    hint: Option<String>,
+}
+
+impl CheckRow {
+    fn ok(label: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            sev: Severity::Ok,
+            label,
+            detail: detail.into(),
+            hint: None,
+        }
+    }
+
+    fn warn(label: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            sev: Severity::Warn,
+            label,
+            detail: detail.into(),
+            hint: Some(hint.into()),
+        }
+    }
+
+    fn fail(label: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            sev: Severity::Fail,
+            label,
+            detail: detail.into(),
+            hint: Some(hint.into()),
+        }
+    }
+}
+
+/// Runs all Apple Silicon pre-flight diagnostics and prints a crisp report.
+pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
+    let rows = vec![
+        check_chip(),
+        check_ram(),
+        check_macos(),
+        check_server_bin(),
+        check_libmlx(),
+        check_checkpoints(cfg),
+        check_ffmpeg(),
+        check_server_port(cfg),
+        check_proxy(),
+        check_disk_and_cache(cfg),
+    ];
+
+    println!("oxil doctor\n");
+    let mut warns = 0usize;
+    let mut fails = 0usize;
+    for r in &rows {
+        let tag = match r.sev {
+            Severity::Ok => "[OK]  ",
+            Severity::Warn => {
+                warns += 1;
+                "[WARN]"
+            }
+            Severity::Fail => {
+                fails += 1;
+                "[FAIL]"
+            }
+        };
+        println!("  {tag} {:<14} {}", r.label, r.detail);
+        if let Some(h) = &r.hint {
+            println!("         {:14} -> {h}", "");
+        }
+    }
+
+    println!();
+    if fails > 0 {
+        println!("Summary: {fails} failing check(s), {warns} warning(s).");
+        Err("oxil doctor found failing prerequisites".to_owned())
+    } else if warns > 0 {
+        println!("Summary: ready with {warns} optional warning(s).");
+        Ok(())
+    } else {
+        println!("Summary: all checks passed. Your Mac is ready for oxil.");
+        Ok(())
+    }
+}
+
+fn check_chip() -> CheckRow {
+    let arch = std::env::consts::ARCH;
+    let chip = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "unknown".to_owned());
+    let model = sysctl_string("hw.model").unwrap_or_default();
+    let label = if model.is_empty() {
+        chip.clone()
+    } else {
+        format!("{chip} ({model})")
+    };
+    if arch == "aarch64" && cfg!(target_os = "macos") {
+        CheckRow::ok("Hardware", label)
+    } else {
+        CheckRow::fail(
+            "Hardware",
+            format!("{arch} / {} ({label})", std::env::consts::OS),
+            "oxil requires macOS on Apple Silicon (M1/M2/M3/M4/M5/M6+)",
+        )
+    }
+}
+
+fn check_ram() -> CheckRow {
+    let Some(bytes) = unified_ram_bytes() else {
+        return CheckRow::warn(
+            "Unified RAM",
+            "could not read sysctl hw.memsize",
+            "verify your Mac has >= 48 GB unified memory",
+        );
+    };
+    let gib = bytes / (1024 * 1024 * 1024);
+    if gib >= 48 {
+        let note = if gib >= 64 {
+            "64+ GB sweet spot for 4-slot pool and 500K-1M context"
+        } else {
+            "fits 4-bit Qwen4-35B-A3B (~32.7 GB weights)"
+        };
+        CheckRow::ok("Unified RAM", format!("{gib} GB ({note})"))
+    } else if gib >= 36 {
+        CheckRow::warn(
+            "Unified RAM",
+            format!("{gib} GB (tight for Qwen4-35B-A3B 4-bit ~32.7 GB weights)"),
+            "close heavy apps or keep short contexts; 48-64 GB+ is recommended",
+        )
+    } else {
+        CheckRow::fail(
+            "Unified RAM",
+            format!("{gib} GB (below 48 GB recommended for 35B 4-bit weights)"),
+            "Qwen4-35B-A3B 4-bit requires ~32.7 GB GPU RAM; 48 GB+ Mac recommended",
+        )
+    }
+}
+
+fn check_macos() -> CheckRow {
+    let Some(ver) = macos_version() else {
+        return CheckRow::warn("macOS", "unknown version", "macOS 14+ required");
+    };
+    let major = ver
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major >= 14 {
+        CheckRow::ok("macOS", format!("{ver} (>= 14 required)"))
+    } else {
+        CheckRow::warn("macOS", format!("{ver} (< 14)"), "upgrade to macOS 14+")
+    }
+}
+
+fn check_server_bin() -> CheckRow {
+    match find_server_bin() {
+        Ok(p) => CheckRow::ok("oxil-server", p.display().to_string()),
+        Err(_) => CheckRow::fail(
+            "oxil-server",
+            "binary not found next to oxil or in PATH",
+            "run `make install` from the oxil repository",
+        ),
+    }
+}
+
+fn check_libmlx() -> CheckRow {
+    if let Some(p) = find_libmlx_dylib() {
+        return CheckRow::ok("libmlx", p.display().to_string());
+    }
+    if let Ok(bin) = find_server_bin()
+        && let Ok(out) = Command::new("otool")
+            .args(["-L", &bin.display().to_string()])
+            .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = stdout.lines().find(|l| l.contains("libmlx")) {
+            let linked = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("libmlx")
+                .to_owned();
+            if Path::new(&linked).is_file() {
+                return CheckRow::ok("libmlx", linked);
+            }
+            return CheckRow::warn(
+                "libmlx",
+                format!("linked via {linked} (not found in standard Homebrew paths)"),
+                "verify `brew install mlx` or set `MLX_DIR` if oxil-server fails to start",
+            );
+        }
+    }
+    CheckRow::fail(
+        "libmlx",
+        "libmlx.dylib not found",
+        "install with `brew install mlx`",
+    )
+}
+
+fn find_libmlx_dylib() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = std::env::var("MLX_DIR")
+        && !dir.is_empty()
+    {
+        let d = PathBuf::from(dir);
+        candidates.push(d.join("lib").join("libmlx.dylib"));
+        candidates.push(d.join("libmlx.dylib"));
+    }
+    for prefix in [
+        "/opt/homebrew/opt/mlx/lib/libmlx.dylib",
+        "/usr/local/opt/mlx/lib/libmlx.dylib",
+        "/opt/homebrew/lib/libmlx.dylib",
+        "/opt/homebrew/opt/omlx/libexec/lib/python3.11/site-packages/mlx/lib/libmlx.dylib",
+        "/opt/homebrew/opt/omlx/libexec/lib/python3.12/site-packages/mlx/lib/libmlx.dylib",
+    ] {
+        candidates.push(PathBuf::from(prefix));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
+    let qwen_models = list_qwen4_checkpoints();
+    let dflash_models = list_dflash_checkpoints();
+    let pinned = cfg
+        .model_dir
+        .as_ref()
+        .filter(|p| p.join("config.json").is_file());
+    let total = qwen_models.len()
+        + usize::from(pinned.is_some() && !qwen_models.iter().any(|p| Some(p) == pinned));
+    if total == 0 {
+        return CheckRow::fail(
+            "Checkpoints",
+            "no Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models",
+            "run `oxil models pull qwen4` (and optionally `oxil models pull dflash2`)",
+        );
+    }
+    let active_name = pinned
+        .or_else(|| qwen_models.first())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("qwen4");
+    let dflash_note = if cfg.no_dflash {
+        "DFlash2 disabled".to_owned()
+    } else if cfg.dflash_dir.is_some() || !dflash_models.is_empty() {
+        "DFlash2 ready".to_owned()
+    } else {
+        "no DFlash2 (optional: `oxil models pull dflash2`)".to_owned()
+    };
+    CheckRow::ok(
+        "Checkpoints",
+        format!("{total} Qwen4 model(s) (active: {active_name}) | {dflash_note}"),
+    )
+}
+
+fn check_ffmpeg() -> CheckRow {
+    if let Some(p) = find_in_path("ffmpeg") {
+        CheckRow::ok("ffmpeg", format!("{} (video_url enabled)", p.display()))
+    } else {
+        CheckRow::warn(
+            "ffmpeg",
+            "not installed (only needed for video_url inputs)",
+            "optional: `brew install ffmpeg`",
+        )
+    }
+}
+
+fn check_server_port(cfg: &ServerConfig) -> CheckRow {
+    if let Ok(h) = client::get_health(&cfg.host, cfg.port) {
+        let model = h.loaded_model.as_deref().unwrap_or("none");
+        let kv = h.kv_mode.as_deref().unwrap_or("-");
+        let ram = format_bytes(h.phys_footprint_bytes);
+        let pres = h.memory_pressure.as_deref().unwrap_or("Normal");
+        return CheckRow::ok(
+            "Server",
+            format!(
+                "running at {} | model={model} | kv={kv} | ram={ram} ({pres})",
+                cfg.base_url()
+            ),
+        );
+    }
+    if let Some(pid) = server::running_pid(cfg) {
+        return CheckRow::fail(
+            "Server",
+            format!(
+                "port {} is busy (PID {pid}, not answering /health)",
+                cfg.port
+            ),
+            format!("stop PID {pid} or run `oxil --port {} start`", cfg.port + 1),
+        );
+    }
+    CheckRow::ok(
+        "Server",
+        format!(
+            "port {} free (start with `oxil start` or `oxil launch <tool>`)",
+            cfg.port
+        ),
+    )
+}
+
+fn check_proxy() -> CheckRow {
+    let proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    let Some(proxy_val) = proxy else {
+        return CheckRow::ok("Loopback", "no HTTP_PROXY interfering with 127.0.0.1");
+    };
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if no_proxy.contains("127.0.0.1") && no_proxy.contains("localhost") {
+        CheckRow::ok(
+            "Loopback",
+            "HTTP_PROXY set, NO_PROXY bypasses 127.0.0.1 & localhost",
+        )
+    } else {
+        CheckRow::warn(
+            "Loopback",
+            format!("HTTP_PROXY={proxy_val} without 127.0.0.1 in NO_PROXY"),
+            "`oxil launch` handles this automatically; for raw curl export NO_PROXY=127.0.0.1,localhost",
+        )
+    }
+}
+
+fn check_disk_and_cache(cfg: &ServerConfig) -> CheckRow {
+    let sum = cache::inspect_cache(&cfg.cache_dir);
+    let probe = if cfg.cache_dir.exists() {
+        cfg.cache_dir.as_path()
+    } else {
+        cfg.cache_dir.parent().unwrap_or_else(|| Path::new("/"))
+    };
+    let free = free_disk_bytes(probe);
+    let detail = match free {
+        Some(f) => format!(
+            "{} free on disk | HYPIC cache {} / {} GiB cap",
+            format_bytes(f),
+            format_bytes(sum.cache_bytes),
+            cfg.ssd_max_gb
+        ),
+        None => format!(
+            "HYPIC cache {} / {} GiB cap",
+            format_bytes(sum.cache_bytes),
+            cfg.ssd_max_gb
+        ),
+    };
+    if let Some(f) = free
+        && f < 5 * 1024 * 1024 * 1024
+    {
+        return CheckRow::warn(
+            "NVMe / Disk",
+            detail,
+            "less than 5 GB free; run `oxil cache clear` or lower `ssd_max_gb`",
+        );
+    }
+    CheckRow::ok("NVMe / Disk", detail)
+}
+
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let out = Command::new("df")
+        .args(["-k", &path.display().to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let avail_kib = line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+    Some(avail_kib.saturating_mul(1024))
+}

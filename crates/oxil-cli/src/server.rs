@@ -1,0 +1,379 @@
+//! Background `oxil-server` lifecycle (`start`, `stop`, `status`, `logs`, `serve`).
+
+use std::fs::{self, OpenOptions};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::client::{self, ServerEndpoint};
+use crate::discover::{
+    expand_tilde, find_server_bin, home_dir, lsof_listener_pid, pid_alive, read_log_tail,
+    resolve_dflash_dir, resolve_model_dir, send_signal,
+};
+use crate::user_config;
+
+/// Runtime options controlling how `oxil` starts or probes `oxil-server`.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Bind host (default `127.0.0.1`).
+    pub host: String,
+    /// Bind port (default `8080`).
+    pub port: u16,
+    /// Optional explicit MLX model directory override.
+    pub model_dir: Option<PathBuf>,
+    /// Optional explicit `DFlash2` draft directory override.
+    pub dflash_dir: Option<PathBuf>,
+    /// Disable `DFlash2` auto-discovery.
+    pub no_dflash: bool,
+    /// Live KV cache quantization mode (`tq4` or `bf16`).
+    pub kv_quant: String,
+    /// Semantic chunk token cap (default `4096`).
+    pub chunk_tokens: usize,
+    /// `NVMe` SSD cache quota in GiB (default `12`).
+    pub ssd_max_gb: u64,
+    /// `NVMe` SSD cache + PID/log directory.
+    pub cache_dir: PathBuf,
+    /// Optional memory ceiling override in GiB (`None` = auto ~85% unified RAM).
+    pub memory_ceiling_gib: Option<u64>,
+    /// Allow local media paths on non-loopback binds.
+    pub allow_local_media: bool,
+    /// Optional default reasoning effort override (`off`, `low`, `high`, `xhigh`).
+    pub default_reasoning: Option<String>,
+    /// Optional default sampling temperature override.
+    pub default_temperature: Option<f32>,
+    /// Optional default nucleus `top_p` override.
+    pub default_top_p: Option<f32>,
+    /// Optional default `top_k` override.
+    pub default_top_k: Option<usize>,
+}
+
+impl ServerConfig {
+    /// Builds configuration using precedence: CLI flags -> `OXIL_*` env -> `~/.config/oxil/config.json` -> defaults.
+    pub fn from_env(
+        host: Option<String>,
+        port: Option<u16>,
+        model_dir: Option<PathBuf>,
+        dflash_dir: Option<PathBuf>,
+        no_dflash: bool,
+    ) -> Self {
+        let saved = user_config::load();
+        let env_str = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let host = host
+            .or_else(|| env_str("OXIL_HOST"))
+            .or(saved.host)
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+        let port = port
+            .or_else(|| env_str("OXIL_PORT").and_then(|s| s.parse().ok()))
+            .or(saved.port)
+            .unwrap_or(8080);
+        let model_dir = model_dir
+            .or_else(|| env_str("OXIL_MODEL_DIR").map(|s| expand_tilde(&s)))
+            .or_else(|| saved.model_dir.map(|s| expand_tilde(&s)));
+        let dflash_dir = dflash_dir
+            .or_else(|| env_str("OXIL_DFLASH_DIR").map(|s| expand_tilde(&s)))
+            .or_else(|| saved.dflash_dir.map(|s| expand_tilde(&s)));
+        let no_dflash = no_dflash
+            || env_str("OXIL_NO_DFLASH").as_deref() == Some("1")
+            || saved.no_dflash.unwrap_or(false);
+        let kv_quant = env_str("OXIL_KV_QUANT")
+            .or(saved.kv_quant)
+            .unwrap_or_else(|| "tq4".to_owned());
+        let chunk_tokens = env_str("OXIL_CHUNK_TOKENS")
+            .and_then(|s| s.parse().ok())
+            .or(saved.chunk_tokens)
+            .unwrap_or(4096);
+        let ssd_max_gb = env_str("OXIL_SSD_MAX_GB")
+            .and_then(|s| s.parse().ok())
+            .or(saved.ssd_max_gb)
+            .unwrap_or(12);
+        let cache_dir = env_str("OXIL_SSD_CACHE_DIR")
+            .or(saved.ssd_cache_dir)
+            .map_or_else(
+                || home_dir().join(".cache").join("oxil-hypic"),
+                |s| expand_tilde(&s),
+            );
+        let memory_ceiling_gib = env_str("OXIL_MEMORY_CEILING_GIB")
+            .and_then(|s| s.parse().ok())
+            .or(saved.memory_ceiling_gib);
+        let allow_local_media = env_str("OXIL_ALLOW_LOCAL_MEDIA").as_deref() == Some("1")
+            || saved.allow_local_media.unwrap_or(false);
+        let default_reasoning = env_str("OXIL_DEFAULT_REASONING").or(saved.reasoning);
+        let default_temperature = env_str("OXIL_DEFAULT_TEMPERATURE")
+            .and_then(|s| s.parse().ok())
+            .or(saved.temperature);
+        let default_top_p = env_str("OXIL_DEFAULT_TOP_P")
+            .and_then(|s| s.parse().ok())
+            .or(saved.top_p);
+        let default_top_k = env_str("OXIL_DEFAULT_TOP_K")
+            .and_then(|s| s.parse().ok())
+            .or(saved.top_k);
+        Self {
+            host,
+            port,
+            model_dir,
+            dflash_dir,
+            no_dflash,
+            kv_quant,
+            chunk_tokens,
+            ssd_max_gb,
+            cache_dir,
+            memory_ceiling_gib,
+            allow_local_media,
+            default_reasoning,
+            default_temperature,
+            default_top_p,
+            default_top_k,
+        }
+    }
+
+    /// PID file path for background `oxil-server` scoped to `self.port`.
+    pub fn pid_file(&self) -> PathBuf {
+        if self.port == 8080 {
+            self.cache_dir.join("oxil-server.pid")
+        } else {
+            self.cache_dir
+                .join(format!("oxil-server-{}.pid", self.port))
+        }
+    }
+
+    /// Log file path for background `oxil-server`.
+    pub fn log_file(&self) -> PathBuf {
+        self.cache_dir.join("server.log")
+    }
+
+    /// Telemetry JSONL path written by `oxil-server`.
+    pub fn telemetry_file(&self) -> PathBuf {
+        self.cache_dir.join("telemetry.jsonl")
+    }
+
+    /// Base HTTP URL without trailing slash.
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+}
+
+/// Returns the PID of a process listening on `cfg.port` (or tracked in `cfg.pid_file()`).
+pub fn running_pid(cfg: &ServerConfig) -> Option<i32> {
+    if let Some(pid) = lsof_listener_pid(cfg.port) {
+        return Some(pid);
+    }
+    if let Ok(raw) = fs::read_to_string(cfg.pid_file())
+        && let Ok(pid) = raw.trim().parse::<i32>()
+        && pid_alive(pid)
+    {
+        return Some(pid);
+    }
+    None
+}
+
+/// Returns true if `/health` responds with HTTP 200.
+pub fn server_healthy(cfg: &ServerConfig) -> bool {
+    client::get_health(&cfg.host, cfg.port).is_ok()
+}
+
+/// Ensures `oxil-server` is running and healthy, starting it in the background if needed.
+pub fn ensure_running(cfg: &ServerConfig) -> Result<ServerEndpoint, String> {
+    if !server_healthy(cfg) {
+        cmd_start(cfg, &[], true)?;
+    }
+    client::resolve_endpoint(&cfg.host, cfg.port)
+}
+
+/// Starts `oxil-server` detached in the background and waits for `/health`.
+pub fn cmd_start(cfg: &ServerConfig, extra_args: &[String], to_stderr: bool) -> Result<(), String> {
+    fs::create_dir_all(&cfg.cache_dir).map_err(|e| format!("cannot create cache dir: {e}"))?;
+    if let Some(pid) = running_pid(cfg) {
+        if server_healthy(cfg) {
+            if !to_stderr {
+                println!("oxil is already running (PID {pid}) on {}", cfg.base_url());
+                let _ = cmd_status(cfg);
+            }
+            return Ok(());
+        }
+        return Err(format!(
+            "port {} is already in use by PID {pid} (not answering /health)",
+            cfg.port
+        ));
+    }
+
+    let bin = find_server_bin()?;
+    let args = build_server_args(cfg, extra_args)?;
+    let log = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(cfg.log_file())
+        .map_err(|e| format!("cannot open log file {}: {e}", cfg.log_file().display()))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("cannot clone log handle: {e}"))?;
+
+    if to_stderr {
+        eprintln!("Starting oxil-server on {}...", cfg.base_url());
+    } else {
+        println!("Starting oxil-server on {}...", cfg.base_url());
+    }
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    // SAFETY: `setsid()` is async-signal-safe and detaches `oxil-server` into its own
+    // session so closing the launching terminal or subshell never kills the daemon.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+
+    let pid = child.id();
+    let _ = fs::write(cfg.pid_file(), format!("{pid}\n"));
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = fs::remove_file(cfg.pid_file());
+            let tail = read_log_tail(&cfg.log_file(), 20);
+            return Err(format!(
+                "oxil-server exited early ({status}). Last log lines:\n{tail}"
+            ));
+        }
+        if server_healthy(cfg) {
+            if to_stderr {
+                eprintln!("oxil ready (PID {pid}) on {}", cfg.base_url());
+            } else {
+                println!("oxil ready (PID {pid}) on {}", cfg.base_url());
+                let _ = cmd_status(cfg);
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "oxil-server startup timed out (inspect {})",
+        cfg.log_file().display()
+    ))
+}
+
+/// Gracefully stops the background `oxil-server` (`SIGINT` so `NVMe` SSD cache flushes cleanly).
+pub fn cmd_stop(cfg: &ServerConfig) {
+    let Some(pid) = running_pid(cfg) else {
+        let _ = fs::remove_file(cfg.pid_file());
+        println!("oxil is already stopped.");
+        return;
+    };
+    println!("Stopping oxil-server (PID {pid}, flushing SSD cache)...");
+    send_signal(pid, libc::SIGINT);
+    for _ in 0..60 {
+        if !pid_alive(pid) {
+            let _ = fs::remove_file(cfg.pid_file());
+            println!("oxil stopped.");
+            return;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    send_signal(pid, libc::SIGKILL);
+    let _ = fs::remove_file(cfg.pid_file());
+    println!("oxil stopped (forced).");
+}
+
+/// Prints live status from `/health`.
+pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
+    let Some(pid) = running_pid(cfg) else {
+        println!("oxil: stopped (port {} free)", cfg.port);
+        return Err("stopped".to_owned());
+    };
+    if let Ok(h) = client::get_health(&cfg.host, cfg.port) {
+        #[allow(clippy::cast_precision_loss)]
+        let gb = h.phys_footprint_bytes as f64 / 1e9;
+        let model = h.loaded_model.as_deref().unwrap_or("none");
+        let kv = h.kv_mode.as_deref().unwrap_or("n/a");
+        let ctx = h
+            .max_context_tokens
+            .map_or_else(|| "n/a".to_owned(), |n| format!("{}K", n / 1024));
+        println!(
+            "oxil: running (PID {pid}) | model={model} | ctx={ctx} | kv={kv} | \
+             vision={} | dflash={} | mtp={} | ram={gb:.2} GB",
+            h.vision_loaded, h.dflash_loaded, h.mtp_loaded
+        );
+    } else {
+        println!("oxil: starting (PID {pid})...");
+    }
+    Ok(())
+}
+
+/// Replaces the current process with `tail -n 40 -f <server.log>`.
+pub fn cmd_logs(cfg: &ServerConfig) -> Result<(), String> {
+    fs::create_dir_all(&cfg.cache_dir).map_err(|e| format!("cannot create cache dir: {e}"))?;
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cfg.log_file());
+    let err = Command::new("tail")
+        .args(["-n", "40", "-f"])
+        .arg(cfg.log_file())
+        .exec();
+    Err(format!("failed to exec tail: {err}"))
+}
+
+/// Runs `oxil-server` directly in the foreground.
+pub fn cmd_serve(cfg: &ServerConfig, extra_args: &[String]) -> Result<(), String> {
+    let bin = find_server_bin()?;
+    let args = build_server_args(cfg, extra_args)?;
+    let err = Command::new(&bin).args(&args).exec();
+    Err(format!("failed to exec {}: {err}", bin.display()))
+}
+
+fn build_server_args(cfg: &ServerConfig, extra_args: &[String]) -> Result<Vec<String>, String> {
+    let model_dir = resolve_model_dir(cfg)?;
+    let mut args = vec![
+        "--model-dir".to_owned(),
+        model_dir.to_string_lossy().into_owned(),
+        "--host".to_owned(),
+        cfg.host.clone(),
+        "--port".to_owned(),
+        cfg.port.to_string(),
+        "--kv-quant".to_owned(),
+        cfg.kv_quant.clone(),
+        "--ssd-cache-dir".to_owned(),
+        cfg.cache_dir.to_string_lossy().into_owned(),
+        "--ssd-max-gb".to_owned(),
+        cfg.ssd_max_gb.to_string(),
+        "--chunk-tokens".to_owned(),
+        cfg.chunk_tokens.to_string(),
+    ];
+    if !cfg.no_dflash
+        && let Some(df) = resolve_dflash_dir(cfg)
+    {
+        args.push("--dflash-dir".to_owned());
+        args.push(df.to_string_lossy().into_owned());
+    }
+    if cfg.allow_local_media {
+        args.push("--allow-local-media".to_owned());
+    }
+    if let Some(mem) = cfg.memory_ceiling_gib {
+        args.extend(["--memory-ceiling-gib".to_owned(), mem.to_string()]);
+    }
+    if let Some(ref r) = cfg.default_reasoning {
+        args.extend(["--default-reasoning".to_owned(), r.clone()]);
+    }
+    if let Some(t) = cfg.default_temperature {
+        args.extend(["--default-temperature".to_owned(), t.to_string()]);
+    }
+    if let Some(p) = cfg.default_top_p {
+        args.extend(["--default-top-p".to_owned(), p.to_string()]);
+    }
+    if let Some(k) = cfg.default_top_k {
+        args.extend(["--default-top-k".to_owned(), k.to_string()]);
+    }
+    args.extend(extra_args.iter().cloned());
+    Ok(args)
+}

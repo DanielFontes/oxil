@@ -1,0 +1,288 @@
+//! Model-derived boot Metal shader warmup eliminating Request #1 JIT compilation stalls.
+//!
+//! Exercises 2-3 representative layers (`GDN`, `PLE`, `QSA`) directly against the loaded checkpoint's
+//! resident weights so every `(bits, group_size, dtype, router_quant)` Metal specialization matches
+//! both `oQ4e-mtp` and `lmstudio-4bit` (`< 0.5 s`, `< 20 MB` transient, cleared before returning).
+
+use std::time::Instant;
+
+use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+
+use crate::ModelError;
+use crate::qwen4::cache::{AttentionLayerCache, GdnLayerCache, LayerCache};
+use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
+use crate::qwen4::dflash::DFlash2DraftModel;
+use crate::qwen4::hyper_conn::GatedResidual;
+use crate::qwen4::mtp::MtpDraftModel;
+use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4DecoderLayer, Qwen4MoeModel};
+
+const WARMUP_PREFILL_LEN: usize = 16;
+const WARMUP_KV_CAP: usize = 64;
+
+impl Qwen4MoeModel {
+    /// Pre-compiles Metal shaders for prefill (`L=16`), decode (`L=1`), optional `MTP` (`L=2`),
+    /// optional `DFlash2` (`L=8` verify + `L=7` draft), and optional `ViT` (`1x2x2` patches).
+    ///
+    /// Returns the elapsed warmup duration in seconds after synchronizing and clearing MLX caches.
+    pub fn warmup_serving_shaders(
+        &self,
+        backend: &MlxBackend,
+        kv_mode: KvQuantMode,
+        mtp: Option<&MtpDraftModel>,
+        dflash: Option<&DFlash2DraftModel>,
+    ) -> Result<f64, ModelError> {
+        let t0 = Instant::now();
+        let rep_indices = self.representative_layer_indices();
+        if rep_indices.is_empty() {
+            return Ok(0.0);
+        }
+        let mut slots = Vec::with_capacity(rep_indices.len());
+        for &idx in &rep_indices {
+            slots.push(self.new_layer_cache(backend, &self.layers[idx], kv_mode)?);
+        }
+
+        // 1. Prefill + capture (L=16): compiles HC prefill, GDN prep/update, QSA TQ4 MMA/pool,
+        // PLE prefill, and MoE prefill against actual checkpoint weights.
+        let prefill_toks = vec![TokenId(1); WARMUP_PREFILL_LEN];
+        let mut hidden = self.embed_and_tile(backend, &prefill_toks)?;
+        let mut pending: Option<(Tensor, Tensor)> = None;
+        let opts = CaptureOptions {
+            seam_tokens: WARMUP_PREFILL_LEN,
+            capture_gdn: true,
+        };
+        let mut ev = backend.eval_batch();
+        let mut keep = Vec::new();
+        for (&idx, slot) in rep_indices.iter().zip(slots.iter_mut()) {
+            let out = self.layers[idx].forward_capturing(
+                backend,
+                &hidden,
+                pending,
+                &prefill_toks,
+                slot,
+                opts,
+                None,
+            )?;
+            hidden = out.hidden;
+            pending = out.pending;
+            if let Some(q) = out.qsa_cap {
+                ev.push(&q.pre_rope_k);
+                keep.push(q.pre_rope_k);
+            }
+            if let Some(g) = out.gdn_cap {
+                let s0 = backend.gdn_zero_v_transition(
+                    &g.k_full,
+                    &g.g_full,
+                    &g.beta_full,
+                    &[0, 1],
+                    None,
+                    &[],
+                )?;
+                ev.push(&s0);
+                keep.push(s0);
+            }
+        }
+        if let Some((b, inj)) = pending {
+            hidden = GatedResidual::inject(backend, &hidden, &b, &inj)?;
+        }
+        ev.push(&hidden);
+        ev.eval()?;
+        drop(keep);
+
+        // 2. Decode (L=1): compiles HC L=1 (HAS_WRITE=0/1), GDN L=1, QSA SPLITS=32, MoE L=1,
+        // PLE L=1, final mix_only_decode, lm_head L=1, and logits_tail_pruned.
+        let tok1 = [TokenId(1)];
+        let h1 = self.embed_and_tile(backend, &tok1)?;
+        let (h1_out, p1) =
+            self.warmup_decode_chain(backend, &rep_indices, &mut slots, &h1, &tok1)?;
+        let m1_a = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h1_out, p1.as_ref())?;
+        let m1_b = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h1_out, None)?;
+        let logits1 = self.lm_head.forward(backend, &m1_a)?;
+        let mut ev1 = backend.eval_batch();
+        ev1.push(&m1_b);
+        ev1.push(&logits1);
+        ev1.eval()?;
+        let _ = backend.logits_tail_pruned(&logits1, 14.0, 20)?;
+        let _ = backend.argmax_last_token(&logits1)?;
+
+        // 3. Optional Lightning MTP (L=2 verify + 1 draft step + qmv_q6_l2).
+        if let Some(mtp_model) = mtp {
+            self.warmup_mtp_path(backend, &rep_indices, &mut slots, kv_mode, mtp_model)?;
+        }
+
+        // 4. Optional DFlash2 (L=8 verify + HC L=8 + GDN multi + QSA SPLITS=8 + 5-layer draft).
+        if let Some(df) = dflash {
+            self.warmup_dflash_path(backend, &rep_indices, &mut slots, df)?;
+        }
+
+        // 5. Optional Vision Tower (1x2x2 patches = 1 merged token -> compiles all 27 ViT blocks).
+        if let Some(vt) = self.vision_tower.as_ref() {
+            let merge = vt.config().spatial_merge_size;
+            let n_floats = merge * merge * vt.config().patch_elements();
+            let zeros = vec![0.0f32; n_floats];
+            let enc = vt.encode_patches(backend, &zeros, [1, merge, merge])?;
+            backend.eval(&enc)?;
+        }
+
+        drop(slots);
+        backend.synchronize()?;
+        backend.clear_cache();
+        Ok(t0.elapsed().as_secs_f64())
+    }
+
+    fn representative_layer_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(3);
+        if let Some(i) = self
+            .layers
+            .iter()
+            .position(|l| matches!(l.attn_branch, AttentionBranch::Gdn(_)) && l.ple.is_none())
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .position(|l| matches!(l.attn_branch, AttentionBranch::Gdn(_)))
+            })
+        {
+            out.push(i);
+        }
+        if let Some(i) = self.layers.iter().position(|l| l.ple.is_some())
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+        if let Some(i) = self
+            .layers
+            .iter()
+            .position(|l| matches!(l.attn_branch, AttentionBranch::Full(_)))
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+        out
+    }
+
+    fn new_layer_cache(
+        &self,
+        backend: &MlxBackend,
+        layer: &Qwen4DecoderLayer,
+        kv_mode: KvQuantMode,
+    ) -> Result<LayerCache, ModelError> {
+        match layer.attn_branch {
+            AttentionBranch::Gdn(_) => Ok(LayerCache::Gdn(GdnLayerCache::default())),
+            AttentionBranch::Full(_) => {
+                let mut ac = AttentionLayerCache {
+                    kv_mode,
+                    ..AttentionLayerCache::default()
+                };
+                reserve_attention_cache(backend, &mut ac, &self.config, WARMUP_KV_CAP)?;
+                Ok(LayerCache::Attention(ac))
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn warmup_decode_chain(
+        &self,
+        backend: &MlxBackend,
+        indices: &[usize],
+        slots: &mut [LayerCache],
+        h_in: &Tensor,
+        toks: &[TokenId],
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>), ModelError> {
+        let mut h = h_in.clone();
+        let mut pending = None;
+        for (&idx, slot) in indices.iter().zip(slots.iter_mut()) {
+            let (nh, np) =
+                self.layers[idx].forward_decode_step(backend, &h, pending, toks, slot)?;
+            h = nh;
+            pending = np;
+        }
+        Ok((h, pending))
+    }
+
+    fn warmup_mtp_path(
+        &self,
+        backend: &MlxBackend,
+        indices: &[usize],
+        slots: &mut [LayerCache],
+        kv_mode: KvQuantMode,
+        mtp: &MtpDraftModel,
+    ) -> Result<(), ModelError> {
+        let toks2 = [TokenId(1), TokenId(2)];
+        let mut h = self.embed_and_tile(backend, &toks2)?;
+        let mut pending = None;
+        for (&idx, slot) in indices.iter().zip(slots.iter_mut()) {
+            let (nh, np) =
+                self.layers[idx].warmup_verify_step(backend, &h, pending, &toks2, slot)?;
+            h = nh;
+            pending = np;
+        }
+        let m2_a = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h, pending.as_ref())?;
+        let m2_b = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h, None)?;
+        let logits2 = self.lm_head.forward(backend, &m2_a)?;
+        let mut mtp_cache = mtp.new_cache(kv_mode);
+        reserve_attention_cache(backend, &mut mtp_cache, &self.config, WARMUP_KV_CAP)?;
+        let h_pre = self.embed_and_tile(backend, &[TokenId(1); 15])?;
+        let mtp_pre = mtp.forward_hidden_step(
+            backend,
+            &h_pre,
+            &[TokenId(1); 15],
+            &self.embed_tokens,
+            &mut mtp_cache,
+        )?;
+        let h1 = self.embed_and_tile(backend, &[TokenId(1)])?;
+        let (mtp_logits, _) =
+            mtp.draft_step_logits(self, backend, &h1, &[TokenId(1)], &mut mtp_cache, false)?;
+        let mut ev = backend.eval_batch();
+        ev.push(&m2_b);
+        ev.push(&logits2);
+        ev.push(&mtp_pre);
+        ev.push(&mtp_logits);
+        ev.eval()?;
+        Ok(())
+    }
+
+    fn warmup_dflash_path(
+        &self,
+        backend: &MlxBackend,
+        indices: &[usize],
+        slots: &mut [LayerCache],
+        dflash: &DFlash2DraftModel,
+    ) -> Result<(), ModelError> {
+        let toks8 = [TokenId(1); 8];
+        let mut h = self.embed_and_tile(backend, &toks8)?;
+        let mut pending = None;
+        for (&idx, slot) in indices.iter().zip(slots.iter_mut()) {
+            let (nh, np) =
+                self.layers[idx].warmup_verify_step(backend, &h, pending, &toks8, slot)?;
+            h = nh;
+            pending = np;
+        }
+        let m8_a = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h, pending.as_ref())?;
+        let m8_b = self
+            .hyper_connection_mixer
+            .mix_only_decode(backend, &h, None)?;
+        let logits8 = self.lm_head.forward(backend, &m8_a)?;
+        let mut ev = backend.eval_batch();
+        ev.push(&m8_b);
+        ev.push(&logits8);
+        ev.eval()?;
+
+        let tap_w = i32::try_from(dflash.config().target_layer_ids.len() * self.config.hidden_size)
+            .map_err(|_| ModelError::InvalidShape("DFlash2 tap width overflows i32".into()))?;
+        let taps_f32 = backend.zeros_f32(&[1, 16, tap_w])?;
+        let taps_bf = backend.cast_bf16(&taps_f32)?;
+        let mut ring = dflash.new_ring();
+        dflash.append_context_hidden(backend, &taps_bf, &mut ring)?;
+        let _ = dflash.propose_block(self, backend, TokenId(1), &ring, 0.0, &[])?;
+        Ok(())
+    }
+}

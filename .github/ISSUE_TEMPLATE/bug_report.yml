@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a build issue, crash, accuracy mismatch, or performance regression
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Apple Silicon Mac, RAM & macOS version
+      placeholder: "e.g., MacBook Pro 16 M3 Max 64 GB, macOS 15.4"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: oxil commit, Rust & libmlx version
+      placeholder: "Output of: git rev-parse --short HEAD && rustc --version && curl -s http://127.0.0.1:8080/health"
+    validations:
+      required: true
+  - type: input
+    id: checkpoint
+    attributes:
+      label: Model checkpoint & CLI flags
+      placeholder: "e.g., lmstudio-community/Qwen4-35B-A3B-MLX-4bit --kv-quant tq4 --dflash-dir ..."
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps & logs
+      placeholder: "Minimal command or payload that reproduces the issue, plus server log / panic output"
+    validations:
+      required: true

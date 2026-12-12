@@ -1,0 +1,21 @@
+[package]
+name = "oxil-kv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hybrid non-prefix KV engine (HYPIC-Qwen4, DriftGuard, TurboQuant4, Quest, NVMe SSD tier)."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+oxil-backend.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

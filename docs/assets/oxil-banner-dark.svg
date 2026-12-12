@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" fill="none" role="img" aria-label="OXIL — Low-level LLM engine pushing Apple Silicon to its limits.">
+  <style>
+    .sans { font-family: 'Arimo', 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+  </style>
+  <rect x="0.5" y="0.5" width="1199" height="309" fill="#060606" stroke="#262626" stroke-width="1"/>
+  <!-- Corner drafting ticks -->
+  <path d="M 0 18 V 0 H 18 M 1182 0 H 1200 V 18 M 1200 292 V 310 H 1182 M 18 310 H 0 V 292" stroke="#f5f5f5" stroke-width="1.5"/>
+
+  <!-- Unified O+X Monogram + Canonical OXIL Wordmark Lockup -->
+  <g transform="translate(56, 52) scale(0.415)" fill="#f5f5f5">
+    <path d="M 64,0 L 252,0 L 252,72 L 94,72 L 72,94 L 72,252 L 0,252 L 0,64 Z"/>
+    <path d="M 356,104 L 356,292 L 292,356 L 104,356 L 104,284 L 262,284 L 284,262 L 284,104 Z"/>
+    <path d="M 132,102 L 178,148 L 224,102 L 254,132 L 208,178 L 254,224 L 224,254 L 178,208 L 132,254 L 102,224 L 148,178 L 102,132 Z"/>
+    <g transform="translate(468, 0)">
+      <path fill-rule="evenodd" d="M 64,0 L 246,0 L 310,64 L 310,292 L 246,356 L 64,356 L 0,292 L 0,64 Z M 112,76 L 198,76 L 234,112 L 234,244 L 198,280 L 112,280 L 76,244 L 76,112 Z"/>
+      <path d="M 356,0 L 456,0 L 521,106 L 586,0 L 686,0 L 686,54 L 574,178 L 686,302 L 686,356 L 586,356 L 521,250 L 456,356 L 356,356 L 356,302 L 468,178 L 356,54 Z"/>
+      <path d="M 758,0 L 846,0 L 872,26 L 872,330 L 846,356 L 758,356 L 732,330 L 732,26 Z"/>
+      <path d="M 944,0 L 1012,0 L 1038,26 L 1038,234 L 1064,260 L 1254,260 L 1280,286 L 1280,330 L 1254,356 L 944,356 L 918,330 L 918,26 Z"/>
+    </g>
+  </g>
+
+  <line x1="56" y1="234" x2="1144" y2="234" stroke="#262626" stroke-width="1"/>
+  <text x="56" y="274" class="sans" font-size="22" font-weight="400" letter-spacing="-0.4" fill="#d4d4d4">Low-level LLM engine pushing Apple Silicon to its limits.</text>
+</svg>

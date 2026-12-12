@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install MLX C++ library
+        run: brew install mlx
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check source file size limits (warn > 400, fail > 800)
+        run: ./scripts/check_line_limits.sh
+
+      - name: Run Clippy (pedantic)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
