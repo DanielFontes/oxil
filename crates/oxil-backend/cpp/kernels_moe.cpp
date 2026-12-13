@@ -12,7 +12,7 @@ namespace mx = mlx::core;
 
 namespace {
 
-// Launch 1: Dense BF16 or affine Q4/Q8 router GEMV (1 SG/expert, 8 SG/TG) + parallel shared_gate Q4/Q8 GEMV!
+// Launch 1: Dense BF16 or affine {2,3,4,5,6,8}-bit router GEMV (1 SG/expert, 8 SG/TG) + parallel shared_gate GEMV!
 // Eliminates shared_gate QMV from Launch 1b's 1-TG critical path and shares router_w/g_w for L=2.
 const std::string kRouterGemvSrc = R"(
   const uint gy = threadgroup_position_in_grid.y;
@@ -216,6 +216,57 @@ mx::array one_expert_view(const mx::array& stacked) {
   return mx::slice(stacked, mx::Shape{0, 0, 0}, stop);
 }
 
+bool is_float_dtype(mx::Dtype dt) {
+  return dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32;
+}
+
+void validate_affine_q(int bits, int gs, bool allow_dense, const char* label) {
+  if (allow_dense && bits == 0) return;
+  const bool ok_b = (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8);
+  const bool ok_g = (gs == 32 || gs == 64 || gs == 128);
+  if (!ok_b || !ok_g) {
+    throw std::invalid_argument(
+        std::string("op_moe_decode_fused invalid affine spec for ") + label);
+  }
+}
+
+void validate_quant_2d(
+    const mx::array& w, const mx::array& s, const mx::array& b,
+    int min_rows, bool exact_rows, int in_dim, int bits, int gs, mx::Dtype dt, const char* label) {
+  const int w_cols = (in_dim * bits) / 32;
+  const int g_cols = in_dim / gs;
+  const bool rows_ok = exact_rows ? (w.shape(0) == min_rows) : (w.shape(0) >= min_rows);
+  if (w.ndim() != 2 || s.ndim() != 2 || b.ndim() != 2 || !rows_ok ||
+      s.shape(0) != w.shape(0) || b.shape(0) != w.shape(0) ||
+      w.dtype() != mx::uint32 || s.dtype() != dt || b.dtype() != dt ||
+      w.shape(1) != w_cols || s.shape(1) != g_cols || b.shape(1) != g_cols) {
+    throw std::invalid_argument(
+        std::string("op_moe_decode_fused invalid 2D quantized tensor for ") + label);
+  }
+}
+
+void validate_quant_3d_stacked(
+    const mx::array& w, const mx::array& s, const mx::array& b,
+    int ne, int rows, int in_dim, int bits, int gs, mx::Dtype dt, const char* label) {
+  const int w_cols = (in_dim * bits) / 32;
+  const int g_cols = in_dim / gs;
+  if (w.ndim() != 3 || s.ndim() != 3 || b.ndim() != 3 ||
+      w.shape(0) != ne || s.shape(0) != ne || b.shape(0) != ne ||
+      w.shape(1) != rows || s.shape(1) != rows || b.shape(1) != rows ||
+      w.dtype() != mx::uint32 || s.dtype() != dt || b.dtype() != dt ||
+      w.shape(2) != w_cols || s.shape(2) != g_cols || b.shape(2) != g_cols) {
+    throw std::invalid_argument(
+        std::string("op_moe_decode_fused invalid 3D stacked expert tensor for ") + label);
+  }
+  if (!w.is_available() || !s.is_available() || !b.is_available()) {
+    mx::eval({w, s, b});
+  }
+  if (!w.flags().row_contiguous || !s.flags().row_contiguous || !b.flags().row_contiguous) {
+    throw std::invalid_argument(
+        std::string("op_moe_decode_fused non-contiguous 3D stacked expert tensor for ") + label);
+  }
+}
+
 }  // namespace
 
 std::unique_ptr<MlxArray> op_moe_decode_fused(
@@ -226,7 +277,9 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
     const MlxArray& sh_d_w, const MlxArray& sh_d_s, const MlxArray& sh_d_b,
     const MlxArray& sh_g_w, const MlxArray& sh_g_s, const MlxArray& sh_g_b,
     rust::Slice<const std::int32_t> qspec) {
-  if (qspec.size() < 9) throw std::invalid_argument("op_moe_decode_fused expects 9 qspec entries");
+  if (qspec.size() < 13) {
+    throw std::invalid_argument("op_moe_decode_fused expects 13 qspec entries");
+  }
   static const auto k_router = mx::fast::metal_kernel(
       "oxil_moe_router_gate_gemv_v2",
       {"x", "router_w", "router_s", "router_b", "g_w", "g_s", "g_b"},
@@ -242,17 +295,59 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {"out"}, kMoeDownCombineSrc, kMoeHeader);
 
   const int tk = int(qspec[0]), bits_rt = int(qspec[1]), gs_rt = int(qspec[2]);
-  const int bits_r = int(qspec[3]), gs_r = int(qspec[4]);
-  const int bits_s = int(qspec[5]), gs_s = int(qspec[6]);
-  const int bits_g = int(qspec[7]), gs_g = int(qspec[8]);
+  const int bits_r_gu = int(qspec[3]), gs_r_gu = int(qspec[4]);
+  const int bits_r_dn = int(qspec[5]), gs_r_dn = int(qspec[6]);
+  const int bits_s_gu = int(qspec[7]), gs_s_gu = int(qspec[8]);
+  const int bits_s_dn = int(qspec[9]), gs_s_dn = int(qspec[10]);
+  const int bits_g = int(qspec[11]), gs_g = int(qspec[12]);
+  validate_affine_q(bits_rt, gs_rt, true, "router");
+  validate_affine_q(bits_r_gu, gs_r_gu, false, "routed_gate_up");
+  validate_affine_q(bits_r_dn, gs_r_dn, false, "routed_down");
+  validate_affine_q(bits_s_gu, gs_s_gu, false, "shared_gate_up");
+  validate_affine_q(bits_s_dn, gs_s_dn, false, "shared_down");
+  validate_affine_q(bits_g, gs_g, false, "shared_gate");
 
   mx::Dtype dt = x.inner.dtype();
-  int seq_len = (x.inner.ndim() >= 2) ? x.inner.shape(1) : 1;
-  int ne = router_w.inner.shape(0), k = x.inner.shape(x.inner.ndim() - 1);
+  if (!is_float_dtype(dt) || x.inner.ndim() != 3 || x.inner.shape(0) != 1 ||
+      router_w.inner.ndim() != 2 || r_gu_w.inner.ndim() != 3 || r_d_w.inner.ndim() != 3 ||
+      sh_gu_w.inner.ndim() != 2 || sh_d_w.inner.ndim() != 2 || sh_g_w.inner.ndim() != 2) {
+    throw std::invalid_argument("op_moe_decode_fused expects [1, L, K] float input and matching weight ranks");
+  }
+  int seq_len = x.inner.shape(1);
+  int ne = router_w.inner.shape(0), k = x.inner.shape(2);
+  if (r_gu_w.inner.shape(1) % 2 != 0 || sh_gu_w.inner.shape(0) % 2 != 0) {
+    throw std::invalid_argument("op_moe_decode_fused gate_up rows must be even");
+  }
   int ni = r_gu_w.inner.shape(1) / 2, ns = sh_gu_w.inner.shape(0) / 2, n = r_d_w.inner.shape(1);
+  const int r_align = (bits_r_dn == 8) ? 256 : 512;
+  const int s_align = (bits_s_dn == 8) ? 256 : 512;
+  int seq_pair = (seq_len % 2 == 0) ? 2 : 1;
+  int sh_split = (seq_pair == 1 && bits_s_dn == 8 && ns >= 512 && ns % 512 == 0) ? 2 : 1;
+  if (seq_len <= 0 || tk <= 0 || tk > ne || tk + sh_split > 32 ||
+      ne <= 0 || ne > 4096 || ne % 128 != 0 || k <= 0 || k % 512 != 0 ||
+      ni <= 0 || ni % r_align != 0 || ns <= 0 || ns % s_align != 0 || n <= 0 || n % 2 != 0) {
+    throw std::invalid_argument("op_moe_decode_fused unaligned or invalid tensor dimensions");
+  }
+  if (bits_rt == 0) {
+    if (router_w.inner.dtype() != dt || router_w.inner.shape(1) != k) {
+      throw std::invalid_argument("op_moe_decode_fused dense router dtype/shape mismatch");
+    }
+  } else {
+    validate_quant_2d(
+        router_w.inner, router_s.inner, router_b.inner, ne, true, k, bits_rt, gs_rt, dt, "router");
+  }
+  validate_quant_3d_stacked(
+      r_gu_w.inner, r_gu_s.inner, r_gu_b.inner, ne, 2 * ni, k, bits_r_gu, gs_r_gu, dt, "routed_gate_up");
+  validate_quant_3d_stacked(
+      r_d_w.inner, r_d_s.inner, r_d_b.inner, ne, n, ni, bits_r_dn, gs_r_dn, dt, "routed_down");
+  validate_quant_2d(
+      sh_gu_w.inner, sh_gu_s.inner, sh_gu_b.inner, 2 * ns, true, k, bits_s_gu, gs_s_gu, dt, "shared_gate_up");
+  validate_quant_2d(
+      sh_d_w.inner, sh_d_s.inner, sh_d_b.inner, n, true, ns, bits_s_dn, gs_s_dn, dt, "shared_down");
+  validate_quant_2d(
+      sh_g_w.inner, sh_g_s.inner, sh_g_b.inner, 1, false, k, bits_g, gs_g, dt, "shared_gate");
   mx::array x_c = mx::contiguous(x.inner);
 
-  int seq_pair = (seq_len % 2 == 0) ? 2 : 1;
   int grid_z = seq_len / seq_pair;
   auto l1 = k_router(
       {x_c, router_w.inner, router_s.inner, router_b.inner, sh_g_w.inner, sh_g_s.inner, sh_g_b.inner},
@@ -274,10 +369,9 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {mx::Shape{seq_len, tk * ni + ns}}, {dt},
       {32, n_blocks_gu * 2, grid_z}, {32, 2, 1},
       {{"T", dt}, {"K", k}, {"NI", ni}, {"NS", ns}, {"TOPK", tk}, {"SEQ_L", seq_pair},
-       {"BITS_R", bits_r}, {"GS_R", gs_r}, {"BITS_S", bits_s}, {"GS_S", gs_s}},
+       {"BITS_R", bits_r_gu}, {"GS_R", gs_r_gu}, {"BITS_S", bits_s_gu}, {"GS_S", gs_s_gu}},
       std::nullopt, false, {});
 
-  int sh_split = (seq_pair == 1 && bits_s == 8 && ns >= 512 && ns % 512 == 0) ? 2 : 1;
   int npart = tk + sh_split;
   auto l3 = k_down(
       {l2.at(0), l1b.at(0), l1b.at(1), l1.at(1), one_expert_view(r_d_w.inner),
@@ -286,7 +380,8 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {mx::Shape{1, seq_len, n}}, {dt},
       {32, (n / 2) * npart, grid_z}, {32, npart, 1},
       {{"T", dt}, {"N", n}, {"NI", ni}, {"NS", ns}, {"TOPK", tk}, {"SEQ_L", seq_pair},
-       {"SH_SPLIT", sh_split}, {"BITS_R", bits_r}, {"GS_R", gs_r}, {"BITS_S", bits_s}, {"GS_S", gs_s}},
+       {"SH_SPLIT", sh_split}, {"BITS_R", bits_r_dn}, {"GS_R", gs_r_dn},
+       {"BITS_S", bits_s_dn}, {"GS_S", gs_s_dn}},
       std::nullopt, false, {});
 
   return std::make_unique<MlxArray>(std::move(l3.at(0)));

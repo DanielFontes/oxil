@@ -39,16 +39,34 @@ impl GatedResidual {
         quant: &QuantizationMap,
         use_combine: bool,
     ) -> Result<Self, ModelError> {
-        let hc_norm = store.take_tensor(&format!("{prefix}.hc_norm.weight"))?;
+        let hc_norm = store.take_zero_centered_norm(&format!("{prefix}.hc_norm.weight"))?;
         let down = store.take_linear(&format!("{prefix}.input_mix_weight_down"), quant)?;
-        let hc_lowrank = down.out_rows();
         let input_mix_weight_up =
             store.take_linear(&format!("{prefix}.input_mix_weight_up"), quant)?;
-        let (down_proj, has_fused_inject) = if use_combine {
-            let inject = store.take_linear(&format!("{prefix}.block_inject_weight"), quant)?;
-            (fuse_linears_along_rows(backend, vec![down, inject])?, true)
+        let (hc_lowrank, down_proj, has_fused_inject) = if use_combine {
+            let inject_prefix = format!("{prefix}.block_inject_weight");
+            if store.contains(&format!("{inject_prefix}.weight")) {
+                let hc_lowrank = down.out_rows();
+                let inject = store.take_linear(&inject_prefix, quant)?;
+                (
+                    hc_lowrank,
+                    fuse_linears_along_rows(backend, vec![down, inject])?,
+                    true,
+                )
+            } else {
+                // `mlx-lm` checkpoints (`3bit-text`, `4bit-text`, `3bit`) pre-fuse
+                // `[input_mix_weight_down ; block_inject_weight]` into `input_mix_weight_down`.
+                let total_rows = down.out_rows();
+                if total_rows <= config.hc_count {
+                    return Err(ModelError::MissingWeight(format!("{inject_prefix}.weight")));
+                }
+                let mut ev = backend.eval_batch();
+                down.push_eval(&mut ev);
+                ev.eval()?;
+                (total_rows - config.hc_count, down, true)
+            }
         } else {
-            (down, false)
+            (down.out_rows(), down, false)
         };
 
         Ok(Self {
@@ -150,8 +168,7 @@ impl GatedResidual {
         if !self.has_fused_inject {
             return Err(ModelError::MissingWeight("block_inject_weight".into()));
         }
-        let seq_len = hyper_input.shape().get(1).copied().unwrap_or(1);
-        if (1..=8).contains(&seq_len)
+        if matches!(hyper_input.shape().as_slice(), [1, 1..=8, _])
             && let Some(weights) = self.fused_decode_weights(true)?
         {
             let pw = pending.map(|(branch, inj)| HcPendingWrite {
@@ -182,8 +199,7 @@ impl GatedResidual {
         hyper_input: &Tensor,
         pending: Option<&(Tensor, Tensor)>,
     ) -> Result<Tensor, ModelError> {
-        let seq_len = hyper_input.shape().get(1).copied().unwrap_or(1);
-        if (1..=8).contains(&seq_len)
+        if matches!(hyper_input.shape().as_slice(), [1, 1..=8, _])
             && let Some(weights) = self.fused_decode_weights(false)?
         {
             let pw = pending.map(|(branch, inj)| HcPendingWrite {
@@ -216,8 +232,9 @@ impl GatedResidual {
         has_inject: bool,
     ) -> Result<Option<HcDecodeWeights<'_>>, ModelError> {
         if self.hc_count != 4
+            || self.hidden_size == 0
             || !self.hidden_size.is_multiple_of(512)
-            || !self.hc_lowrank.is_multiple_of(32)
+            || self.hc_lowrank != 256
         {
             return Ok(None);
         }
@@ -227,8 +244,8 @@ impl GatedResidual {
         ) else {
             return Ok(None);
         };
-        if !matches!(bits_d, 4 | 8)
-            || !matches!(bits_u, 4 | 8)
+        if !matches!(bits_d, 2 | 3 | 4 | 5 | 6 | 8)
+            || !matches!(bits_u, 2 | 3 | 4 | 5 | 6 | 8)
             || !matches!(gs_d, 32 | 64 | 128)
             || !matches!(gs_u, 32 | 64 | 128)
             || (self.hidden_size / 256) > (self.hc_lowrank / 32)

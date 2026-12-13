@@ -67,8 +67,10 @@ std::unique_ptr<MlxArray> gdn_prep_take_v(GdnDecodePrepOut& out);
 std::unique_ptr<MlxArray> gdn_prep_take_g(GdnDecodePrepOut& out);
 std::unique_ptr<MlxArray> gdn_prep_take_beta(GdnDecodePrepOut& out);
 
-// Phase 3.1: 3-launch fused Metal MoE decode (with [:1] one-expert views).
-// `qspec` = [top_k, bits_router, gs_router, bits_routed, gs_routed, bits_shared, gs_shared, bits_gate, gs_gate].
+// Phase 3.1: 4-launch fused Metal MoE decode (with [:1] one-expert views).
+// `qspec` = [top_k, bits_rt, gs_rt, bits_r_gu, gs_r_gu, bits_r_dn, gs_r_dn,
+//            bits_s_gu, gs_s_gu, bits_s_dn, gs_s_dn, bits_g, gs_g]
+// (`bits` in {2, 3, 4, 5, 6, 8}, or 0 for dense router; `gs` in {32, 64, 128}).
 std::unique_ptr<MlxArray> op_moe_decode_fused(
     const MlxArray& x,
     const MlxArray& router_w,
@@ -98,7 +100,7 @@ struct HcDecodeOut {
   std::unique_ptr<MlxArray> updated_hyper;
 };
 
-// `qspec` = [bits_down, gs_down, bits_up, gs_up] (`bits` in {4, 8}, `gs` in {32, 64, 128}).
+// `qspec` = [bits_down, gs_down, bits_up, gs_up] (`bits` in {2, 3, 4, 5, 6, 8}, `gs` in {32, 64, 128}).
 std::unique_ptr<HcDecodeOut> op_hc_decode_fused(
     const MlxArray& hyper_in,
     const MlxArray& prev_branch,

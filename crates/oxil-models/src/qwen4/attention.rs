@@ -47,8 +47,8 @@ impl FullAttentionLayer {
             fuse_linears_along_rows(backend, vec![q_proj, k_proj, v_proj, index_qk_proj])?;
 
         let o_proj = store.take_linear(&format!("{prefix}.o_proj"), quant)?;
-        let q_norm = store.take_tensor(&format!("{prefix}.q_norm.weight"))?;
-        let k_norm = store.take_tensor(&format!("{prefix}.k_norm.weight"))?;
+        let q_norm = store.take_zero_centered_norm(&format!("{prefix}.q_norm.weight"))?;
+        let k_norm = store.take_zero_centered_norm(&format!("{prefix}.k_norm.weight"))?;
         let mut ev = backend.eval_batch();
         o_proj.push_eval(&mut ev);
         ev.push(&q_norm);

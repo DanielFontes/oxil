@@ -131,8 +131,8 @@ pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
     }
     list_qwen4_checkpoints().into_iter().next().ok_or_else(|| {
         "no supported Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models.\n\
-         Download one with:\n  oxil models pull qwen4\n\
-         or pass --model-dir <path> / export OXIL_MODEL_DIR=<path>."
+         Pick one for your Mac with:\n  oxil setup\n\
+         or download directly with `oxil models pull swift-qwen4` / pass --model-dir <path>."
             .to_owned()
     })
 }

@@ -85,9 +85,10 @@ fn hardware_tier_classifies_all_apple_silicon_ram_sizes() {
         (47, HardwareTier::Balanced),
         (48, HardwareTier::High),
         (64, HardwareTier::Full),
-        (96, HardwareTier::Full),
-        (128, HardwareTier::Full),
-        (192, HardwareTier::Full),
+        (95, HardwareTier::Full),
+        (96, HardwareTier::Studio),
+        (128, HardwareTier::Studio),
+        (192, HardwareTier::Studio),
     ] {
         assert_eq!(
             HardwareTier::from_ram_gib(ram),
@@ -107,16 +108,30 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
 
     let table_24 = render_memory_advisor(24, "Apple M4 Pro");
     assert!(table_24.contains("compact (24 GB)"));
-    assert!(table_24.contains("qwen4-3bit"));
-    assert!(table_24.contains("qwen4-2bit"));
+    assert!(table_24.contains("qwen4-3bit-text"));
+    assert!(table_24.contains("qwen4-oq2.5e"));
+    assert!(!table_24.contains("qwen4-oq3e"));
+    assert!(table_24.contains("Planned for v0.2"));
+
+    let table_128 = render_memory_advisor(128, "Apple M3 Ultra");
+    assert!(table_128.contains("studio (96+ GB)"));
+    assert!(table_128.contains("swift-qwen4-8bit"));
 
     let table_16 = render_memory_advisor(16, "Apple M3");
     assert!(table_16.contains("edge (< 24 GB)"));
     assert!(table_16.contains("v0.2"));
 
-    // Verify every ASCII border & cell row across all 5 tiers has identical exact width.
-    for ram in [16u64, 18, 24, 36, 48, 64] {
+    // Verify every ASCII border & cell row across all 6 tiers has identical exact width
+    // and never recommends uncensored / abliterated fine-tunes.
+    for ram in [16u64, 18, 24, 36, 48, 64, 128] {
         let rendered = render_memory_advisor(ram, "Apple M4 Max");
+        let lower = rendered.to_ascii_lowercase();
+        for banned in ["uncensored", "abliterat", "atomicchat", "dsif2012"] {
+            assert!(
+                !lower.contains(banned),
+                "advisor for {ram} GB must not contain '{banned}'"
+            );
+        }
         let box_lines: Vec<&str> = rendered.lines().skip(1).collect();
         let expected_w = box_lines[0].chars().count();
         for line in &box_lines {
@@ -151,7 +166,7 @@ fn format_ple_resolution_matches_40gb_auto_threshold_and_flags_invalid() {
         format_ple_resolution("auto", Some(48)),
         "auto -> ram (48 GB RAM > 40 GB)"
     );
-    assert!(format_ple_resolution("MMAP", Some(64)).contains("-10.7 GiB"));
+    assert!(format_ple_resolution("MMAP", Some(64)).contains("-8..21 GiB"));
     assert!(format_ple_resolution("RAM", Some(36)).contains("GPU memory"));
     assert!(format_ple_resolution("bogus", Some(64)).contains("invalid"));
 }
@@ -164,38 +179,151 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     assert_eq!(parse_choice_input(2, "3\n", &valid), Ok(3));
     assert!(parse_choice_input(4, "abc\n", &valid).is_err());
 
-    // Choice 2 is planned v0.2 on Balanced/Compact, selectable on High/Full.
+    // Choice 2 is planned v0.2 on Balanced, selectable on Compact/High/Full/Studio;
+    // Choice 3 is planned v0.2 on Compact (smaller models under 15.3 GiB guard).
     assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_err());
-    assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_err());
+    assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
+    let compact_3_err = select_profile_option(HardwareTier::Compact.options(), 3)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        compact_3_err.contains("--choice 1 or --choice 2") && !compact_3_err.contains("--choice 3"),
+        "Compact option 3 error must suggest only ready choices 1/2, got: {compact_3_err}"
+    );
     assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
     assert!(select_profile_option(HardwareTier::High.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 2).is_ok());
+    assert!(select_profile_option(HardwareTier::Studio.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 9).is_err());
 }
 
 #[test]
-fn compressed_qwen4_pull_presets_resolve_to_verified_hf_repos() {
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-oq3e").ok(),
-        Some((
-            "mlx-community/Qwen4-35B-A3B-oQ3e-mtp".to_owned(),
-            "Qwen4-35B-A3B-oQ3e-mtp".to_owned()
-        ))
-    );
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-3bit").ok(),
-        Some((
-            "mlx-community/Qwen4-35B-A3B-3bit".to_owned(),
-            "Qwen4-35B-A3B-3bit".to_owned()
-        ))
-    );
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-2bit").ok(),
-        Some((
-            "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-2bit".to_owned(),
-            "Qwen4-35B-A3B-Uncensored-MLX-AD-2bit".to_owned()
-        ))
-    );
+fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
+    for (preset, expected_repo, expected_dir) in [
+        (
+            "qwen4-oq2.5e",
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
+            "Qwen4-35B-A3B-oQ2.5e-mtp",
+        ),
+        (
+            "qwen4-2bit",
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
+            "Qwen4-35B-A3B-oQ2.5e-mtp",
+        ),
+        (
+            "qwen4-3bit-text",
+            "mlx-community/Qwen4-35B-A3B-3bit-text",
+            "Qwen4-35B-A3B-3bit-text",
+        ),
+        (
+            "qwen4-3bit",
+            "mlx-community/Qwen4-35B-A3B-3bit",
+            "Qwen4-35B-A3B-3bit",
+        ),
+        (
+            "qwen4-oq3e",
+            "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+            "Qwen4-35B-A3B-oQ3e-mtp",
+        ),
+        (
+            "qwen4-4bit-text",
+            "mlx-community/Qwen4-35B-A3B-4bit-text",
+            "Qwen4-35B-A3B-4bit-text",
+        ),
+        (
+            "oq4e",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ),
+        (
+            "qwen4-oq4e",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ),
+        (
+            "qwen4-mtp",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ),
+        (
+            "swift-qwen4-4bit",
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+            "Swift-Qwen4-35B-A3B-MLX-4bit",
+        ),
+        (
+            "swift-qwen4-6bit",
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-6bit",
+            "Swift-Qwen4-35B-A3B-MLX-6bit",
+        ),
+        (
+            "swift-6bit",
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-6bit",
+            "Swift-Qwen4-35B-A3B-MLX-6bit",
+        ),
+        (
+            "qwen4-oq6e",
+            "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+            "Qwen4-35B-A3B-oQ6e-mtp",
+        ),
+        (
+            "qwen4-oq8e",
+            "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+            "Qwen4-35B-A3B-oQ8e-mtp",
+        ),
+        (
+            "swift-qwen4-8bit",
+            "mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp",
+            "Swift-Qwen4-35B-A3B-oQ8e-mtp",
+        ),
+        (
+            "swift-8bit",
+            "mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp",
+            "Swift-Qwen4-35B-A3B-oQ8e-mtp",
+        ),
+    ] {
+        let lower_repo = expected_repo.to_ascii_lowercase();
+        for banned in ["uncensored", "abliterat", "atomicchat", "dsif2012"] {
+            assert!(
+                !lower_repo.contains(banned),
+                "preset {preset} must point to a clean repo (found '{banned}')"
+            );
+        }
+        assert_eq!(
+            models::resolve_pull_spec(preset).ok(),
+            Some((expected_repo.to_owned(), expected_dir.to_owned())),
+            "mismatch for preset {preset}"
+        );
+    }
+
+    // Every profile option across all 6 tiers that names a preset must resolve cleanly.
+    for tier in [
+        HardwareTier::Studio,
+        HardwareTier::Full,
+        HardwareTier::High,
+        HardwareTier::Balanced,
+        HardwareTier::Compact,
+        HardwareTier::Limited,
+    ] {
+        for opt in tier.options() {
+            if let Some(preset) = opt.model_preset {
+                let resolved = models::resolve_pull_spec(preset);
+                assert!(
+                    resolved.is_ok(),
+                    "tier {tier:?} option {} preset '{preset}' failed to resolve",
+                    opt.id
+                );
+                if let Ok((repo, _)) = resolved {
+                    let lower = repo.to_ascii_lowercase();
+                    for banned in ["uncensored", "abliterat", "atomicchat", "dsif2012"] {
+                        assert!(
+                            !lower.contains(banned),
+                            "tier {tier:?} preset '{preset}' resolved to disallowed repo {repo} ('{banned}')",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

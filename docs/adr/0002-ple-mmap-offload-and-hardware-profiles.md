@@ -1,7 +1,7 @@
 # ADR 0002: Zero-Copy PLE `mmap` Offload and Hardware Memory Profiles (`v0.1.2` -> `v0.2`)
 
-- **Status**: Proposed (`v0.1.2` implementation in progress)
-- **Target Hardware**: Apple Silicon unified memory Macs (`64+ GB`, `48 GB`, `32-36 GB`, `24 GB`, with `16 GB` and `8 GB` roadmap tiers)
+- **Status**: Accepted (shipped in `v0.1.2`, expanded to 6 tiers & full `{2,3,4,5,6,8}`-bit Metal in `v0.1.3`)
+- **Target Hardware**: Apple Silicon unified memory Macs (`96+ GB`, `64 GB`, `48 GB`, `32-36 GB`, `24 GB`, with `< 24 GB` roadmap tiers)
 - **Scope**: Memory-mapped safetensors row streaming for Per-Layer Embedding (PLE) tables + transparent per-RAM-tier configuration profiles
 
 ## 1. Context
@@ -12,13 +12,15 @@ Inspecting on-disk safetensors byte budgets reveals that **over one-third of the
 
 ```text
 +------------------------------------------+-------------+-------------+---------------+
-| Checkpoint (Qwen4-35B-A3B MLX)           | Total disk  | PLE table   | Non-PLE core  |
+| Checkpoint (Qwen4-35B-A3B MLX, clean)    | Total disk  | PLE table   | Non-PLE core  |
 +------------------------------------------+-------------+-------------+---------------+
+| mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp | 62.05 GB    | 23.04 GB    | 39.01 GB      |
+| ukisai/Swift-Qwen4-35B-A3B-MLX-6bit      | 47.73 GB    | 16.65 GB    | 31.08 GB      |
 | ukisai/Swift-Qwen4-35B-A3B-MLX-4bit      | 33.85 GB    | 11.52 GB    | 22.33 GB      |
-| Qwen4-35B-A3B-Uncensored-oQ4e-mtp        | 35.22 GB    | 12.80 GB    | 22.42 GB      |
+| mlx-community/Qwen4-35B-A3B-oQ4e-mtp     | 35.19 GB    | 12.77 GB    | 22.42 GB      |
 | mlx-community/Qwen4-35B-A3B-oQ3e-mtp     | 30.86 GB    | 12.78 GB    | 18.08 GB      |
-| mlx-community/Qwen4-35B-A3B-3bit         | 25.22 GB    |  9.00 GB    | 16.22 GB      |
-| AtomicChat/Qwen4-35B-A3B-MLX-AD-2bit     | 20.36 GB    |  6.32 GB    | 14.04 GB      |
+| mlx-community/Qwen4-35B-A3B-3bit-text    | 24.30 GB    |  8.93 GB    | 15.37 GB      |
+| mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp   | 27.80 GB    | 12.78 GB    | 15.02 GB      |
 +------------------------------------------+-------------+-------------+---------------+
 ```
 
@@ -34,7 +36,7 @@ Crucially, unlike dense/MoE matmul weights that stream gigabytes per token, PLE 
 3. **Transparent 3-choice UX per RAM tier**: when memory is constrained, `oxil doctor` and `oxil setup` present up to three clear options instead of forcing a single compromise:
    - **Choice 1 (Default / Exact)**: keep full model quality with a safe bounded context window (`TQ4` exact KV, `0` silent truncation).
    - **Choice 2 (Extended context / Opt-in KV reduction)**: keep the same model weights, extend usable context by opting into bounded KV reduction (scheduled for `v0.2` after dedicated recall benchmarks).
-   - **Choice 3 (Tighter model + Intact context)**: pick a smaller verified checkpoint (e.g. `oQ3e-mtp` / `3-bit` / `AD-2bit`, and future `<= 16 GB` architectures in `v0.2`) to preserve a long, untouched exact KV window.
+   - **Choice 3 (Tighter model + Intact context)**: pick a smaller verified non-uncensored checkpoint (e.g. `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-oq2.5e`, and future `<= 16 GB` architectures in `v0.2`) to preserve a long, untouched exact KV window.
 
 ## 3. Architecture
 
@@ -66,18 +68,18 @@ Key properties:
 - **No custom bit-unpacker**: delegating dequantization to `MlxBackend::dequantize_affine` automatically supports `2, 3, 4, 5, 6, 8`-bit affine quantization and `F16`/`BF16`/`F32` scales with zero divergence from `WeightStore::take_embedding`.
 - **Flat-slab LRU cache (`QuantizedRowCache`)**: stores compact quantized row bytes (`72 B/row` for 4-bit, `3.5x` smaller than dequantized `BF16`) in one contiguous pre-allocated byte slab with intrusive `O(1)` doubly-linked LRU eviction, zero per-row heap allocations, and a hard byte ceiling.
 - **`MADV_RANDOM` advisory**: prevents macOS from wasting unified memory and NVMe bandwidth on sequential page readahead during sparse hash lookups.
-- **Dual key-layout support (PR #2)**: supports both sharded PLE tables (`ngram_embedding.shards.0..127`, used by `Swift-Qwen4`, `oQ4e-mtp`, `oQ3e-mtp`, `AD-2bit`) and per-head PLE tables (`ngram_embedding.0..15`, used by `mlx-community/Qwen4-35B-A3B-3bit`).
+- **Dual key-layout support (PR #2 & PR #8)**: supports both sharded HF/`mlx-vlm` PLE tables (`ngram_embedding.shards.0..127`, used by `Swift-Qwen4`, `oQ4e-mtp`, `oQ3e-mtp`, `oQ2.5e-mtp`) and per-head `mlx-lm` PLE tables (`ngram_embedding.0..15`, pre-fused `input_mix_weight_down`, and pre-folded norms used by `mlx-community/Qwen4-35B-A3B-3bit-text`, `4bit-text`, `3bit`).
 
 ### 3.2 Hardware Memory Profiles
 
-| Mac Unified RAM | Choice 1 (Default / Exact) | Choice 2 (Extended / Opt-in `v0.2`) | Choice 3 (Tighter Model + Intact Context) |
+| Mac Unified RAM | Choice 1 (Default / Exact) | Choice 2 (Higher Precision or Extended `v0.2`) | Choice 3 (Speed / Intact Context) |
 | :--- | :--- | :--- | :--- |
-| **`64+ GB`** (`full`) | `Swift-Qwen4` 4-bit, PLE RAM, `TQ4` up to `500K-1M`, Dual-Drafter (`~35-43 GB`) | N/A (already up to `~1M` exact) | Same or higher-precision checkpoints |
-| **`48 GB`** (`full` / `balanced`) | `Swift-Qwen4` 4-bit, PLE RAM (`~35 GB`), `128K-256K` exact | `Swift-Qwen4` 4-bit + PLE `mmap` (`~24 GB`), `500K-1M` exact (`TQ4`) | `oQ3e-mtp` + PLE `mmap` (`~19 GB`), full `1M` exact + room for local IDE/apps |
-| **`32-36 GB`** (`balanced`) | `Swift-Qwen4` 4-bit + PLE `mmap` + `TQ4` (`~24-25 GB`), `64K-128K` exact | `Swift-Qwen4` 4-bit + PLE `mmap` + opt-in KV reduction (`256K-512K`) | `oQ3e-mtp` or `3-bit` + PLE `mmap` + `TQ4` (`~18-24 GB`), `500K-1M` intact |
-| **`24 GB`** (`compact`) | `oQ3e-mtp` / `3-bit` + PLE `mmap` + `TQ4` (`~17-19 GB`), `32K-64K` exact | `3-bit` + PLE `mmap` + opt-in KV reduction (`128K-256K`) | `AD-2bit` + PLE `mmap` (`~15 GB`, `128K-256K` intact) or `v0.2` 10-12 GB models |
-| **`16 GB`** (`v0.2` target) | Dedicated `8-10 GB` architectures (e.g. smaller `Qwen4`, `Inkling-2-Mini`, `Bonsai 2.5`) | Opt-in KV reduction for longer sessions | Tighter 3-bit/4-bit sub-10B models + intact context |
-| **`8 GB`** (`v0.3` target) | Dedicated `3-4.5 GB` edge models + `TQ4` + speculative decoding | Opt-in KV reduction | Sub-4B quantized models + intact context |
+| **`96+ GB`** (`studio`) | `Swift-Qwen4` 8-bit (`oQ8e`), PLE RAM, `500K-1M` exact (`~59-64 GiB`) | `Swift-Qwen4` 6-bit, PLE RAM, `500K-1M` exact (`~45-52 GiB`) | `Swift-Qwen4` 4-bit, PLE RAM, peak tok/s (`~33-43 GiB`) |
+| **`64 GB`** (`full`) | `Swift-Qwen4` 4-bit, PLE RAM, `500K-1M` exact (`~33-43 GiB`) | `Swift-Qwen4` 6-bit + PLE `mmap`, `500K-1M` exact (`~30-37 GiB`) | `Swift-Qwen4` 8-bit + PLE `mmap`, `256K-512K` exact (`~37-43 GiB`) |
+| **`48 GB`** (`high`) | `Swift-Qwen4` 4-bit + PLE `mmap`, `500K-1M` exact (`~22-29 GiB`) | `Swift-Qwen4` 6-bit + PLE `mmap`, `128K-256K` exact (`~30-33 GiB`) | `Swift-Qwen4` 4-bit, PLE RAM (`~32-34 GiB`), `64K-128K` zero SSD |
+| **`32-36 GB`** (`balanced`) | `Swift-Qwen4` 4-bit + PLE `mmap`, `64K-128K` exact (`~21-24 GiB`) | `Swift-Qwen4` 4-bit + opt-in KV reduction (`256K-512K`, `v0.2`) | `qwen4-oq3e` + PLE `mmap`, `256K-1M` intact (`~17-24 GiB`) |
+| **`24 GB`** (`compact`) | `qwen4-3bit-text` + PLE `mmap`, `32K-64K` exact (`~14.8 GiB`) | `qwen4-oq2.5e` + PLE `mmap`, `64K-128K` + MTP (`~14.5 GiB`) | Smaller `8-12 GB` native models (`v0.2`) |
+| **`< 24 GB`** (`edge`, `v0.2`/`v0.3`) | Dedicated `4-10 GB` architectures (smaller `Qwen4`, `Inkling-2-Mini`, `Bonsai 2.5`) | Opt-in KV reduction for longer sessions | Tighter sub-10B quantized models + intact context |
 
 Auto-policy (`--ple-offload auto`, default in PR #3):
 - `total_ram_gb <= 40` -> `Mmap` (keeps `>= 8 GB` headroom for macOS + KV cache).

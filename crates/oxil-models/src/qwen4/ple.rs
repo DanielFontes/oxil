@@ -88,9 +88,9 @@ impl PleLayer {
             [_, 1, k] if *k > 1 => backend.transpose(&raw_conv1d, &[0, 2, 1])?,
             _ => raw_conv1d,
         };
-        let norm_key = store.take_tensor(&format!("{prefix}.norm_key.weight"))?;
-        let norm_query = store.take_tensor(&format!("{prefix}.norm_query.weight"))?;
-        let norm_conv = store.take_tensor(&format!("{prefix}.norm_conv.weight"))?;
+        let norm_key = store.take_zero_centered_norm(&format!("{prefix}.norm_key.weight"))?;
+        let norm_query = store.take_zero_centered_norm(&format!("{prefix}.norm_query.weight"))?;
+        let norm_conv = store.take_zero_centered_norm(&format!("{prefix}.norm_conv.weight"))?;
         let mut ev_tail = backend.eval_batch();
         ev_tail.push(&conv1d_weight);
         ev_tail.push(&norm_key);

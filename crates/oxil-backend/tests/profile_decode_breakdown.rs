@@ -76,8 +76,12 @@ fn moe_weights<'a>(
         top_k: 8,
         bits_routed: 4,
         gs_routed: 64,
+        bits_routed_down: 4,
+        gs_routed_down: 64,
         bits_shared: 8,
         gs_shared: 128,
+        bits_shared_down: 8,
+        gs_shared_down: 128,
         bits_gate: 8,
         gs_gate: 64,
     }

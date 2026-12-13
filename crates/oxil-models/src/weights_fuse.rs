@@ -77,36 +77,69 @@ impl SwitchLinearWeights {
     }
 }
 
-/// Concatenates homogeneous [`LinearWeights`] along the output-row dimension (`axis = 0`),
-/// evaluates the fused buffers immediately, and drops the source tensors.
-pub(crate) fn fuse_linears_along_rows(
-    backend: &MlxBackend,
-    items: Vec<LinearWeights>,
-) -> Result<LinearWeights, ModelError> {
-    if items.is_empty() {
-        return Err(ModelError::InvalidShape(
-            "cannot fuse empty linear list".into(),
-        ));
+#[derive(PartialEq, Eq)]
+enum FusionKey {
+    Dense,
+    Quantized {
+        bits: i32,
+        group_size: i32,
+        mode: String,
+        has_bias: bool,
+    },
+}
+
+fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
+    match item {
+        LinearWeights::Dense(_) => Some(FusionKey::Dense),
+        LinearWeights::Quantized {
+            biases,
+            bits,
+            group_size,
+            mode,
+            ..
+        } => Some(FusionKey::Quantized {
+            bits: *bits,
+            group_size: *group_size,
+            mode: mode.clone(),
+            has_bias: biases.is_some(),
+        }),
+        LinearWeights::ConcatRows(_) => None,
     }
-    if items.len() == 1 {
-        return items
+}
+
+fn flatten_linears(items: Vec<LinearWeights>, out: &mut Vec<LinearWeights>) {
+    for item in items {
+        match item {
+            LinearWeights::ConcatRows(parts) => flatten_linears(parts, out),
+            other => out.push(other),
+        }
+    }
+}
+
+fn fuse_homogeneous_run(
+    backend: &MlxBackend,
+    run: Vec<LinearWeights>,
+) -> Result<LinearWeights, ModelError> {
+    if run.len() == 1 {
+        let single = run
             .into_iter()
             .next()
-            .ok_or_else(|| ModelError::InvalidShape("empty linear list".into()));
+            .ok_or_else(|| ModelError::InvalidShape("empty linear run".into()))?;
+        let mut batch = backend.eval_batch();
+        single.push_eval(&mut batch);
+        batch.eval()?;
+        return Ok(single);
     }
 
-    let first_is_dense = matches!(items.first(), Some(LinearWeights::Dense(_)));
-    if first_is_dense {
-        let mut weights = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                LinearWeights::Dense(w) => weights.push(w),
-                LinearWeights::Quantized { .. } => {
-                    return Err(ModelError::InvalidShape(
-                        "cannot fuse dense and quantized linears".into(),
-                    ));
-                }
-            }
+    if matches!(run.first(), Some(LinearWeights::Dense(_))) {
+        let mut weights = Vec::with_capacity(run.len());
+        for item in run {
+            let LinearWeights::Dense(w) = item else {
+                return Err(ModelError::InvalidShape(
+                    "expected dense linear in homogeneous run".into(),
+                ));
+            };
+            weights.push(w);
         }
         let fused_w = concat_axis(backend, &weights, 0)?;
         let mut batch = backend.eval_batch();
@@ -115,42 +148,32 @@ pub(crate) fn fuse_linears_along_rows(
         return Ok(LinearWeights::Dense(fused_w));
     }
 
-    let mut weights = Vec::with_capacity(items.len());
-    let mut scales = Vec::with_capacity(items.len());
-    let mut biases = Vec::with_capacity(items.len());
+    let mut weights = Vec::with_capacity(run.len());
+    let mut scales = Vec::with_capacity(run.len());
+    let mut biases = Vec::with_capacity(run.len());
     let mut spec: Option<(i32, i32, String, bool)> = None;
 
-    for item in items {
-        match item {
-            LinearWeights::Quantized {
-                weight,
-                scales: sc,
-                biases: bi,
-                bits,
-                group_size,
-                mode,
-            } => {
-                let has_b = bi.is_some();
-                if let Some((sb, sgs, ref sm, shb)) = spec {
-                    if sb != bits || sgs != group_size || sm != &mode || shb != has_b {
-                        return Err(ModelError::InvalidShape(
-                            "mismatched quantization specs during linear fusion".into(),
-                        ));
-                    }
-                } else {
-                    spec = Some((bits, group_size, mode, has_b));
-                }
-                weights.push(weight);
-                scales.push(sc);
-                if let Some(b) = bi {
-                    biases.push(b);
-                }
-            }
-            LinearWeights::Dense(_) => {
-                return Err(ModelError::InvalidShape(
-                    "cannot fuse quantized and dense linears".into(),
-                ));
-            }
+    for item in run {
+        let LinearWeights::Quantized {
+            weight,
+            scales: sc,
+            biases: bi,
+            bits,
+            group_size,
+            mode,
+        } = item
+        else {
+            return Err(ModelError::InvalidShape(
+                "expected quantized linear in homogeneous run".into(),
+            ));
+        };
+        if spec.is_none() {
+            spec = Some((bits, group_size, mode, bi.is_some()));
+        }
+        weights.push(weight);
+        scales.push(sc);
+        if let Some(b) = bi {
+            biases.push(b);
         }
     }
 
@@ -180,6 +203,50 @@ pub(crate) fn fuse_linears_along_rows(
         group_size,
         mode,
     })
+}
+
+/// Concatenates [`LinearWeights`] along the output-row dimension (`axis = 0`), evaluates the
+/// fused buffers immediately, and drops the source tensors.
+///
+/// Homogeneous lists collapse into a single `Dense` or `Quantized` matmul. Heterogeneous lists
+/// (such as `oQ3e` / `oQ8e` layers with mixed bit-widths or group sizes across `qkv`/`z`/`b`/`a`
+/// or `down`/`inject`) fuse every contiguous compatible run and return [`LinearWeights::ConcatRows`].
+pub(crate) fn fuse_linears_along_rows(
+    backend: &MlxBackend,
+    items: Vec<LinearWeights>,
+) -> Result<LinearWeights, ModelError> {
+    let mut flat = Vec::with_capacity(items.len());
+    flatten_linears(items, &mut flat);
+    if flat.is_empty() {
+        return Err(ModelError::InvalidShape(
+            "cannot fuse empty linear list".into(),
+        ));
+    }
+
+    let mut groups: Vec<LinearWeights> = Vec::new();
+    let mut current_run: Vec<LinearWeights> = Vec::new();
+    let mut current_key: Option<FusionKey> = None;
+
+    for item in flat {
+        let key = linear_fusion_key(&item);
+        if current_key.is_some() && key != current_key {
+            let finished = std::mem::take(&mut current_run);
+            groups.push(fuse_homogeneous_run(backend, finished)?);
+        }
+        current_key = key;
+        current_run.push(item);
+    }
+    if !current_run.is_empty() {
+        groups.push(fuse_homogeneous_run(backend, current_run)?);
+    }
+
+    if groups.len() == 1 {
+        return groups
+            .into_iter()
+            .next()
+            .ok_or_else(|| ModelError::InvalidShape("empty fused group".into()));
+    }
+    Ok(LinearWeights::ConcatRows(groups))
 }
 
 /// Concatenates two stacked `MoE` [`SwitchLinearWeights`] (`gate` + `up`) along `axis = 1`
@@ -354,6 +421,11 @@ impl LinearWeights {
                     batch.push(b);
                 }
             }
+            Self::ConcatRows(parts) => {
+                for part in parts {
+                    part.push_eval(batch);
+                }
+            }
         }
     }
 }
@@ -376,5 +448,108 @@ impl SwitchLinearWeights {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use oxil_backend::{ComputeBackend, TensorShape};
+
+    use super::*;
+    use crate::weights::detect_pre_folded_norms;
+
+    #[test]
+    fn fuse_linears_groups_mixed_quant_specs_like_oq8e_and_oq3e_bit_exact() -> Result<(), ModelError>
+    {
+        let backend = oxil_backend::require_metal_backend!();
+        let make_q =
+            |rows: usize, gs: i32, bits: i32, seed: usize| -> Result<LinearWeights, ModelError> {
+                #[allow(clippy::cast_precision_loss)]
+                let vals: Vec<f32> = (0..rows * 256)
+                    .map(|i| (((i.wrapping_mul(31).wrapping_add(seed)) % 97) as f32 - 48.0) * 0.01)
+                    .collect();
+                let raw = backend.tensor_from_f32(&vals, &TensorShape::new(vec![rows, 256]))?;
+                let q = backend.quantize_affine(&raw, gs, bits)?;
+                Ok(LinearWeights::Quantized {
+                    weight: q.weight,
+                    scales: q.scales,
+                    biases: Some(q.biases),
+                    bits,
+                    group_size: gs,
+                    mode: "affine".to_owned(),
+                })
+            };
+
+        // Mirrors oQ8e-mtp GDN: qkv (8b/gs64) + z/b/a (8b/gs128) -> collapses into 2 groups.
+        let proj_qkv = make_q(32, 64, 8, 1)?;
+        let proj_z = make_q(16, 128, 8, 2)?;
+        let proj_b = make_q(8, 128, 8, 3)?;
+        let proj_a = make_q(8, 128, 8, 4)?;
+        #[allow(clippy::cast_precision_loss)]
+        let x_vals: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.005).collect();
+        let input = backend.tensor_from_f32(&x_vals, &TensorShape::new(vec![1, 1, 256]))?;
+
+        let expected = backend.concat_many(
+            &[
+                proj_qkv.forward(&backend, &input)?,
+                proj_z.forward(&backend, &input)?,
+                proj_b.forward(&backend, &input)?,
+                proj_a.forward(&backend, &input)?,
+            ],
+            -1,
+        )?;
+        let fused = fuse_linears_along_rows(&backend, vec![proj_qkv, proj_z, proj_b, proj_a])?;
+        assert_eq!(fused.out_rows(), 64);
+        assert!(matches!(fused, LinearWeights::ConcatRows(ref groups) if groups.len() == 2));
+        let got = fused.forward(&backend, &input)?;
+        let diff = backend.rel_l2_diff(&got, &expected)?;
+        assert!(diff < 1e-6, "mixed linear fusion rel_l2={diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn detect_pre_folded_norms_distinguishes_mlx_lm_from_hf_layouts() {
+        let mlx_lm: HashMap<String, String> = [
+            ("model.layers.0.attn_hyper_connection.hc_norm.weight", "s0"),
+            (
+                "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                "s0",
+            ),
+            (
+                "model.layers.1.ple.ple_embedding.ngram_embedding.0.weight",
+                "s0",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(detect_pre_folded_norms(&mlx_lm));
+
+        let hf_vlm: HashMap<String, String> = [
+            (
+                "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight",
+                "s0",
+            ),
+            (
+                "language_model.model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+                "s0",
+            ),
+            (
+                "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight",
+                "s0",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(!detect_pre_folded_norms(&hf_vlm));
+
+        let dflash: HashMap<String, String> = [("layers.0.input_layernorm.weight", "s0")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert!(!detect_pre_folded_norms(&dflash));
     }
 }

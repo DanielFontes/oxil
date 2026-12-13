@@ -132,16 +132,24 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 ## Quickstart
 
-### Hardware Requirements
+### Hardware Requirements & Recommended Models
 
-- **macOS 14+ on Apple Silicon** (M1 / M2 / M3 / M4 / M5 / M6+)
-- **Unified Memory (`v0.1.2` NVMe PLE offload)**:
-  - **`64 GB+` (`full`)**: 4-bit `Swift-Qwen4` + `DFlash2` in full RAM (`~32-43 GiB`), `500K-1M` exact `TQ4` context, 4-slot concurrent pool
-  - **`48 GB` (`high`)**: 4-bit `Swift-Qwen4` in RAM (`128K-256K` exact), or `--ple-offload mmap` (`~22 GiB`) for `500K-1M` context
-  - **`32-36 GB` (`balanced`)**: 4-bit `Swift-Qwen4` + automatic PLE NVMe offload (`21.3 GiB` boot RAM, **`KL = 0.000` bit-exact**, `86-102.6 tok/s` warm / `65.3 tok/s` cold), OR `qwen4-oq3e` 3-bit imatrix (`~18 GiB`) for `500K-1M` exact context
-  - **`24 GB` (`compact`)**: `qwen4-3bit` (`~16 GiB`) or `qwen4-2bit` (`~14 GiB`) + automatic PLE NVMe offload
-  - **`< 24 GB` (`8-18 GB`)**: smaller `Qwen4` / sub-10B architectures planned for `v0.2` (see [ADR 0002](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md))
-- **Runtime**: **`libmlx`** (`brew install mlx`, installed automatically by Homebrew or `install.sh`), optional **`ffmpeg`** (`brew install ffmpeg`, for `video_url` inputs); Rust `1.88+` is only needed if building from source
+- **OS & Silicon**: **macOS 14+ on Apple Silicon** (M1 / M2 / M3 / M4 / M5 / M6+)
+- **Runtime**: **`libmlx`** (`brew install mlx`, installed automatically by Homebrew or `install.sh`), optional **`ffmpeg`** (`brew install ffmpeg`, for `video_url` inputs); Rust `1.88+` is only needed when building from source
+- **Full Fused Metal Acceleration**: OXIL's custom Metal `MoE` and `Hyper-Connection` decode kernels accelerate **all MLX affine bit-widths (`2`, `3`, `4`, `5`, `6`, `8`-bit)** including mixed `gate_up`/`down` checkpoints (`oQ2.5e`, `oQ3e`, `oQ6e`, `Swift 6-bit`, or any HF `org/repo` such as `unsloth 4b/5b`), paired with automatic NVMe PLE offload (`-8.3` to `-21.5 GiB` RAM depending on bit-width, **`-10.7 GiB` on 4-bit**, **`KL = 0.000` bit-exact**) on `<= 40 GB` Macs.
+
+#### Recommended Models by Mac RAM *(all verified, ungated, non-uncensored MLX checkpoints)*
+
+| Mac RAM | Profile (`oxil setup`) | Primary Recommended Model | Est. Boot RAM | PLE Mode | Pull Preset & Alternatives |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **`96–128 GB+`**<br>*(Mac Studio / Ultra / M2–M4 Max MBP)* | `studio` | [`mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp`](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp)<br>*Near-lossless 8-bit + Vision + MTP, 500K–1M exact `TQ4`* | `~59 GiB` | `ram` | `oxil models pull swift-qwen4-8bit`<br>Alt: `swift-qwen4-6bit` (`~45 GiB`) or `swift-qwen4` (`~2×` tok/s) |
+| **`64 GB`**<br>*(M1–M4 Max)* | `full` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Peak speed (`~90–135 tok/s`), 500K–1M exact, 4-slot pool* | `~33 GiB` | `ram` | `oxil models pull swift-qwen4`<br>6-bit: `swift-qwen4-6bit` + `oxil config set ple_offload mmap` (`~30 GiB`)<br>8-bit: `swift-qwen4-8bit` + `oxil config set ple_offload mmap` (`~37 GiB`) |
+| **`48 GB`**<br>*(M3/M4 Pro/Max)* | `high` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`KL = 0`), 500K–1M exact `TQ4`, safe w/ IDE* | `21.3 GiB`<br>*(measured)* | `mmap` | `oxil models pull swift-qwen4 && oxil config set ple_offload mmap`<br>6-bit: `swift-qwen4-6bit` w/ `mmap` (`~30 GiB`)<br>Zero SSD: `swift-qwen4` w/ `ram` (`~33 GiB`, 64K–128K) |
+| **`32–36 GB`**<br>*(M1–M4 Pro/Max)* | `balanced` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`86–102.6 tok/s` warm / `65.3` cold), 64K–128K (`32K–64K` on 32 GB)* | `21.3 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `oxil models pull swift-qwen4`<br>Base + MTP: `qwen4-oq4e` (`~21.5 GiB`)<br>256K–1M exact: `qwen4-oq3e` (`~17.5 GiB`) |
+| **`24 GB`**<br>*(Air / mini / M4 Pro)* | `compact` | [`mlx-community/Qwen4-35B-A3B-3bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-3bit-text)<br>*Clean 3-bit text-only (no ViT overhead), 32K–64K exact* | `~14.8 GiB` | `auto`<br>(`mmap`) | `oxil models pull qwen4-3bit-text`<br>More ctx + MTP: `qwen4-oq2.5e` (`~14.5 GiB`, 64K–128K) |
+| **`< 24 GB`**<br>*(8 / 16 / 18 GB)* | `edge` | *Smaller `4B–14B` native MLX architectures planned for `v0.2`* | `4–10 GiB` | — | See [ADR 0002](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) |
+
+*(Est. Boot RAM includes ~0.5–1.0 GiB MLX runtime overhead above weights. Add `oxil models pull dflash2` (`~0.79 GB`) on 36 GB+ Macs, or 24–32 GB when RAM headroom allows, for lossless ~2× speculative decode.)*
 
 ### 1. Install `oxil` & pull a supported MLX checkpoint
 
@@ -166,15 +174,15 @@ make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 **Then inspect your Mac's memory profile and pull a matched checkpoint (`oxil models pull` activates it automatically):**
 
 ```bash
-oxil doctor                # chip, unified RAM, libmlx, checkpoints, and 3-choice Memory Advisor
-oxil setup                 # interactive profile picker (1 / 2 / 3) tailored to your Mac's RAM
-oxil models pull qwen4     # ungated 4-bit Qwen4-35B-A3B MLX (or: swift-qwen4, qwen4-oq3e, qwen4-3bit, qwen4-2bit)
-oxil models pull dflash2   # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
+oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and 3-choice Memory Advisor
+oxil setup                      # interactive profile picker (1 / 2 / 3) tailored to your Mac's RAM
+oxil models pull swift-qwen4    # or: qwen4-3bit-text, qwen4-oq3e, qwen4-oq2.5e, qwen4-oq4e, swift-qwen4-6bit, swift-qwen4-8bit
+oxil models pull dflash2        # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
 ```
 
 > **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Pull it directly with `oxil models pull swift-qwen4 && oxil models pull dflash2`.
 
-*(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
+*(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
 ### 2. Launch agents, inspect, ask & benchmark
 

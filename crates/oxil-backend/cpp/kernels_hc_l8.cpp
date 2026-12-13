@@ -1,5 +1,6 @@
 #include "kernels.hpp"
 #include "kernels_pillar_c.hpp"
+#include "kernels_qmv.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -12,21 +13,7 @@ namespace mx = mlx::core;
 namespace {
 
 // Zero-spill Metal helpers for 3-launch Weight-Outer HC decode/verify (L = 3..=8).
-const std::string kHcL8Header = R"(
-using namespace metal;
-
-inline float4 oxil_u8_f4(uint32_t w) {
-  const uchar4 u = as_type<uchar4>(w);
-  return float4(float(u.x), float(u.y), float(u.z), float(u.w));
-}
-inline float4 oxil_u4_lo_f4(uint32_t w) {
-  return float4(float(w & 0xfu), float((w >> 4) & 0xfu),
-                float((w >> 8) & 0xfu), float((w >> 12) & 0xfu));
-}
-inline float4 oxil_u4_hi_f4(uint32_t w) {
-  return float4(float((w >> 16) & 0xfu), float((w >> 20) & 0xfu),
-                float((w >> 24) & 0xfu), float((w >> 28) & 0xfu));
-}
+const std::string kHcL8Header = kQmvHeader + R"(
 template <typename T>
 inline float4 oxil_dev_f4(const device T* p) {
   const vec<T, 4> v = ((const device vec<T, 4>*)p)[0];
@@ -98,19 +85,12 @@ const std::string kHcDownL8Src = R"(
   for (int k = 0; k < K; k += 512) {
     const float sc = float(down_s[g_idx]), bi = float(down_b[g_idx]);
     const device T* xk = xn + size_t(k) + size_t(lane) * 16u;
-    if constexpr (BITS_D == 4) {
-      const uint2 wv = ((const device uint2*)down_w)[idx16];
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u4_lo_f4(wv.x) * sc + bi, xk, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u4_hi_f4(wv.x) * sc + bi, xk + 4, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u4_lo_f4(wv.y) * sc + bi, xk + 8, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u4_hi_f4(wv.y) * sc + bi, xk + 12, a0, a1, a2, a3, a4, a5, a6, a7);
-    } else {
-      const uint4 wv = ((const device uint4*)down_w)[idx16];
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u8_f4(wv.x) * sc + bi, xk, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u8_f4(wv.y) * sc + bi, xk + 4, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u8_f4(wv.z) * sc + bi, xk + 8, a0, a1, a2, a3, a4, a5, a6, a7);
-      oxil_hc_acc4<T, K, SEQ_L>(oxil_u8_f4(wv.w) * sc + bi, xk + 12, a0, a1, a2, a3, a4, a5, a6, a7);
-    }
+    float4 q0, q1, q2, q3;
+    oxil_load_q16<BITS_D>((const device uint8_t*)down_w, idx16, q0, q1, q2, q3);
+    oxil_hc_acc4<T, K, SEQ_L>(q0 * sc + bi, xk, a0, a1, a2, a3, a4, a5, a6, a7);
+    oxil_hc_acc4<T, K, SEQ_L>(q1 * sc + bi, xk + 4, a0, a1, a2, a3, a4, a5, a6, a7);
+    oxil_hc_acc4<T, K, SEQ_L>(q2 * sc + bi, xk + 8, a0, a1, a2, a3, a4, a5, a6, a7);
+    oxil_hc_acc4<T, K, SEQ_L>(q3 * sc + bi, xk + 12, a0, a1, a2, a3, a4, a5, a6, a7);
     idx16 += 32u;
     g_idx += size_t(512 / GS_D);
   }
@@ -164,16 +144,9 @@ const std::string kHcUpMixL8Src = R"(
     const size_t nj = size_t(s) * size_t(H) + size_t(h_idx);
     const float sc = float(up_s[nj * ROW_GROUPS + gq]);
     const float bi = float(up_b[nj * ROW_GROUPS + gq]);
-    float4 w0, w1, w2, w3;
-    if constexpr (BITS_U == 4) {
-      const uint2 wv = ((const device uint2*)up_w)[nj * ROW_U16B + size_t(hl)];
-      w0 = oxil_u4_lo_f4(wv.x) * sc + bi; w1 = oxil_u4_hi_f4(wv.x) * sc + bi;
-      w2 = oxil_u4_lo_f4(wv.y) * sc + bi; w3 = oxil_u4_hi_f4(wv.y) * sc + bi;
-    } else {
-      const uint4 wv = ((const device uint4*)up_w)[nj * ROW_U16B + size_t(hl)];
-      w0 = oxil_u8_f4(wv.x) * sc + bi; w1 = oxil_u8_f4(wv.y) * sc + bi;
-      w2 = oxil_u8_f4(wv.z) * sc + bi; w3 = oxil_u8_f4(wv.w) * sc + bi;
-    }
+    float4 q0, q1, q2, q3;
+    oxil_load_q16<BITS_U>((const device uint8_t*)up_w, nj * ROW_U16B + size_t(hl), q0, q1, q2, q3);
+    const float4 w0 = q0 * sc + bi, w1 = q1 * sc + bi, w2 = q2 * sc + bi, w3 = q3 * sc + bi;
     const threadgroup T* a_hl = tg_acts + size_t(hl) * 16u;
     if constexpr (SEQ_L > 0) m0 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl, xn, nj, hl);
     if constexpr (SEQ_L > 1) m1 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + R, xn + k_stride, nj, hl);

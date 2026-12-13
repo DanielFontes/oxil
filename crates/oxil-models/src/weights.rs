@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oxil_backend::{MlxBackend, QuantArgs, SafetensorsShard, Tensor};
+use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, SafetensorsShard, Tensor, TensorShape};
 use serde::Deserialize;
 
 use crate::ModelError;
@@ -25,6 +25,7 @@ pub struct WeightStore {
     shards: HashMap<String, SafetensorsShard>,
     mmap_shards: HashMap<String, SafetensorsMmap>,
     backend: MlxBackend,
+    norms_are_pre_folded: bool,
 }
 
 impl WeightStore {
@@ -39,12 +40,14 @@ impl WeightStore {
                 source,
             })?;
             let index: SafetensorsIndex = serde_json::from_str(&raw)?;
+            let norms_are_pre_folded = detect_pre_folded_norms(&index.weight_map);
             return Ok(Self {
                 model_dir: model_dir.to_path_buf(),
                 weight_map: index.weight_map,
                 shards: HashMap::new(),
                 mmap_shards: HashMap::new(),
                 backend,
+                norms_are_pre_folded,
             });
         }
 
@@ -55,6 +58,7 @@ impl WeightStore {
         for key in shard.keys() {
             weight_map.insert(key, single_name.clone());
         }
+        let norms_are_pre_folded = detect_pre_folded_norms(&weight_map);
         let mut shards = HashMap::new();
         shards.insert(single_name, shard);
         Ok(Self {
@@ -63,6 +67,7 @@ impl WeightStore {
             shards,
             mmap_shards: HashMap::new(),
             backend,
+            norms_are_pre_folded,
         })
     }
 
@@ -89,6 +94,24 @@ impl WeightStore {
             .get_mut(&shard_name)
             .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
         Ok(shard.take(key)?)
+    }
+
+    /// Loads a zero-centered `RMSNorm` weight (`(1 + w) * rms_norm(x)`).
+    ///
+    /// Checkpoints pre-sanitized by `mlx-lm` (e.g. `mlx-community/Qwen4-35B-A3B-3bit-text`,
+    /// `4bit-text`, `3bit`) already folded `+1.0` into the 8 Qwen4 zero-centered norm tensors;
+    /// on those layouts this subtracts `1.0` once at load time so every fused Metal kernel stays
+    /// exact without branching on the hot path.
+    pub fn take_zero_centered_norm(&mut self, key: &str) -> Result<Tensor, ModelError> {
+        let raw = self.take_tensor(key)?;
+        if !self.norms_are_pre_folded {
+            return Ok(raw);
+        }
+        let one_f32 = self
+            .backend
+            .tensor_from_f32(&[1.0_f32], &TensorShape::new(vec![1]))?;
+        let one = self.backend.cast_like(&one_f32, &raw)?;
+        Ok(self.backend.sub(&raw, &one)?)
     }
 
     #[allow(clippy::type_complexity)]
@@ -259,6 +282,9 @@ pub enum LinearWeights {
         /// Quantization mode string.
         mode: String,
     },
+    /// Heterogeneous row-concatenated linear projections (e.g. mixed-bit or mixed-group-size
+    /// `oQ3e` / `oQ8e` layers where contiguous compatible groups are still fused).
+    ConcatRows(Vec<Self>),
 }
 
 impl LinearWeights {
@@ -269,6 +295,7 @@ impl LinearWeights {
             Self::Dense(w) | Self::Quantized { weight: w, .. } => {
                 w.shape().first().copied().unwrap_or(0)
             }
+            Self::ConcatRows(parts) => parts.iter().map(Self::out_rows).sum(),
         }
     }
 
@@ -277,7 +304,7 @@ impl LinearWeights {
     pub const fn as_dense(&self) -> Option<&Tensor> {
         match self {
             Self::Dense(w) => Some(w),
-            Self::Quantized { .. } => None,
+            Self::Quantized { .. } | Self::ConcatRows(_) => None,
         }
     }
 
@@ -326,8 +353,33 @@ impl LinearWeights {
                 };
                 Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
             }
+            Self::ConcatRows(parts) => {
+                let mut outs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    outs.push(part.forward(backend, x)?);
+                }
+                Ok(backend.concat_many(&outs, -1)?)
+            }
         }
     }
+}
+
+/// Detects `mlx-lm` pre-sanitized Qwen4 checkpoints (`model.layers.*`, per-head PLE tables,
+/// pre-fused `input_mix_weight_down`) where `1.0 + w` is already folded into the 8 zero-centered
+/// RMSNorm tensors.
+pub(crate) fn detect_pre_folded_norms(weight_map: &HashMap<String, String>) -> bool {
+    let has_qwen4_hc = weight_map
+        .keys()
+        .any(|k| k.ends_with(".attn_hyper_connection.hc_norm.weight"));
+    if !has_qwen4_hc {
+        return false;
+    }
+    !weight_map.keys().any(|k| {
+        k.starts_with("language_model.")
+            || k.starts_with("model.language_model.")
+            || k.contains(".ngram_embedding.shards.")
+            || k.ends_with(".block_inject_weight.weight")
+    })
 }
 
 /// Embedding table supporting both dense and MLX quantized checkpoints.

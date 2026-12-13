@@ -77,8 +77,8 @@ impl QsaIndexer {
             rotary_dim: config.rotary_dim(),
             rope_theta: config.rope_parameters.rope_theta,
             eps: config.rms_norm_eps,
-            q_layernorm: store.take_tensor(&format!("{prefix}.q_layernorm.weight"))?,
-            k_layernorm: store.take_tensor(&format!("{prefix}.k_layernorm.weight"))?,
+            q_layernorm: store.take_zero_centered_norm(&format!("{prefix}.q_layernorm.weight"))?,
+            k_layernorm: store.take_zero_centered_norm(&format!("{prefix}.k_layernorm.weight"))?,
         };
         Ok((indexer, index_qk_proj))
     }
