@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach assets to (e.g. v0.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install MLX C++ library
+        run: brew install mlx
+
+      - name: Build release binaries
+        run: cargo build --release --bin oxil --bin oxil-server
+
+      - name: Relocate libmlx rpath and ad-hoc sign binaries
+        run: |
+          set -euo pipefail
+          BIN="target/release/oxil-server"
+          OLD_MLX="$(otool -L "$BIN" | awk '/libmlx\.dylib/{print $1; exit}')"
+          echo "Detected libmlx link: ${OLD_MLX}"
+          if [ -n "$OLD_MLX" ] && [ "$OLD_MLX" != "@rpath/libmlx.dylib" ]; then
+            install_name_tool -change "$OLD_MLX" "@rpath/libmlx.dylib" "$BIN"
+          fi
+          for rp in /opt/homebrew/opt/mlx/lib /opt/homebrew/lib /usr/local/opt/mlx/lib @loader_path/../lib; do
+            install_name_tool -add_rpath "$rp" "$BIN" 2>/dev/null || true
+          done
+          codesign --force --sign - target/release/oxil
+          codesign --force --sign - "$BIN"
+          otool -L "$BIN"
+
+      - name: Smoke test packaged binaries
+        run: |
+          set -euo pipefail
+          ./target/release/oxil --version
+          ./target/release/oxil-server --help >/dev/null
+          ./target/release/oxil-server --no-load --host 127.0.0.1 --port 18080 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              curl -fsS http://127.0.0.1:18080/health
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "oxil-server --no-load failed health check" >&2
+          exit 1
+
+      - name: Package macos-arm64 tarball and SHA256
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.value }}"
+          ARCHIVE="oxil-${TAG}-macos-arm64.tar.gz"
+          STAGE="dist/oxil-${TAG}-macos-arm64"
+          mkdir -p "$STAGE"
+          cp target/release/oxil target/release/oxil-server LICENSE README.md "$STAGE/"
+          tar -C dist -czf "dist/${ARCHIVE}" "oxil-${TAG}-macos-arm64"
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh dist/
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.value }}"
+          ARCHIVE="dist/oxil-${TAG}-macos-arm64.tar.gz"
+          SHA="${ARCHIVE}.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" "$SHA" \
+              --title "oxil ${TAG}" \
+              --generate-notes
+          fi

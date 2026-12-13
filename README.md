@@ -136,26 +136,39 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 - **macOS 14+ on Apple Silicon** (M1 / M2 / M3 / M4 / M5 / M6+)
 - **Unified Memory**: **`48 GB+` recommended** (`Qwen4-35B-A3B` 4-bit weights occupy `~32.7 GB` GPU RAM; `64 GB+` is recommended for 4-slot concurrent agent sessions and `500K-1M` contexts; `32-36 GB` Macs cannot fit the 35B 4-bit model comfortably)
-- **Rust `1.88+`** (`rustup`), **`libmlx`** (`brew install mlx`), and optional **`ffmpeg`** (`brew install ffmpeg`, for `video_url` inputs)
+- **Runtime**: **`libmlx`** (`brew install mlx`, installed automatically by Homebrew or `install.sh`), optional **`ffmpeg`** (`brew install ffmpeg`, for `video_url` inputs); Rust `1.88+` is only needed if building from source
 
-### 1. Build, install & pull a supported MLX checkpoint
+### 1. Install `oxil` & pull a supported MLX checkpoint
+
+**Prebuilt macOS arm64 binary (fastest, no Rust/Xcode required):**
+
+```bash
+# Option A: Homebrew (installs libmlx + oxil + oxil-server automatically)
+brew install zach0028/tap/oxil
+
+# Option B: One-line installer (downloads SHA-256 verified release tarball to ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/zach0028/oxil/main/scripts/install.sh | sh
+```
+
+**Or build from source:**
 
 ```bash
 brew install mlx
-brew install ffmpeg   # optional, only needed for video_url inputs
-
-git clone https://github.com/zach0028/oxil.git
-cd oxil
+git clone https://github.com/zach0028/oxil.git && cd oxil
 make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
+```
 
+**Then verify your Mac and download a checkpoint (`oxil models pull` activates it automatically):**
+
+```bash
 oxil doctor                # verify chip, unified RAM, libmlx, checkpoints, port, disk
 oxil models pull qwen4     # ungated 4-bit Qwen4-35B-A3B MLX (text + vision, ~32.7 GB)
 oxil models pull dflash2   # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
 ```
 
-> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Accept access on HuggingFace (`gated`), log in once (`hf auth login`), and run `oxil models pull swift-qwen4`.
+> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Accept access on HuggingFace (`gated`), log in once (`hf auth login`), and run `oxil models pull swift-qwen4 && oxil models pull dflash2`.
 
-*(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` via `oxil models use <name>`. GGUF is not supported.)*
+*(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
 ### 2. Launch agents, inspect, ask & benchmark
 

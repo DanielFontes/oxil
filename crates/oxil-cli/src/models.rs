@@ -66,7 +66,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Download: `oxil models pull qwen4|dflash2|qwen4-mtp`"
+        "\nSwitch: `oxil models use <name>` | Download: `oxil models pull swift-qwen4|qwen4|dflash2|qwen4-mtp`"
     );
 }
 
@@ -124,8 +124,13 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
-/// Downloads a preset (`qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
-pub fn cmd_pull(target: &str, dir: Option<&Path>, dry_run: bool) -> Result<(), String> {
+/// Downloads a preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+pub fn cmd_pull(
+    target: &str,
+    dir: Option<&Path>,
+    dry_run: bool,
+    no_use: bool,
+) -> Result<(), String> {
     let (repo, folder) = resolve_pull_spec(target)?;
     let dest = dir.map_or_else(
         || home_dir().join("models").join(&folder),
@@ -186,11 +191,36 @@ pub fn cmd_pull(target: &str, dir: Option<&Path>, dry_run: bool) -> Result<(), S
         return Err(format!("{bin_label} download exited with {status}"));
     }
     println!("\nDownloaded {repo} to {}.", dest.display());
-    println!("Activate it with: `oxil models use {folder}`");
+    if no_use {
+        println!("Activate it later with: `oxil models use {folder}`");
+        return Ok(());
+    }
+    let resolved = fs::canonicalize(&dest).unwrap_or(dest);
+    let is_draft = is_dflash_dir(&resolved);
+    let mut saved = user_config::load();
+    let display_path = resolved.display().to_string();
+    if is_draft {
+        saved.dflash_dir = Some(display_path.clone());
+        saved.no_dflash = Some(false);
+    } else {
+        saved.model_dir = Some(display_path.clone());
+    }
+    user_config::save(&saved)?;
+    let role = if is_draft { "dflash_dir" } else { "model_dir" };
+    println!(
+        "Activated {role} = {display_path} (saved to {}).",
+        user_config::config_path().display()
+    );
+    if !is_draft && list_dflash_checkpoints().is_empty() {
+        println!(
+            "Tip: pull optional DFlash2 (~790 MB) for ~2x lossless decode: `oxil models pull dflash2`"
+        );
+    }
+    println!("Start or restart with: `oxil start` (or `oxil restart` if already running)");
     Ok(())
 }
 
-/// Resolves a pull shortcut (`qwen4`, `dflash2`, `qwen4-mtp`) or `org/repo` to `(repo, folder)`.
+/// Resolves a pull shortcut (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `org/repo` to `(repo, folder)`.
 pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     let mapped = match q.to_ascii_lowercase().as_str() {
@@ -208,7 +238,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `qwen4`, `dflash2`, `qwen4-mtp`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `qwen4`, `dflash2`, `qwen4-mtp`, or a HuggingFace `org/repo`."
     ))
 }
 
@@ -377,6 +407,15 @@ mod tests {
             q.as_ref().map(|(r, _)| r.as_str()),
             Some("lmstudio-community/Qwen4-35B-A3B-MLX-4bit")
         );
+        let s = resolve_pull_spec("swift-qwen4").ok();
+        assert_eq!(
+            s.as_ref().map(|(r, f)| (r.as_str(), f.as_str())),
+            Some((
+                "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+                "Swift-Qwen4-35B-A3B-MLX-4bit"
+            ))
+        );
+        assert_eq!(resolve_pull_spec("swift").ok(), s);
         let d = resolve_pull_spec("dflash2").ok();
         assert_eq!(
             d.as_ref().map(|(_, f)| f.as_str()),

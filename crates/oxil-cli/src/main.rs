@@ -224,10 +224,12 @@ enum ModelsAction {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a preset (`qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
-    #[command(about = "Download a preset (qwen4, dflash2, qwen4-mtp) or HuggingFace org/repo")]
+    /// Download a preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+    #[command(
+        about = "Download a preset (qwen4, swift-qwen4, dflash2, qwen4-mtp) or HuggingFace org/repo"
+    )]
     Pull {
-        /// Preset (`qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo`.
+        /// Preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]
@@ -235,6 +237,9 @@ enum ModelsAction {
         /// Print resolved repo and command without downloading.
         #[arg(long)]
         dry_run: bool,
+        /// Download without saving as the active model in `~/.config/oxil/config.json`.
+        #[arg(long)]
+        no_use: bool,
     },
 }
 
@@ -337,7 +342,8 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 target,
                 dir,
                 dry_run,
-            } => models::cmd_pull(&target, dir.as_deref(), dry_run),
+                no_use,
+            } => models::cmd_pull(&target, dir.as_deref(), dry_run, no_use),
         },
         Commands::Cache { action } => match action.unwrap_or(CacheAction::Status) {
             CacheAction::Status => {
