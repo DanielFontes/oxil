@@ -314,4 +314,10 @@ std::unique_ptr<MlxArray> op_apply_cos_sin_rope(
     const MlxArray& sin);
 std::unique_ptr<MlxArray> op_concat_list(const MlxEvalList& list, std::int32_t axis);
 
+// Zero-copy safetensors mmap row reader: constructs an MLX array from raw little-endian bytes.
+std::unique_ptr<MlxArray> array_from_raw_bytes(
+    rust::Slice<const std::uint8_t> data,
+    rust::Slice<const std::int32_t> shape,
+    std::int32_t dtype_code);
+
 }  // namespace oxil::bridge

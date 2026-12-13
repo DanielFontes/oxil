@@ -1,8 +1,12 @@
 #include "kernels_pillar_c.hpp"
 
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -263,6 +267,78 @@ std::unique_ptr<MlxArray> qsa_prep_take_q_idx(QsaDecodePrepOut& out) { return st
 std::unique_ptr<MlxArray> qsa_prep_take_k_idx(QsaDecodePrepOut& out) { return std::move(out.raw_k_idx); }
 std::unique_ptr<MlxArray> qsa_prep_take_pre_rope_k(QsaDecodePrepOut& out) {
   return std::move(out.pre_rope_k);
+}
+
+namespace {
+
+template <typename T>
+std::unique_ptr<MlxArray> copy_bytes_to_mlx_array(
+    rust::Slice<const std::uint8_t> data,
+    const mx::Shape& shape,
+    std::size_t elem_count,
+    mx::Dtype dt) {
+  static_assert(std::is_trivially_copyable_v<T>);
+  if (elem_count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+    throw std::invalid_argument("raw byte size overflow");
+  }
+  const std::size_t nbytes = elem_count * sizeof(T);
+  if (data.size() != nbytes) {
+    throw std::invalid_argument("raw byte slice length does not match shape * dtype size");
+  }
+  constexpr std::size_t kStackBytes = 16 * 1024;
+  constexpr std::size_t kStackElems = kStackBytes / sizeof(T);
+  if (elem_count <= kStackElems) {
+    alignas(T) T stack_buf[kStackElems];
+    if (nbytes > 0) {
+      std::memcpy(stack_buf, data.data(), nbytes);
+    }
+    return std::make_unique<MlxArray>(mx::array(stack_buf, shape, dt));
+  }
+  std::vector<T> heap_buf(elem_count);
+  if (nbytes > 0) {
+    std::memcpy(heap_buf.data(), data.data(), nbytes);
+  }
+  return std::make_unique<MlxArray>(mx::array(heap_buf.data(), shape, dt));
+}
+
+}  // namespace
+
+std::unique_ptr<MlxArray> array_from_raw_bytes(
+    rust::Slice<const std::uint8_t> data,
+    rust::Slice<const std::int32_t> shape,
+    std::int32_t dtype_code) {
+  static_assert(sizeof(mx::bfloat16_t) == 2 && sizeof(mx::float16_t) == 2);
+  mx::Shape mlx_shape;
+  mlx_shape.reserve(shape.size());
+  std::size_t elem_count = 1;
+  for (std::int32_t d : shape) {
+    if (d < 0) {
+      throw std::invalid_argument("negative dimension in array_from_raw_bytes");
+    }
+    const std::size_t du = static_cast<std::size_t>(d);
+    if (du != 0 && elem_count > std::numeric_limits<std::size_t>::max() / du) {
+      throw std::invalid_argument("shape element count overflow");
+    }
+    elem_count *= du;
+    mlx_shape.push_back(static_cast<int>(d));
+  }
+  switch (dtype_code) {
+    case 0:
+      return copy_bytes_to_mlx_array<float>(data, mlx_shape, elem_count, mx::float32);
+    case 1:
+      return copy_bytes_to_mlx_array<mx::bfloat16_t>(data, mlx_shape, elem_count, mx::bfloat16);
+    case 2:
+      return copy_bytes_to_mlx_array<mx::float16_t>(data, mlx_shape, elem_count, mx::float16);
+    case 3:
+      if (data.size() != elem_count) {
+        throw std::invalid_argument("u8 byte length does not match shape product");
+      }
+      return std::make_unique<MlxArray>(mx::array(data.data(), mlx_shape, mx::uint8));
+    case 4:
+      return copy_bytes_to_mlx_array<std::uint32_t>(data, mlx_shape, elem_count, mx::uint32);
+    default:
+      throw std::invalid_argument("unknown dtype_code for array_from_raw_bytes");
+  }
 }
 
 }  // namespace oxil::bridge

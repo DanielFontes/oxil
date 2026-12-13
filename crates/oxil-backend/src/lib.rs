@@ -30,7 +30,7 @@ pub use ops_qsa_decode::{QsaDecodePrep, QsaDecodePrepParams};
 pub use ops_qsa_quest::QsaQuestSelectParams;
 pub use ops_tq4::Tq4Tensor;
 pub use tensor::{GdnStepOutput, PreparedSafetensorsShard, QuantArgs, SafetensorsShard, Tensor};
-pub use types::{ByteBudget, HeadIdx, LayerIdx, MemoryStats, TensorShape, TokenId};
+pub use types::{ByteBudget, HeadIdx, LayerIdx, MemoryStats, RawDType, TensorShape, TokenId};
 
 /// Initializes [`MlxBackend`] inside a test or returns `Ok(())` cleanly when Metal GPU is
 /// unavailable (for example on virtualized CI runners without Metal passthrough).

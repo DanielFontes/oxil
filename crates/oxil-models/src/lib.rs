@@ -4,8 +4,11 @@ mod chat_template;
 mod config;
 mod media;
 mod media_video;
+mod mmap_file;
+mod mmap_weights;
 mod pretokenize;
 mod qwen4;
+mod row_cache;
 mod token_cache;
 mod tokenizer;
 mod tokenizer_hf;
@@ -35,6 +38,8 @@ pub use media::{
     preprocess_media, smart_resize,
 };
 pub use media_video::MediaExpansion;
+pub use mmap_file::{MmapFile, MmapTensor2D, SafetensorsMmap, TensorMeta};
+pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
     AttentionLayerCache, DFlash2DraftModel, DFlashConfig, DFlashKvRing, DFlashKvSnap,
@@ -44,6 +49,7 @@ pub use qwen4::{
     VisualSpan, build_mrope_positions, compute_interleaved_mrope_cos_sin,
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
 };
+pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;
 pub use tokenizer::Qwen4Tokenizer;
 pub use tool_call::{

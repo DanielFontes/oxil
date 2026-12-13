@@ -4,7 +4,7 @@ use crate::error::BackendError;
 use crate::ffi::raw;
 use crate::ffi_extra::raw_extra;
 use crate::tensor::Tensor;
-use crate::types::TensorShape;
+use crate::types::{RawDType, TensorShape};
 use crate::{MlxBackend, shape_to_i32};
 
 impl MlxBackend {
@@ -26,6 +26,32 @@ impl MlxBackend {
     ) -> Result<Tensor, BackendError> {
         let dims = shape_to_i32(shape)?;
         Ok(Tensor::from_raw(raw::array_from_i64(data, &dims)?))
+    }
+
+    /// Allocates a tensor directly from little-endian raw bytes (e.g. safetensors slices).
+    pub fn tensor_from_raw_bytes(
+        &self,
+        data: &[u8],
+        shape: &TensorShape,
+        dtype: RawDType,
+    ) -> Result<Tensor, BackendError> {
+        let dims = shape_to_i32(shape)?;
+        let expected_bytes = shape
+            .elem_count()
+            .and_then(|n| n.checked_mul(dtype.byte_size()))
+            .ok_or_else(|| BackendError::InvalidShape("raw byte size overflow".into()))?;
+        if expected_bytes != data.len() {
+            return Err(BackendError::InvalidShape(format!(
+                "expected {expected_bytes} bytes for shape {:?} ({dtype:?}), got {}",
+                shape.dims(),
+                data.len()
+            )));
+        }
+        Ok(Tensor::from_raw(raw_extra::array_from_raw_bytes(
+            data,
+            &dims,
+            dtype.ffi_code(),
+        )?))
     }
 
     /// Allocates a zero tensor matching `dtype_ref`'s dtype.
@@ -261,5 +287,57 @@ impl MlxBackend {
     /// Returns the greedy argmax token ID for the final sequence position of `logits`.
     pub fn argmax_last_token(&self, logits: &Tensor) -> Result<i32, BackendError> {
         Ok(raw::op_argmax_last_token(&logits.inner)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{BackendError, RawDType, TensorShape};
+
+    #[test]
+    fn tensor_from_raw_bytes_roundtrips_all_supported_dtypes() -> Result<(), BackendError> {
+        let b = crate::require_metal_backend!();
+
+        let f32_bytes: Vec<u8> = [1.5_f32, -2.25_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let float32_tensor =
+            b.tensor_from_raw_bytes(&f32_bytes, &TensorShape::new(vec![2]), RawDType::F32)?;
+        assert_eq!(float32_tensor.to_vec_f32()?, vec![1.5, -2.25]);
+
+        // BF16 bits: 1.5_f32 = 0x3FC0_0000 -> 0x3FC0; -2.0_f32 = 0xC000_0000 -> 0xC000.
+        let bf16_bytes: Vec<u8> = [0x3FC0_u16, 0xC000_u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let bfloat16_tensor =
+            b.tensor_from_raw_bytes(&bf16_bytes, &TensorShape::new(vec![1, 2]), RawDType::Bf16)?;
+        assert_eq!(bfloat16_tensor.to_vec_f32()?, vec![1.5, -2.0]);
+
+        // F16 bits: 1.5 = 0x3E00; -2.0 = 0xC000.
+        let f16_bytes: Vec<u8> = [0x3E00_u16, 0xC000_u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let half16_tensor =
+            b.tensor_from_raw_bytes(&f16_bytes, &TensorShape::new(vec![2]), RawDType::F16)?;
+        assert_eq!(half16_tensor.to_vec_f32()?, vec![1.5, -2.0]);
+
+        let byte_tensor =
+            b.tensor_from_raw_bytes(&[7u8, 42u8], &TensorShape::new(vec![2]), RawDType::U8)?;
+        assert_eq!(byte_tensor.to_vec_i64()?, vec![7, 42]);
+
+        let u32_bytes: Vec<u8> = [0x0001_0002_u32, 0x7FFF_FFFF_u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let word32_tensor =
+            b.tensor_from_raw_bytes(&u32_bytes, &TensorShape::new(vec![2]), RawDType::U32)?;
+        assert_eq!(word32_tensor.to_vec_i64()?, vec![0x0001_0002, 0x7FFF_FFFF]);
+
+        let err = b.tensor_from_raw_bytes(&[0u8; 3], &TensorShape::new(vec![1]), RawDType::U32);
+        assert!(matches!(err, Err(BackendError::InvalidShape(_))));
+        Ok(())
     }
 }

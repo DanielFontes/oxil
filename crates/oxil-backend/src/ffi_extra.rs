@@ -253,5 +253,10 @@ pub(crate) mod raw_extra {
             sin: &MlxArray,
         ) -> Result<UniquePtr<MlxArray>>;
         fn op_concat_list(list: &MlxEvalList, axis: i32) -> Result<UniquePtr<MlxArray>>;
+        fn array_from_raw_bytes(
+            data: &[u8],
+            shape: &[i32],
+            dtype_code: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
     }
 }
