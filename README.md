@@ -144,7 +144,7 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 ```bash
 # Option A: Homebrew (installs libmlx + oxil + oxil-server automatically)
-brew install zach0028/tap/oxil
+brew install zach0028/oxil/oxil
 
 # Option B: One-line installer (downloads SHA-256 verified release tarball to ~/.local/bin)
 curl -fsSL https://raw.githubusercontent.com/zach0028/oxil/main/scripts/install.sh | sh
