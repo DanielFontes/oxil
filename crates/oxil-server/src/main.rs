@@ -12,7 +12,8 @@ use oxil_engine::{
     default_memory_ceiling, physical_memory_bytes,
 };
 use oxil_models::{
-    KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, discover_model_dirs,
+    KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
+    ResolvedPleBacking, discover_model_dirs,
 };
 use oxil_server::{AppState, ServerDefaults, build_router};
 use tokio::net::TcpListener;
@@ -22,6 +23,13 @@ use tracing::{info, warn};
 enum KvQuantArg {
     Tq4,
     Bf16,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PleOffloadArg {
+    Auto,
+    Ram,
+    Mmap,
 }
 
 #[derive(Debug, Parser)]
@@ -54,6 +62,14 @@ struct Cli {
     /// Live KV cache quantization mode (`tq4` recommended for 500K-1M context, or `bf16`).
     #[arg(long, value_enum, default_value_t = KvQuantArg::Tq4)]
     kv_quant: KvQuantArg,
+
+    /// PLE n-gram table storage (`auto`: mmap on <=40 GiB Macs, `ram`: keep in GPU RAM, `mmap`: stream from SSD).
+    #[arg(long, value_enum, default_value_t = PleOffloadArg::Auto)]
+    ple_offload: PleOffloadArg,
+
+    /// Compact quantized PLE row LRU cache budget in MiB when `mmap` offload is active (`0` disables cache).
+    #[arg(long, default_value_t = 32)]
+    ple_cache_mb: usize,
 
     /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks.
     #[arg(long)]
@@ -192,10 +208,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "oxil-server is bound to a non-loopback interface without built-in authentication; place an authenticating reverse proxy in front of it"
         );
     }
-    if phys_ram > 0 && phys_ram < 42 * 1024 * 1024 * 1024 {
+    let ple_offload = match cli.ple_offload {
+        PleOffloadArg::Auto => PleOffloadMode::Auto,
+        PleOffloadArg::Ram => PleOffloadMode::Ram,
+        PleOffloadArg::Mmap => PleOffloadMode::Mmap,
+    };
+    let resolved_ple = ple_offload.resolve(phys_ram);
+    let min_recommended_ram = match resolved_ple {
+        ResolvedPleBacking::Ram => 42 * 1024 * 1024 * 1024,
+        ResolvedPleBacking::Mmap => 24 * 1024 * 1024 * 1024,
+    };
+    if phys_ram > 0 && phys_ram < min_recommended_ram {
         warn!(
             system_ram_gib = phys_ram / (1024 * 1024 * 1024),
-            "Qwen4-35B-A3B 4-bit weights require ~32.7 GiB GPU RAM; 48 GiB+ unified memory is recommended"
+            ple_offload = resolved_ple.as_label(),
+            "Qwen4-35B-A3B 4-bit requires ~23 GiB with PLE mmap offload (~34 GiB in RAM mode)"
         );
     }
     let memory_guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ceiling));
@@ -212,6 +239,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         info!(
             checkpoint = %ckpt.display(),
             ?kv_mode,
+            ple_offload = resolved_ple.as_label(),
+            ple_cache_mb = cli.ple_cache_mb,
             ?ssd_cache_dir,
             system_ram_gib = phys_ram / (1024 * 1024 * 1024),
             memory_ceiling_gib = ceiling.as_bytes() / (1024 * 1024 * 1024),
@@ -227,6 +256,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let eng = InferenceEngine::start(EngineConfig {
             model_dir: ckpt,
             kv_mode,
+            ple_offload,
+            ple_row_cache_bytes: cli.ple_cache_mb.saturating_mul(1024 * 1024),
             ssd_cache_dir,
             ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
             chunk_tokens: cli.chunk_tokens,
@@ -241,6 +272,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         info!(
             model = %info_meta.model_id,
             load_secs = format!("{:.2}", info_meta.load_secs),
+            ple_offload = info_meta.ple_backing.as_label(),
             dflash = info_meta.dflash_loaded,
             mtp = info_meta.mtp_loaded,
             max_context = info_meta.max_context_tokens,

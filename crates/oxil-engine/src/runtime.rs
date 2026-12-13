@@ -9,11 +9,13 @@ use oxil_backend::{ComputeBackend, MlxBackend};
 use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
 use oxil_models::{
     DFlash2DraftModel, DFlashTapMode, KvQuantMode, MediaConfig, ModelConfig, MtpDraftModel,
-    Qwen4MoeModel, Qwen4Tokenizer, TurnTokenCache, VisionConfig,
+    Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer, ResolvedPleBacking, TurnTokenCache,
+    VisionConfig,
 };
 
 use crate::hot_pool::HotSessionPool;
 use crate::media_cache::MediaCache;
+use crate::memory::physical_memory_bytes;
 use crate::telemetry::TelemetrySink;
 use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
 
@@ -64,7 +66,14 @@ pub(crate) fn init_runtime(
     let model_cfg = ModelConfig::from_dir(&cfg.model_dir)?;
     let model_id = model_cfg.model_id;
 
-    let model = Qwen4MoeModel::load(&cfg.model_dir)?;
+    let ple_backing = cfg.ple_offload.resolve(physical_memory_bytes());
+    let model = Qwen4MoeModel::load_with_options(
+        &cfg.model_dir,
+        Qwen4LoadOptions {
+            ple_backing,
+            ple_row_cache_bytes: cfg.ple_row_cache_bytes,
+        },
+    )?;
     let max_context_tokens = model.config().max_position_embeddings;
     let vision_cfg = model.vision_tower().map(|vt| vt.config().clone());
     let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
@@ -104,6 +113,11 @@ pub(crate) fn init_runtime(
         dflash_loaded: dflash.is_some(),
         vision_loaded: model.has_vision(),
         kv_mode: cfg.kv_mode,
+        ple_backing: if model.ple_is_mmap() {
+            ResolvedPleBacking::Mmap
+        } else {
+            ResolvedPleBacking::Ram
+        },
         load_secs: t0.elapsed().as_secs_f64(),
     };
     let runtime = WorkerRuntime {

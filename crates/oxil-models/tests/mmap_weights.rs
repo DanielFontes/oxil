@@ -191,7 +191,9 @@ fn mmap_quantized_table_matches_mlx_bit_exact_across_bitwidths_and_scale_dtypes(
         ("q2_bf16", 2, 64, false, 1),
         ("q3_bf16", 3, 64, false, 2),
         ("q4_bf16", 4, 64, false, 3),
+        ("q4_gs32", 4, 32, false, 6),
         ("q4_f16", 4, 64, true, 4),
+        ("q6_bf16", 6, 64, false, 7),
         ("q8_bf16", 8, 64, false, 5),
     ];
 
@@ -234,14 +236,14 @@ fn mmap_quantized_table_matches_mlx_bit_exact_across_bitwidths_and_scale_dtypes(
         let stats = cache.stats();
         assert_eq!(
             stats.misses, 5,
-            "expected 5 unique rows missed for {prefix}"
+            "expected 5 unique rows missed (intra-batch duplicates deduplicated) for {prefix}"
         );
-        assert_eq!(stats.hits, 2, "expected 2 duplicate rows hit for {prefix}");
+        assert_eq!(stats.entries, 5);
 
         // Second pass over same rows must be 100% cache hits.
         let cached_out = mmap_table.gather_rows(&backend, query_rows, Some(&mut cache), 0)?;
         assert_eq!(cache.stats().misses, 5);
-        assert_eq!(cache.stats().hits, 2 + query_rows.len() as u64);
+        assert_eq!(cache.stats().hits, query_rows.len() as u64);
 
         let w = ram_shard.take(&format!("{prefix}.weight"))?;
         let s = backend.cast_bf16(&ram_shard.take(&format!("{prefix}.scales"))?)?;
@@ -374,6 +376,78 @@ fn gather_sharded_rows_matches_ram_for_homogeneous_and_mixed_tables() -> Result<
     }
     let mixed_ref = backend.concat_many(&mixed_ref_rows, 0)?;
     assert_eq!(mixed_out.to_vec_f32()?, mixed_ref.to_vec_f32()?);
+
+    // 3) Out-of-bounds table index AFTER a layout mismatch must return Err (never panic).
+    let oob_lookups = [(0usize, 0usize), (2, 0), (99, 0)];
+    let oob_err = gather_sharded_rows(&backend, &tables, &oob_lookups, Some(&mut cache));
+    assert!(
+        oob_err.is_err(),
+        "expected Err on heterogeneous out-of-bounds tid=99"
+    );
+    Ok(())
+}
+
+#[test]
+fn parallel_pread_fanout_and_zero_capacity_cache_match_mlx_bit_exact() -> Result<(), ModelError> {
+    let backend = oxil_backend::require_metal_backend!();
+    let guard = TempFileGuard::new("parallel_pread_24");
+    let mut writer = SafetensorsShard::new_empty();
+    write_quantized_table(
+        &backend,
+        &mut writer,
+        &SynthTable {
+            prefix: "big",
+            rows: 32,
+            cols: 128,
+            bits: 4,
+            group_size: 64,
+            cast_scales_f16: false,
+            seed: 41,
+        },
+    )?;
+    writer.save(guard.path())?;
+
+    let mmap_shard = SafetensorsMmap::open(guard.path())?;
+    let mut ram_shard = SafetensorsShard::load(guard.path())?;
+    let spec = QuantizationSpec {
+        bits: 4,
+        group_size: 64,
+        mode: "affine".to_owned(),
+    };
+    let tbl = MmapQuantizedTable::from_shard(&mmap_shard, "big", &spec)?;
+
+    // 24 unique cold misses + duplicates exercises the QD=8 parallel pread `thread::scope` path.
+    let mut rows: Vec<usize> = (0..24).rev().collect();
+    rows.extend([3usize, 17, 0, 23]);
+    let mut zero_cache = QuantizedRowCache::new(0, tbl.packed_row_bytes());
+    let out_zero = tbl.gather_rows(&backend, &rows, Some(&mut zero_cache), 0)?;
+    assert_eq!(zero_cache.stats().entries, 0);
+    assert_eq!(zero_cache.stats().misses, 24);
+
+    let mut live_cache = QuantizedRowCache::new(64 * 1024, tbl.packed_row_bytes());
+    let out_live = tbl.gather_rows(&backend, &rows, Some(&mut live_cache), 0)?;
+    assert_eq!(live_cache.stats().entries, 24);
+    assert_eq!(live_cache.stats().misses, 24);
+
+    let w = ram_shard.take("big.weight")?;
+    let s = backend.cast_bf16(&ram_shard.take("big.scales")?)?;
+    let b = backend.cast_bf16(&ram_shard.take("big.biases")?)?;
+    let ram_emb = EmbeddingWeights::Quantized {
+        weight: w,
+        scales: s,
+        biases: Some(b),
+        bits: 4,
+        group_size: 64,
+        mode: "affine".to_owned(),
+    };
+    let idx_i32: Vec<i32> = rows
+        .iter()
+        .map(|&r| i32::try_from(r).unwrap_or(0))
+        .collect();
+    let idx_t = backend.tensor_from_i32(&idx_i32, &TensorShape::new(vec![idx_i32.len()]))?;
+    let expected = ram_emb.forward(&backend, &idx_t)?.to_vec_f32()?;
+    assert_eq!(out_zero.to_vec_f32()?, expected);
+    assert_eq!(out_live.to_vec_f32()?, expected);
     Ok(())
 }
 

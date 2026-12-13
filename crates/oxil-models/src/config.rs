@@ -184,6 +184,12 @@ pub struct Qwen4MoeTextConfig {
     /// Number of shards splitting the PLE n-gram embedding table.
     #[serde(default = "default_split_ngram_parts")]
     pub split_ngram_parts: usize,
+    /// Base vocabulary size for deterministic PLE per-head prime sizing.
+    #[serde(default = "default_ngram_vocab_size_base")]
+    pub ngram_vocab_size_base: usize,
+    /// Deterministic seed used to derive PLE n-gram hash multipliers.
+    #[serde(default = "default_ple_seed")]
+    pub seed: u64,
     /// EOS token ID used for PLE segment resets.
     #[serde(default)]
     pub eos_token_id: Option<Value>,
@@ -231,6 +237,12 @@ fn default_heads_per_ngram() -> usize {
 }
 fn default_split_ngram_parts() -> usize {
     128
+}
+fn default_ngram_vocab_size_base() -> usize {
+    20_000_000
+}
+fn default_ple_seed() -> u64 {
+    1234
 }
 fn default_output_gate() -> String {
     "sigmoid".to_owned()

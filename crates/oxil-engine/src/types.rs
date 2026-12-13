@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use oxil_backend::{BackendError, ByteBudget, TokenId};
 use oxil_kv::KvError;
-use oxil_models::{ChatMessage, KvQuantMode, ModelError, ParsedToolCall, ReasoningEffort};
+use oxil_models::{
+    ChatMessage, KvQuantMode, ModelError, ParsedToolCall, PleOffloadMode, ReasoningEffort,
+    ResolvedPleBacking,
+};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -49,6 +52,10 @@ pub struct EngineConfig {
     pub model_dir: PathBuf,
     /// Live attention KV quantization mode (`TurboQuant4` or `Bf16`).
     pub kv_mode: KvQuantMode,
+    /// Policy for Qwen4 PLE n-gram table storage (`Auto`, `Ram`, or `Mmap`).
+    pub ple_offload: PleOffloadMode,
+    /// RAM budget in bytes for the compact quantized PLE row LRU cache when `Mmap` is active.
+    pub ple_row_cache_bytes: usize,
     /// Optional `NVMe` SSD directory enabling tiered cold-RAM `HYPIC` persistence.
     pub ssd_cache_dir: Option<PathBuf>,
     /// Optional on-disk LRU quota for `ssd_cache_dir` in bytes (`0` = unlimited).
@@ -88,6 +95,8 @@ pub struct LoadedModelInfo {
     pub vision_loaded: bool,
     /// Active live KV quantization mode.
     pub kv_mode: KvQuantMode,
+    /// Active PLE n-gram table backing (`Ram` or `Mmap`).
+    pub ple_backing: ResolvedPleBacking,
     /// Startup load + `Quest` shader warmup duration in seconds.
     pub load_secs: f64,
 }

@@ -31,6 +31,8 @@ mod mtp_decode;
 mod mtp_sampled;
 mod multimodal;
 mod ple;
+mod ple_backing;
+mod ple_config;
 mod qsa_indexer;
 mod serving;
 mod spec_verify;
@@ -43,6 +45,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::config::{LayerKind, ModelArchitecture, ModelConfig, Qwen4MoeTextConfig};
+use crate::row_cache::RowCacheStats;
 use crate::vision_config::VisionSpecialTokens;
 use crate::weights::{EmbeddingWeights, LinearWeights, WeightStore};
 
@@ -68,6 +71,10 @@ pub use mtp::MtpDraftModel;
 pub use mtp_decode::MtpDecodeStats;
 pub use mtp_sampled::MtpSampleConfig;
 pub use multimodal::VisualSpan;
+pub use ple_config::{
+    DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions,
+    ResolvedPleBacking,
+};
 pub use serving::ServingPrefillOutput;
 pub use vision::Qwen4VisionTower;
 
@@ -139,8 +146,16 @@ pub struct Qwen4MoeModel {
 
 impl Qwen4MoeModel {
     /// Loads a `Qwen4-35B-A3B` checkpoint directory directly from MLX `.safetensors` shards.
-    #[allow(clippy::too_many_lines)]
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
+        Self::load_with_options(model_dir, Qwen4LoadOptions::default())
+    }
+
+    /// Loads a `Qwen4-35B-A3B` checkpoint with explicit PLE backing (`Ram` or `Mmap`) and cache budget.
+    #[allow(clippy::too_many_lines)]
+    pub fn load_with_options(
+        model_dir: &Path,
+        options: Qwen4LoadOptions,
+    ) -> Result<Self, ModelError> {
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {
             return Err(ModelError::UnsupportedArchitecture(model_cfg.model_id));
@@ -160,15 +175,20 @@ impl Qwen4MoeModel {
         let mut layers = Vec::with_capacity(text_cfg.num_hidden_layers);
         for idx in 0..text_cfg.num_hidden_layers {
             let l_prefix = format!("{model_prefix}.layers.{idx}");
-            let ple = text_cfg.ple_layer_ids.contains(&(idx + 1));
-            let ple = ple
-                .then(|| {
+            let ple = text_cfg
+                .ple_layer_ids
+                .iter()
+                .position(|&id| id == idx + 1)
+                .map(|ple_idx| {
                     PleLayer::load(
                         &backend,
                         &mut store,
                         &format!("{l_prefix}.ple"),
                         &text_cfg,
                         quant,
+                        ple_idx,
+                        options.ple_backing,
+                        options.ple_row_cache_bytes,
                     )
                 })
                 .transpose()?;
@@ -251,6 +271,24 @@ impl Qwen4MoeModel {
         };
         model.warmup_quest_shaders(&backend)?;
         Ok(model)
+    }
+
+    /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.
+    #[must_use]
+    pub fn ple_is_mmap(&self) -> bool {
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .any(PleLayer::is_mmap)
+    }
+
+    /// Returns LRU row cache telemetry for the primary `mmap`-backed PLE layer, if any.
+    #[must_use]
+    pub fn ple_cache_stats(&self) -> Option<RowCacheStats> {
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .find_map(PleLayer::cache_stats)
     }
 
     /// Allocates a fresh sequence cache matching this model's hybrid layer layout.

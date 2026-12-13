@@ -1,14 +1,14 @@
 //! Qwen4 Per-Layer Embedding (PLE) sharded n-gram lookup, gating, and dilated `conv1d`.
 
-use std::collections::BTreeMap;
-
-use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, Tensor, TensorShape, TokenId};
+use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::qwen4::cache::GdnLayerCache;
-use crate::qwen4::hypic_probe::concat_axis;
-use crate::weights::{EmbeddingWeights, LinearWeights, WeightStore};
+use crate::qwen4::ple_backing::PleBacking;
+use crate::qwen4::ple_config::{PleHashParams, ResolvedPleBacking, load_or_derive_hash_params};
+use crate::row_cache::RowCacheStats;
+use crate::weights::{LinearWeights, WeightStore};
 use crate::weights_fuse::fuse_linears_along_rows;
 
 /// O(1) rollback snapshot for layer-1 PLE dilated conv and n-gram history during verify.
@@ -34,8 +34,7 @@ pub struct PleLayer {
     layer_multipliers: Vec<i64>,
     head_vocab_sizes: Vec<i64>,
     head_offsets: Vec<i64>,
-    shard_offsets: Vec<usize>,
-    shards: Vec<EmbeddingWeights>,
+    backing: PleBacking,
     /// Fused `[key_proj (hc*H) ; value_proj (H)]` Q8 projection.
     kv_proj: LinearWeights,
     norm_key: Tensor,
@@ -45,43 +44,37 @@ pub struct PleLayer {
 }
 
 impl PleLayer {
-    /// Loads all 128 n-gram shards, hash metadata, and fused PLE projections under `prefix`.
+    /// Loads PLE n-gram tables (in RAM or zero-copy `mmap`), hash metadata, and fused
+    /// projections under `prefix`.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         backend: &MlxBackend,
         store: &mut WeightStore,
         prefix: &str,
         config: &Qwen4MoeTextConfig,
         quant: &QuantizationMap,
+        ple_layer_index: usize,
+        backing_mode: ResolvedPleBacking,
+        row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
-        let emb_prefix = format!("{prefix}.ple_embedding");
-        let layer_multipliers = store
-            .take_tensor(&format!("{emb_prefix}.layer_multipliers"))?
-            .to_vec_i64()?;
-        let head_vocab_sizes = store
-            .take_tensor(&format!("{emb_prefix}.ngram_heads_vocab_sizes"))?
-            .to_vec_i64()?;
-        let head_offsets = store
-            .take_tensor(&format!("{emb_prefix}.ngram_heads_offsets"))?
-            .to_vec_i64()?;
-
-        let mut shards = Vec::with_capacity(config.split_ngram_parts);
-        let mut shard_offsets = Vec::with_capacity(config.split_ngram_parts + 1);
-        shard_offsets.push(0usize);
-        let mut running = 0usize;
-        let mut ev = backend.eval_batch();
-        for idx in 0..config.split_ngram_parts {
-            let shard_key = format!("{emb_prefix}.ngram_embedding.shards.{idx}");
-            let shard = store.take_embedding(&shard_key, quant)?;
-            shard.push_eval(&mut ev);
-            running += shard.row_count();
-            shard_offsets.push(running);
-            shards.push(shard);
-            if (idx + 1) % 16 == 0 {
-                ev.eval()?;
-                backend.clear_cache();
-            }
+        if config.ngram_size < 2 || config.ple_conv_kernel_size < 1 || config.heads_per_ngram == 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "invalid PLE config: ngram_size={}, ple_conv_kernel_size={}, heads_per_ngram={}",
+                config.ngram_size, config.ple_conv_kernel_size, config.heads_per_ngram
+            )));
         }
-        ev.eval()?;
+        let emb_prefix = format!("{prefix}.ple_embedding");
+        let hash = load_or_derive_hash_params(store, &emb_prefix, config, ple_layer_index)?;
+        let backing = PleBacking::load(
+            backend,
+            store,
+            &emb_prefix,
+            config,
+            quant,
+            backing_mode,
+            row_cache_bytes,
+        )?;
+        validate_hash_params(&hash, config, &backing)?;
 
         let conv_dilation = config.ngram_size;
         let short_conv_state_len = (config.ple_conv_kernel_size - 1) * conv_dilation;
@@ -115,17 +108,28 @@ impl PleLayer {
             short_conv_state_len,
             eos_token_id: config.primary_eos_token_id(),
             eps: config.rms_norm_eps,
-            layer_multipliers,
-            head_vocab_sizes,
-            head_offsets,
-            shard_offsets,
-            shards,
+            layer_multipliers: hash.layer_multipliers,
+            head_vocab_sizes: hash.head_vocab_sizes,
+            head_offsets: hash.head_offsets,
+            backing,
             kv_proj,
             norm_key,
             norm_query,
             norm_conv,
             conv1d_weight,
         })
+    }
+
+    /// Returns `true` if this PLE layer streams rows on demand via `mmap`.
+    #[must_use]
+    pub const fn is_mmap(&self) -> bool {
+        self.backing.is_mmap()
+    }
+
+    /// Returns current LRU row cache telemetry when backed by `mmap`.
+    #[must_use]
+    pub fn cache_stats(&self) -> Option<RowCacheStats> {
+        self.backing.cache_stats()
     }
 
     /// Computes PLE residual contribution for a single-batch sequence `[1, L, hc_count*hidden]`.
@@ -157,7 +161,9 @@ impl PleLayer {
         let prev_token_history = cache.ple_token_history.clone();
 
         let ngram_ids = self.compute_ngram_ids(tokens, cache);
-        let embeddings = self.lookup_sharded(backend, &ngram_ids, seq_len)?;
+        let embeddings = self
+            .backing
+            .lookup(backend, &ngram_ids, seq_len, self.ple_embed_dim)?;
 
         let kv = self.kv_proj.forward(backend, &embeddings)?;
         let k_proj = backend.slice(&kv, &[0, 0, 0], &[1, l, hc_h])?;
@@ -290,112 +296,75 @@ impl PleLayer {
         }
         out
     }
+}
 
-    fn lookup_sharded(
-        &self,
-        backend: &MlxBackend,
-        flat_ids: &[usize],
-        seq_len: usize,
-    ) -> Result<Tensor, ModelError> {
-        if (1..=8).contains(&seq_len)
-            && let Some(fast) = self.lookup_small_batch_fast(backend, flat_ids, seq_len)?
+fn validate_hash_params(
+    hash: &PleHashParams,
+    config: &Qwen4MoeTextConfig,
+    backing: &PleBacking,
+) -> Result<(), ModelError> {
+    let total_heads = (config.ngram_size - 1) * config.heads_per_ngram;
+    if hash.layer_multipliers.len() < config.ngram_size {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE layer_multipliers len {} < ngram_size {}",
+            hash.layer_multipliers.len(),
+            config.ngram_size
+        )));
+    }
+    if hash.head_vocab_sizes.len() != total_heads || hash.head_offsets.len() != total_heads {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE hash head counts mismatch: vocabs={}, offsets={}, expected={total_heads}",
+            hash.head_vocab_sizes.len(),
+            hash.head_offsets.len()
+        )));
+    }
+    let total_rows = backing.total_rows();
+    let per_head_rows = backing.per_head_row_counts();
+    if let Some(ref rows) = per_head_rows
+        && rows.len() != total_heads
+    {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE per-head table count {} != expected {total_heads}",
+            rows.len()
+        )));
+    }
+    for h in 0..total_heads {
+        let vocab_i64 = hash.head_vocab_sizes[h];
+        let offset_i64 = hash.head_offsets[h];
+        if vocab_i64 <= 0 || offset_i64 < 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "invalid PLE head {h} params: vocab={vocab_i64}, offset={offset_i64}"
+            )));
+        }
+        let vocab = usize::try_from(vocab_i64)
+            .map_err(|_| ModelError::InvalidShape(format!("PLE head {h} vocab overflows usize")))?;
+        let offset = usize::try_from(offset_i64).map_err(|_| {
+            ModelError::InvalidShape(format!("PLE head {h} offset overflows usize"))
+        })?;
+        let end = offset
+            .checked_add(vocab)
+            .ok_or_else(|| ModelError::InvalidShape(format!("PLE head {h} range overflows")))?;
+        if end > total_rows {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE head {h} range [{offset}..{end}) exceeds backing rows ({total_rows})"
+            )));
+        }
+        if let Some(ref rows) = per_head_rows
+            && rows[h] != vocab
         {
-            return Ok(fast);
+            return Err(ModelError::InvalidShape(format!(
+                "PLE per-head table {h} has {} rows but hash vocab is {vocab}",
+                rows[h]
+            )));
         }
-        let mut per_shard: BTreeMap<usize, (Vec<usize>, Vec<i32>)> = BTreeMap::new();
-        for (flat_pos, &global_id) in flat_ids.iter().enumerate() {
-            let shard_idx = self
-                .shard_offsets
-                .partition_point(|&off| off <= global_id)
-                .saturating_sub(1);
-            let local_id = global_id - self.shard_offsets[shard_idx];
-            let entry = per_shard.entry(shard_idx).or_default();
-            entry.0.push(flat_pos);
-            entry.1.push(to_i32(local_id)?);
-        }
-
-        let mut chunks = Vec::with_capacity(per_shard.len());
-        let mut inv_perm = vec![0_i32; flat_ids.len()];
-        let mut packed_idx = 0usize;
-        for (shard_idx, (positions, local_ids)) in per_shard {
-            let count = local_ids.len();
-            let idx_t = backend.tensor_from_i32(&local_ids, &TensorShape::new(vec![count]))?;
-            chunks.push(self.shards[shard_idx].forward(backend, &idx_t)?);
-            for flat_pos in positions {
-                inv_perm[flat_pos] = to_i32(packed_idx)?;
-                packed_idx += 1;
-            }
-        }
-
-        let gathered = concat_axis(backend, &chunks, 0)?;
-        let inv_t = backend.tensor_from_i32(&inv_perm, &TensorShape::new(vec![inv_perm.len()]))?;
-        let flat = backend.take_axis(&gathered, &inv_t, 0)?;
-        Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(self.ple_embed_dim)?])?)
     }
-
-    /// Small-batch decode/verify fast path (`1..=8` tokens): slices `16*L` single rows via
-    /// zero-copy `mx::slice` in exact head order (avoiding 80 MB shard CB flushes) + ONE dequantize.
-    fn lookup_small_batch_fast(
-        &self,
-        backend: &MlxBackend,
-        flat_ids: &[usize],
-        seq_len: usize,
-    ) -> Result<Option<Tensor>, ModelError> {
-        let mut w_rows = Vec::with_capacity(flat_ids.len());
-        let mut s_rows = Vec::with_capacity(flat_ids.len());
-        let mut b_rows = Vec::with_capacity(flat_ids.len());
-        let mut spec: Option<(i32, i32, &str)> = None;
-        for &global_id in flat_ids {
-            let shard_idx = self
-                .shard_offsets
-                .partition_point(|&off| off <= global_id)
-                .saturating_sub(1);
-            let local_id = to_i32(global_id - self.shard_offsets[shard_idx])?;
-            let Some((wr, sr, br, gs, bits, mode)) =
-                self.shards[shard_idx].slice_quantized_row(backend, local_id)?
-            else {
-                return Ok(None);
-            };
-            if let Some(prev) = spec {
-                if prev != (gs, bits, mode) {
-                    return Ok(None);
-                }
-            } else {
-                spec = Some((gs, bits, mode));
-            }
-            w_rows.push(wr);
-            s_rows.push(sr);
-            if let Some(b) = br {
-                b_rows.push(b);
-            }
-        }
-        let Some((group_size, bits, mode)) = spec else {
-            return Ok(None);
-        };
-        let w_cat = concat_axis(backend, &w_rows, 0)?;
-        let s_cat = concat_axis(backend, &s_rows, 0)?;
-        let b_cat = if b_rows.len() == flat_ids.len() {
-            Some(concat_axis(backend, &b_rows, 0)?)
-        } else {
-            None
-        };
-        let flat = backend.dequantize_affine(
-            &w_cat,
-            &s_cat,
-            b_cat.as_ref(),
-            QuantArgs {
-                group_size,
-                bits,
-                mode,
-            },
-        )?;
-        Ok(Some(backend.reshape(
-            &flat,
-            &[1, to_i32(seq_len)?, to_i32(self.ple_embed_dim)?],
-        )?))
-    }
+    Ok(())
 }
 
 fn to_i32(v: usize) -> Result<i32, ModelError> {
     i32::try_from(v).map_err(|_| ModelError::InvalidShape(format!("dimension {v} overflows i32")))
 }
+
+#[cfg(test)]
+#[path = "ple_tests.rs"]
+mod tests;

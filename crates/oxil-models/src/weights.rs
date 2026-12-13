@@ -9,6 +9,8 @@ use serde::Deserialize;
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
+use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
+use crate::mmap_weights::MmapQuantizedTable;
 pub use crate::weights_fuse::SwitchLinearWeights;
 
 #[derive(Debug, Deserialize)]
@@ -21,6 +23,7 @@ pub struct WeightStore {
     model_dir: PathBuf,
     weight_map: HashMap<String, String>,
     shards: HashMap<String, SafetensorsShard>,
+    mmap_shards: HashMap<String, SafetensorsMmap>,
     backend: MlxBackend,
 }
 
@@ -40,6 +43,7 @@ impl WeightStore {
                 model_dir: model_dir.to_path_buf(),
                 weight_map: index.weight_map,
                 shards: HashMap::new(),
+                mmap_shards: HashMap::new(),
                 backend,
             });
         }
@@ -57,6 +61,7 @@ impl WeightStore {
             model_dir: model_dir.to_path_buf(),
             weight_map,
             shards,
+            mmap_shards: HashMap::new(),
             backend,
         })
     }
@@ -184,6 +189,43 @@ impl WeightStore {
         key: &str,
     ) -> Result<SwitchLinearWeights, ModelError> {
         Ok(SwitchLinearWeights::Dense(self.take_tensor(key)?))
+    }
+
+    /// Opens a quantized 2D table directly via zero-copy `mmap` without loading its weights
+    /// into Metal GPU memory.
+    pub fn open_mmap_quantized_table(
+        &mut self,
+        prefix: &str,
+        quant_map: &QuantizationMap,
+    ) -> Result<MmapQuantizedTable, ModelError> {
+        let weight = self.open_mmap_view_2d(&format!("{prefix}.weight"))?;
+        let scales = self.open_mmap_view_2d(&format!("{prefix}.scales"))?;
+        let biases_key = format!("{prefix}.biases");
+        let biases = if self.contains(&biases_key) {
+            Some(self.open_mmap_view_2d(&biases_key)?)
+        } else {
+            None
+        };
+        let spec = resolve_or_default(quant_map, prefix);
+        MmapQuantizedTable::new(weight, scales, biases, &spec)
+    }
+
+    fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
+        let shard_name = self
+            .weight_map
+            .get(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?
+            .clone();
+        if !self.mmap_shards.contains_key(&shard_name) {
+            let shard_path = self.model_dir.join(&shard_name);
+            let mapped = SafetensorsMmap::open(&shard_path)?;
+            self.mmap_shards.insert(shard_name.clone(), mapped);
+        }
+        let shard = self
+            .mmap_shards
+            .get(&shard_name)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        shard.view_2d(key)
     }
 }
 

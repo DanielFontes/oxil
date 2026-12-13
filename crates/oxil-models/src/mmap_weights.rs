@@ -5,9 +5,15 @@
 //! dequantization directly to `MlxBackend::dequantize_affine`, guaranteeing bit-exact
 //! parity (`KL = 0.000`) across every MLX affine bit-width (`2/3/4/5/6/8`-bit).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::thread;
 
 use oxil_backend::{MlxBackend, QuantArgs, RawDType, Tensor, TensorShape};
+
+/// Minimum cache-miss batch size before fanning out concurrent `pread` workers (QD <= 8).
+const PARALLEL_PREAD_THRESHOLD: usize = 8;
+/// Maximum concurrent `pread` worker threads (matches Apple Silicon NVMe queue-depth sweet spot).
+const MAX_PREAD_WORKERS: usize = 8;
 
 use crate::ModelError;
 use crate::config::QuantizationSpec;
@@ -70,6 +76,13 @@ impl MmapQuantizedTable {
             return Err(ModelError::InvalidShape(format!(
                 "invalid quantization spec: bits={}, group_size={}",
                 spec.bits, spec.group_size
+            )));
+        }
+        if weight.cols() == 0 || scales.cols() == 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "quantized table requires non-zero columns: weight={}, scales={}",
+                weight.cols(),
+                scales.cols()
             )));
         }
         if weight.num_rows() != scales.num_rows() {
@@ -143,47 +156,14 @@ impl MmapQuantizedTable {
         }
     }
 
-    fn append_row(
-        &self,
-        table_id: Option<u16>,
-        row: usize,
-        cache: &mut Option<&mut QuantizedRowCache>,
-        w_buf: &mut Vec<u8>,
-        s_buf: &mut Vec<u8>,
-        b_buf: &mut Vec<u8>,
-    ) -> Result<(), ModelError> {
+    fn read_packed_row_pread(&self, row: usize, dst: &mut [u8]) -> Result<(), ModelError> {
         let w_len = self.weight.row_bytes();
         let s_len = self.scales.row_bytes();
-        let b_len = self.biases.as_ref().map_or(0, MmapTensor2D::row_bytes);
-        let cache_key = table_id
-            .zip(u32::try_from(row).ok())
-            .map(|(tid, r)| RowCacheKey::new(tid, r));
-
-        if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key)
-            && let Some(cached) = c.get(key)
-            && cached.len() == w_len + s_len + b_len
-        {
-            w_buf.extend_from_slice(&cached[..w_len]);
-            s_buf.extend_from_slice(&cached[w_len..w_len + s_len]);
-            if b_len > 0 {
-                b_buf.extend_from_slice(&cached[w_len + s_len..]);
-            }
-            return Ok(());
-        }
-
-        let w = self.weight.row_slice(row)?;
-        let s = self.scales.row_slice(row)?;
-        let b = match self.biases.as_ref() {
-            Some(bias) => bias.row_slice(row)?,
-            None => &[],
-        };
-        w_buf.extend_from_slice(w);
-        s_buf.extend_from_slice(s);
-        if !b.is_empty() {
-            b_buf.extend_from_slice(b);
-        }
-        if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key) {
-            c.insert_parts(key, w, s, b);
+        self.weight.read_row_into(row, &mut dst[..w_len])?;
+        self.scales
+            .read_row_into(row, &mut dst[w_len..w_len + s_len])?;
+        if let Some(ref bias) = self.biases {
+            bias.read_row_into(row, &mut dst[w_len + s_len..])?;
         }
         Ok(())
     }
@@ -194,7 +174,7 @@ impl MmapQuantizedTable {
         &self,
         backend: &MlxBackend,
         rows: &[usize],
-        mut cache: Option<&mut QuantizedRowCache>,
+        cache: Option<&mut QuantizedRowCache>,
         table_id: u16,
     ) -> Result<Tensor, ModelError> {
         if rows.is_empty() {
@@ -202,22 +182,15 @@ impl MmapQuantizedTable {
                 "gather_rows requires at least one row index".into(),
             ));
         }
-        let n = rows.len();
-        let mut w_buf = Vec::with_capacity(n * self.weight.row_bytes());
-        let mut s_buf = Vec::with_capacity(n * self.scales.row_bytes());
-        let mut b_buf =
-            Vec::with_capacity(n * self.biases.as_ref().map_or(0, MmapTensor2D::row_bytes));
-        for &row in rows {
-            self.append_row(
-                Some(table_id),
-                row,
-                &mut cache,
-                &mut w_buf,
-                &mut s_buf,
-                &mut b_buf,
-            )?;
-        }
-        dequantize_gathered(backend, self, n, &w_buf, &s_buf, &b_buf)
+        let lookups: Vec<(usize, usize)> = rows.iter().map(|&r| (0usize, r)).collect();
+        gather_homogeneous(
+            backend,
+            std::slice::from_ref(self),
+            self,
+            &lookups,
+            Some(table_id),
+            cache,
+        )
     }
 }
 
@@ -246,27 +219,11 @@ pub fn gather_sharded_rows(
             .ok_or_else(|| ModelError::InvalidShape(format!("table index {tid} out of bounds")))?;
         if tbl.layout() != first_layout {
             homogeneous = false;
-            break;
         }
     }
 
     if homogeneous {
-        let n = lookups.len();
-        let mut w_buf = Vec::with_capacity(n * first.weight.row_bytes());
-        let mut s_buf = Vec::with_capacity(n * first.scales.row_bytes());
-        let mut b_buf =
-            Vec::with_capacity(n * first.biases.as_ref().map_or(0, MmapTensor2D::row_bytes));
-        for &(tid, row) in lookups {
-            tables[tid].append_row(
-                u16::try_from(tid).ok(),
-                row,
-                &mut cache,
-                &mut w_buf,
-                &mut s_buf,
-                &mut b_buf,
-            )?;
-        }
-        return dequantize_gathered(backend, first, n, &w_buf, &s_buf, &b_buf);
+        return gather_homogeneous(backend, tables, first, lookups, None, cache);
     }
 
     let mut per_table: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
@@ -279,7 +236,9 @@ pub fn gather_sharded_rows(
     let mut inv_perm = vec![0_i32; lookups.len()];
     let mut packed_idx = 0usize;
     for (tid, (positions, rows)) in per_table {
-        let tbl = &tables[tid];
+        let tbl = tables
+            .get(tid)
+            .ok_or_else(|| ModelError::InvalidShape(format!("table index {tid} out of bounds")))?;
         let chunk = match u16::try_from(tid) {
             Ok(tid_u16) => tbl.gather_rows(backend, &rows, cache.as_deref_mut(), tid_u16)?,
             Err(_) => tbl.gather_rows(backend, &rows, None, 0)?,
@@ -296,6 +255,142 @@ pub fn gather_sharded_rows(
     Ok(backend.take_axis(&gathered, &inv_t, 0)?)
 }
 
+fn gather_homogeneous(
+    backend: &MlxBackend,
+    tables: &[MmapQuantizedTable],
+    first: &MmapQuantizedTable,
+    lookups: &[(usize, usize)],
+    table_id_override: Option<u16>,
+    mut cache: Option<&mut QuantizedRowCache>,
+) -> Result<Tensor, ModelError> {
+    let n = lookups.len();
+    let w_len = first.weight.row_bytes();
+    let s_len = first.scales.row_bytes();
+    let b_len = first.biases.as_ref().map_or(0, MmapTensor2D::row_bytes);
+    let row_bytes = w_len + s_len + b_len;
+
+    let mut w_buf = vec![0u8; n * w_len];
+    let mut s_buf = vec![0u8; n * s_len];
+    let mut b_buf = vec![0u8; n * b_len];
+    let mut unique_misses: Vec<(usize, usize)> = Vec::new();
+    let mut miss_targets: Vec<(usize, usize)> = Vec::new();
+    let mut miss_map: HashMap<(usize, usize), usize> = HashMap::new();
+
+    let mut write_slot = |pos: usize, slot: &[u8]| {
+        w_buf[pos * w_len..(pos + 1) * w_len].copy_from_slice(&slot[..w_len]);
+        s_buf[pos * s_len..(pos + 1) * s_len].copy_from_slice(&slot[w_len..w_len + s_len]);
+        if b_len > 0 {
+            b_buf[pos * b_len..(pos + 1) * b_len].copy_from_slice(&slot[w_len + s_len..]);
+        }
+    };
+
+    for (pos, &(tid, row)) in lookups.iter().enumerate() {
+        if let Some(&uid) = miss_map.get(&(tid, row)) {
+            miss_targets.push((pos, uid));
+            continue;
+        }
+        let key = make_cache_key(table_id_override, tid, row);
+        if let (Some(c), Some(k)) = (cache.as_deref_mut(), key)
+            && let Some(cached) = c.get(k)
+            && cached.len() == row_bytes
+        {
+            write_slot(pos, cached);
+        } else {
+            let uid = unique_misses.len();
+            unique_misses.push((tid, row));
+            miss_map.insert((tid, row), uid);
+            miss_targets.push((pos, uid));
+        }
+    }
+
+    if !unique_misses.is_empty() {
+        let mut raw_misses = vec![0u8; unique_misses.len() * row_bytes];
+        fetch_misses_pread(tables, &unique_misses, row_bytes, &mut raw_misses)?;
+        if let Some(c) = cache {
+            for (uid, &(tid, row)) in unique_misses.iter().enumerate() {
+                if let Some(k) = make_cache_key(table_id_override, tid, row) {
+                    let s = &raw_misses[uid * row_bytes..(uid + 1) * row_bytes];
+                    c.insert_parts(
+                        k,
+                        &s[..w_len],
+                        &s[w_len..w_len + s_len],
+                        &s[w_len + s_len..],
+                    );
+                }
+            }
+        }
+        for &(pos, uid) in &miss_targets {
+            write_slot(pos, &raw_misses[uid * row_bytes..(uid + 1) * row_bytes]);
+        }
+    }
+
+    dequantize_gathered(backend, first, n, &w_buf, &s_buf, &b_buf)
+}
+
+fn make_cache_key(override_tid: Option<u16>, tid: usize, row: usize) -> Option<RowCacheKey> {
+    let t = override_tid.or_else(|| u16::try_from(tid).ok())?;
+    let r = u32::try_from(row).ok()?;
+    Some(RowCacheKey::new(t, r))
+}
+
+fn fetch_misses_pread(
+    tables: &[MmapQuantizedTable],
+    misses: &[(usize, usize)],
+    row_bytes: usize,
+    dst: &mut [u8],
+) -> Result<(), ModelError> {
+    if row_bytes == 0 {
+        return Ok(());
+    }
+    if misses.len() < PARALLEL_PREAD_THRESHOLD {
+        for (i, &(tid, row)) in misses.iter().enumerate() {
+            tables[tid].read_packed_row_pread(row, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
+        }
+        return Ok(());
+    }
+    let workers = misses.len().min(MAX_PREAD_WORKERS);
+    let chunk_items = misses.len().div_ceil(workers);
+    thread::scope(|scope| -> Result<(), ModelError> {
+        let mut handles = Vec::with_capacity(workers);
+        for (item_chunk, byte_chunk) in misses
+            .chunks(chunk_items)
+            .zip(dst.chunks_mut(chunk_items * row_bytes))
+        {
+            handles.push(scope.spawn(move || -> Result<(), ModelError> {
+                for (j, &(tid, row)) in item_chunk.iter().enumerate() {
+                    let slot = &mut byte_chunk[j * row_bytes..(j + 1) * row_bytes];
+                    tables[tid].read_packed_row_pread(row, slot)?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| ModelError::InvalidShape("parallel pread worker panicked".into()))??;
+        }
+        Ok(())
+    })
+}
+
+fn build_affine_param(
+    backend: &MlxBackend,
+    bytes: &[u8],
+    n_rows: usize,
+    view: &MmapTensor2D,
+    mode: &str,
+) -> Result<Tensor, ModelError> {
+    let raw = backend.tensor_from_raw_bytes(
+        bytes,
+        &TensorShape::new(vec![n_rows, view.cols()]),
+        view.dtype(),
+    )?;
+    Ok(if mode == "affine" && view.dtype() != RawDType::Bf16 {
+        backend.cast_bf16(&raw)?
+    } else {
+        raw
+    })
+}
+
 fn dequantize_gathered(
     backend: &MlxBackend,
     table: &MmapQuantizedTable,
@@ -309,32 +404,12 @@ fn dequantize_gathered(
         &TensorShape::new(vec![n_rows, table.weight.cols()]),
         table.weight.dtype(),
     )?;
-    let raw_s = backend.tensor_from_raw_bytes(
-        s_buf,
-        &TensorShape::new(vec![n_rows, table.scales.cols()]),
-        table.scales.dtype(),
-    )?;
-    let s = if table.mode == "affine" && table.scales.dtype() != RawDType::Bf16 {
-        backend.cast_bf16(&raw_s)?
-    } else {
-        raw_s
-    };
-    let b = if let Some(ref b_view) = table.biases {
-        let raw_b = backend.tensor_from_raw_bytes(
-            b_buf,
-            &TensorShape::new(vec![n_rows, b_view.cols()]),
-            b_view.dtype(),
-        )?;
-        Some(
-            if table.mode == "affine" && b_view.dtype() != RawDType::Bf16 {
-                backend.cast_bf16(&raw_b)?
-            } else {
-                raw_b
-            },
-        )
-    } else {
-        None
-    };
+    let s = build_affine_param(backend, s_buf, n_rows, &table.scales, &table.mode)?;
+    let b = table
+        .biases
+        .as_ref()
+        .map(|bv| build_affine_param(backend, b_buf, n_rows, bv, &table.mode))
+        .transpose()?;
     Ok(backend.dequantize_affine(
         &w,
         &s,

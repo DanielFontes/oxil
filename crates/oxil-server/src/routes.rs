@@ -111,6 +111,8 @@ pub struct HealthResponse {
     pub vision_loaded: bool,
     /// Active live KV quantization mode (`"tq4"` or `"bf16"`).
     pub kv_mode: Option<&'static str>,
+    /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
+    pub ple_offload: Option<&'static str>,
     /// Maximum native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.
@@ -202,25 +204,34 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         MemoryPressureLevel::Soft => "soft",
         MemoryPressureLevel::Hard => "hard",
     };
-    let (loaded_model, mtp_loaded, dflash_loaded, vision_loaded, kv_mode, max_context_tokens) =
-        match state.engine.as_ref() {
-            Some(eng) => {
-                let info = eng.model_info();
-                let kv = match info.kv_mode {
-                    KvQuantMode::TurboQuant4 => "tq4",
-                    KvQuantMode::Bf16 => "bf16",
-                };
-                (
-                    Some(info.model_id.clone()),
-                    info.mtp_loaded,
-                    info.dflash_loaded,
-                    info.vision_loaded,
-                    Some(kv),
-                    Some(info.max_context_tokens),
-                )
-            }
-            None => (None, false, false, false, None, None),
-        };
+    let (
+        loaded_model,
+        mtp_loaded,
+        dflash_loaded,
+        vision_loaded,
+        kv_mode,
+        ple_offload,
+        max_context_tokens,
+    ) = match state.engine.as_ref() {
+        Some(eng) => {
+            let info = eng.model_info();
+            let kv = match info.kv_mode {
+                KvQuantMode::TurboQuant4 => "tq4",
+                KvQuantMode::Bf16 => "bf16",
+            };
+            let ple = info.ple_backing.as_label();
+            (
+                Some(info.model_id.clone()),
+                info.mtp_loaded,
+                info.dflash_loaded,
+                info.vision_loaded,
+                Some(kv),
+                Some(ple),
+                Some(info.max_context_tokens),
+            )
+        }
+        None => (None, false, false, false, None, None, None),
+    };
 
     Json(HealthResponse {
         status: if pressure == MemoryPressureLevel::Hard {
@@ -235,6 +246,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         dflash_loaded,
         vision_loaded,
         kv_mode,
+        ple_offload,
         max_context_tokens,
         phys_footprint_bytes: phys.as_bytes(),
         gpu_active_bytes: gpu.as_bytes(),
@@ -283,4 +295,33 @@ async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsL
         object: "list",
         data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HealthResponse;
+
+    #[test]
+    fn health_response_serializes_ple_offload_variants() -> Result<(), serde_json::Error> {
+        for expected in [Some("mmap"), Some("ram"), None] {
+            let resp = HealthResponse {
+                status: "ok",
+                version: "0.1.1",
+                mlx_version: "0.31.1".to_owned(),
+                loaded_model: expected.map(|_| "Swift-Qwen4".to_owned()),
+                mtp_loaded: false,
+                dflash_loaded: true,
+                vision_loaded: true,
+                kv_mode: expected.map(|_| "tq4"),
+                ple_offload: expected,
+                max_context_tokens: expected.map(|_| 262_144),
+                phys_footprint_bytes: 0,
+                gpu_active_bytes: 0,
+                memory_pressure: "normal",
+            };
+            let v = serde_json::to_value(&resp)?;
+            assert_eq!(v.get("ple_offload").and_then(|x| x.as_str()), expected);
+        }
+        Ok(())
+    }
 }

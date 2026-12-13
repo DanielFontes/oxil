@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
@@ -16,8 +17,10 @@ use crate::ModelError;
 /// Upper bound on `.safetensors` JSON header size (100 MiB, matching the format spec).
 const MAX_SAFETENSORS_HEADER_BYTES: usize = 100 * 1024 * 1024;
 
-/// Read-only POSIX `mmap` handle configured with `MADV_RANDOM` for sparse row reads.
+/// Read-only POSIX `mmap` handle (with retained `File` fd for lock-free concurrent `pread`).
 pub struct MmapFile {
+    path: PathBuf,
+    file: File,
     ptr: *const u8,
     len: usize,
 }
@@ -76,8 +79,16 @@ impl MmapFile {
         // Best-effort hint: disable sequential page readahead for sparse hash lookups.
         // SAFETY: `[mapped, mapped + len)` is a valid mapping just created by `mmap`.
         let _ = unsafe { libc::madvise(mapped, len, libc::MADV_RANDOM) };
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor; `F_RDAHEAD = 0` disables
+            // XNU VFS sequential readahead on the `pread` fast path.
+            let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0) };
+        }
 
         Ok(Self {
+            path: path.to_path_buf(),
+            file,
             ptr: mapped.cast::<u8>().cast_const(),
             len,
         })
@@ -101,6 +112,30 @@ impl MmapFile {
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `[self.ptr, self.ptr + self.len)` remains valid until `Drop::drop`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Reads `dst.len()` bytes at `offset` via lock-free POSIX `pread` (`FileExt::read_exact_at`),
+    /// avoiding macOS `vm_map` page-fault lock serialization under concurrent random reads.
+    pub fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ModelError> {
+        let end = offset
+            .checked_add(dst.len())
+            .filter(|&e| e <= self.len)
+            .ok_or_else(|| {
+                ModelError::InvalidShape(format!(
+                    "pread range [{offset}..+{len}] out of bounds for {file_len}-byte file",
+                    len = dst.len(),
+                    file_len = self.len
+                ))
+            })?;
+        let _ = end;
+        let off_u64 = u64::try_from(offset)
+            .map_err(|_| ModelError::InvalidShape("pread offset overflows u64".into()))?;
+        self.file
+            .read_exact_at(dst, off_u64)
+            .map_err(|source| ModelError::ConfigIo {
+                path: self.path.clone(),
+                source,
+            })
     }
 }
 
@@ -342,5 +377,24 @@ impl MmapTensor2D {
         let start = self.file_start + row * self.row_bytes;
         let end = start + self.row_bytes;
         Ok(&self.file.as_bytes()[start..end])
+    }
+
+    /// Reads `row` into `dst` (`dst.len() == self.row_bytes()`) via concurrent-friendly `pread`.
+    pub fn read_row_into(&self, row: usize, dst: &mut [u8]) -> Result<(), ModelError> {
+        if row >= self.num_rows {
+            return Err(ModelError::InvalidShape(format!(
+                "row index {row} out of bounds for table with {} rows",
+                self.num_rows
+            )));
+        }
+        if dst.len() != self.row_bytes {
+            return Err(ModelError::InvalidShape(format!(
+                "row destination length {} does not match row_bytes {}",
+                dst.len(),
+                self.row_bytes
+            )));
+        }
+        self.file
+            .read_exact_at(self.file_start + row * self.row_bytes, dst)
     }
 }
