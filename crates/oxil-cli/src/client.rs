@@ -25,6 +25,9 @@ pub struct HealthInfo {
     pub vision_loaded: bool,
     /// Active KV quantization mode (`"tq4"` or `"bf16"`).
     pub kv_mode: Option<String>,
+    /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
+    #[serde(default)]
+    pub ple_offload: Option<String>,
     /// Native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.

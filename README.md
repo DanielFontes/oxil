@@ -135,7 +135,12 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 ### Hardware Requirements
 
 - **macOS 14+ on Apple Silicon** (M1 / M2 / M3 / M4 / M5 / M6+)
-- **Unified Memory**: **`48 GB+` recommended** (`Qwen4-35B-A3B` 4-bit weights occupy `~32.7 GB` GPU RAM; `64 GB+` is recommended for 4-slot concurrent agent sessions and `500K-1M` contexts; `32-36 GB` Macs cannot fit the 35B 4-bit model comfortably)
+- **Unified Memory (`v0.1.2` NVMe PLE offload)**:
+  - **`64 GB+` (`full`)**: 4-bit `Swift-Qwen4` + `DFlash2` in full RAM (`~32-43 GiB`), `500K-1M` exact `TQ4` context, 4-slot concurrent pool
+  - **`48 GB` (`high`)**: 4-bit `Swift-Qwen4` in RAM (`128K-256K` exact), or `--ple-offload mmap` (`~22 GiB`) for `500K-1M` context
+  - **`32-36 GB` (`balanced`)**: 4-bit `Swift-Qwen4` + automatic PLE NVMe offload (`21.3 GiB` boot RAM, **`KL = 0.000` bit-exact**, `86-102.6 tok/s` warm / `65.3 tok/s` cold), OR `qwen4-oq3e` 3-bit imatrix (`~18 GiB`) for `500K-1M` exact context
+  - **`24 GB` (`compact`)**: `qwen4-3bit` (`~16 GiB`) or `qwen4-2bit` (`~14 GiB`) + automatic PLE NVMe offload
+  - **`< 24 GB` (`8-18 GB`)**: smaller `Qwen4` / sub-10B architectures planned for `v0.2` (see [ADR 0002](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md))
 - **Runtime**: **`libmlx`** (`brew install mlx`, installed automatically by Homebrew or `install.sh`), optional **`ffmpeg`** (`brew install ffmpeg`, for `video_url` inputs); Rust `1.88+` is only needed if building from source
 
 ### 1. Install `oxil` & pull a supported MLX checkpoint
@@ -158,15 +163,16 @@ git clone https://github.com/zach0028/oxil.git && cd oxil
 make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 ```
 
-**Then verify your Mac and download a checkpoint (`oxil models pull` activates it automatically):**
+**Then inspect your Mac's memory profile and pull a matched checkpoint (`oxil models pull` activates it automatically):**
 
 ```bash
-oxil doctor                # verify chip, unified RAM, libmlx, checkpoints, port, disk
-oxil models pull qwen4     # ungated 4-bit Qwen4-35B-A3B MLX (text + vision, ~32.7 GB)
+oxil doctor                # chip, unified RAM, libmlx, checkpoints, and 3-choice Memory Advisor
+oxil setup                 # interactive profile picker (1 / 2 / 3) tailored to your Mac's RAM
+oxil models pull qwen4     # ungated 4-bit Qwen4-35B-A3B MLX (or: swift-qwen4, qwen4-oq3e, qwen4-3bit, qwen4-2bit)
 oxil models pull dflash2   # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
 ```
 
-> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Accept access on HuggingFace (`gated`), log in once (`hf auth login`), and run `oxil models pull swift-qwen4 && oxil models pull dflash2`.
+> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Pull it directly with `oxil models pull swift-qwen4 && oxil models pull dflash2`.
 
 *(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
@@ -198,8 +204,9 @@ When an API client omits sampling fields (common in Claude Code, OpenWork, and c
 Persist your preferred model path, cache budget, or sampling defaults in `~/.config/oxil/config.json` (precedence: CLI flags > `OXIL_*` env > `config.json` > auto defaults):
 
 ```bash
-oxil config                                # show all 15 keys, effective values, and source
+oxil config                                # show all keys, effective values (incl. auto PLE), and source
 oxil config set model_dir ~/models/Qwen4-35B-A3B-MLX-4bit
+oxil config set ple_offload auto           # auto (mmap <= 40 GB, ram > 40 GB) | ram | mmap
 oxil config set reasoning high             # off | low | high | xhigh
 oxil config set kv_quant tq4               # tq4 | bf16
 oxil config set ssd_max_gb 64              # NVMe cache cap
@@ -375,7 +382,7 @@ oxil/
 │   ├── oxil-models/    # Qwen4 GDN/QSA/MoE/PLE/ViT/MTP/DFlash2, TQ4 KV, native tokenizers
 │   ├── oxil-engine/    # Single-stream Metal worker, 4-slot HotSessionPool, Darwin RAM guard
 │   ├── oxil-server/    # Axum HTTP server (OpenAI + Anthropic SSE, tool calls, vision/video)
-│   ├── oxil-cli/       # Unified `oxil` CLI (daemon, `doctor`, `models`, `cache`, `ask`, `bench`, `config`, `launch`)
+│   ├── oxil-cli/       # Unified `oxil` CLI (daemon, `doctor`, `setup`, `models`, `cache`, `ask`, `bench`, `config`, `launch`)
 │   └── oxil-bench/     # Reproducible parity, KLD, needle, and roofline benchmark harness
 └── scripts/            # bench_mac.py, verify_quality.py, bench_thermal_soak.py, oxil
 ```
@@ -395,4 +402,4 @@ Runs `cargo fmt --check`, `./scripts/check_line_limits.sh` (warns `> 400`, block
   2. Continuous batching (`B > 1`) for parallel agent tool loops.
   3. Lightweight QSA-only persistence for `< 1K` intermediate chat turns so interleaved multi-turn conversations maintain an unbroken `ExactPrefixBoundary` SSD chain across cold restarts.
   4. Full `HumanEval+` (EvalPlus extended test suite) harness integration.
-- **Docs**: [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)
+- **Docs**: [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)

@@ -9,6 +9,7 @@ use crate::discover::{
     find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
     macos_version, sysctl_string, unified_ram_bytes,
 };
+use crate::profiles::{HardwareTier, render_memory_advisor};
 use crate::server::{self, ServerConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,16 @@ pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
     }
 
     println!();
+    if let Some(bytes) = unified_ram_bytes() {
+        let gib = bytes / (1024 * 1024 * 1024);
+        let chip =
+            sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_owned());
+        print!("{}", render_memory_advisor(gib, &chip));
+        println!(
+            "Configure interactively: `oxil setup` | Override PLE: `oxil config set ple_offload auto|ram|mmap`\n"
+        );
+    }
+
     if fails > 0 {
         println!("Summary: {fails} failing check(s), {warns} warning(s).");
         Err("oxil doctor found failing prerequisites".to_owned())
@@ -128,29 +139,35 @@ fn check_ram() -> CheckRow {
         return CheckRow::warn(
             "Unified RAM",
             "could not read sysctl hw.memsize",
-            "verify your Mac has >= 48 GB unified memory",
+            "verify your Mac has >= 24 GB unified memory (32 GB+ recommended for 4-bit)",
         );
     };
     let gib = bytes / (1024 * 1024 * 1024);
-    if gib >= 48 {
-        let note = if gib >= 64 {
-            "64+ GB sweet spot for 4-slot pool and 500K-1M context"
-        } else {
-            "fits 4-bit Qwen4-35B-A3B (~32.7 GB weights)"
-        };
-        CheckRow::ok("Unified RAM", format!("{gib} GB ({note})"))
-    } else if gib >= 36 {
-        CheckRow::warn(
+    match HardwareTier::from_ram_gib(gib) {
+        HardwareTier::Full => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (tight for Qwen4-35B-A3B 4-bit ~32.7 GB weights)"),
-            "close heavy apps or keep short contexts; 48-64 GB+ is recommended",
-        )
-    } else {
-        CheckRow::fail(
+            format!("{gib} GB (64+ GB sweet spot: PLE RAM mode + 4-slot pool + 500K-1M ctx)"),
+        ),
+        HardwareTier::High => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (below 48 GB recommended for 35B 4-bit weights)"),
-            "Qwen4-35B-A3B 4-bit requires ~32.7 GB GPU RAM; 48 GB+ Mac recommended",
-        )
+            format!("{gib} GB (fits 4-bit Qwen4 in RAM ~32 GiB; use PLE mmap for 500K-1M ctx)"),
+        ),
+        HardwareTier::Balanced => CheckRow::ok(
+            "Unified RAM",
+            format!("{gib} GB (fits 4-bit Swift-Qwen4 via auto PLE mmap ~21.3 GiB boot RAM)"),
+        ),
+        HardwareTier::Compact => CheckRow::warn(
+            "Unified RAM",
+            format!(
+                "{gib} GB (tight for 4-bit; fits 3-bit / 2-bit Qwen4 via auto PLE mmap ~15-18 GiB)"
+            ),
+            "run `oxil setup` or `oxil models pull qwen4-3bit`",
+        ),
+        HardwareTier::Limited => CheckRow::fail(
+            "Unified RAM",
+            format!("{gib} GB (below 24 GB minimum for Qwen4-35B)"),
+            "smaller 16 GB friendly models are next on the v0.2 roadmap (see ADR 0002)",
+        ),
     }
 }
 
@@ -249,7 +266,7 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
         return CheckRow::fail(
             "Checkpoints",
             "no Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models",
-            "run `oxil models pull qwen4` (and optionally `oxil models pull dflash2`)",
+            "run `oxil setup` or `oxil models pull swift-qwen4` (optional: `oxil models pull dflash2`)",
         );
     }
     let active_name = pinned
@@ -286,12 +303,13 @@ fn check_server_port(cfg: &ServerConfig) -> CheckRow {
     if let Ok(h) = client::get_health(&cfg.host, cfg.port) {
         let model = h.loaded_model.as_deref().unwrap_or("none");
         let kv = h.kv_mode.as_deref().unwrap_or("-");
+        let ple = h.ple_offload.as_deref().unwrap_or("-");
         let ram = format_bytes(h.phys_footprint_bytes);
         let pres = h.memory_pressure.as_deref().unwrap_or("Normal");
         return CheckRow::ok(
             "Server",
             format!(
-                "running at {} | model={model} | kv={kv} | ram={ram} ({pres})",
+                "running at {} | model={model} | kv={kv} | ple={ple} | ram={ram} ({pres})",
                 cfg.base_url()
             ),
         );

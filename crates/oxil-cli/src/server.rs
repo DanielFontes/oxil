@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub no_dflash: bool,
     /// Live KV cache quantization mode (`tq4` or `bf16`).
     pub kv_quant: String,
+    /// PLE n-gram table storage (`auto`, `ram`, or `mmap`).
+    pub ple_offload: String,
+    /// Compact quantized PLE row LRU cache budget in MiB when `mmap` is active.
+    pub ple_cache_mb: usize,
     /// Semantic chunk token cap (default `4096`).
     pub chunk_tokens: usize,
     /// `NVMe` SSD cache quota in GiB (default `12`).
@@ -80,6 +84,13 @@ impl ServerConfig {
         let kv_quant = env_str("OXIL_KV_QUANT")
             .or(saved.kv_quant)
             .unwrap_or_else(|| "tq4".to_owned());
+        let ple_offload = env_str("OXIL_PLE_OFFLOAD")
+            .or(saved.ple_offload)
+            .map_or_else(|| "auto".to_owned(), |s| s.trim().to_ascii_lowercase());
+        let ple_cache_mb = env_str("OXIL_PLE_CACHE_MB")
+            .and_then(|s| s.parse().ok())
+            .or(saved.ple_cache_mb)
+            .unwrap_or(32);
         let chunk_tokens = env_str("OXIL_CHUNK_TOKENS")
             .and_then(|s| s.parse().ok())
             .or(saved.chunk_tokens)
@@ -116,6 +127,8 @@ impl ServerConfig {
             dflash_dir,
             no_dflash,
             kv_quant,
+            ple_offload,
+            ple_cache_mb,
             chunk_tokens,
             ssd_max_gb,
             cache_dir,
@@ -296,11 +309,12 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
         let gb = h.phys_footprint_bytes as f64 / 1e9;
         let model = h.loaded_model.as_deref().unwrap_or("none");
         let kv = h.kv_mode.as_deref().unwrap_or("n/a");
+        let ple = h.ple_offload.as_deref().unwrap_or("n/a");
         let ctx = h
             .max_context_tokens
             .map_or_else(|| "n/a".to_owned(), |n| format!("{}K", n / 1024));
         println!(
-            "oxil: running (PID {pid}) | model={model} | ctx={ctx} | kv={kv} | \
+            "oxil: running (PID {pid}) | model={model} | ctx={ctx} | kv={kv} | ple={ple} | \
              vision={} | dflash={} | mtp={} | ram={gb:.2} GB",
             h.vision_loaded, h.dflash_loaded, h.mtp_loaded
         );
@@ -332,7 +346,19 @@ pub fn cmd_serve(cfg: &ServerConfig, extra_args: &[String]) -> Result<(), String
     Err(format!("failed to exec {}: {err}", bin.display()))
 }
 
-fn build_server_args(cfg: &ServerConfig, extra_args: &[String]) -> Result<Vec<String>, String> {
+fn has_cli_flag(extra_args: &[String], flag: &str) -> bool {
+    extra_args.iter().any(|arg| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+pub(crate) fn build_server_args(
+    cfg: &ServerConfig,
+    extra_args: &[String],
+) -> Result<Vec<String>, String> {
     let model_dir = resolve_model_dir(cfg)?;
     let mut args = vec![
         "--model-dir".to_owned(),
@@ -350,6 +376,12 @@ fn build_server_args(cfg: &ServerConfig, extra_args: &[String]) -> Result<Vec<St
         "--chunk-tokens".to_owned(),
         cfg.chunk_tokens.to_string(),
     ];
+    if !has_cli_flag(extra_args, "--ple-offload") {
+        args.extend(["--ple-offload".to_owned(), cfg.ple_offload.clone()]);
+    }
+    if !has_cli_flag(extra_args, "--ple-cache-mb") {
+        args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
+    }
     if !cfg.no_dflash
         && let Some(df) = resolve_dflash_dir(cfg)
     {

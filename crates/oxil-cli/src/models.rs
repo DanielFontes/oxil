@@ -66,7 +66,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Download: `oxil models pull swift-qwen4|qwen4|dflash2|qwen4-mtp`"
+        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-3bit|qwen4-2bit|dflash2`"
     );
 }
 
@@ -124,7 +124,8 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
-/// Downloads a preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+/// Downloads a preset (`swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`,
+/// `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
 pub fn cmd_pull(
     target: &str,
     dir: Option<&Path>,
@@ -220,7 +221,8 @@ pub fn cmd_pull(
     Ok(())
 }
 
-/// Resolves a pull shortcut (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `org/repo` to `(repo, folder)`.
+/// Resolves a pull shortcut (`swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`,
+/// `dflash2`, `qwen4-mtp`) or `org/repo` to `(repo, folder)`.
 pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     let mapped = match q.to_ascii_lowercase().as_str() {
@@ -228,6 +230,9 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         "swift" | "swift-qwen4" => "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
         "dflash2" | "dflash" => "RadixArk/Qwen4-35B-A3B-Dflash2",
         "qwen4-mtp" | "oq4e-mtp" | "mtp" => "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp",
+        "qwen4-oq3e" | "oq3e" | "oq3e-mtp" => "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+        "qwen4-3bit" | "3bit" => "mlx-community/Qwen4-35B-A3B-3bit",
+        "qwen4-2bit" | "ad-2bit" | "2bit" => "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-2bit",
         _ => q,
     };
     if let Some((org, repo)) = mapped.split_once('/')
@@ -238,7 +243,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `qwen4`, `dflash2`, `qwen4-mtp`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`, `dflash2`, `qwen4-mtp`, or a HuggingFace `org/repo`."
     ))
 }
 

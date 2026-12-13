@@ -12,6 +12,7 @@ mod discover;
 mod doctor;
 mod models;
 mod plan;
+mod profiles;
 mod server;
 mod sse;
 mod stats;
@@ -115,8 +116,21 @@ enum Commands {
         extra: Vec<String>,
     },
     /// Run Apple Silicon pre-flight diagnostics (chip, RAM, `libmlx`, models, port, disk).
-    #[command(about = "Check Apple Silicon prerequisites, libmlx, checkpoints, port, and cache")]
+    #[command(about = "Check Apple Silicon prerequisites, memory profile, checkpoints, and cache")]
     Doctor,
+    /// Choose a hardware-matched memory & model profile (`1 / 2 / 3`) for your Mac's unified RAM.
+    #[command(about = "Pick a hardware-matched memory & model profile (1/2/3) for your Mac")]
+    Setup {
+        /// Profile option number (`1`, `2`, or `3`) to apply non-interactively.
+        #[arg(long)]
+        choice: Option<u8>,
+        /// Also download the recommended checkpoint for the chosen profile via `oxil models pull`.
+        #[arg(long)]
+        pull: bool,
+        /// Show the resolved profile and settings without modifying `~/.config/oxil/config.json`.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Discover, switch, or download local `Qwen4` and `DFlash2` MLX checkpoints.
     #[command(about = "List, switch, or download local Qwen4 / DFlash2 MLX checkpoints")]
     Models {
@@ -224,12 +238,12 @@ enum ModelsAction {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+    /// Download a preset (`swift-qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (qwen4, swift-qwen4, dflash2, qwen4-mtp) or HuggingFace org/repo"
+        about = "Download a preset (swift-qwen4, qwen4-oq3e, qwen4-3bit, qwen4-2bit, dflash2) or org/repo"
     )]
     Pull {
-        /// Preset (`qwen4`, `swift-qwen4`, `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo`.
+        /// Preset (`swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`, `dflash2`, `qwen4-mtp`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]
@@ -332,6 +346,11 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
         Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
         Commands::Doctor => doctor::cmd_doctor(cfg),
+        Commands::Setup {
+            choice,
+            pull,
+            dry_run,
+        } => profiles::cmd_setup(cfg, choice, pull, dry_run),
         Commands::Models { action } => match action.unwrap_or(ModelsAction::List) {
             ModelsAction::List => {
                 models::cmd_list(cfg);

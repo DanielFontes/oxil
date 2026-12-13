@@ -75,6 +75,7 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
     let pid = server::running_pid(cfg).map_or_else(|| "?".to_owned(), |p| p.to_string());
     let model = h.loaded_model.as_deref().unwrap_or("none");
     let kv = h.kv_mode.as_deref().unwrap_or("-");
+    let ple = h.ple_offload.as_deref().unwrap_or("-");
     let ctx_k = h.max_context_tokens.unwrap_or(0) / 1024;
     let mlx = h.mlx_version.as_deref().unwrap_or("-");
     let drafter = match (h.dflash_loaded, h.mtp_loaded) {
@@ -98,10 +99,11 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
             cfg.base_url()
         ),
     );
+    push_row(out, &format!("Model    : {model} ({ctx_k}K)"));
     push_row(
         out,
         &format!(
-            "Model    : {model} | {ctx_k}K | {kv} | {drafter} | vision={}",
+            "Engine   : kv={kv} | ple={ple} | {drafter} | vision={}",
             h.vision_loaded
         ),
     );

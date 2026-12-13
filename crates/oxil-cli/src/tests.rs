@@ -15,7 +15,7 @@ use crate::configs_extra::{parse_hermes_model_yaml, read_openclaw_backup_primary
 use crate::plan::{IsolatedConfig, build_launch_plan};
 use crate::{Cli, Commands};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn sample_ep() -> ServerEndpoint {
     ServerEndpoint {

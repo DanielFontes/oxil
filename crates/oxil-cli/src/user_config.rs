@@ -5,7 +5,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::discover::{expand_tilde, home_dir, resolve_dflash_dir, resolve_model_dir};
+use crate::discover::{
+    expand_tilde, home_dir, resolve_dflash_dir, resolve_model_dir, unified_ram_bytes,
+};
+use crate::profiles::format_ple_resolution;
 use crate::server::ServerConfig;
 
 /// Persistent overrides stored in `~/.config/oxil/config.json`.
@@ -29,6 +32,12 @@ pub struct UserConfig {
     /// Live KV cache quantization (`tq4` or `bf16`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,
+    /// PLE n-gram table storage (`auto`, `ram`, or `mmap`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ple_offload: Option<String>,
+    /// Compact quantized PLE row cache size in MiB when `mmap` is active (`0` disables cache).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ple_cache_mb: Option<usize>,
     /// `NVMe` SSD cache directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssd_cache_dir: Option<String>,
@@ -165,6 +174,19 @@ fn build_server_rows(
             src("OXIL_KV_QUANT", file_cfg.kv_quant.is_some()),
         ),
         (
+            "ple_offload",
+            format_ple_resolution(
+                &active.ple_offload,
+                unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024)),
+            ),
+            src("OXIL_PLE_OFFLOAD", file_cfg.ple_offload.is_some()),
+        ),
+        (
+            "ple_cache_mb",
+            format!("{} MiB", active.ple_cache_mb),
+            src("OXIL_PLE_CACHE_MB", file_cfg.ple_cache_mb.is_some()),
+        ),
+        (
             "ssd_cache_dir",
             active.cache_dir.display().to_string(),
             src("OXIL_SSD_CACHE_DIR", file_cfg.ssd_cache_dir.is_some()),
@@ -252,6 +274,10 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
         "host" => cfg.host = Some(value.trim().to_owned()),
         "port" => cfg.port = Some(parse_num(value, "port")?),
         "kv_quant" => cfg.kv_quant = Some(parse_enum(value, "kv_quant", &["tq4", "bf16"])?),
+        "ple_offload" => {
+            cfg.ple_offload = Some(parse_enum(value, "ple_offload", &["auto", "ram", "mmap"])?);
+        }
+        "ple_cache_mb" => cfg.ple_cache_mb = Some(parse_num(value, "ple_cache_mb")?),
         "ssd_cache_dir" => cfg.ssd_cache_dir = Some(expand_tilde(value).display().to_string()),
         "ssd_max_gb" => cfg.ssd_max_gb = Some(parse_num(value, "ssd_max_gb")?),
         "chunk_tokens" => {
@@ -309,6 +335,8 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "host" => cfg.host = None,
         "port" => cfg.port = None,
         "kv_quant" => cfg.kv_quant = None,
+        "ple_offload" => cfg.ple_offload = None,
+        "ple_cache_mb" => cfg.ple_cache_mb = None,
         "ssd_cache_dir" => cfg.ssd_cache_dir = None,
         "ssd_max_gb" => cfg.ssd_max_gb = None,
         "chunk_tokens" => cfg.chunk_tokens = None,
