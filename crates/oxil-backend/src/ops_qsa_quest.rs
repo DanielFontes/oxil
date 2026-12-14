@@ -181,9 +181,16 @@ mod tests {
         backend.synchronize()?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         eprintln!("post-warmup 132K 2-level Quest (decode+prefill): {elapsed_ms:.2} ms");
+        // Shared virtualized CI macOS runners execute all Metal unit tests concurrently; allow
+        // 500 ms headroom under CI contention while still catching any real ~1.5-4 s cold JIT pause.
+        let max_ms = if std::env::var_os("CI").is_some() {
+            500.0
+        } else {
+            50.0
+        };
         assert!(
-            elapsed_ms < 50.0,
-            "post-warmup 2-level Quest at 132K took {elapsed_ms:.2} ms (JIT pause not eliminated)"
+            elapsed_ms < max_ms,
+            "post-warmup 2-level Quest at 132K took {elapsed_ms:.2} ms (limit {max_ms:.0} ms; JIT pause not eliminated)"
         );
         Ok(())
     }

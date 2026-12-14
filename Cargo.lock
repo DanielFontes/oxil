@@ -687,7 +687,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oxil-backend"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "oxil-backend",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "libc",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "oxil-backend",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-kv"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "oxil-backend",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-models"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "image",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "oxil-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "clap",
