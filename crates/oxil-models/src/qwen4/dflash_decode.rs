@@ -1,5 +1,6 @@
 //! Lossless greedy and stochastic `DFlash2` (`L = 8`) block-diffusion speculative decode loops.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
@@ -73,6 +74,9 @@ impl DFlash2DraftModel {
         let tap_width = to_i32(tap_layers.len() * self.config().hidden_size)?;
         let temp = sample_cfg.map_or(0.0, |c| c.temperature);
         let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
+        let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
+            .filter(|c| c.has_presence_penalty())
+            .map(|_| HashSet::from([first_token.0]));
 
         let mut cur_tok = first_token;
         let mut verify_steps = 0usize;
@@ -96,7 +100,13 @@ impl DFlash2DraftModel {
                     tap_layers,
                     self.tap_mode(),
                 )?;
-                let next_tok = select_single_token(backend, &logits, sample_cfg, prng.as_mut())?;
+                let next_tok = select_single_token(
+                    backend,
+                    &logits,
+                    sample_cfg,
+                    prng.as_mut(),
+                    seen_tokens.as_ref(),
+                )?;
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 committed_tokens.push(cur_tok);
@@ -137,8 +147,14 @@ impl DFlash2DraftModel {
             )?;
             let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng.as_mut())
             {
-                let target_dists =
-                    SparseDist::from_tensor_rows(backend, &logits, verify_toks.len(), cfg)?;
+                let target_dists = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &logits,
+                    verify_toks.len(),
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &path.tokens[..active_props],
+                )?;
                 verify_stochastic_chain(
                     &path.tokens[..active_props],
                     &path.candidate_ids[..active_props],
@@ -175,6 +191,14 @@ impl DFlash2DraftModel {
             let keep = emitted_drafts + 1;
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            if let Some(seen) = seen_tokens.as_mut() {
+                for &d in &path.tokens[..emitted_drafts] {
+                    seen.insert(d.0);
+                }
+                if !stop {
+                    seen.insert(bonus_or_fix.0);
+                }
+            }
             if let Some(taps) = maybe_taps {
                 let kept_taps = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
                 self.append_context_hidden_lazy(backend, &kept_taps, ring)?;
@@ -213,9 +237,11 @@ pub(super) fn select_single_token(
     logits: &Tensor,
     sample_cfg: Option<MtpSampleConfig>,
     rng: Option<&mut SplitMixRng>,
+    seen_tokens: Option<&HashSet<u32>>,
 ) -> Result<TokenId, ModelError> {
     if let (Some(cfg), Some(r)) = (sample_cfg, rng) {
-        let dists = SparseDist::from_tensor_rows(backend, logits, 1, cfg)?;
+        let dists =
+            SparseDist::from_tensor_rows_penalized(backend, logits, 1, cfg, seen_tokens, &[])?;
         Ok(TokenId(dists[0].sample(r)))
     } else {
         let id = u32::try_from(backend.argmax_last_token(logits)?)

@@ -1,5 +1,6 @@
 //! Adaptive zero-overhead dual-drafter speculative decoding (`DFlash2 L=8` <-> `Lightning MTP k=1`).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
@@ -49,6 +50,9 @@ where
     let hc_width = to_i32(mtp.hc_count * mtp.hidden_size)?;
     let temp = sample_cfg.map_or(0.0, |c| c.temperature);
     let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
+    let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
+        .filter(|c| c.has_presence_penalty())
+        .map(|_| HashSet::from([first_token.0]));
 
     mtp_state.reserve(
         backend,
@@ -82,7 +86,13 @@ where
                 tap_layers,
                 dflash.tap_mode(),
             )?;
-            let next_tok = select_single_token(backend, &logits, sample_cfg, prng.as_mut())?;
+            let next_tok = select_single_token(
+                backend,
+                &logits,
+                sample_cfg,
+                prng.as_mut(),
+                seen_tokens.as_ref(),
+            )?;
             verify_secs += tv.elapsed().as_secs_f64();
             let tc = Instant::now();
             committed_tokens.push(cur_tok);
@@ -148,7 +158,14 @@ where
                 )?;
             let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng.as_mut())
             {
-                let dists = SparseDist::from_tensor_rows(backend, &logits, verify_toks.len(), cfg)?;
+                let dists = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &logits,
+                    verify_toks.len(),
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &path.tokens[..active_props],
+                )?;
                 verify_stochastic_chain(
                     &path.tokens[..active_props],
                     &path.candidate_ids[..active_props],
@@ -184,6 +201,11 @@ where
             let keep = emitted_drafts + 1;
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            if let Some(seen) = seen_tokens.as_mut() {
+                for &tok in &step_emitted {
+                    seen.insert(tok.0);
+                }
+            }
             if let Some(taps) = maybe_taps {
                 let kt = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
                 dflash.append_context_hidden(backend, &kt, ring)?;
@@ -227,7 +249,14 @@ where
                     &mut mtp_state.cache,
                     false,
                 )?;
-                let mut rows = SparseDist::from_tensor_rows(backend, &dl, 1, cfg)?;
+                let mut rows = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &dl,
+                    1,
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &[],
+                )?;
                 let q = rows.swap_remove(0);
                 (TokenId(q.sample(r)), Some(q))
             } else {
@@ -256,7 +285,14 @@ where
             let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r), Some(q)) =
                 (sample_cfg, prng.as_mut(), q_dist.as_ref())
             {
-                let p = SparseDist::from_tensor_rows(backend, &logits, 2, cfg)?;
+                let p = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &logits,
+                    2,
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &[draft_tok],
+                )?;
                 if r.next_unit() * q.prob(draft_tok.0).max(1e-12) <= p[0].prob(draft_tok.0) {
                     (1usize, TokenId(p[1].sample(r)))
                 } else {
@@ -290,6 +326,11 @@ where
             let keep = emitted_drafts + 1;
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            if let Some(seen) = seen_tokens.as_mut() {
+                for &tok in &step_emitted {
+                    seen.insert(tok.0);
+                }
+            }
             if let Some(taps) = maybe_taps {
                 let kt = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
                 deferred.dflash_taps.push(kt);

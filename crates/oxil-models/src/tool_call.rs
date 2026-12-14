@@ -1,10 +1,61 @@
 //! Official `Qwen4` tool-calling protocol encoder (`encoding_qwen4.py`) and XML-ish response parser.
 
 use std::collections::HashMap;
+use std::io;
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::chat_template::{ChatMessage, ChatRole, EncodeSegment};
+
+/// Compact JSON formatter matching Python's default `json.dumps(..., ensure_ascii=False)`
+/// separators (`", "` and `": "`). Combined with `serde_json`'s `preserve_order` feature,
+/// serialized tool schemas and nested parameter values match `encoding_qwen4.py` byte-for-byte.
+struct PythonJsonFormatter;
+
+impl serde_json::ser::Formatter for PythonJsonFormatter {
+    fn begin_array_value<W: io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W: io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W: io::Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// Serializes `value` identically to Python's `json.dumps(value, ensure_ascii=False)`
+/// (insertion key order preserved, `", "` and `": "` separators, UTF-8 verbatim).
+#[must_use]
+pub(crate) fn to_python_json(value: &Value) -> String {
+    let mut buf = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, PythonJsonFormatter);
+    if value.serialize(&mut ser).is_ok()
+        && let Ok(s) = String::from_utf8(buf)
+    {
+        return s;
+    }
+    serde_json::to_string(value).unwrap_or_default()
+}
 
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
@@ -73,7 +124,7 @@ pub(crate) fn append_tools_block_segments(segs: &mut Vec<EncodeSegment>, tools: 
          <tools>\n",
     ));
     for tool in tools {
-        let rendered = serde_json::to_string(tool).unwrap_or_default();
+        let rendered = to_python_json(tool);
         segs.push(EncodeSegment::data(rendered));
         segs.push(EncodeSegment::special("\n"));
     }
@@ -137,7 +188,7 @@ fn normalize_arguments(raw: &str) -> Vec<(String, Value)> {
 fn value_as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => to_python_json(other),
     }
 }
 
@@ -278,6 +329,11 @@ mod tests {
             assert_eq!(tc.arguments["line"], 42);
             assert_eq!(tc.arguments["dry_run"], false);
             assert_eq!(tc.arguments["tags"], serde_json::json!(["a", "b"]));
+            // Key insertion order must be preserved (never alphabetically scrambled).
+            assert_eq!(
+                tc.arguments_json,
+                r#"{"path":"src/main.rs","line":42,"dry_run":false,"tags":["a","b"]}"#
+            );
         }
 
         let empty = parse_qwen4_tool_call_body("\n<function=ping>\n</function>\n", "call_2".into());
@@ -314,5 +370,43 @@ mod tests {
                 }
             }))
         );
+    }
+
+    #[test]
+    fn python_json_formatter_preserves_insertion_order_and_python_separators() {
+        let raw = r#"{"type":"function","function":{"name":"write","description":"Write file (café)","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"extra":{},"empty":[]}}}"#;
+        let val: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        let rendered = to_python_json(&val);
+        assert_eq!(
+            rendered,
+            r#"{"type": "function", "function": {"name": "write", "description": "Write file (café)", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"], "extra": {}, "empty": []}}}"#
+        );
+
+        // Turn-2 replay of multi-param tool call preserves `path` before `content` and Python spacing for nested objects.
+        let body = "\n<function=edit>\n\
+                    <parameter=path>\na.ts\n</parameter>\n\
+                    <parameter=edits>\n[{\"old\": \"x\", \"new\": \"y\"}]\n</parameter>\n\
+                    </function>\n";
+        let parsed = parse_qwen4_tool_call_body(body, "call_9".to_owned());
+        assert!(parsed.is_some());
+        if let Some(tc) = parsed {
+            let mut segs = Vec::new();
+            append_tool_call_segments(
+                &mut segs,
+                &ChatToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: tc.arguments_json,
+                },
+            );
+            let combined: String = segs.into_iter().map(|s| s.text).collect();
+            assert_eq!(
+                combined,
+                "<tool_call>\n<function=edit>\n\
+                 <parameter=path>\na.ts\n</parameter>\n\
+                 <parameter=edits>\n[{\"old\": \"x\", \"new\": \"y\"}]\n</parameter>\n\
+                 </function>\n</tool_call>"
+            );
+        }
     }
 }

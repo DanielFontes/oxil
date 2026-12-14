@@ -45,6 +45,8 @@ pub(crate) async fn chat_completions_handler(
     let messages = convert_messages(&req.messages)?;
     let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
     let effort = state.defaults.resolve_effort(enable_thinking, req_effort);
+    let preserve_thinking = req.resolve_preserve_thinking();
+    let presence_penalty = req.resolve_presence_penalty();
     let max_tokens = req.effective_max_tokens();
     let tools = if req.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
         Vec::new()
@@ -62,6 +64,7 @@ pub(crate) async fn chat_completions_handler(
         req.top_p,
         req.top_k,
         req.seed,
+        presence_penalty,
         stop_sequences,
     );
     let rx = engine
@@ -70,6 +73,7 @@ pub(crate) async fn chat_completions_handler(
             messages,
             tools,
             reasoning_effort: effort,
+            preserve_thinking,
             max_tokens,
             sampling,
             cancel: cancel.clone(),

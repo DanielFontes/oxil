@@ -120,6 +120,9 @@ pub struct ChatInferenceRequest {
     pub tools: Vec<Value>,
     /// Reasoning effort mode controlling `<think>` prompt prefix and stream splitting.
     pub reasoning_effort: ReasoningEffort,
+    /// When `false`, strips historical assistant `reasoning_content` prior to the last `user` turn
+    /// (matching `encoding_qwen4.py::normalize_messages(preserve_thinking=False)`).
+    pub preserve_thinking: bool,
     /// Maximum new tokens to generate.
     pub max_tokens: usize,
     /// Sampling and stop-sequence configuration.

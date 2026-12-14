@@ -1,6 +1,7 @@
 //! Exact lossless stochastic speculative decoding (`Lightning MTP k = 1`, Leviathan et al. 2023)
 //! preserving the exact target `temperature / top_k / top_p` marginal distribution.
 
+use std::collections::HashSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
@@ -23,6 +24,16 @@ pub struct MtpSampleConfig {
     pub top_k: usize,
     /// Optional deterministic PRNG seed.
     pub seed: Option<u64>,
+    /// OpenAI-style presence penalty subtracted once from logits of tokens already generated (`0.0` disables).
+    pub presence_penalty: f32,
+}
+
+impl MtpSampleConfig {
+    /// Returns `true` when a non-zero finite `presence_penalty` is active.
+    #[must_use]
+    pub const fn has_presence_penalty(self) -> bool {
+        self.presence_penalty.is_finite() && self.presence_penalty != 0.0
+    }
 }
 
 pub(super) struct SplitMixRng(u64);
@@ -95,33 +106,98 @@ impl SparseDist {
         Self::truncate_top_p(probs, sum, top_p)
     }
 
-    pub(super) fn from_tensor_rows(
+    pub(super) fn from_tensor_rows_penalized(
         backend: &MlxBackend,
         logits: &Tensor,
         expected_rows: usize,
         cfg: MtpSampleConfig,
+        base_seen: Option<&HashSet<u32>>,
+        row_drafts: &[TokenId],
     ) -> Result<Vec<Self>, ModelError> {
-        let cutoff = 14.0 * cfg.temperature.max(1e-5);
-        let pruned = backend.logits_tail_pruned(logits, cutoff, cfg.top_k)?;
-        // Any token excluded by `max_v - 14 * T` has relative weight `< exp(-14) = 8.3e-7`
-        // (far below bf16 quantization noise), so `r.len() < cfg.top_k` simply means fewer than
-        // `top_k` tokens carry non-negligible probability mass; only overflow (`pruned.is_empty()`)
-        // or an empty row falls back to full-vocab CPU transfer.
-        let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
-        if usable {
-            return Ok(pruned
-                .into_iter()
-                .map(|r| Self::from_candidates(r, cfg))
+        let penalty = if cfg.has_presence_penalty() {
+            cfg.presence_penalty
+        } else {
+            0.0
+        };
+        let max_seen_len = base_seen.map_or(0, HashSet::len) + row_drafts.len();
+        if penalty == 0.0 || max_seen_len == 0 {
+            let cutoff = 14.0 * cfg.temperature.max(1e-5);
+            let pruned = backend.logits_tail_pruned(logits, cutoff, cfg.top_k)?;
+            // Any token excluded by `max_v - 14 * T` has relative weight `< exp(-14) = 8.3e-7`
+            // (far below bf16 quantization noise), so `r.len() < cfg.top_k` simply means fewer than
+            // `top_k` tokens carry non-negligible probability mass; only overflow (`pruned.is_empty()`)
+            // or an empty row falls back to full-vocab CPU transfer.
+            let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
+            if usable {
+                return Ok(pruned
+                    .into_iter()
+                    .map(|r| Self::from_candidates(r, cfg))
+                    .collect());
+            }
+            let flat = logits.to_vec_f32()?;
+            let vocab = flat.len() / expected_rows.max(1);
+            return Ok((0..expected_rows)
+                .map(|r| Self::from_logits(&flat[r * vocab..(r + 1) * vocab], cfg))
                 .collect());
         }
+
+        if penalty > 0.0 && cfg.top_k > 0 {
+            // Subtracting `penalty > 0` from seen tokens lowers `max_logit` by at most `penalty`,
+            // so `v >= max_raw - (14*T + penalty)` retains every post-penalty candidate within
+            // `14*T` of `max_penalized`, and `top_k + max_seen_len` guarantees post-penalty top-K.
+            // Skip GPU pruning when `top_k == 0` or `padded > 4096`, because `logits_tail_pruned`
+            // tightens its histogram threshold at 4096 when `gpu_top_k == 0`, which could drop
+            // unseen tokens whose post-penalty logits beat penalized bin-0 tokens.
+            let padded = cfg.top_k.saturating_add(max_seen_len);
+            if padded <= 4096 {
+                let cutoff = 14.0 * cfg.temperature.max(1e-5) + penalty;
+                let pruned = backend.logits_tail_pruned(logits, cutoff, padded)?;
+                let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
+                if usable {
+                    return Ok(pruned
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, mut row)| {
+                            let extra = &row_drafts[..r.min(row_drafts.len())];
+                            for (id, v) in &mut row {
+                                if token_seen(*id, base_seen, extra) {
+                                    *v -= penalty;
+                                }
+                            }
+                            Self::from_candidates(row, cfg)
+                        })
+                        .collect());
+                }
+            }
+        }
+
         let flat = logits.to_vec_f32()?;
         let vocab = flat.len() / expected_rows.max(1);
         Ok((0..expected_rows)
-            .map(|r| Self::from_logits(&flat[r * vocab..(r + 1) * vocab], cfg))
+            .map(|r| {
+                let extra = &row_drafts[..r.min(row_drafts.len())];
+                Self::from_logits_penalized(
+                    &flat[r * vocab..(r + 1) * vocab],
+                    cfg,
+                    penalty,
+                    base_seen,
+                    extra,
+                )
+            })
             .collect())
     }
 
     fn from_logits(logits: &[f32], cfg: MtpSampleConfig) -> Self {
+        Self::from_logits_penalized(logits, cfg, 0.0, None, &[])
+    }
+
+    fn from_logits_penalized(
+        logits: &[f32],
+        cfg: MtpSampleConfig,
+        penalty: f32,
+        base_seen: Option<&HashSet<u32>>,
+        extra_seen: &[TokenId],
+    ) -> Self {
         if logits.is_empty() {
             return Self {
                 entries: vec![(0, 1.0)],
@@ -131,7 +207,15 @@ impl SparseDist {
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite())
-            .map(|(i, &v)| (u32::try_from(i).unwrap_or(0), v))
+            .map(|(i, &v)| {
+                let id = u32::try_from(i).unwrap_or(0);
+                let adj = if penalty != 0.0 && token_seen(id, base_seen, extra_seen) {
+                    v - penalty
+                } else {
+                    v
+                };
+                (id, adj)
+            })
             .collect();
         Self::from_candidates(kept, cfg)
     }
@@ -229,6 +313,9 @@ impl MtpDraftModel {
             mtp_state.cache.offset + max_new_tokens.min(4_096) + 16,
         )?;
         let mut rng = SplitMixRng::from_seed(cfg.seed);
+        let mut seen_tokens: Option<HashSet<u32>> = cfg
+            .has_presence_penalty()
+            .then(|| HashSet::from([first_token.0]));
 
         let mut cur_tok = first_token;
         let mut pending_h = first_hidden;
@@ -248,7 +335,14 @@ impl MtpDraftModel {
                 let tv = Instant::now();
                 let logits = model.forward(backend, &[cur_tok], target_cache)?;
                 committed_tokens.push(cur_tok);
-                let dists = SparseDist::from_tensor_rows(backend, &logits, 1, cfg)?;
+                let dists = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &logits,
+                    1,
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &[],
+                )?;
                 let next_tok = TokenId(dists[0].sample(&mut rng));
                 verify_secs += tv.elapsed().as_secs_f64();
                 verify_steps += 1;
@@ -267,7 +361,14 @@ impl MtpDraftModel {
                 &mut mtp_state.cache,
                 false,
             )?;
-            let mut q_rows = SparseDist::from_tensor_rows(backend, &draft_logits, 1, cfg)?;
+            let mut q_rows = SparseDist::from_tensor_rows_penalized(
+                backend,
+                &draft_logits,
+                1,
+                cfg,
+                seen_tokens.as_ref(),
+                &[],
+            )?;
             let q_dist = q_rows.swap_remove(0);
             let draft_tok = TokenId(q_dist.sample(&mut rng));
             draft_secs += td.elapsed().as_secs_f64();
@@ -276,7 +377,14 @@ impl MtpDraftModel {
             let verify_toks = [cur_tok, draft_tok];
             let (target_logits, target_hiddens, verify_state) =
                 model.forward_verify_batch_logits(backend, &verify_toks, target_cache)?;
-            let p_rows = SparseDist::from_tensor_rows(backend, &target_logits, 2, cfg)?;
+            let p_rows = SparseDist::from_tensor_rows_penalized(
+                backend,
+                &target_logits,
+                2,
+                cfg,
+                seen_tokens.as_ref(),
+                &[draft_tok],
+            )?;
             let (p0, p1) = (&p_rows[0], &p_rows[1]);
             verify_secs += tv.elapsed().as_secs_f64();
 
@@ -293,6 +401,12 @@ impl MtpDraftModel {
             committed_tokens.push(cur_tok);
             if accepted {
                 committed_tokens.push(draft_tok);
+            }
+            if let Some(seen) = seen_tokens.as_mut() {
+                if accepted {
+                    seen.insert(draft_tok.0);
+                }
+                seen.insert(bonus_or_fix.0);
             }
             commit_secs += tc.elapsed().as_secs_f64();
 
@@ -345,6 +459,10 @@ impl MtpDraftModel {
     }
 }
 
+fn token_seen(id: u32, base_seen: Option<&HashSet<u32>>, extra_seen: &[TokenId]) -> bool {
+    base_seen.is_some_and(|s| s.contains(&id)) || extra_seen.iter().any(|t| t.0 == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +475,7 @@ mod tests {
             top_p: 1.0,
             top_k: 0,
             seed: Some(12345),
+            presence_penalty: 0.0,
         };
         let target_logits = [2.2_f32, 1.5, 0.4, -0.3, 1.1];
         let draft_logits = [1.4_f32, 2.3, 0.9, 0.2, 0.1];
@@ -385,5 +504,27 @@ mod tests {
             tvd < 0.005,
             "stochastic MTP marginal diverged from exact target: TVD={tvd:.5}"
         );
+    }
+
+    #[test]
+    fn presence_penalty_subtracts_once_for_base_and_speculative_prefix_tokens() {
+        let cfg = MtpSampleConfig {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: Some(7),
+            presence_penalty: 1.5,
+        };
+        let logits = [3.0_f32, 2.5, 2.0];
+        let seen = HashSet::from([0u32]);
+        // Row 0 sees {0}: penalized logits = [1.5, 2.5, 2.0] -> token 1 is strictly highest.
+        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
+        assert!(r0.prob(1) > r0.prob(2) && r0.prob(2) > r0.prob(0));
+        // Row 1 also sees draft token 1 (extra_seen = [1]): penalized logits = [1.5, 1.0, 2.0] -> token 2 wins.
+        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
+        assert!(r1.prob(2) > r1.prob(0) && r1.prob(0) > r1.prob(1));
+        // Duplicate token in both base_seen and extra_seen is penalized only ONCE (presence, not frequency).
+        let dup = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(0)]);
+        assert!((dup.prob(0) - r0.prob(0)).abs() < 1e-12);
     }
 }

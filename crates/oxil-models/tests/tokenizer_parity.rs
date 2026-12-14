@@ -5,8 +5,134 @@ use std::path::Path;
 use oxil_backend::TokenId;
 use oxil_models::{
     ChatMessage, ChatRole, ChatToolCall, ModelError, Qwen4Tokenizer, ReasoningEffort,
-    Utf8StreamDecoder, chunk_qwen4_chat, encode_qwen4_chat, encode_qwen4_chat_with_tools,
+    Utf8StreamDecoder, apply_preserve_thinking, chunk_qwen4_chat, encode_qwen4_chat,
+    encode_qwen4_chat_with_tools, render_qwen4_turn_segments_with_tools,
 };
+
+#[test]
+fn tool_schemas_multi_param_calls_and_preserve_thinking_match_encoding_qwen4_exact()
+-> Result<(), serde_json::Error> {
+    let tools: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            {
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "description": "Write UTF-8 text to a file (café).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Target path"},
+                            "content": {"type": "string", "description": "File body"}
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Apply ordered edits.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "old": {"type": "string"},
+                                        "new": {"type": "string"}
+                                    },
+                                    "required": ["old", "new"]
+                                }
+                            }
+                        },
+                        "required": ["path", "edits"]
+                    }
+                }
+            }
+        ]"#,
+    )?;
+    let msgs = vec![
+        ChatMessage::text(ChatRole::System, "You are a coding agent."),
+        ChatMessage::text(ChatRole::User, "Create a.ts"),
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            reasoning_content: Some("Old turn thought.".to_owned()),
+            tool_calls: vec![ChatToolCall {
+                id: "call_1".to_owned(),
+                name: "write".to_owned(),
+                arguments: r#"{"path": "a.ts", "content": "export const x = 1;"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: "ok".to_owned(),
+            parts: Vec::new(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+        },
+        ChatMessage::text(ChatRole::User, "Update a.ts"),
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            reasoning_content: Some("Current turn thought.".to_owned()),
+            tool_calls: vec![ChatToolCall {
+                id: "call_2".to_owned(),
+                name: "edit".to_owned(),
+                arguments: r#"{"path": "a.ts", "edits": [{"old": "1", "new": "2"}]}"#.to_owned(),
+            }],
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: "updated".to_owned(),
+            parts: Vec::new(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_2".to_owned()),
+        },
+    ];
+
+    let render = |m: &[ChatMessage]| -> String {
+        render_qwen4_turn_segments_with_tools(m, &tools, ReasoningEffort::High, true)
+            .into_iter()
+            .flatten()
+            .map(|s| s.text)
+            .collect()
+    };
+
+    let expected_preserve = "<|im_start|>system\nReasoning effort is set to high.\n\n\
+        # Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+        You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
+        {\"type\": \"function\", \"function\": {\"name\": \"write\", \"description\": \"Write UTF-8 text to a file (café).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Target path\"}, \"content\": {\"type\": \"string\", \"description\": \"File body\"}}, \"required\": [\"path\", \"content\"]}}}\n\
+        {\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Apply ordered edits.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"edits\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"old\": {\"type\": \"string\"}, \"new\": {\"type\": \"string\"}}, \"required\": [\"old\", \"new\"]}}}, \"required\": [\"path\", \"edits\"]}}}\n\
+        </tools>\n\nIf you choose to call a function, use exactly this format:\n\
+        <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+        <|im_start|>system\nYou are a coding agent.<|im_end|>\n\
+        <|im_start|>user\nCreate a.ts<|im_end|>\n\
+        <|im_start|>assistant\n<think>Old turn thought.</think><tool_call>\n<function=write>\n<parameter=path>\na.ts\n</parameter>\n<parameter=content>\nexport const x = 1;\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+        <|im_start|>tool\nok\n<|im_end|>\n\
+        <|im_start|>user\nUpdate a.ts<|im_end|>\n\
+        <|im_start|>assistant\n<think>Current turn thought.</think><tool_call>\n<function=edit>\n<parameter=path>\na.ts\n</parameter>\n<parameter=edits>\n[{\"old\": \"1\", \"new\": \"2\"}]\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+        <|im_start|>tool\nupdated\n<|im_end|>\n\
+        <|im_start|>assistant\n<think>";
+    assert_eq!(render(&msgs), expected_preserve);
+
+    let stripped = apply_preserve_thinking(&msgs, false);
+    let expected_stripped =
+        expected_preserve.replace("<think>Old turn thought.</think>", "<think></think>");
+    assert_eq!(render(&stripped), expected_stripped);
+    Ok(())
+}
 
 #[test]
 fn utf8_stream_decoder_handles_split_multibyte_and_emojis() {

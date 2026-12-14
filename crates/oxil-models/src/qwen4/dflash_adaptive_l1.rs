@@ -6,6 +6,7 @@
 //! cleanly to `L = 1` (`~60 tok/s` floor on M1 Max) while deferring `DFlashKvRing` tap updates
 //! into a single batched flush when `DFlash2` re-engages on `</think>`, code fences, or backoff.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, TokenId};
@@ -48,6 +49,9 @@ where
     let tap_width = to_i32(tap_layers.len() * dflash.config().hidden_size)?;
     let temp = sample_cfg.map_or(0.0, |c| c.temperature);
     let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
+    let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
+        .filter(|c| c.has_presence_penalty())
+        .map(|_| HashSet::from([first_token.0]));
 
     let mut policy = AdaptivePolicy::new_l1_fallback(first_token);
     let mut deferred = DeferredSync::new();
@@ -69,7 +73,13 @@ where
                 tap_layers,
                 dflash.tap_mode(),
             )?;
-            let next_tok = select_single_token(backend, &logits, sample_cfg, prng.as_mut())?;
+            let next_tok = select_single_token(
+                backend,
+                &logits,
+                sample_cfg,
+                prng.as_mut(),
+                seen_tokens.as_ref(),
+            )?;
             verify_secs += tv.elapsed().as_secs_f64();
             let tc = Instant::now();
             committed_tokens.push(cur_tok);
@@ -116,7 +126,14 @@ where
             )?;
             let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng.as_mut())
             {
-                let dists = SparseDist::from_tensor_rows(backend, &logits, verify_toks.len(), cfg)?;
+                let dists = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    &logits,
+                    verify_toks.len(),
+                    cfg,
+                    seen_tokens.as_ref(),
+                    &path.tokens[..active_props],
+                )?;
                 verify_stochastic_chain(
                     &path.tokens[..active_props],
                     &path.candidate_ids[..active_props],
@@ -152,6 +169,11 @@ where
             let keep = emitted_drafts + 1;
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            if let Some(seen) = seen_tokens.as_mut() {
+                for &tok in &step_emitted {
+                    seen.insert(tok.0);
+                }
+            }
             if let Some(taps) = maybe_taps {
                 let kt = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
                 if stop {
@@ -185,11 +207,20 @@ where
                 tap_layers,
                 dflash.tap_mode(),
             )?;
-            let next_tok = select_single_token(backend, &logits, sample_cfg, prng.as_mut())?;
+            let next_tok = select_single_token(
+                backend,
+                &logits,
+                sample_cfg,
+                prng.as_mut(),
+                seen_tokens.as_ref(),
+            )?;
             verify_secs += tv.elapsed().as_secs_f64();
 
             produced += 1;
             step_emitted.push(next_tok);
+            if let Some(seen) = seen_tokens.as_mut() {
+                seen.insert(next_tok.0);
+            }
             let stop = !on_token(next_tok);
 
             let tc = Instant::now();

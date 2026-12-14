@@ -9,7 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use oxil_backend::{ByteBudget, ComputeBackend};
-use oxil_models::{MediaConfig, ProcessedMedia, VisionConfig, collect_message_media};
+use oxil_models::{
+    MediaConfig, ProcessedMedia, VisionConfig, apply_preserve_thinking, collect_message_media,
+};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::decode_dispatch::run_decode_loop;
@@ -344,10 +346,13 @@ fn execute_chat_job(
     );
 
     let t_tok = Instant::now();
+    let stripped_messages =
+        (!req.preserve_thinking).then(|| apply_preserve_thinking(&req.messages, false));
+    let effective_messages = stripped_messages.as_deref().unwrap_or(&req.messages);
     let mm_prep = prepare_multimodal_inputs(
         rt,
         &mut job.predecoded_media,
-        &req.messages,
+        effective_messages,
         &req.tools,
         req.reasoning_effort,
     )?;
@@ -360,7 +365,7 @@ fn execute_chat_job(
     } else {
         let chunks = rt.token_cache.chunk_chat_with_tools(
             &rt.tokenizer,
-            &req.messages,
+            effective_messages,
             &req.tools,
             req.reasoning_effort,
             rt.chunk_tokens,
@@ -463,6 +468,9 @@ fn execute_chat_job(
     cache_summary.ssd_total_bytes = rt.store.ssd_bytes_approx();
 
     let t_mat = Instant::now();
+    let draft_desynced = mtp_stats.is_none()
+        && (prefill.mtp_state.is_some() || prefill.dflash_ring.is_some())
+        && committed_tokens.len() > flat_tokens.len();
     save_hot_session(
         &rt.backend,
         &mut rt.hot_pool,
@@ -474,7 +482,7 @@ fn execute_chat_job(
         committed_tokens,
         flat_tokens,
         prefill_snap,
-        cancelled,
+        cancelled || draft_desynced,
     )?;
     rt.backend.clear_cache();
     let materialize_ms = t_mat.elapsed().as_secs_f64() * 1_000.0;

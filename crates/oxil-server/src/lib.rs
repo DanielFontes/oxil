@@ -118,17 +118,33 @@ mod tests {
     fn qwen4_default_sampling_prevents_implicit_greedy_and_honors_explicit_zero() {
         use oxil_models::ReasoningEffort;
         let defs = ServerDefaults::default();
-        let think =
-            defs.resolve_sampling(ReasoningEffort::High, None, None, None, None, Vec::new());
+        let think = defs.resolve_sampling(
+            ReasoningEffort::High,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
         assert!((think.temperature - 1.0).abs() < 1e-6);
         assert!((think.top_p - 0.95).abs() < 1e-6);
         assert_eq!(think.top_k, 20);
+        assert!((think.presence_penalty - 0.0).abs() < 1e-6);
 
-        let direct =
-            defs.resolve_sampling(ReasoningEffort::Off, None, None, None, None, Vec::new());
+        let direct = defs.resolve_sampling(
+            ReasoningEffort::Off,
+            None,
+            None,
+            None,
+            None,
+            Some(1.5),
+            Vec::new(),
+        );
         assert!((direct.temperature - 0.7).abs() < 1e-6);
         assert!((direct.top_p - 0.8).abs() < 1e-6);
         assert_eq!(direct.top_k, 20);
+        assert!((direct.presence_penalty - 1.5).abs() < 1e-6);
 
         let greedy = defs.resolve_sampling(
             ReasoningEffort::High,
@@ -136,9 +152,11 @@ mod tests {
             None,
             None,
             None,
+            Some(f32::NAN),
             Vec::new(),
         );
         assert!((greedy.temperature - 0.0).abs() < 1e-6);
+        assert!((greedy.presence_penalty - 0.0).abs() < 1e-6);
     }
 
     #[test]
@@ -413,6 +431,46 @@ mod tests {
         let block_json = serde_json::to_value(&block)?;
         assert_eq!(block_json["type"], "thinking");
         assert_eq!(block_json["signature"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_thinking_and_presence_penalty_resolution_precedence()
+    -> Result<(), serde_json::Error> {
+        let base: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#)?;
+        assert!(base.resolve_preserve_thinking());
+        assert_eq!(base.resolve_presence_penalty(), None);
+
+        let kwargs: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"preserve_thinking": false},
+                "extra_body": {"presence_penalty": 1.5, "preserve_thinking": true}
+            }"#,
+        )?;
+        assert!(!kwargs.resolve_preserve_thinking());
+        assert_eq!(kwargs.resolve_presence_penalty(), Some(1.5));
+
+        let top_wins: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "preserve_thinking": true,
+                "presence_penalty": 0.5,
+                "chat_template_kwargs": {"preserve_thinking": false},
+                "extra_body": {"presence_penalty": 1.5}
+            }"#,
+        )?;
+        assert!(top_wins.resolve_preserve_thinking());
+        assert_eq!(top_wins.resolve_presence_penalty(), Some(0.5));
+
+        let nested_extra: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "extra_body": {"chat_template_kwargs": {"preserve_thinking": false}}
+            }"#,
+        )?;
+        assert!(!nested_extra.resolve_preserve_thinking());
         Ok(())
     }
 }

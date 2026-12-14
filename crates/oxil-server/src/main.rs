@@ -129,6 +129,10 @@ struct Cli {
     #[arg(long)]
     default_top_k: Option<usize>,
 
+    /// Default `presence_penalty` when requests omit `presence_penalty` (default: 0.0).
+    #[arg(long, allow_hyphen_values = true)]
+    default_presence_penalty: Option<f32>,
+
     /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags.
     #[arg(long)]
     default_reasoning: Option<String>,
@@ -191,6 +195,7 @@ fn build_server_defaults(cli: &Cli) -> ServerDefaults {
         temperature: cli.default_temperature,
         top_p: cli.default_top_p,
         top_k: cli.default_top_k,
+        presence_penalty: cli.default_presence_penalty,
         reasoning_effort: cli
             .default_reasoning
             .as_deref()

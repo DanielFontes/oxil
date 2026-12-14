@@ -24,8 +24,8 @@ use oxil_backend::BackendError;
 use thiserror::Error;
 
 pub use chat_template::{
-    ChatMessage, ChatRole, EncodeSegment, ReasoningEffort, chunk_qwen4_chat,
-    chunk_qwen4_chat_multimodal, chunk_qwen4_chat_with_tools, chunk_raw_tokens,
+    ChatMessage, ChatRole, EncodeSegment, ReasoningEffort, apply_preserve_thinking,
+    chunk_qwen4_chat, chunk_qwen4_chat_multimodal, chunk_qwen4_chat_with_tools, chunk_raw_tokens,
     collect_message_media, encode_qwen4_chat, encode_qwen4_chat_with_tools,
     render_qwen4_turn_segments, render_qwen4_turn_segments_with_tools,
 };

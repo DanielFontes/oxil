@@ -38,77 +38,84 @@ pub(crate) fn run_decode_loop(
         top_p: sampling.top_p,
         top_k: sampling.top_k,
         seed: sampling.seed,
+        presence_penalty: sampling.presence_penalty,
     });
-    match (dflash, dflash_ring, mtp, mtp_state) {
-        (Some(df), Some(ring), Some(mtp_m), Some(ms)) => {
-            let stats = decode_adaptive_dual_streaming(
-                model,
-                df,
-                mtp_m,
-                backend,
-                cache,
-                ring,
-                ms,
-                first_tok,
-                last_hidden,
-                remaining,
-                sample_cfg,
-                committed_tokens,
-                &mut |tok| emitter.push_token(tok),
-            )?;
-            return Ok(Some(stats));
-        }
-        (Some(df), Some(ring), _, _) => {
-            let stats = decode_adaptive_dflash_l1_streaming(
-                model,
-                df,
-                backend,
-                cache,
-                ring,
-                first_tok,
-                remaining,
-                sample_cfg,
-                committed_tokens,
-                &mut |tok| emitter.push_token(tok),
-            )?;
-            return Ok(Some(stats));
-        }
-        (_, _, Some(mtp_model), Some(ms)) => {
-            let stats = if sampling.is_greedy() {
-                mtp_model.decode_greedy_streaming(
+    // Greedy speculative loops use raw GPU `argmax_tokens` without presence penalty;
+    // fall back cleanly to single-token `TokenSampler` only when `temp == 0` AND `presence_penalty != 0`.
+    let can_speculate = !(sampling.is_greedy() && sampling.has_presence_penalty());
+    if can_speculate {
+        match (dflash, dflash_ring, mtp, mtp_state) {
+            (Some(df), Some(ring), Some(mtp_m), Some(ms)) => {
+                let stats = decode_adaptive_dual_streaming(
                     model,
+                    df,
+                    mtp_m,
                     backend,
                     cache,
+                    ring,
                     ms,
                     first_tok,
                     last_hidden,
                     remaining,
-                    1,
+                    sample_cfg,
                     committed_tokens,
-                    |tok| emitter.push_token(tok),
-                )?
-            } else {
-                mtp_model.decode_sampled_streaming(
+                    &mut |tok| emitter.push_token(tok),
+                )?;
+                return Ok(Some(stats));
+            }
+            (Some(df), Some(ring), _, _) => {
+                let stats = decode_adaptive_dflash_l1_streaming(
                     model,
+                    df,
                     backend,
                     cache,
-                    ms,
+                    ring,
                     first_tok,
-                    last_hidden,
                     remaining,
-                    MtpSampleConfig {
-                        temperature: sampling.temperature,
-                        top_p: sampling.top_p,
-                        top_k: sampling.top_k,
-                        seed: sampling.seed,
-                    },
+                    sample_cfg,
                     committed_tokens,
-                    |tok| emitter.push_token(tok),
-                )?
-            };
-            return Ok(Some(stats));
+                    &mut |tok| emitter.push_token(tok),
+                )?;
+                return Ok(Some(stats));
+            }
+            (_, _, Some(mtp_model), Some(ms)) => {
+                let stats = if sampling.is_greedy() {
+                    mtp_model.decode_greedy_streaming(
+                        model,
+                        backend,
+                        cache,
+                        ms,
+                        first_tok,
+                        last_hidden,
+                        remaining,
+                        1,
+                        committed_tokens,
+                        |tok| emitter.push_token(tok),
+                    )?
+                } else {
+                    mtp_model.decode_sampled_streaming(
+                        model,
+                        backend,
+                        cache,
+                        ms,
+                        first_tok,
+                        last_hidden,
+                        remaining,
+                        MtpSampleConfig {
+                            temperature: sampling.temperature,
+                            top_p: sampling.top_p,
+                            top_k: sampling.top_k,
+                            seed: sampling.seed,
+                            presence_penalty: sampling.presence_penalty,
+                        },
+                        committed_tokens,
+                        |tok| emitter.push_token(tok),
+                    )?
+                };
+                return Ok(Some(stats));
+            }
+            _ => {}
         }
-        _ => {}
     }
     let mut cur_tok = first_tok;
     for _ in 0..remaining {

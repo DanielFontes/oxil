@@ -152,12 +152,19 @@ pub struct ChatCompletionRequest {
     /// Optional PRNG seed (`-1` treated as random / unset).
     #[serde(default, deserialize_with = "deserialize_optional_seed")]
     pub seed: Option<u64>,
+    /// Optional OpenAI-style presence penalty (`0.0` disables; Qwen4 `effort=off` preset uses `1.5`).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     /// Optional `Qwen4` reasoning effort (`"off"`, `"low"`, `"high"`, `"xhigh"`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Optional boolean thinking toggle.
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    /// Optional toggle controlling whether historical assistant reasoning prior to the last user
+    /// turn is kept (`true` by default, matching `encoding_qwen4.py`).
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
     /// Optional vLLM / SGLang / `pi-ai` template kwargs (`enable_thinking`, `reasoning_effort`).
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
@@ -209,6 +216,30 @@ impl ChatCompletionRequest {
             })
             .unwrap_or((None, None))
     }
+    /// Resolves `preserve_thinking` using strict tier precedence:
+    /// top-level > `chat_template_kwargs` > `extra_body.preserve_thinking` > `extra_body.chat_template_kwargs` > `true`.
+    #[must_use]
+    pub fn resolve_preserve_thinking(&self) -> bool {
+        self.preserve_thinking
+            .or_else(|| {
+                self.chat_template_kwargs
+                    .as_ref()
+                    .and_then(|k| k.preserve_thinking)
+            })
+            .or_else(|| {
+                self.extra_body
+                    .as_ref()
+                    .and_then(ChatExtraBody::resolve_preserve_thinking)
+            })
+            .unwrap_or(true)
+    }
+
+    /// Resolves `presence_penalty` using top-level > `extra_body`.
+    #[must_use]
+    pub fn resolve_presence_penalty(&self) -> Option<f32> {
+        self.presence_penalty
+            .or_else(|| self.extra_body.as_ref().and_then(|e| e.presence_penalty))
+    }
 }
 
 fn tier_controls(
@@ -235,6 +266,9 @@ pub struct ChatTemplateKwargs {
     /// Optional reasoning effort (`chat_template_kwargs.reasoning_effort`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional toggle to preserve or strip historical assistant reasoning (`chat_template_kwargs.preserve_thinking`).
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
 }
 
 impl ChatTemplateKwargs {
@@ -306,9 +340,23 @@ pub struct ChatExtraBody {
     /// Nested `thinking`.
     #[serde(default)]
     pub thinking: Option<OpenAiThinking>,
+    /// Nested `preserve_thinking`.
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
+    /// Nested `presence_penalty`.
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
 }
 
 impl ChatExtraBody {
+    fn resolve_preserve_thinking(&self) -> Option<bool> {
+        self.preserve_thinking.or_else(|| {
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.preserve_thinking)
+        })
+    }
+
     fn resolve_reasoning_controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
         tier_controls(self.enable_thinking, self.reasoning_effort.as_deref())
             .or_else(|| {

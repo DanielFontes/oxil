@@ -59,6 +59,7 @@ pub(crate) async fn messages_handler(
         req.top_p,
         req.top_k,
         None,
+        None,
         req.stop_sequences,
     );
     let rx = engine
@@ -67,6 +68,7 @@ pub(crate) async fn messages_handler(
             messages,
             tools,
             reasoning_effort: effort,
+            preserve_thinking: true,
             max_tokens: req.max_tokens,
             sampling,
             cancel: cancel.clone(),

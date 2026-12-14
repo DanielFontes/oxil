@@ -164,6 +164,36 @@ impl EncodeSegment {
     }
 }
 
+/// Strips historical assistant `reasoning_content` strictly before the last `ChatRole::User`
+/// turn when `preserve_thinking == false`, matching `encoding_qwen4.py::normalize_messages`.
+///
+/// When `preserve_thinking == true` or no `User` turn exists, messages are returned unchanged.
+#[must_use]
+pub fn apply_preserve_thinking(
+    messages: &[ChatMessage],
+    preserve_thinking: bool,
+) -> Vec<ChatMessage> {
+    if preserve_thinking {
+        return messages.to_vec();
+    }
+    let Some(last_user) = messages.iter().rposition(|m| m.role == ChatRole::User) else {
+        return messages.to_vec();
+    };
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i < last_user && m.role == ChatRole::Assistant && m.reasoning_content.is_some() {
+                let mut stripped = m.clone();
+                stripped.reasoning_content = None;
+                stripped
+            } else {
+                m.clone()
+            }
+        })
+        .collect()
+}
+
 /// Renders `messages` into per-turn segment groups matching `encoding_qwen4.py`.
 #[must_use]
 pub fn render_qwen4_turn_segments(

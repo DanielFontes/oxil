@@ -1,6 +1,8 @@
 //! Token sampling (`greedy`, `top_k`, `top_p`, `temperature`), incremental `<think>` splitting,
 //! and streaming stop-sequence hold-back filtering.
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxil_backend::{MlxBackend, Tensor, TokenId};
@@ -19,6 +21,8 @@ pub struct SamplingParams {
     pub top_k: usize,
     /// Optional deterministic PRNG seed.
     pub seed: Option<u64>,
+    /// OpenAI-style presence penalty subtracted once from logits of tokens already generated (`0.0` disables).
+    pub presence_penalty: f32,
     /// Literal stop strings that terminate generation without emitting the matched string.
     pub stop_sequences: Vec<String>,
 }
@@ -30,6 +34,7 @@ impl Default for SamplingParams {
             top_p: 0.95,
             top_k: 20,
             seed: None,
+            presence_penalty: 0.0,
             stop_sequences: Vec::new(),
         }
     }
@@ -41,12 +46,19 @@ impl SamplingParams {
     pub fn is_greedy(&self) -> bool {
         self.temperature <= 0.0
     }
+
+    /// Returns `true` when a non-zero finite `presence_penalty` is active.
+    #[must_use]
+    pub const fn has_presence_penalty(&self) -> bool {
+        self.presence_penalty.is_finite() && self.presence_penalty != 0.0
+    }
 }
 
-/// Stateful `SplitMix64` sampler supporting GPU argmax fast path and CPU top-k/top-p nucleus sampling.
+/// Stateful `SplitMix64` sampler supporting GPU argmax fast path, presence penalty, and CPU top-k/top-p nucleus sampling.
 pub struct TokenSampler {
     params: SamplingParams,
     rng_state: u64,
+    seen_tokens: HashSet<u32>,
 }
 
 impl TokenSampler {
@@ -64,6 +76,22 @@ impl TokenSampler {
         Self {
             params,
             rng_state: seed,
+            seen_tokens: HashSet::new(),
+        }
+    }
+
+    fn record_emitted(&mut self, tok: TokenId) -> TokenId {
+        if self.params.has_presence_penalty() {
+            self.seen_tokens.insert(tok.0);
+        }
+        tok
+    }
+
+    fn active_penalty(&self) -> f32 {
+        if self.params.has_presence_penalty() && !self.seen_tokens.is_empty() {
+            self.params.presence_penalty
+        } else {
+            0.0
         }
     }
 
@@ -73,52 +101,125 @@ impl TokenSampler {
         backend: &MlxBackend,
         logits: &Tensor,
     ) -> Result<TokenId, EngineError> {
+        let penalty = self.active_penalty();
         if self.params.is_greedy() {
-            let id = u32::try_from(backend.argmax_last_token(logits)?).map_err(|_| {
-                EngineError::Model(oxil_models::ModelError::InvalidShape(
-                    "negative argmax token id".into(),
-                ))
-            })?;
-            return Ok(TokenId(id));
+            if penalty == 0.0 {
+                let id = u32::try_from(backend.argmax_last_token(logits)?).map_err(|_| {
+                    EngineError::Model(oxil_models::ModelError::InvalidShape(
+                        "negative argmax token id".into(),
+                    ))
+                })?;
+                return Ok(self.record_emitted(TokenId(id)));
+            }
+            if penalty > 0.0 {
+                let padded = 1usize.saturating_add(self.seen_tokens.len());
+                if padded <= 4096 {
+                    let mut pruned = backend.logits_tail_pruned(logits, penalty + 1e-3, padded)?;
+                    if let Some(row) = pruned.pop()
+                        && let Some(tok) = self.argmax_penalized_candidates(&row, penalty)
+                    {
+                        return Ok(self.record_emitted(tok));
+                    }
+                }
+            }
+            let values = logits.to_vec_f32()?;
+            return Ok(self.sample_from_slice(&values));
         }
-        let cutoff = 14.0 * self.params.temperature.max(1e-5);
-        let mut pruned = backend.logits_tail_pruned(logits, cutoff, self.params.top_k)?;
-        if let Some(row) = pruned.pop()
-            && !row.is_empty()
-        {
-            return Ok(self.sample_from_candidates(row));
+
+        let gpu_fast_ok = if penalty == 0.0 {
+            Some(self.params.top_k)
+        } else if penalty > 0.0 && self.params.top_k > 0 {
+            let padded = self.params.top_k.saturating_add(self.seen_tokens.len());
+            (padded <= 4096).then_some(padded)
+        } else {
+            None
+        };
+        if let Some(gpu_top_k) = gpu_fast_ok {
+            let cutoff = 14.0 * self.params.temperature.max(1e-5) + penalty;
+            let mut pruned = backend.logits_tail_pruned(logits, cutoff, gpu_top_k)?;
+            if let Some(row) = pruned.pop()
+                && !row.is_empty()
+            {
+                let tok = self.sample_from_candidates(row, penalty);
+                return Ok(self.record_emitted(tok));
+            }
         }
         let values = logits.to_vec_f32()?;
         Ok(self.sample_from_slice(&values))
     }
 
-    fn sample_from_candidates(&mut self, raw: Vec<(u32, f32)>) -> TokenId {
+    fn argmax_penalized_candidates(&self, raw: &[(u32, f32)], penalty: f32) -> Option<TokenId> {
+        let mut best: Option<(u32, f32)> = None;
+        for &(id, v) in raw {
+            if !v.is_finite() {
+                continue;
+            }
+            let adj = if self.seen_tokens.contains(&id) {
+                v - penalty
+            } else {
+                v
+            };
+            match best {
+                None => best = Some((id, adj)),
+                Some((best_id, best_val)) => match adj.total_cmp(&best_val) {
+                    Ordering::Greater => best = Some((id, adj)),
+                    Ordering::Equal if id < best_id => best = Some((id, adj)),
+                    Ordering::Equal | Ordering::Less => {}
+                },
+            }
+        }
+        best.map(|(id, _)| TokenId(id))
+    }
+
+    fn sample_from_candidates(&mut self, raw: Vec<(u32, f32)>, penalty: f32) -> TokenId {
         let inv_temp = 1.0 / self.params.temperature.max(1e-5);
         let candidates: Vec<(usize, f32)> = raw
             .into_iter()
             .filter(|(_, v)| v.is_finite())
-            .map(|(i, v)| (i as usize, v * inv_temp))
+            .map(|(i, v)| {
+                let adj = if penalty != 0.0 && self.seen_tokens.contains(&i) {
+                    v - penalty
+                } else {
+                    v
+                };
+                (i as usize, adj * inv_temp)
+            })
             .collect();
         self.sample_scaled_candidates(candidates)
     }
 
-    /// Samples one token ID from a flat logit slice using temperature, top-k, and top-p.
+    /// Samples one token ID from a flat logit slice using temperature, presence penalty, top-k, and top-p.
     #[must_use]
     pub fn sample_from_slice(&mut self, logits: &[f32]) -> TokenId {
         if logits.is_empty() {
             return TokenId(0);
         }
+        let penalty = self.active_penalty();
         if self.params.is_greedy() {
-            return argmax_slice(logits);
+            let tok = if penalty == 0.0 {
+                argmax_slice(logits)
+            } else {
+                argmax_slice_penalized(logits, penalty, &self.seen_tokens)
+            };
+            return self.record_emitted(tok);
         }
         let inv_temp = 1.0 / self.params.temperature.max(1e-5);
         let candidates: Vec<(usize, f32)> = logits
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite())
-            .map(|(i, &v)| (i, v * inv_temp))
+            .map(|(i, &v)| {
+                let id = u32::try_from(i).unwrap_or(0);
+                let adj = if penalty != 0.0 && self.seen_tokens.contains(&id) {
+                    v - penalty
+                } else {
+                    v
+                };
+                (i, adj * inv_temp)
+            })
             .collect();
-        self.sample_scaled_candidates(candidates)
+        let tok = self.sample_scaled_candidates(candidates);
+        self.record_emitted(tok)
     }
 
     fn sample_scaled_candidates(&mut self, mut candidates: Vec<(usize, f32)>) -> TokenId {
@@ -191,6 +292,20 @@ fn argmax_slice(logits: &[f32]) -> TokenId {
     for (i, &v) in logits.iter().enumerate() {
         if v > best_val {
             best_val = v;
+            best_idx = i;
+        }
+    }
+    TokenId(u32::try_from(best_idx).unwrap_or(0))
+}
+
+fn argmax_slice_penalized(logits: &[f32], penalty: f32, seen: &HashSet<u32>) -> TokenId {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        let id = u32::try_from(i).unwrap_or(0);
+        let adj = if seen.contains(&id) { v - penalty } else { v };
+        if adj > best_val {
+            best_val = adj;
             best_idx = i;
         }
     }
@@ -345,6 +460,7 @@ mod tests {
             top_p: 0.9,
             top_k: 2,
             seed: Some(42),
+            presence_penalty: 0.0,
             stop_sequences: Vec::new(),
         };
         let mut s1 = TokenSampler::new(params.clone());
@@ -355,6 +471,33 @@ mod tests {
             assert_eq!(a, b);
             assert!(a == TokenId(1) || a == TokenId(3));
         }
+    }
+
+    #[test]
+    fn presence_penalty_penalizes_each_generated_token_once() {
+        let logits = [0.0_f32, 4.0, 3.0, 2.0];
+        let mut greedy = TokenSampler::new(SamplingParams {
+            temperature: 0.0,
+            presence_penalty: 1.5,
+            ..SamplingParams::default()
+        });
+        // Step 0: nothing seen -> token 1 (4.0) wins.
+        assert_eq!(greedy.sample_from_slice(&logits), TokenId(1));
+        // Step 1: {1} seen -> [0.0, 2.5, 3.0, 2.0] -> token 2 (3.0) wins.
+        assert_eq!(greedy.sample_from_slice(&logits), TokenId(2));
+        // Step 2: {1, 2} seen -> [0.0, 2.5, 1.5, 2.0] -> token 1 (2.5) wins again (penalized once, not twice).
+        assert_eq!(greedy.sample_from_slice(&logits), TokenId(1));
+        // Step 3: still {1, 2} seen -> token 1 (2.5) stays highest.
+        assert_eq!(greedy.sample_from_slice(&logits), TokenId(1));
+
+        // Negative presence_penalty rewards repeating the previously emitted token.
+        let mut repeat = TokenSampler::new(SamplingParams {
+            temperature: 0.0,
+            presence_penalty: -2.0,
+            ..SamplingParams::default()
+        });
+        assert_eq!(repeat.sample_from_slice(&[0.0, 3.0, 2.5]), TokenId(1));
+        assert_eq!(repeat.sample_from_slice(&[0.0, 1.0, 2.5]), TokenId(1));
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub struct ServerDefaults {
     pub top_p: Option<f32>,
     /// Optional default `top_k` override.
     pub top_k: Option<usize>,
+    /// Optional default `presence_penalty` override (`0.0` when unset).
+    pub presence_penalty: Option<f32>,
     /// Optional default reasoning effort when client sends neither `enable_thinking` nor `reasoning_effort`.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -61,6 +63,7 @@ impl ServerDefaults {
 
     /// Resolves `SamplingParams` using client overrides -> server defaults -> `Qwen4` official presets.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_sampling(
         &self,
         effort: ReasoningEffort,
@@ -68,16 +71,22 @@ impl ServerDefaults {
         top_p: Option<f32>,
         top_k: Option<usize>,
         seed: Option<u64>,
+        presence_penalty: Option<f32>,
         stop_sequences: Vec<String>,
     ) -> oxil_engine::SamplingParams {
         let thinking = effort != ReasoningEffort::Off;
         let qwen_temp = if thinking { 1.0 } else { 0.7 };
         let qwen_top_p = if thinking { 0.95 } else { 0.8 };
+        let penalty = presence_penalty
+            .filter(|v| v.is_finite())
+            .or_else(|| self.presence_penalty.filter(|v| v.is_finite()))
+            .unwrap_or(0.0);
         oxil_engine::SamplingParams {
             temperature: temperature.or(self.temperature).unwrap_or(qwen_temp),
             top_p: top_p.or(self.top_p).unwrap_or(qwen_top_p),
             top_k: top_k.or(self.top_k).unwrap_or(20),
             seed,
+            presence_penalty: penalty,
             stop_sequences,
         }
     }
