@@ -1,15 +1,23 @@
 //! Anthropic `/v1/messages` request and response DTOs (text, thinking, `tool_use`, images, videos).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::schema::deserialize_null_default;
 use crate::sse::OxilMetricsJson;
+
+fn deserialize_null_default_max_tokens<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or_else(default_max_tokens))
+}
 
 /// Anthropic `/v1/messages` request payload.
 #[derive(Debug, Deserialize)]
 pub struct AnthropicMessagesRequest {
     /// Target model identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub model: String,
     /// Optional top-level system prompt (plain string or content blocks).
     #[serde(default)]
@@ -17,13 +25,16 @@ pub struct AnthropicMessagesRequest {
     /// Ordered conversation turns (`user` / `assistant`).
     pub messages: Vec<AnthropicMessage>,
     /// Optional Anthropic tool schemas (`{ name, description, input_schema }`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Value>,
     /// Optional tool choice control (`{ "type": "auto" | "any" | "none" | "tool" }`).
     #[serde(default)]
     pub tool_choice: Option<Value>,
     /// Maximum tokens to generate.
-    #[serde(default = "default_max_tokens")]
+    #[serde(
+        default = "default_max_tokens",
+        deserialize_with = "deserialize_null_default_max_tokens"
+    )]
     pub max_tokens: usize,
     /// Sampling temperature.
     #[serde(default)]
@@ -35,10 +46,10 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub top_k: Option<usize>,
     /// Literal stop sequences.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stop_sequences: Vec<String>,
     /// Enable Anthropic Server-Sent Events streaming.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
     /// Optional extended thinking control (`{ "type": "enabled" | "adaptive" | "disabled" }`).
     #[serde(default)]
@@ -73,9 +84,12 @@ pub enum AnthropicSystem {
 /// Anthropic `thinking` configuration block.
 #[derive(Debug, Deserialize)]
 pub struct AnthropicThinking {
-    /// `"enabled"` or `"disabled"`.
+    /// `"enabled"`, `"adaptive"`, or `"disabled"`.
     #[serde(rename = "type")]
     pub kind: String,
+    /// Optional thinking token budget (`Some(0)` disables thinking).
+    #[serde(default)]
+    pub budget_tokens: Option<usize>,
 }
 
 /// Single Anthropic conversation message.

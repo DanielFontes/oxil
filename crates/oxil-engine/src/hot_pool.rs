@@ -1,20 +1,22 @@
-//! Multi-session LRU [`HotSessionPool`] keeping up to 4 concurrent `OpenCode` sessions or
+//! Multi-session LRU [`HotSessionPool`] keeping concurrent `OpenCode` sessions or
 //! sub-agents hot in RAM simultaneously without cross-session eviction or rewind ping-pong.
 
 use oxil_backend::TokenId;
 
 use crate::hot_prefill::HotSession;
 
-/// Maximum concurrent live sessions / sub-agents retained hot in RAM.
+/// Default maximum concurrent live sessions / sub-agents retained hot in RAM.
 pub(crate) const MAX_HOT_SESSIONS: usize = 4;
-/// Total live KV + indexer + GDN RAM budget across all pooled hot sessions (`6 GiB`).
+/// Default maximum rewind checkpoints retained inside each [`HotSession`].
+pub(crate) const DEFAULT_HOT_CHECKPOINTS: usize = 4;
+/// Default total live KV + indexer + GDN RAM budget across all pooled hot sessions (`6 GiB`).
 pub(crate) const MAX_POOL_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Side requests at or below this prompt length (e.g., `OpenCode` title calls) stay `parked_side`.
 const EPHEMERAL_SIDE_MAX_TOKENS: usize = 2_048;
 /// Minimum active hot session length protected from eviction by ephemeral side requests.
 const PROTECTED_HOT_MIN_TOKENS: usize = 2_048;
-/// Approximate fixed per-session GDN recurrent state footprint (`~64 MiB`).
-const GDN_STATE_EST_BYTES: u64 = 64 * 1024 * 1024;
+/// Fallback per-session GDN recurrent state footprint when cache tensors are not yet populated.
+const GDN_STATE_EST_BYTES: u64 = 72 * 1024 * 1024;
 /// Approximate TQ4 KV + QSA indexer bytes per live token (`~6.25 KB/tok`).
 const EST_BYTES_PER_TOKEN: u64 = 6_400;
 /// Maximum discarded tokens for an in-place `hot_rewind` when SSD can fork into a free slot.
@@ -50,16 +52,22 @@ struct SlotSummary<'a> {
 pub(crate) struct HotSessionPool {
     slots: Vec<HotSession>,
     max_pool_bytes: u64,
+    max_slots: usize,
+    max_checkpoints: usize,
     last_active_checkpoints: usize,
 }
 
 impl HotSessionPool {
     #[allow(dead_code)]
     pub(crate) const fn new() -> Self {
-        Self::with_budget(MAX_POOL_BYTES)
+        Self::with_limits(MAX_POOL_BYTES, MAX_HOT_SESSIONS, DEFAULT_HOT_CHECKPOINTS)
     }
 
-    pub(crate) const fn with_budget(max_pool_bytes: u64) -> Self {
+    pub(crate) const fn with_limits(
+        max_pool_bytes: u64,
+        max_slots: usize,
+        max_checkpoints: usize,
+    ) -> Self {
         Self {
             slots: Vec::new(),
             max_pool_bytes: if max_pool_bytes == 0 {
@@ -67,8 +75,27 @@ impl HotSessionPool {
             } else {
                 max_pool_bytes
             },
+            max_slots: if max_slots == 0 {
+                MAX_HOT_SESSIONS
+            } else {
+                max_slots
+            },
+            max_checkpoints: if max_checkpoints == 0 {
+                DEFAULT_HOT_CHECKPOINTS
+            } else {
+                max_checkpoints
+            },
             last_active_checkpoints: 0,
         }
+    }
+
+    pub(crate) const fn max_checkpoints(&self) -> usize {
+        self.max_checkpoints
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     pub(crate) fn last_active_checkpoints(&self) -> usize {
@@ -80,7 +107,7 @@ impl HotSessionPool {
     }
 
     pub(crate) fn has_free_slot(&self) -> bool {
-        self.slots.len() < MAX_HOT_SESSIONS
+        self.slots.len() < self.max_slots
     }
 
     /// Evaluates all live slots against `incoming` and `ssd_prefix_tokens`.
@@ -100,7 +127,12 @@ impl HotSessionPool {
                 cp_lens: cps.as_slice(),
             })
             .collect();
-        decide_pool_match(&summaries, incoming.len(), ssd_prefix_tokens)
+        decide_pool_match(
+            &summaries,
+            incoming.len(),
+            ssd_prefix_tokens,
+            self.max_slots,
+        )
     }
 
     /// Removes and returns slot `idx` for active execution.
@@ -115,7 +147,7 @@ impl HotSessionPool {
             (incoming_tokens as u64).saturating_mul(EST_BYTES_PER_TOKEN) + GDN_STATE_EST_BYTES;
         let mut evicted = false;
         while !self.slots.is_empty()
-            && (self.slots.len() >= MAX_HOT_SESSIONS
+            && (self.slots.len() >= self.max_slots
                 || self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes)
         {
             self.slots.remove(0);
@@ -128,29 +160,89 @@ impl HotSessionPool {
     pub(crate) fn push_mru(&mut self, session: HotSession) {
         self.last_active_checkpoints = session.checkpoints.len();
         self.slots.push(session);
-        while self.slots.len() > MAX_HOT_SESSIONS
+        while self.slots.len() > self.max_slots
             || (self.slots.len() > 1 && self.total_bytes() > self.max_pool_bytes)
         {
             self.slots.remove(0);
         }
     }
+
+    /// Drops all unshared rewind checkpoints across every slot, keeping only the zero-copy
+    /// trailing checkpoint whose `token_len == live_tokens.len()`.
+    ///
+    /// Preserves `HotLive` continuity on every slot while immediately releasing `~72 MiB` per
+    /// dropped GDN checkpoint under `Soft` / `Hard` memory pressure.
+    pub(crate) fn trim_checkpoints_all(&mut self) -> usize {
+        let mut dropped = 0usize;
+        for slot in &mut self.slots {
+            let live_len = slot.live_tokens.len();
+            let before = slot.checkpoints.len();
+            slot.checkpoints.retain(|c| c.token_len == live_len);
+            dropped += before.saturating_sub(slot.checkpoints.len());
+        }
+        if let Some(mru) = self.slots.last() {
+            self.last_active_checkpoints = mru.checkpoints.len();
+        }
+        dropped
+    }
+
+    /// Evicts all older LRU slots while keeping the single MRU active session warm.
+    pub(crate) fn evict_lru_keeping_mru(&mut self) -> usize {
+        let mut dropped = 0usize;
+        while self.slots.len() > 1 {
+            self.slots.remove(0);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// Evicts every resident hot session slot (last-resort `Hard` pressure reclamation).
+    pub(crate) fn evict_all(&mut self) -> usize {
+        let dropped = self.slots.len();
+        self.slots.clear();
+        self.last_active_checkpoints = 0;
+        dropped
+    }
 }
 
 impl HotSession {
     pub(crate) fn approx_bytes(&self) -> u64 {
-        let mtp_kv = self
+        let gdn_live = self.cache.gdn_nbytes();
+        let live_gdn = if gdn_live > 0 {
+            gdn_live
+        } else {
+            GDN_STATE_EST_BYTES
+        };
+        let mtp_bytes = self
             .mtp_state
             .as_ref()
-            .map_or(0, |m| (m.cache.offset as u64).saturating_mul(600));
+            .map_or(0, oxil_models::HotMtpState::approx_bytes);
         let df_bytes = self
             .dflash_ring
             .as_ref()
             .map_or(0, oxil_models::DFlashKvRing::nbytes);
+        // Trailing checkpoint with `token_len == live_tokens.len()` aliases live tensors (`0` extra
+        // GPU bytes); earlier checkpoints hold distinct GDN + DFlash2 state snapshots.
+        let unshared_cp_bytes: u64 = self
+            .checkpoints
+            .iter()
+            .filter(|c| c.token_len < self.live_tokens.len())
+            .map(|c| {
+                c.snap.approx_bytes()
+                    + c.mtp_snap
+                        .as_ref()
+                        .map_or(0, oxil_models::HotMtpSnap::approx_bytes)
+                    + c.dflash_snap
+                        .as_ref()
+                        .map_or(0, oxil_models::DFlashKvSnap::approx_bytes)
+            })
+            .sum();
         self.cache.kv_nbytes()
             + self.cache.indexer_nbytes()
-            + mtp_kv
+            + live_gdn
+            + mtp_bytes
             + df_bytes
-            + GDN_STATE_EST_BYTES
+            + unshared_cp_bytes
     }
 }
 
@@ -158,6 +250,7 @@ fn decide_pool_match(
     slots: &[SlotSummary<'_>],
     incoming_len: usize,
     ssd_prefix_tokens: usize,
+    max_slots: usize,
 ) -> PoolDecision {
     if slots.is_empty() {
         return PoolDecision::Miss {
@@ -211,7 +304,7 @@ fn decide_pool_match(
         // fork, allocate a new slot so both parent and sub-agent stay 100% `hot_live`!
         if rewind > MAX_INPLACE_REWIND_FOR_FORK
             && ssd_prefix_tokens.saturating_add(256) >= matched
-            && (slots.len() < MAX_HOT_SESSIONS || slot_idx > 0)
+            && (slots.len() < max_slots || slot_idx > 0)
         {
             return PoolDecision::Miss {
                 diverged_at: Some(lcp),
@@ -239,7 +332,7 @@ fn decide_pool_match(
     PoolDecision::Miss {
         diverged_at: best_lcp,
         parked_side: false,
-        reason: if slots.len() < MAX_HOT_SESSIONS {
+        reason: if slots.len() < max_slots {
             "new_slot"
         } else {
             "diverged"
@@ -270,121 +363,5 @@ fn select_rewind_checkpoint_idx(
 }
 
 #[cfg(test)]
-mod tests {
-    use oxil_backend::TokenId;
-
-    use super::{
-        PoolDecision, SlotSummary, common_prefix_len, decide_pool_match,
-        select_rewind_checkpoint_idx, should_preserve_hot_session,
-    };
-
-    #[test]
-    fn protects_large_hot_session_from_ephemeral_side_calls() {
-        assert!(should_preserve_hot_session(320, 15_000));
-        assert!(should_preserve_hot_session(2_048, 4_096));
-        assert!(!should_preserve_hot_session(3_000, 15_000));
-        assert!(!should_preserve_hot_session(1_500, 2_500));
-        assert!(!should_preserve_hot_session(200, 1_000));
-    }
-
-    #[test]
-    fn rewind_checkpoint_recovers_after_cancel_and_shorter_edited_prompt() {
-        let checkpoints = [50_370, 51_949, 51_980, 53_065];
-        assert_eq!(
-            select_rewind_checkpoint_idx(&checkpoints, 53_043, 53_063),
-            Some(2)
-        );
-        assert_eq!(
-            select_rewind_checkpoint_idx(&checkpoints, 17_733, 53_063),
-            None
-        );
-        let a = [TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
-        let b = [TokenId(1), TokenId(2), TokenId(9)];
-        assert_eq!(common_prefix_len(&a, &b), 2);
-    }
-
-    #[test]
-    fn routes_two_concurrent_opencode_sessions_and_subagent_fork_without_eviction() {
-        // Parent A at 58,787 with checkpoint at 17,747; Sub-agent B arrives branching at 17,747
-        // while SSD already holds 17,743 tokens -> must fork into a new slot, NOT destroy Parent A!
-        let parent_cps = [17_747_usize, 58_368, 58_787];
-        let s0 = [SlotSummary {
-            live_len: 58_787,
-            lcp: 17_754,
-            cp_lens: &parent_cps,
-        }];
-        assert_eq!(
-            decide_pool_match(&s0, 19_713, 17_743),
-            PoolDecision::Miss {
-                diverged_at: Some(17_754),
-                parked_side: false,
-                reason: "fork_new_slot",
-            }
-        );
-
-        // Once both Parent A (58,787) and Sub-agent B (19,768) live in the pool, each hits hot_live!
-        let child_cps = [17_747_usize, 19_713, 19_768];
-        let both_for_a = [
-            SlotSummary {
-                live_len: 58_787,
-                lcp: 58_787,
-                cp_lens: &parent_cps,
-            },
-            SlotSummary {
-                live_len: 19_768,
-                lcp: 17_754,
-                cp_lens: &child_cps,
-            },
-        ];
-        assert_eq!(
-            decide_pool_match(&both_for_a, 59_100, 17_743),
-            PoolDecision::HotLive { slot_idx: 0 }
-        );
-        let both_for_b = [
-            SlotSummary {
-                live_len: 58_787,
-                lcp: 17_754,
-                cp_lens: &parent_cps,
-            },
-            SlotSummary {
-                live_len: 19_768,
-                lcp: 19_768,
-                cp_lens: &child_cps,
-            },
-        ];
-        assert_eq!(
-            decide_pool_match(&both_for_b, 20_050, 17_743),
-            PoolDecision::HotLive { slot_idx: 1 }
-        );
-
-        // Cancel + edited last message on Parent A (rewind = 419 <= 4096) rewinds slot 0 in-place!
-        let cancel_a = [SlotSummary {
-            live_len: 58_787,
-            lcp: 58_400,
-            cp_lens: &parent_cps,
-        }];
-        assert_eq!(
-            decide_pool_match(&cancel_a, 58_600, 17_743),
-            PoolDecision::HotRewind {
-                slot_idx: 0,
-                cp_idx: 1,
-                diverged_at: 58_400,
-            }
-        );
-
-        // Ephemeral 486-token title side-call stays parked_side without touching any pool slot!
-        let title_side = [SlotSummary {
-            live_len: 58_787,
-            lcp: 9,
-            cp_lens: &parent_cps,
-        }];
-        assert_eq!(
-            decide_pool_match(&title_side, 486, 482),
-            PoolDecision::Miss {
-                diverged_at: Some(9),
-                parked_side: true,
-                reason: "parked_side",
-            }
-        );
-    }
-}
+#[path = "hot_pool_tests.rs"]
+mod tests;

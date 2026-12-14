@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::ModelError;
 use crate::config::Qwen4MoeTextConfig;
+use crate::qwen4::vision_mode::ResolvedVisionMode;
 use crate::weights::WeightStore;
 
 /// Default RAM budget for the compact quantized PLE row LRU cache (32 MiB slab = ~465K 4-bit rows).
@@ -39,13 +40,15 @@ pub enum ResolvedPleBacking {
     Mmap,
 }
 
-/// Model loading options controlling PLE table storage and compact row cache sizing.
+/// Model loading options controlling PLE table storage, row cache sizing, and vision residency.
 #[derive(Debug, Clone, Copy)]
 pub struct Qwen4LoadOptions {
     /// Whether PLE n-gram tables stay in GPU RAM or stream via zero-copy `mmap`.
     pub ple_backing: ResolvedPleBacking,
     /// RAM budget in bytes for the compact quantized PLE row LRU cache when `mmap` is active.
     pub ple_row_cache_bytes: usize,
+    /// Vision encoder loading policy (`Eager`, `Lazy`, or `Off`).
+    pub vision_mode: ResolvedVisionMode,
 }
 
 impl Default for Qwen4LoadOptions {
@@ -53,6 +56,7 @@ impl Default for Qwen4LoadOptions {
         Self {
             ple_backing: ResolvedPleBacking::Ram,
             ple_row_cache_bytes: DEFAULT_PLE_ROW_CACHE_BYTES,
+            vision_mode: ResolvedVisionMode::Eager,
         }
     }
 }

@@ -35,6 +35,8 @@ pub struct ServerConfig {
     pub ple_offload: String,
     /// Compact quantized PLE row LRU cache budget in MiB when `mmap` is active.
     pub ple_cache_mb: usize,
+    /// Vision tower residency policy (`auto`, `eager`, `lazy`, or `off`).
+    pub vision: String,
     /// Semantic chunk token cap (default `4096`).
     pub chunk_tokens: usize,
     /// `NVMe` SSD cache quota in GiB (default `12`).
@@ -66,7 +68,12 @@ impl ServerConfig {
         no_mtp: bool,
     ) -> Self {
         let saved = user_config::load();
-        let env_str = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let env_str = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let host = host
             .or_else(|| env_str("OXIL_HOST"))
             .or(saved.host)
@@ -95,6 +102,9 @@ impl ServerConfig {
             .and_then(|s| s.parse().ok())
             .or(saved.ple_cache_mb)
             .unwrap_or(32);
+        let vision = env_str("OXIL_VISION")
+            .or(saved.vision)
+            .map_or_else(|| "auto".to_owned(), |s| s.trim().to_ascii_lowercase());
         let chunk_tokens = env_str("OXIL_CHUNK_TOKENS")
             .and_then(|s| s.parse().ok())
             .or(saved.chunk_tokens)
@@ -134,6 +144,7 @@ impl ServerConfig {
             kv_quant,
             ple_offload,
             ple_cache_mb,
+            vision,
             chunk_tokens,
             ssd_max_gb,
             cache_dir,
@@ -303,6 +314,24 @@ pub fn cmd_stop(cfg: &ServerConfig) {
     println!("oxil stopped (forced).");
 }
 
+/// Formats live vision residency state for `oxil status` and `oxil status --watch`.
+pub(crate) fn format_vision_status(h: &client::HealthInfo) -> &'static str {
+    match (h.vision_mode.as_deref(), h.vision_resident) {
+        (Some("lazy"), Some(true)) => "lazy(resident)",
+        (Some("lazy"), Some(false)) => "lazy(idle)",
+        (Some("lazy"), None) => "lazy",
+        (Some("eager"), _) => "eager",
+        (Some("off"), _) => "off",
+        _ => {
+            if h.vision_loaded {
+                "true"
+            } else {
+                "false"
+            }
+        }
+    }
+}
+
 /// Prints live status from `/health`.
 pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
     let Some(pid) = running_pid(cfg) else {
@@ -318,10 +347,11 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
         let ctx = h
             .max_context_tokens
             .map_or_else(|| "n/a".to_owned(), |n| format!("{}K", n / 1024));
+        let vis = format_vision_status(&h);
         println!(
             "oxil: running (PID {pid}) | model={model} | ctx={ctx} | kv={kv} | ple={ple} | \
-             vision={} | dflash={} | mtp={} | ram={gb:.2} GB",
-            h.vision_loaded, h.dflash_loaded, h.mtp_loaded
+             vision={vis} | dflash={} | mtp={} | ram={gb:.2} GB",
+            h.dflash_loaded, h.mtp_loaded
         );
     } else {
         println!("oxil: starting (PID {pid})...");
@@ -396,6 +426,9 @@ pub(crate) fn build_server_args(
     }
     if !has_cli_flag(extra_args, "--ple-cache-mb") {
         args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
+    }
+    if !has_cli_flag(extra_args, "--vision") {
+        args.extend(["--vision".to_owned(), cfg.vision.clone()]);
     }
     if !cfg.no_dflash
         && !has_cli_flag(extra_args, "--dflash-dir")

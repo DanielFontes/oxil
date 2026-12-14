@@ -1,28 +1,43 @@
 //! Wire DTO schemas for `OpenAI` `/v1/chat/completions` and Anthropic `/v1/messages`
 //! including full function / tool calling (`tools`, `tool_calls`, `tool_use`, `tool_result`).
 
-use serde::{Deserialize, Serialize};
+use oxil_models::ReasoningEffort;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::sse::OxilMetricsJson;
+
+/// Deserializes `null` or missing JSON fields as `T::default()` so Python/OpenAI SDK clients
+/// sending `"tools": null`, `"stream": null`, or `"tool_calls": null` never hit HTTP 422.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// `OpenAI` `/v1/chat/completions` request payload.
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
     /// Target model identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub model: String,
     /// Ordered conversation turns.
     pub messages: Vec<OpenAiMessage>,
     /// Optional function/tool JSON schemas exposed to the model.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Value>,
     /// Optional tool choice control (`"none"`, `"auto"`, `"required"`, or object).
     #[serde(default)]
     pub tool_choice: Option<Value>,
-    /// Maximum tokens to generate (`max_tokens` or `max_completion_tokens`).
-    #[serde(default, alias = "max_completion_tokens")]
+    /// Maximum tokens to generate (`max_tokens`).
+    #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// Maximum completion tokens (`max_completion_tokens`; kept separate from `max_tokens` so
+    /// routers sending both fields simultaneously never fail with duplicate-field 422).
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
     /// Sampling temperature (`0.0` enables greedy `MTP`; `> 0.0` enables stochastic `MTP`).
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -36,7 +51,7 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stop: Option<StopParam>,
     /// Enable Server-Sent Events streaming.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
     /// Optional PRNG seed.
     #[serde(default)]
@@ -47,6 +62,211 @@ pub struct ChatCompletionRequest {
     /// Optional boolean thinking toggle.
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    /// Optional vLLM / SGLang / `pi-ai` template kwargs (`enable_thinking`, `reasoning_effort`).
+    #[serde(default)]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Optional OpenRouter / Responses-style `reasoning` control (`{"effort": "high"}`, string, or bool).
+    #[serde(default)]
+    pub reasoning: Option<OpenAiReasoning>,
+    /// Optional Anthropic-style `thinking` control forwarded by proxy routers (`{"type": "enabled"}` or bool).
+    #[serde(default)]
+    pub thinking: Option<OpenAiThinking>,
+    /// Optional unflattened `extra_body` wrapper sent by clients that do not hoist extra fields.
+    #[serde(default)]
+    pub extra_body: Option<ChatExtraBody>,
+}
+
+impl ChatCompletionRequest {
+    /// Resolves effective max completion tokens (`max_completion_tokens` -> `max_tokens` -> `16_384`).
+    #[must_use]
+    pub fn effective_max_tokens(&self) -> usize {
+        self.max_completion_tokens
+            .or(self.max_tokens)
+            .unwrap_or(16_384)
+    }
+
+    /// Resolves `(enable_thinking, reasoning_effort)` using strict tier precedence:
+    /// top-level > `chat_template_kwargs` > `reasoning` > `thinking` > `extra_body`.
+    ///
+    /// Resolving both controls within the first matching tier guarantees a lower-priority field
+    /// can never invert or override a higher-priority setting, and empty/unrecognized labels
+    /// never shadow a valid lower-priority control.
+    #[must_use]
+    pub fn resolve_reasoning_controls(&self) -> (Option<bool>, Option<ReasoningEffort>) {
+        tier_controls(self.enable_thinking, self.reasoning_effort.as_deref())
+            .or_else(|| {
+                self.chat_template_kwargs
+                    .as_ref()
+                    .and_then(ChatTemplateKwargs::controls)
+            })
+            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::controls))
+            .or_else(|| {
+                self.thinking
+                    .as_ref()
+                    .and_then(OpenAiThinking::enabled)
+                    .map(|b| (Some(b), None))
+            })
+            .or_else(|| {
+                self.extra_body
+                    .as_ref()
+                    .and_then(ChatExtraBody::resolve_reasoning_controls)
+            })
+            .unwrap_or((None, None))
+    }
+}
+
+fn tier_controls(
+    toggle: Option<bool>,
+    raw_effort: Option<&str>,
+) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+    let effort = raw_effort.and_then(ReasoningEffort::from_label);
+    if toggle.is_some() || effort.is_some() {
+        Some((toggle, effort))
+    } else {
+        None
+    }
+}
+
+/// Optional `chat_template_kwargs` object used by vLLM / SGLang / `pi-ai` / Qwen clients.
+#[derive(Debug, Default, Deserialize)]
+pub struct ChatTemplateKwargs {
+    /// Optional boolean thinking toggle (`chat_template_kwargs.enable_thinking`).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// Optional alternate thinking control (`chat_template_kwargs.thinking`: bool or object).
+    #[serde(default)]
+    pub thinking: Option<OpenAiThinking>,
+    /// Optional reasoning effort (`chat_template_kwargs.reasoning_effort`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+impl ChatTemplateKwargs {
+    fn controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+        let toggle = self
+            .enable_thinking
+            .or_else(|| self.thinking.as_ref().and_then(OpenAiThinking::enabled));
+        tier_controls(toggle, self.reasoning_effort.as_deref())
+    }
+}
+
+/// Optional Anthropic-style `thinking` field forwarded on `/v1/chat/completions`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiThinking {
+    /// Boolean toggle (`"thinking": true | false`).
+    Enabled(bool),
+    /// Structured object (`"thinking": {"type": "enabled" | "adaptive" | "disabled", "budget_tokens": ...}`).
+    Obj {
+        /// Mode label (`"enabled"`, `"adaptive"`, `"disabled"`).
+        #[serde(
+            rename = "type",
+            default,
+            deserialize_with = "deserialize_null_default"
+        )]
+        kind: String,
+        /// Optional token budget (`Some(0)` disables thinking).
+        #[serde(default)]
+        budget_tokens: Option<usize>,
+    },
+}
+
+impl OpenAiThinking {
+    fn enabled(&self) -> Option<bool> {
+        match self {
+            Self::Enabled(b) => Some(*b),
+            Self::Obj {
+                kind,
+                budget_tokens,
+            } => {
+                if *budget_tokens == Some(0) {
+                    return Some(false);
+                }
+                match kind.trim().to_ascii_lowercase().as_str() {
+                    "enabled" | "adaptive" => Some(true),
+                    "disabled" | "off" | "none" => Some(false),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// Optional unflattened `extra_body` fallback for SDK clients that wrap extension keys.
+#[derive(Debug, Default, Deserialize)]
+pub struct ChatExtraBody {
+    /// Nested `chat_template_kwargs`.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Nested `enable_thinking`.
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// Nested `reasoning_effort`.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Nested `reasoning`.
+    #[serde(default)]
+    pub reasoning: Option<OpenAiReasoning>,
+    /// Nested `thinking`.
+    #[serde(default)]
+    pub thinking: Option<OpenAiThinking>,
+}
+
+impl ChatExtraBody {
+    fn resolve_reasoning_controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+        tier_controls(self.enable_thinking, self.reasoning_effort.as_deref())
+            .or_else(|| {
+                self.chat_template_kwargs
+                    .as_ref()
+                    .and_then(ChatTemplateKwargs::controls)
+            })
+            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::controls))
+            .or_else(|| {
+                self.thinking
+                    .as_ref()
+                    .and_then(OpenAiThinking::enabled)
+                    .map(|b| (Some(b), None))
+            })
+    }
+}
+
+/// Optional OpenRouter / Responses-style `reasoning` parameter on `/v1/chat/completions`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiReasoning {
+    /// Boolean toggle (`"reasoning": true | false`).
+    Enabled(bool),
+    /// Effort label (`"reasoning": "high"`).
+    Effort(String),
+    /// Structured object (`"reasoning": {"effort": "high", "enabled": true, "max_tokens": 4096}`).
+    Obj {
+        /// Optional effort label (`"off"`, `"low"`, `"minimal"`, `"medium"`, `"high"`, `"xhigh"`).
+        #[serde(default)]
+        effort: Option<String>,
+        /// Optional boolean thinking toggle.
+        #[serde(default)]
+        enabled: Option<bool>,
+        /// Optional OpenRouter reasoning token budget (`0` disables, `> 0` enables).
+        #[serde(default)]
+        max_tokens: Option<usize>,
+    },
+}
+
+impl OpenAiReasoning {
+    fn controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+        match self {
+            Self::Enabled(b) => Some((Some(*b), None)),
+            Self::Effort(s) => tier_controls(None, Some(s.as_str())),
+            Self::Obj {
+                effort,
+                enabled,
+                max_tokens,
+            } => {
+                let toggle = (*enabled).or_else(|| max_tokens.map(|n| n > 0));
+                tier_controls(toggle, effort.as_deref())
+            }
+        }
+    }
 }
 
 /// Single `OpenAI` chat message supporting string, multi-part content, and tool calls/results.
@@ -57,11 +277,15 @@ pub struct OpenAiMessage {
     /// Text string or content-part array.
     #[serde(default)]
     pub content: Option<OpenAiContent>,
-    /// Optional historical reasoning block.
-    #[serde(default, alias = "reasoning")]
-    pub reasoning_content: Option<String>,
-    /// Optional historical tool invocations on an assistant turn.
+    /// Optional historical reasoning block (`reasoning_content`).
     #[serde(default)]
+    pub reasoning_content: Option<String>,
+    /// Optional alternate historical reasoning field (`reasoning`; separate from `reasoning_content`
+    /// so routers echoing both keys never trigger duplicate-field 422).
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    /// Optional historical tool invocations on an assistant turn.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tool_calls: Vec<OpenAiToolCallIn>,
     /// Optional tool call ID on a `role: "tool"` turn.
     #[serde(default)]
@@ -72,7 +296,7 @@ pub struct OpenAiMessage {
 #[derive(Debug, Deserialize)]
 pub struct OpenAiToolCallIn {
     /// Call identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
     /// Function call descriptor.
     pub function: OpenAiFunctionCallIn,
@@ -84,7 +308,7 @@ pub struct OpenAiFunctionCallIn {
     /// Function name.
     pub name: String,
     /// JSON-encoded argument string.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub arguments: String,
 }
 

@@ -34,7 +34,8 @@ pub(crate) async fn predecode_uncached_media(
     }
     let vcfg = vision_cfg.cloned().ok_or_else(|| {
         EngineError::Model(ModelError::InvalidShape(
-            "this model checkpoint does not contain vision_tower weights".into(),
+            "vision is disabled (--vision off) or this checkpoint has no vision_tower weights"
+                .into(),
         ))
     })?;
 

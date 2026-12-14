@@ -16,8 +16,6 @@ use crate::types::EngineError;
 pub(crate) const HOT_SESSION_HEADROOM: usize = 2_048;
 /// Cap on per-turn output pre-reservation (`max_tokens` can be 131K in `OpenCode`; buffers auto-grow).
 pub(crate) const PRE_RESERVE_OUTPUT_CAP: usize = 4_096;
-/// Maximum lightweight (`~62 MB` GDN + `0` KV copy) rewind checkpoints kept inside [`HotSession`].
-const MAX_HOT_CHECKPOINTS: usize = 4;
 
 pub(crate) struct HotCheckpoint {
     pub(crate) token_len: usize,
@@ -204,6 +202,7 @@ fn push_checkpoint(
     snap: HotSessionSnapshot,
     mtp_snap: Option<HotMtpSnap>,
     dflash_snap: Option<DFlashKvSnap>,
+    max_checkpoints: usize,
 ) {
     if token_len == 0 {
         return;
@@ -221,8 +220,9 @@ fn push_checkpoint(
         dflash_snap,
     });
     checkpoints.sort_by_key(|c| c.token_len);
-    if checkpoints.len() > MAX_HOT_CHECKPOINTS {
-        let drop_n = checkpoints.len() - MAX_HOT_CHECKPOINTS;
+    let cap = max_checkpoints.max(1);
+    if checkpoints.len() > cap {
+        let drop_n = checkpoints.len() - cap;
         checkpoints.drain(..drop_n);
     }
 }
@@ -271,6 +271,7 @@ pub(crate) fn save_hot_session(
     } else {
         live_tokens
     };
+    let max_checkpoints = hot_pool.max_checkpoints();
     checkpoints.retain(|c| c.token_len <= final_tokens.len());
     push_checkpoint(
         &mut checkpoints,
@@ -278,6 +279,7 @@ pub(crate) fn save_hot_session(
         cache_snap,
         mtp_snap,
         dflash_snap,
+        max_checkpoints,
     );
     if !rewind_to_prefill && final_tokens.len() > prefill_len {
         let end_snap = cache.snapshot_hot();
@@ -289,6 +291,7 @@ pub(crate) fn save_hot_session(
             end_snap,
             end_mtp,
             end_dflash,
+            max_checkpoints,
         );
     }
     hot_pool.push_mru(HotSession {

@@ -41,6 +41,9 @@ pub struct UserConfig {
     /// Compact quantized PLE row cache size in MiB when `mmap` is active (`0` disables cache).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ple_cache_mb: Option<usize>,
+    /// Vision tower (`~893 MB` BF16 ViT) residency policy (`auto`, `eager`, `lazy`, or `off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
     /// `NVMe` SSD cache directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssd_cache_dir: Option<String>,
@@ -195,6 +198,11 @@ fn build_server_rows(
             src("OXIL_PLE_CACHE_MB", file_cfg.ple_cache_mb.is_some()),
         ),
         (
+            "vision",
+            active.vision.clone(),
+            src("OXIL_VISION", file_cfg.vision.is_some()),
+        ),
+        (
             "ssd_cache_dir",
             active.cache_dir.display().to_string(),
             src("OXIL_SSD_CACHE_DIR", file_cfg.ssd_cache_dir.is_some()),
@@ -287,6 +295,13 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
             cfg.ple_offload = Some(parse_enum(value, "ple_offload", &["auto", "ram", "mmap"])?);
         }
         "ple_cache_mb" => cfg.ple_cache_mb = Some(parse_num(value, "ple_cache_mb")?),
+        "vision" => {
+            cfg.vision = Some(parse_enum(
+                value,
+                "vision",
+                &["auto", "eager", "lazy", "off"],
+            )?);
+        }
         "ssd_cache_dir" => cfg.ssd_cache_dir = Some(expand_tilde(value).display().to_string()),
         "ssd_max_gb" => cfg.ssd_max_gb = Some(parse_num(value, "ssd_max_gb")?),
         "chunk_tokens" => {
@@ -347,6 +362,7 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "kv_quant" => cfg.kv_quant = None,
         "ple_offload" => cfg.ple_offload = None,
         "ple_cache_mb" => cfg.ple_cache_mb = None,
+        "vision" => cfg.vision = None,
         "ssd_cache_dir" => cfg.ssd_cache_dir = None,
         "ssd_max_gb" => cfg.ssd_max_gb = None,
         "chunk_tokens" => cfg.chunk_tokens = None,

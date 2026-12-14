@@ -1,15 +1,15 @@
 //! LRU cache for encoded `ViT` visual spans and hot-session-aware multimodal prefill dispatch.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use oxil_backend::{ComputeBackend, MlxBackend, TokenId};
 use oxil_kv::HypicStore;
 use oxil_models::{
-    ChatMessage, DFlash2DraftModel, HotMtpState, KvQuantMode, MediaConfig, MediaExpansion,
-    ModelError, MtpDraftModel, ProcessedMedia, Qwen4MoeModel, Qwen4Tokenizer, ReasoningEffort,
-    VisionSpecialTokens, VisualSpan, chunk_qwen4_chat_multimodal, collect_message_media,
-    media_input_key, preprocess_media,
+    ChatMessage, DFlash2DraftModel, HotMtpState, KvQuantMode, MediaExpansion, ModelError,
+    MtpDraftModel, ProcessedMedia, Qwen4MoeModel, ReasoningEffort, VisionSpecialTokens, VisualSpan,
+    chunk_qwen4_chat_multimodal, collect_message_media, media_input_key, preprocess_media,
 };
 use serde_json::Value;
 
@@ -17,6 +17,8 @@ use crate::hot_pool::{HotSessionPool, PoolDecision};
 use crate::hot_prefill::{
     HOT_SESSION_HEADROOM, PRE_RESERVE_OUTPUT_CAP, PrefillRun, finish_hot_delta,
 };
+use crate::reclaim::guard_before_vision_load;
+use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
 
 const MAX_CACHED_VISUALS: usize = 16;
@@ -74,6 +76,23 @@ impl MediaCache {
             guard.remove(&old_key);
         }
     }
+
+    /// Evicts every cached visual span and clears the shared predecode key index atomically.
+    pub(crate) fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        let mut guard = self
+            .cached_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, key: [u8; 32], expansion: MediaExpansion) {
+        self.insert(key, expansion, Vec::new());
+    }
 }
 
 pub(crate) struct PreparedMultimodal {
@@ -84,46 +103,60 @@ pub(crate) struct PreparedMultimodal {
 
 /// Preprocesses & encodes any images/videos referenced in `messages`, returning `Ok(None)` when
 /// the conversation is purely textual.
-#[allow(clippy::too_many_arguments)]
+///
+/// Checks [`MediaCache`] *before* lazily loading `Qwen4VisionTower` so follow-up turns about an
+/// already-cached image never reload `893 MB` of ViT weights from disk.
 pub(crate) fn prepare_multimodal_inputs(
-    backend: &MlxBackend,
-    model: &Qwen4MoeModel,
-    tokenizer: &Qwen4Tokenizer,
-    media_cache: &mut MediaCache,
-    media_cfg: &MediaConfig,
+    rt: &mut WorkerRuntime,
     predecoded: &mut HashMap<[u8; 32], ProcessedMedia>,
     messages: &[ChatMessage],
     tools: &[Value],
     effort: ReasoningEffort,
-    chunk_tokens: usize,
 ) -> Result<Option<PreparedMultimodal>, EngineError> {
     let media_list = collect_message_media(messages);
     if media_list.is_empty() {
         return Ok(None);
     }
-    let vt = model.vision_tower().ok_or_else(|| {
+    let vision_cfg = rt.model.vision_config().cloned().ok_or_else(|| {
         EngineError::Model(ModelError::InvalidShape(
-            "this model checkpoint does not contain vision_tower weights".into(),
+            "vision is disabled (--vision off) or this checkpoint has no vision_tower weights"
+                .into(),
         ))
     })?;
 
-    let mut expansions = Vec::with_capacity(media_list.len());
-    let mut visual_spans = Vec::new();
-    for item in &media_list {
+    // Pass 1: gather every `MediaCache` hit before any miss can invoke `guard_before_vision_load`
+    // (which may clear stale cache entries to make room for lazy `VisionTower` loading).
+    let mut resolved: Vec<Option<(MediaExpansion, Vec<VisualSpan>)>> = vec![None; media_list.len()];
+    let mut misses: Vec<(usize, [u8; 32], ProcessedMedia)> = Vec::new();
+    for (idx, item) in media_list.iter().enumerate() {
         let key = media_input_key(item);
-        if let Some((exp, spans)) = media_cache.get(&key) {
-            expansions.push(exp);
-            visual_spans.extend(spans);
-            continue;
+        if let Some(hit) = rt.media_cache.get(&key) {
+            resolved[idx] = Some(hit);
+        } else {
+            let proc_media = match predecoded.remove(&key) {
+                Some(p) => p,
+                None => preprocess_media(item, &vision_cfg, &rt.media_cfg)?,
+            };
+            misses.push((idx, key, proc_media));
         }
-        let proc_media = match predecoded.remove(&key) {
-            Some(p) => p,
-            None => preprocess_media(item, vt.config(), media_cfg)?,
-        };
-        let encoded = vt.encode_patches(backend, &proc_media.patches_f32, proc_media.grid_thw)?;
+    }
+
+    // Pass 2: lazily load `Qwen4VisionTower` once (with projected OOM guard) and encode misses.
+    if !misses.is_empty() && !rt.model.vision_resident() {
+        guard_before_vision_load(rt)?;
+    }
+    for (idx, key, proc_media) in misses {
+        let vt = rt.model.ensure_vision_loaded(&rt.backend, &rt.model_dir)?;
+        rt.vision_resident.store(true, Ordering::Release);
+        rt.gpu_active_bytes.store(
+            rt.backend.memory_stats().active.as_bytes(),
+            Ordering::Relaxed,
+        );
+        let encoded =
+            vt.encode_patches(&rt.backend, &proc_media.patches_f32, proc_media.grid_thw)?;
         let frame_toks = proc_media.frame_tokens();
         let grid_t = proc_media.temporal_blocks();
-        let out_h = i32::try_from(vt.config().out_hidden_size)
+        let out_h = i32::try_from(vision_cfg.out_hidden_size)
             .map_err(|_| ModelError::InvalidShape("out_hidden_size overflow".into()))?;
         let mut item_spans = Vec::with_capacity(grid_t);
         if grid_t == 1 {
@@ -132,13 +165,13 @@ pub(crate) fn prepare_multimodal_inputs(
                 grid: proc_media.merged_frame_grid,
             });
         } else {
-            let mut ev = backend.eval_batch();
+            let mut ev = rt.backend.eval_batch();
             for t in 0..grid_t {
                 let s0 = i32::try_from(t * frame_toks)
                     .map_err(|_| ModelError::InvalidShape("frame start overflow".into()))?;
                 let s1 = i32::try_from((t + 1) * frame_toks)
                     .map_err(|_| ModelError::InvalidShape("frame end overflow".into()))?;
-                let slice = backend.slice(&encoded, &[s0, 0], &[s1, out_h])?;
+                let slice = rt.backend.slice(&encoded, &[s0, 0], &[s1, out_h])?;
                 ev.push(&slice);
                 item_spans.push(VisualSpan {
                     embeddings: slice,
@@ -152,18 +185,24 @@ pub(crate) fn prepare_multimodal_inputs(
             frame_tokens: frame_toks,
             frame_timestamps: proc_media.frame_timestamps,
         };
-        media_cache.insert(key, exp.clone(), item_spans.clone());
+        rt.media_cache.insert(key, exp.clone(), item_spans.clone());
+        resolved[idx] = Some((exp, item_spans));
+    }
+
+    let mut expansions = Vec::with_capacity(media_list.len());
+    let mut visual_spans = Vec::new();
+    for (exp, spans) in resolved.into_iter().flatten() {
         expansions.push(exp);
-        visual_spans.extend(item_spans);
+        visual_spans.extend(spans);
     }
 
     let chunks = chunk_qwen4_chat_multimodal(
-        tokenizer,
+        &rt.tokenizer,
         messages,
         tools,
         effort,
         &expansions,
-        chunk_tokens,
+        rt.chunk_tokens,
     );
     let flat_tokens: Vec<TokenId> = chunks.iter().flatten().copied().collect();
     Ok(Some(PreparedMultimodal {

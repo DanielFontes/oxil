@@ -20,10 +20,32 @@ enum LayerHotSnap {
     Attention(AttnRollbackSnap),
 }
 
-/// Lightweight (`~62 MB` GDN states + `0` KV copy) snapshot enabling `< 1 ms` exact rewind
+/// Lightweight (`~62-72 MiB` GDN states + `0` KV copy) snapshot enabling `< 1 ms` exact rewind
 /// of a live [`Qwen4Cache`] back to a previous turn or prefill boundary.
 pub struct HotSessionSnapshot {
     layers: Vec<LayerHotSnap>,
+}
+
+impl HotSessionSnapshot {
+    /// Returns the total device bytes held by recurrent GDN states and QSA tails in this snapshot.
+    #[must_use]
+    pub fn approx_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|slot| match slot {
+                LayerHotSnap::Gdn(g) => {
+                    opt_nbytes(g.conv_state.as_ref())
+                        + opt_nbytes(g.recurrent_state.as_ref())
+                        + opt_nbytes(g.ple_conv_state.as_ref())
+                }
+                LayerHotSnap::Attention(a) => a.nbytes(),
+            })
+            .sum()
+    }
+}
+
+fn opt_nbytes(t: Option<&Tensor>) -> u64 {
+    t.map_or(0, |arr| arr.nbytes().as_bytes())
 }
 
 impl Qwen4Cache {

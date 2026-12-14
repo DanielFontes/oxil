@@ -144,26 +144,28 @@ fn convert_anthropic_messages(
     Ok(out)
 }
 
-fn resolve_anthropic_effort(
+pub(crate) fn resolve_anthropic_effort(
     thinking: Option<&crate::schema_anthropic::AnthropicThinking>,
     output_config: Option<&crate::schema_anthropic::AnthropicOutputConfig>,
     default_effort: Option<ReasoningEffort>,
 ) -> ReasoningEffort {
+    let explicit_effort = output_config
+        .and_then(|c| c.effort.as_deref())
+        .and_then(ReasoningEffort::from_label);
     let Some(th) = thinking else {
-        return default_effort.unwrap_or(ReasoningEffort::Off);
+        return explicit_effort
+            .or(default_effort)
+            .unwrap_or(ReasoningEffort::Off);
     };
-    if !matches!(th.kind.as_str(), "enabled" | "adaptive") {
+    if th.budget_tokens == Some(0)
+        || !matches!(
+            th.kind.trim().to_ascii_lowercase().as_str(),
+            "enabled" | "adaptive"
+        )
+    {
         return ReasoningEffort::Off;
     }
-    match output_config
-        .and_then(|c| c.effort.as_deref())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("low") => ReasoningEffort::Low,
-        Some("max" | "xhigh") => ReasoningEffort::XHigh,
-        _ => ReasoningEffort::High,
-    }
+    explicit_effort.unwrap_or(ReasoningEffort::High)
 }
 
 fn push_anthropic_system_msg(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {

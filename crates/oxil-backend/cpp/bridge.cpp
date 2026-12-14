@@ -40,20 +40,38 @@ std::size_t checked_shape_size(rust::Slice<const std::int32_t> dims) {
 }  // namespace
 
 rust::String mlx_version() { return rust::String(mx::version()); }
+std::uint64_t recommended_working_set_bytes() {
+  if (!mx::is_available(mx::Device::gpu)) {
+    return 0;
+  }
+  const auto& info = mx::device_info(mx::Device::gpu);
+  auto it = info.find("max_recommended_working_set_size");
+  if (it != info.end()) {
+    if (const auto* ws = std::get_if<std::size_t>(&it->second)) {
+      return static_cast<std::uint64_t>(*ws);
+    }
+  }
+  return 0;
+}
+
 bool gpu_is_available() {
   bool ok = mx::is_available(mx::Device::gpu);
   if (ok) {
     static std::once_flag init_mem_once;
     std::call_once(init_mem_once, []() {
-      // Bound freed allocator cache to 1 GiB so long prefills never pressure macOS VM compressor,
-      // and wire up to 85% of Apple Silicon's recommended GPU working set so weights stay resident.
-      mx::set_cache_limit(1024ULL << 20);
-      const auto& info = mx::device_info(mx::Device::gpu);
-      auto it = info.find("max_recommended_working_set_size");
-      if (it != info.end()) {
-        if (const auto* ws = std::get_if<std::size_t>(&it->second)) {
-          mx::set_wired_limit((*ws * 85ULL) / 100ULL);
-        }
+      // Scale freed MLX allocator cache by GPU working set (256 MiB <= 24 GiB, 512 MiB <= 40 GiB,
+      // 1 GiB > 40 GiB) so compact Macs never hoard freed Metal buffers inside phys_footprint,
+      // and wire up to 85% of Apple Silicon's recommended working set so weights stay resident.
+      const std::uint64_t ws = recommended_working_set_bytes();
+      constexpr std::uint64_t kGiB = 1024ULL << 20;
+      const std::size_t cache_limit = (ws > 0 && ws <= 24ULL * kGiB)
+                                          ? (256ULL << 20)
+                                          : (ws > 0 && ws <= 40ULL * kGiB)
+                                                ? (512ULL << 20)
+                                                : (1024ULL << 20);
+      mx::set_cache_limit(cache_limit);
+      if (ws > 0) {
+        mx::set_wired_limit(static_cast<std::size_t>((ws * 85ULL) / 100ULL));
       }
     });
   }

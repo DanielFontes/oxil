@@ -13,7 +13,8 @@ use oxil_engine::{
     EngineError, InferenceEngine, MemoryGuard, MemoryPressureLevel, current_phys_footprint,
 };
 use oxil_models::{
-    KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, discover_model_dirs,
+    KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, ResolvedVisionMode,
+    discover_model_dirs,
 };
 use serde::Serialize;
 
@@ -45,13 +46,14 @@ impl ServerDefaults {
         enable_thinking: Option<bool>,
         req_effort: Option<ReasoningEffort>,
     ) -> ReasoningEffort {
-        if enable_thinking.is_none()
-            && req_effort.is_none()
-            && let Some(default_effort) = self.reasoning_effort
-        {
-            return default_effort;
+        match (enable_thinking, req_effort) {
+            (None, None) => self.reasoning_effort.unwrap_or(ReasoningEffort::Off),
+            (Some(true), None) => self
+                .reasoning_effort
+                .filter(|&e| e != ReasoningEffort::Off)
+                .unwrap_or(ReasoningEffort::High),
+            _ => ReasoningEffort::resolve(enable_thinking, req_effort),
         }
-        ReasoningEffort::resolve(enable_thinking, req_effort)
     }
 
     /// Resolves `SamplingParams` using client overrides -> server defaults -> `Qwen4` official presets.
@@ -94,6 +96,7 @@ pub struct AppState {
 
 /// JSON payload returned by `GET /health`.
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct HealthResponse {
     /// Fixed status label (`"ok"` or `"degraded"`).
     pub status: &'static str,
@@ -107,8 +110,13 @@ pub struct HealthResponse {
     pub mtp_loaded: bool,
     /// Whether `DFlash2` (`L = 8`) block-diffusion speculative decode is active.
     pub dflash_loaded: bool,
-    /// Whether native `Qwen4VisionTower` (photos + videos) is active.
+    /// Whether native `Qwen4VisionTower` (photos + videos) capability is enabled (eager or lazy).
     pub vision_loaded: bool,
+    /// Resolved `Qwen4VisionTower` residency policy (`"eager"`, `"lazy"`, `"off"`, or omitted for text-only checkpoints).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_mode: Option<&'static str>,
+    /// Whether `Qwen4VisionTower` BF16 weights (`~893 MB`) are currently resident in GPU RAM.
+    pub vision_resident: bool,
     /// Active live KV quantization mode (`"tq4"` or `"bf16"`).
     pub kv_mode: Option<&'static str>,
     /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
@@ -209,6 +217,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         mtp_loaded,
         dflash_loaded,
         vision_loaded,
+        vision_mode,
+        vision_resident,
         kv_mode,
         ple_offload,
         max_context_tokens,
@@ -225,12 +235,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
                 info.mtp_loaded,
                 info.dflash_loaded,
                 info.vision_loaded,
+                info.vision_mode.map(ResolvedVisionMode::as_label),
+                eng.vision_resident(),
                 Some(kv),
                 Some(ple),
                 Some(info.max_context_tokens),
             )
         }
-        None => (None, false, false, false, None, None, None),
+        None => (None, false, false, false, None, false, None, None, None),
     };
 
     Json(HealthResponse {
@@ -245,6 +257,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         mtp_loaded,
         dflash_loaded,
         vision_loaded,
+        vision_mode,
+        vision_resident,
         kv_mode,
         ple_offload,
         max_context_tokens,
@@ -312,6 +326,8 @@ mod tests {
                 mtp_loaded: false,
                 dflash_loaded: true,
                 vision_loaded: true,
+                vision_mode: expected.map(|_| "lazy"),
+                vision_resident: false,
                 kv_mode: expected.map(|_| "tq4"),
                 ple_offload: expected,
                 max_context_tokens: expected.map(|_| 262_144),
@@ -321,6 +337,15 @@ mod tests {
             };
             let v = serde_json::to_value(&resp)?;
             assert_eq!(v.get("ple_offload").and_then(|x| x.as_str()), expected);
+            assert_eq!(
+                v.get("vision_mode").and_then(|x| x.as_str()),
+                expected.map(|_| "lazy")
+            );
+            assert_eq!(
+                v.get("vision_resident")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
         }
         Ok(())
     }

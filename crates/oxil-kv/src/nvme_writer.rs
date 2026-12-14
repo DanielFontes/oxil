@@ -62,7 +62,7 @@ impl AsyncNvmeWriter {
     }
 
     pub(crate) fn submit(&mut self, job: WriteJob) -> Result<u64, KvError> {
-        let completed = self.drain_nonblocking()?;
+        let (completed, _) = self.drain_nonblocking()?;
         let Some(tx) = self.tx.as_ref() else {
             let added = execute_job_sync(job)?;
             if added > 0 {
@@ -101,14 +101,16 @@ impl AsyncNvmeWriter {
         }
     }
 
-    fn drain_nonblocking(&mut self) -> Result<u64, KvError> {
+    pub(crate) fn drain_nonblocking(&mut self) -> Result<(u64, usize), KvError> {
         let mut total = 0u64;
+        let mut drained = 0usize;
         let mut first_err: Option<KvError> = None;
         loop {
             match self.done_rx.try_recv() {
                 Ok(done) => {
                     self.in_flight = self.in_flight.saturating_sub(1);
                     drop(done.shard);
+                    drained += 1;
                     match done.result {
                         Ok(bytes) => total += bytes,
                         Err(e) if first_err.is_none() => first_err = Some(e),
@@ -124,7 +126,7 @@ impl AsyncNvmeWriter {
         }
         match first_err {
             Some(e) => Err(e),
-            None => Ok(total),
+            None => Ok((total, drained)),
         }
     }
 }

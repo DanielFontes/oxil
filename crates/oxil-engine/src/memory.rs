@@ -9,7 +9,7 @@ use crate::EngineError;
 pub enum MemoryPressureLevel {
     /// Usage is safely below the soft threshold.
     Ok,
-    /// Usage crossed the soft watermark (default 85 %): evict idle cache and pause new admissions.
+    /// Usage crossed the soft watermark (default 85 %): actively reclaim caches without rejecting admissions.
     Soft,
     /// Usage crossed the hard watermark (default 95 %): reject new work immediately.
     Hard,
@@ -54,6 +54,18 @@ impl MemoryGuard {
         Self { config }
     }
 
+    /// Returns the configured process memory ceiling.
+    #[must_use]
+    pub const fn ceiling(&self) -> ByteBudget {
+        self.config.ceiling
+    }
+
+    /// Returns the configured `Retry-After` hint in seconds for HTTP 503 responses.
+    #[must_use]
+    pub const fn retry_after_secs(&self) -> u64 {
+        self.config.retry_after_secs
+    }
+
     /// Evaluates pressure using `max(gpu_active, phys_footprint)`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
@@ -77,21 +89,22 @@ impl MemoryGuard {
         }
     }
 
-    /// Rejects incoming work with [`EngineError::MemoryPressure`] when saturated.
+    /// Rejects incoming work with [`EngineError::MemoryPressure`] only on `Hard` saturation.
+    ///
+    /// `Soft` pressure (`85%..95%`) is intentionally admitted so the worker can actively reclaim
+    /// caches before prefill instead of trapping the server in a permanent 503 deadlock.
     pub fn check_admission(
         &self,
         gpu_active: ByteBudget,
         phys_footprint: ByteBudget,
     ) -> Result<(), EngineError> {
         match self.evaluate(gpu_active, phys_footprint) {
-            MemoryPressureLevel::Ok => Ok(()),
-            MemoryPressureLevel::Soft | MemoryPressureLevel::Hard => {
-                Err(EngineError::MemoryPressure {
-                    observed: ByteBudget(gpu_active.as_bytes().max(phys_footprint.as_bytes())),
-                    ceiling: self.config.ceiling,
-                    retry_after_secs: self.config.retry_after_secs,
-                })
-            }
+            MemoryPressureLevel::Ok | MemoryPressureLevel::Soft => Ok(()),
+            MemoryPressureLevel::Hard => Err(EngineError::MemoryPressure {
+                observed: ByteBudget(gpu_active.as_bytes().max(phys_footprint.as_bytes())),
+                ceiling: self.config.ceiling,
+                retry_after_secs: self.config.retry_after_secs,
+            }),
         }
     }
 }
@@ -172,14 +185,60 @@ pub fn default_memory_ceiling(physical_bytes: u64) -> ByteBudget {
     ByteBudget(ceiling)
 }
 
-/// Computes the default [`crate::hot_pool::HotSessionPool`] RAM budget (`10%` RAM, `[4..32] GiB`).
+/// Computes the default [`crate::hot_pool::HotSessionPool`] RAM budget scaled by unified RAM tier.
+///
+/// Tightens the budget on 24–36 GiB Macs so hot session state + rewind checkpoints never crowd
+/// out model weights or trigger macOS Jetsam, while preserving 4–32 GiB on 48–512 GiB Macs.
 #[must_use]
 pub fn default_hot_pool_bytes(physical_bytes: u64) -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
     if physical_bytes == 0 {
         return 6 * GIB;
     }
-    (physical_bytes / 10).clamp(4 * GIB, 32 * GIB)
+    if physical_bytes <= 28 * GIB {
+        1_536 * MIB
+    } else if physical_bytes <= 34 * GIB {
+        2 * GIB
+    } else if physical_bytes <= 40 * GIB {
+        3 * GIB
+    } else if physical_bytes <= 56 * GIB {
+        4 * GIB
+    } else {
+        (physical_bytes / 10).clamp(6 * GIB, 32 * GIB)
+    }
+}
+
+/// Computes the default maximum concurrent hot session slots scaled by unified RAM tier.
+#[must_use]
+pub fn default_hot_pool_slots(physical_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if physical_bytes == 0 {
+        return 4;
+    }
+    if physical_bytes <= 28 * GIB {
+        1
+    } else if physical_bytes <= 40 * GIB {
+        2
+    } else if physical_bytes <= 56 * GIB {
+        3
+    } else {
+        4
+    }
+}
+
+/// Computes the default maximum rewind checkpoints retained per hot session slot.
+///
+/// On `<= 40 GiB` Macs, `3` keeps the trailing live alias (`0` extra bytes) plus two unshared
+/// checkpoints (`~144 MiB`), preserving both edit-last-message and regenerate-reply rewinds.
+#[must_use]
+pub fn default_hot_checkpoints(physical_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if physical_bytes > 0 && physical_bytes <= 40 * GIB {
+        3
+    } else {
+        4
+    }
 }
 
 #[cfg(test)]
@@ -188,16 +247,36 @@ mod tests {
 
     #[test]
     fn auto_memory_ceiling_and_pool_scale_across_mac_sizes() {
-        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(default_memory_ceiling(24 * GIB).as_bytes() / GIB, 18);
+        assert_eq!(default_memory_ceiling(32 * GIB).as_bytes() / GIB, 26);
         assert_eq!(default_memory_ceiling(36 * GIB).as_bytes() / GIB, 30);
         assert_eq!(default_memory_ceiling(48 * GIB).as_bytes() / GIB, 40);
         assert_eq!(default_memory_ceiling(64 * GIB).as_bytes() / GIB, 54);
         assert_eq!(default_memory_ceiling(128 * GIB).as_bytes() / GIB, 112);
         assert_eq!(default_memory_ceiling(192 * GIB).as_bytes() / GIB, 176);
         assert_eq!(default_memory_ceiling(512 * GIB).as_bytes() / GIB, 496);
+
+        assert_eq!(default_hot_pool_bytes(24 * GIB) / MIB, 1_536);
+        assert_eq!(default_hot_pool_bytes(32 * GIB) / GIB, 2);
+        assert_eq!(default_hot_pool_bytes(36 * GIB) / GIB, 3);
         assert_eq!(default_hot_pool_bytes(48 * GIB) / GIB, 4);
         assert_eq!(default_hot_pool_bytes(64 * GIB) / GIB, 6);
         assert_eq!(default_hot_pool_bytes(192 * GIB) / GIB, 19);
         assert_eq!(default_hot_pool_bytes(512 * GIB) / GIB, 32);
+
+        assert_eq!(default_hot_pool_slots(24 * GIB), 1);
+        assert_eq!(default_hot_pool_slots(32 * GIB), 2);
+        assert_eq!(default_hot_pool_slots(36 * GIB), 2);
+        assert_eq!(default_hot_pool_slots(48 * GIB), 3);
+        assert_eq!(default_hot_pool_slots(64 * GIB), 4);
+        assert_eq!(default_hot_pool_slots(0), 4);
+
+        assert_eq!(default_hot_checkpoints(24 * GIB), 3);
+        assert_eq!(default_hot_checkpoints(36 * GIB), 3);
+        assert_eq!(default_hot_checkpoints(48 * GIB), 4);
+        assert_eq!(default_hot_checkpoints(64 * GIB), 4);
+        assert_eq!(default_hot_checkpoints(0), 4);
     }
 }

@@ -215,6 +215,14 @@ pub struct DFlashKvSnap {
     inner: DFlashKvRing,
 }
 
+impl DFlashKvSnap {
+    /// Returns device bytes retained by this rewind snapshot's sliding-window KV tensors.
+    #[must_use]
+    pub fn approx_bytes(&self) -> u64 {
+        self.inner.nbytes()
+    }
+}
+
 impl DFlashKvRing {
     /// Allocates an empty sliding-window ring matching `cfg`.
     #[must_use]

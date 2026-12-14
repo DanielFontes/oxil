@@ -70,6 +70,12 @@ impl ChunkMatcher {
         self.config
     }
 
+    /// Clears all indexed chunks and prefix chains (used when evicting pure in-memory stores).
+    pub fn clear(&mut self) {
+        self.prefix_chains.clear();
+        self.known_chunks.clear();
+    }
+
     /// Returns `true` when `content_hash` is already indexed in RAM or on the `NVMe` SSD tier.
     #[must_use]
     pub fn contains_chunk(&self, content_hash: ChunkHash) -> bool {

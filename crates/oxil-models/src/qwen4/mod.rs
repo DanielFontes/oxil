@@ -37,6 +37,7 @@ mod qsa_indexer;
 mod serving;
 mod spec_verify;
 mod vision;
+mod vision_mode;
 mod warmup;
 
 use std::path::Path;
@@ -46,7 +47,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 use crate::ModelError;
 use crate::config::{LayerKind, ModelArchitecture, ModelConfig, Qwen4MoeTextConfig};
 use crate::row_cache::RowCacheStats;
-use crate::vision_config::VisionSpecialTokens;
+use crate::vision_config::{VisionConfig, VisionSpecialTokens};
 use crate::weights::{EmbeddingWeights, LinearWeights, WeightStore};
 
 use attention::FullAttentionLayer;
@@ -77,6 +78,9 @@ pub use ple_config::{
 };
 pub use serving::ServingPrefillOutput;
 pub use vision::Qwen4VisionTower;
+pub use vision_mode::{
+    COMPACT_VISION_IDLE_TURNS, ResolvedVisionMode, VISION_TOWER_EST_BYTES, VisionMode,
+};
 
 pub(super) enum AttentionBranch {
     Gdn(GatedDeltaNetLayer),
@@ -141,6 +145,8 @@ pub struct Qwen4MoeModel {
     pub(super) hyper_connection_mixer: GatedResidual,
     pub(super) lm_head: LinearWeights,
     pub(super) vision_tower: Option<Qwen4VisionTower>,
+    pub(super) vision_config: Option<VisionConfig>,
+    pub(super) vision_mode: Option<ResolvedVisionMode>,
     pub(super) vision_tokens: VisionSpecialTokens,
 }
 
@@ -252,8 +258,21 @@ impl Qwen4MoeModel {
             false,
         )?;
         let lm_head = store.take_linear(&join_prefix(root_prefix, "lm_head"), quant)?;
+        let has_vision_weights =
+            model_cfg.vision.is_some() && store.contains("vision_tower.patch_embed.proj.weight");
+        let vision_mode = has_vision_weights.then_some(options.vision_mode);
+        let vision_config = if has_vision_weights && options.vision_mode != ResolvedVisionMode::Off
+        {
+            model_cfg.vision.clone()
+        } else {
+            None
+        };
         let vision_tower =
-            Qwen4VisionTower::load_optional(&backend, &mut store, model_cfg.vision.as_ref())?;
+            if options.vision_mode == ResolvedVisionMode::Eager && vision_config.is_some() {
+                Qwen4VisionTower::load_optional(&backend, &mut store, vision_config.as_ref())?
+            } else {
+                None
+            };
         let mut ev = backend.eval_batch();
         embed_tokens.push_eval(&mut ev);
         lm_head.push_eval(&mut ev);
@@ -267,6 +286,8 @@ impl Qwen4MoeModel {
             hyper_connection_mixer,
             lm_head,
             vision_tower,
+            vision_config,
+            vision_mode,
             vision_tokens: model_cfg.vision_tokens,
         };
         model.warmup_quest_shaders(&backend)?;

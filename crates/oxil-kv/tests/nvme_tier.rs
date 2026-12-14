@@ -376,3 +376,81 @@ fn nvme_ssd_lru_quota_evicts_oldest_and_unregisters_matcher() -> Result<(), KvEr
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn evict_ram_for_pressure_clears_matcher_only_without_ssd() -> Result<(), KvError> {
+    let backend = oxil_backend::require_metal_backend!();
+    assert!(
+        backend.recommended_working_set_bytes().as_bytes() > 0,
+        "Metal backend must report non-zero recommended working set"
+    );
+
+    let make_entry = |tag: u32| -> Result<(ChunkHash, ChunkHash, CachedChunkEntry), KvError> {
+        let toks: Vec<TokenId> = (tag..tag + 8).map(TokenId).collect();
+        let ch = ChunkHash::compute("qwen4-press", &toks);
+        let chain = ChunkHash::compute("qwen4-press-chain", &toks);
+        let k = make_bf16(&backend, &[0.25_f32; 2 * 8 * 16], vec![1, 2, 8, 16])?;
+        let v = make_bf16(&backend, &[0.5_f32; 2 * 8 * 16], vec![1, 2, 8, 16])?;
+        let ix = make_bf16(&backend, &[0.1_f32; 8 * 16], vec![1, 8, 16])?;
+        let s_end = make_bf16(&backend, &[0.1_f32; 4 * 4 * 4], vec![1, 4, 4, 4])?;
+        let conv = make_bf16(&backend, &[0.2_f32; 3 * 8], vec![1, 3, 8])?;
+        let entry = CachedChunkEntry {
+            hash: ch,
+            token_len: 8,
+            qsa: PreRopeChunk {
+                token_len: 8,
+                layers: vec![QsaLayerChunk {
+                    pre_rope_k: k,
+                    values: v,
+                    raw_index_keys: ix,
+                    compressed: None,
+                }],
+            },
+            gdn: GdnFileTransition {
+                token_len: 8,
+                layers: vec![GdnLayerTransition {
+                    s_end,
+                    full: None,
+                    body: None,
+                    seam_tokens: 0,
+                    conv_state_end: conv,
+                    s_seam_reference: None,
+                }],
+                ple_conv_state_end: None,
+                ple_token_history_end: Vec::new(),
+            },
+        };
+        Ok((ch, chain, entry))
+    };
+
+    // 1. In-memory-only store: pressure eviction must drop RAM AND clear matcher (no phantom hits).
+    let mut mem_only = HypicStore::new(PlannerConfig::default(), DriftGuardConfig::default());
+    let (h_mem, c_mem, e_mem) = make_entry(300)?;
+    mem_only.insert_chunk_checked(
+        e_mem,
+        Some(PrefixBoundarySnapshot::referencing_chunk(c_mem, 8, h_mem)),
+    )?;
+    assert!(mem_only.has_chunk(h_mem) && mem_only.total_bytes() > 0);
+    assert!(mem_only.evict_ram_for_pressure() >= 2);
+    assert_eq!(mem_only.total_bytes(), 0);
+    assert!(!mem_only.has_chunk(h_mem));
+    assert!(!mem_only.has_chain(c_mem));
+
+    // 2. NVMe-tiered store: pressure eviction drops RAM & drains completed writes, keeps SSD matcher.
+    let dir = unique_temp_dir("pressure_tiered");
+    let mut tiered =
+        HypicStore::open_tiered(PlannerConfig::default(), DriftGuardConfig::default(), &dir)?;
+    let (h_ssd, c_ssd, e_ssd) = make_entry(400)?;
+    tiered.insert_chunk_checked(
+        e_ssd,
+        Some(PrefixBoundarySnapshot::referencing_chunk(c_ssd, 8, h_ssd)),
+    )?;
+    tiered.flush_ssd()?;
+    assert!(tiered.evict_ram_for_pressure() >= 2);
+    assert_eq!(tiered.total_bytes(), 0);
+    assert!(tiered.has_chunk(h_ssd));
+    assert!(tiered.has_chain(c_ssd));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

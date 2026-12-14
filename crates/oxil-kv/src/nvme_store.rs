@@ -74,6 +74,16 @@ impl NvmeTier {
         &self.root
     }
 
+    /// Drops completed background `PreparedSafetensorsShard` GPU handles without blocking I/O.
+    pub fn drain_completed_writes(&self) -> Result<usize, KvError> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
+        let (_, drained) = writer.drain_nonblocking()?;
+        Ok(drained)
+    }
+
     /// Waits for every in-flight background SSD write to finish and drops recycled tensor handles.
     pub fn flush(&self) -> Result<(), KvError> {
         let mut writer = self

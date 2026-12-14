@@ -20,9 +20,15 @@ pub struct HealthInfo {
     /// Whether `DFlash2` block-diffusion drafter is loaded.
     #[serde(default)]
     pub dflash_loaded: bool,
-    /// Whether native `Qwen4VisionTower` is loaded.
+    /// Whether native `Qwen4VisionTower` capability is enabled (eager or lazy).
     #[serde(default)]
     pub vision_loaded: bool,
+    /// Resolved `Qwen4VisionTower` residency policy (`"eager"`, `"lazy"`, or `"off"`).
+    #[serde(default)]
+    pub vision_mode: Option<String>,
+    /// Whether `Qwen4VisionTower` BF16 weights (`~893 MB`) are currently resident in GPU RAM.
+    #[serde(default)]
+    pub vision_resident: Option<bool>,
     /// Active KV quantization mode (`"tq4"` or `"bf16"`).
     pub kv_mode: Option<String>,
     /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).

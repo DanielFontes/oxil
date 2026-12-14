@@ -1,5 +1,7 @@
 //! Multimodal (`image` + `video`) embedding splice and 3D `M-RoPE` chunked prefill for `Qwen4`.
 
+use std::path::Path;
+
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 
 use crate::ModelError;
@@ -14,8 +16,10 @@ use crate::qwen4::hypic_ops::MAX_LIVE_STEP_TOKENS;
 use crate::qwen4::mrope::{VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin};
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::vision::Qwen4VisionTower;
+use crate::qwen4::vision_mode::ResolvedVisionMode;
 use crate::qwen4::{AttentionBranch, Qwen4DecoderLayer, Qwen4MoeModel};
-use crate::vision_config::VisionSpecialTokens;
+use crate::vision_config::{VisionConfig, VisionSpecialTokens};
+use crate::weights::WeightStore;
 
 /// Encoded visual span ready to be spliced into a `Qwen4` prompt token stream.
 #[derive(Clone)]
@@ -90,16 +94,72 @@ impl Qwen4DecoderLayer {
 }
 
 impl Qwen4MoeModel {
-    /// Returns `true` when this checkpoint includes loaded `vision_tower.*` weights.
+    /// Returns `true` when this model supports multimodal image/video inputs (eager or lazy).
     #[must_use]
     pub const fn has_vision(&self) -> bool {
+        self.vision_config.is_some()
+    }
+
+    /// Returns `true` when `vision_tower.*` BF16 weights (`~893 MB`) are currently resident in GPU RAM.
+    #[must_use]
+    pub const fn vision_resident(&self) -> bool {
         self.vision_tower.is_some()
     }
 
-    /// Returns a reference to the loaded [`Qwen4VisionTower`], if present.
+    /// Returns the resolved vision residency mode (`None` for text-only checkpoints without ViT).
+    #[must_use]
+    pub const fn vision_mode(&self) -> Option<ResolvedVisionMode> {
+        self.vision_mode
+    }
+
+    /// Returns the parsed `ViT` configuration when vision is enabled (even before lazy load).
+    #[must_use]
+    pub const fn vision_config(&self) -> Option<&VisionConfig> {
+        self.vision_config.as_ref()
+    }
+
+    /// Returns a reference to the resident [`Qwen4VisionTower`], if currently loaded in GPU RAM.
     #[must_use]
     pub const fn vision_tower(&self) -> Option<&Qwen4VisionTower> {
         self.vision_tower.as_ref()
+    }
+
+    /// Lazily loads `vision_tower.*` BF16 weights from `model_dir` on first use and returns a reference.
+    pub fn ensure_vision_loaded(
+        &mut self,
+        backend: &MlxBackend,
+        model_dir: &Path,
+    ) -> Result<&Qwen4VisionTower, ModelError> {
+        if self.vision_tower.is_none() {
+            let Some(cfg) = self.vision_config.as_ref() else {
+                return Err(ModelError::InvalidShape(
+                    "vision is disabled (--vision off) or this checkpoint has no vision_tower weights"
+                        .into(),
+                ));
+            };
+            let mut store = WeightStore::open(model_dir)?;
+            let loaded = Qwen4VisionTower::load_optional(backend, &mut store, Some(cfg))?
+                .ok_or_else(|| {
+                    ModelError::MissingWeight("vision_tower.patch_embed.proj.weight".into())
+                })?;
+            drop(store);
+            backend.clear_cache();
+            self.vision_tower = Some(loaded);
+        }
+        self.vision_tower
+            .as_ref()
+            .ok_or_else(|| ModelError::InvalidShape("vision_tower missing after lazy load".into()))
+    }
+
+    /// Evicts resident `vision_tower.*` BF16 weights (`~893 MB`) from GPU RAM and clears MLX cache.
+    /// Returns `true` if weights were resident and released.
+    pub fn evict_vision_tower(&mut self, backend: &MlxBackend) -> bool {
+        if self.vision_tower.take().is_some() {
+            backend.clear_cache();
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns this model's special multimodal token IDs (`<|vision_start|>`, `<|image_pad|>`, ...).

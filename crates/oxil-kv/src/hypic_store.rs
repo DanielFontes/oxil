@@ -181,7 +181,8 @@ impl HypicStore {
         let content_hash = entry.hash;
         let token_len = entry.token_len;
         let entry_bytes = entry.nbytes().saturating_add(4096);
-        let already_exists = self.chunks.contains_key(&content_hash);
+        let already_exists =
+            self.chunks.contains_key(&content_hash) || self.matcher.contains_chunk(content_hash);
 
         if !already_exists || boundary.is_none() {
             if let Some(tier) = self.nvme.as_mut() {
@@ -293,9 +294,35 @@ impl HypicStore {
 
     /// Drops all in-memory GPU tensors while keeping the `NVMe` SSD tier and matcher index intact.
     pub fn evict_all_ram(&mut self) {
+        self.drain_completed_ssd_writes();
         self.chunks.clear();
         self.prefix_snapshots.clear();
         self.lru_stamp.clear();
+    }
+
+    /// Reclaims all in-RAM `HYPIC` tensors and completed async SSD write handles under pressure.
+    ///
+    /// Preserves the matcher index when an `NVMe` SSD tier is attached; clears the matcher when
+    /// running pure in-memory so evicted chunks never produce phantom plan hits.
+    pub fn evict_ram_for_pressure(&mut self) -> usize {
+        let drained = self.drain_completed_ssd_writes();
+        let dropped = self.chunks.len() + self.prefix_snapshots.len();
+        self.chunks.clear();
+        self.prefix_snapshots.clear();
+        self.lru_stamp.clear();
+        if self.nvme.is_none() {
+            self.matcher.clear();
+        }
+        drained + dropped
+    }
+
+    /// Releases completed background `NVMe` write tensor handles without blocking I/O.
+    /// Returns the number of completed shard handles drained.
+    pub fn drain_completed_ssd_writes(&self) -> usize {
+        self.nvme
+            .as_ref()
+            .and_then(|tier| tier.drain_completed_writes().ok())
+            .unwrap_or(0)
     }
 
     /// Evicts least-recently-used RAM chunks (and associated prefix overrides) until in-memory

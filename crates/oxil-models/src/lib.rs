@@ -42,14 +42,14 @@ pub use mmap_file::{MmapFile, MmapTensor2D, SafetensorsMmap, TensorMeta};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
-    AttentionLayerCache, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel, DFlashConfig,
-    DFlashKvRing, DFlashKvSnap, DFlashTapMode, GdnLayerCache, HotMtpSnap, HotMtpState,
-    HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
+    AttentionLayerCache, COMPACT_VISION_IDLE_TURNS, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel,
+    DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode, GdnLayerCache, HotMtpSnap,
+    HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
     MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig, PLE_AUTO_MMAP_THRESHOLD_BYTES,
     PleOffloadMode, Qwen4Cache, Qwen4LoadOptions, Qwen4MoeModel, Qwen4VisionTower,
-    ResolvedPleBacking, ServingPrefillOutput, VisualGrid, VisualSpan, build_mrope_positions,
-    compute_interleaved_mrope_cos_sin, decode_adaptive_dflash_l1_streaming,
-    decode_adaptive_dual_streaming,
+    ResolvedPleBacking, ResolvedVisionMode, ServingPrefillOutput, VISION_TOWER_EST_BYTES,
+    VisionMode, VisualGrid, VisualSpan, build_mrope_positions, compute_interleaved_mrope_cos_sin,
+    decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;

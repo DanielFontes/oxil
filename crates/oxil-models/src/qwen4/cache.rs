@@ -344,6 +344,22 @@ impl Qwen4Cache {
             .sum()
     }
 
+    /// Returns total live GDN recurrent/conv state bytes across all linear-attention layers.
+    #[must_use]
+    pub fn gdn_nbytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .filter_map(|slot| match slot {
+                LayerCache::Gdn(g) => Some(
+                    opt_nbytes(g.conv_state.as_ref())
+                        + opt_nbytes(g.recurrent_state.as_ref())
+                        + opt_nbytes(g.ple_conv_state.as_ref()),
+                ),
+                LayerCache::Attention(_) => None,
+            })
+            .sum()
+    }
+
     /// Returns the number of tokens currently cached (read from the first attention layer).
     #[must_use]
     pub fn offset(&self) -> usize {

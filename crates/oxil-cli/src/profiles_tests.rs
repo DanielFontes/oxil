@@ -602,3 +602,68 @@ fn doctor_speculative_notes_distinguish_dflash_only_from_l1() {
         "DFlash2 ready"
     );
 }
+
+#[test]
+fn vision_config_env_dedup_and_health_backwards_compat() -> Result<(), serde_json::Error> {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil_cli_vision_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let env = EnvGuard::new(&["OXIL_CONFIG_PATH", "OXIL_VISION"], Some(tmp.clone()));
+    env.set("OXIL_CONFIG_PATH", tmp.as_os_str());
+    env.remove("OXIL_VISION");
+
+    let srv_default = ServerConfig::from_env(None, None, None, None, false, false);
+    assert_eq!(srv_default.vision, "auto");
+
+    assert!(user_config::cmd_set("vision", "eager").is_ok());
+    assert!(user_config::cmd_set("vision", "invalid").is_err());
+    let srv_saved = ServerConfig::from_env(None, None, None, None, false, false);
+    assert_eq!(srv_saved.vision, "eager");
+
+    env.set("OXIL_VISION", std::ffi::OsStr::new(" OFF "));
+    let srv_env = ServerConfig::from_env(None, None, None, None, false, false);
+    assert_eq!(srv_env.vision, "off");
+
+    let fake_model_dir =
+        std::env::temp_dir().join(format!("oxil_cli_fake_vision_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&fake_model_dir);
+    let _ = std::fs::write(fake_model_dir.join("config.json"), "{}");
+    let mut cfg = srv_env;
+    cfg.model_dir = Some(fake_model_dir.clone());
+    let args_default = build_server_args(&cfg, &[]).unwrap_or_default();
+    let args_override =
+        build_server_args(&cfg, &["--vision".to_owned(), "lazy".to_owned()]).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&fake_model_dir);
+
+    assert_eq!(args_default.iter().filter(|a| *a == "--vision").count(), 1);
+    assert!(args_default.windows(2).any(|w| w == ["--vision", "off"]));
+    assert_eq!(args_override.iter().filter(|a| *a == "--vision").count(), 1);
+    assert!(args_override.windows(2).any(|w| w == ["--vision", "lazy"]));
+
+    assert!(user_config::cmd_unset("vision").is_ok());
+    assert_eq!(user_config::load().vision, None);
+
+    // HealthInfo parses both v0.1.3 payloads (no vision_mode/vision_resident) and v0.1.4 payloads.
+    let legacy: crate::client::HealthInfo =
+        serde_json::from_str(r#"{"loaded_model":"Qwen4","vision_loaded":true,"kv_mode":"tq4"}"#)?;
+    assert_eq!(crate::server::format_vision_status(&legacy), "true");
+
+    let lazy_idle: crate::client::HealthInfo = serde_json::from_str(
+        r#"{"loaded_model":"Qwen4","vision_loaded":true,"vision_mode":"lazy","vision_resident":false,"kv_mode":"tq4"}"#,
+    )?;
+    assert_eq!(
+        crate::server::format_vision_status(&lazy_idle),
+        "lazy(idle)"
+    );
+
+    let lazy_res: crate::client::HealthInfo = serde_json::from_str(
+        r#"{"loaded_model":"Qwen4","vision_loaded":true,"vision_mode":"lazy","vision_resident":true,"kv_mode":"tq4"}"#,
+    )?;
+    assert_eq!(
+        crate::server::format_vision_status(&lazy_res),
+        "lazy(resident)"
+    );
+    Ok(())
+}

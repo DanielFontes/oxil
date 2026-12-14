@@ -50,11 +50,11 @@ impl ReasoningEffort {
     /// Parses a reasoning effort label (`"off"`, `"low"`, `"high"`, `"xhigh"`).
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
-        match label.to_ascii_lowercase().as_str() {
-            "off" | "none" => Some(Self::Off),
-            "low" => Some(Self::Low),
+        match label.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "low" | "minimal" => Some(Self::Low),
             "high" | "medium" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
+            "xhigh" | "max" => Some(Self::XHigh),
             _ => None,
         }
     }

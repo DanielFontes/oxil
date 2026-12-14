@@ -25,6 +25,16 @@ pub(super) struct AttnRollbackSnap {
     quest_pages: usize,
 }
 
+impl AttnRollbackSnap {
+    /// Returns device bytes retained by the trailing unpooled QSA indexer slice.
+    #[must_use]
+    pub(super) fn nbytes(&self) -> u64 {
+        self.raw_index_tail
+            .as_ref()
+            .map_or(0, |t| t.nbytes().as_bytes())
+    }
+}
+
 /// Captures an `O(1)` metadata + tail snapshot before speculative writes to `cache`.
 pub(super) fn snapshot_attn_cache(cache: &AttentionLayerCache) -> AttnRollbackSnap {
     AttnRollbackSnap {

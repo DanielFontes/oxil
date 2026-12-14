@@ -89,6 +89,12 @@ impl MlxBackend {
         }
         Ok(Self { _private: () })
     }
+
+    /// Returns Apple Silicon's `MTLDevice.recommendedMaxWorkingSetSize` (`0` if unavailable).
+    #[must_use]
+    pub fn recommended_working_set_bytes(&self) -> ByteBudget {
+        ByteBudget(ffi::raw::recommended_working_set_bytes())
+    }
 }
 
 pub(crate) fn shape_to_i32(shape: &TensorShape) -> Result<Vec<i32>, BackendError> {

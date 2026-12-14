@@ -20,6 +20,18 @@ pub struct HotMtpSnap {
     tail_hidden: Option<Tensor>,
 }
 
+impl HotMtpSnap {
+    /// Returns device bytes retained by this rewind snapshot (`tail_hidden` + QSA index tail).
+    #[must_use]
+    pub fn approx_bytes(&self) -> u64 {
+        self.cache_snap.nbytes()
+            + self
+                .tail_hidden
+                .as_ref()
+                .map_or(0, |t| t.nbytes().as_bytes())
+    }
+}
+
 /// Live 1-layer `MTP` cache + trailing target hidden state paired seamlessly across turns.
 pub struct HotMtpState {
     /// Live 1-layer `FullAttentionLayer` KV + QSA cache for `MtpDraftModel`.
@@ -39,6 +51,17 @@ impl HotMtpState {
             },
             tail_hidden: None,
         }
+    }
+
+    /// Returns total live device memory bytes held by the 1-layer `MTP` cache and `tail_hidden`.
+    #[must_use]
+    pub fn approx_bytes(&self) -> u64 {
+        self.cache.kv_nbytes()
+            + self.cache.indexer_nbytes()
+            + self
+                .tail_hidden
+                .as_ref()
+                .map_or(0, |t| t.nbytes().as_bytes())
     }
 
     /// Pre-allocates or pre-grows the 1-layer `MTP` cache to `total_tokens`.

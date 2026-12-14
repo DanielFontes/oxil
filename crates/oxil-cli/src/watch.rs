@@ -100,12 +100,10 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
         ),
     );
     push_row(out, &format!("Model    : {model} ({ctx_k}K)"));
+    let vis = server::format_vision_status(&h);
     push_row(
         out,
-        &format!(
-            "Engine   : kv={kv} | ple={ple} | {drafter} | vision={}",
-            h.vision_loaded
-        ),
+        &format!("Engine   : kv={kv} | ple={ple} | {drafter} | vision={vis}"),
     );
     push_row(
         out,
