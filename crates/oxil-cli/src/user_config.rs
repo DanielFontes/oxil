@@ -9,7 +9,7 @@ use crate::discover::{
     expand_tilde, home_dir, resolve_dflash_dir, resolve_model_dir, unified_ram_bytes,
 };
 use crate::profiles::format_ple_resolution;
-use crate::server::ServerConfig;
+use crate::server::{ServerConfig, parse_env_bool};
 
 /// Persistent overrides stored in `~/.config/oxil/config.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -23,6 +23,9 @@ pub struct UserConfig {
     /// Disable `DFlash2` auto-discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_dflash: Option<bool>,
+    /// Disable bundled `MTP` head (`--no-mtp`; enables `DFlash2`-only mode saving ~0.5-1.6 GiB RAM).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_mtp: Option<bool>,
     /// Bind host (default `127.0.0.1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -156,7 +159,12 @@ fn build_server_rows(
         (
             "no_dflash",
             active.no_dflash.to_string(),
-            src("OXIL_NO_DFLASH", file_cfg.no_dflash.is_some()),
+            src_bool("OXIL_NO_DFLASH", file_cfg.no_dflash.is_some()),
+        ),
+        (
+            "no_mtp",
+            active.no_mtp.to_string(),
+            src_bool("OXIL_NO_MTP", file_cfg.no_mtp.is_some()),
         ),
         (
             "host",
@@ -212,7 +220,7 @@ fn build_server_rows(
         (
             "allow_local_media",
             active.allow_local_media.to_string(),
-            src(
+            src_bool(
                 "OXIL_ALLOW_LOCAL_MEDIA",
                 file_cfg.allow_local_media.is_some(),
             ),
@@ -271,6 +279,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
         "model_dir" => cfg.model_dir = Some(validate_checkpoint_dir(value)?),
         "dflash_dir" => cfg.dflash_dir = Some(validate_checkpoint_dir(value)?),
         "no_dflash" => cfg.no_dflash = Some(parse_bool(value)?),
+        "no_mtp" => cfg.no_mtp = Some(parse_bool(value)?),
         "host" => cfg.host = Some(value.trim().to_owned()),
         "port" => cfg.port = Some(parse_num(value, "port")?),
         "kv_quant" => cfg.kv_quant = Some(parse_enum(value, "kv_quant", &["tq4", "bf16"])?),
@@ -332,6 +341,7 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "model_dir" => cfg.model_dir = None,
         "dflash_dir" => cfg.dflash_dir = None,
         "no_dflash" => cfg.no_dflash = None,
+        "no_mtp" => cfg.no_mtp = None,
         "host" => cfg.host = None,
         "port" => cfg.port = None,
         "kv_quant" => cfg.kv_quant = None,
@@ -377,6 +387,16 @@ pub fn cmd_reset() -> Result<(), String> {
 
 fn src(env_key: &str, in_file: bool) -> &'static str {
     if std::env::var(env_key).is_ok_and(|v| !v.is_empty()) {
+        "env"
+    } else if in_file {
+        "config"
+    } else {
+        "default"
+    }
+}
+
+pub(crate) fn src_bool(env_key: &str, in_file: bool) -> &'static str {
+    if parse_env_bool(env_key).is_some() {
         "env"
     } else if in_file {
         "config"

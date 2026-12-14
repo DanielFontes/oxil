@@ -61,6 +61,22 @@ All numbers below were measured sequentially on the same **2021 Apple M1 Max (64
 | `~1M` (`986.4K`) cold server-restart SSD | OOM (`> 64 GB`) | **`24.08 s`** (`12.04 GB` SSD) | **`83.6x`** vs cold | `986,391` tokens hydrated (`62` chunks, `43.3 GB`) |
 | `500K` cold server-restart SSD resume | `~17 min` (OOM on 64 GB) | **`3.29 - 3.32 s`** (`5.9 GB` SSD) | **`~307 - 350x`** | `KL = 0.00473`, `3/3` needles |
 
+#### Feature-Parity Long-Context Duel vs `oMLX 0.8.5` (`PLE` Offload + `MTP` + `TQ4` Active on Both)
+
+Measured on the same 4-bit checkpoint as Section 1 (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) with `oMLX 0.8.5` running in an isolated `--base-path` with its own `qwen4_ple_ssd_offload`, `mtp_enabled`, and `turboquant_kv_enabled` (`4-bit`) all turned on:
+
+| Agent Workload (`2K -> 128K`) | `oMLX 0.8.5` (`MTP` + `TQ4`) | `OXIL v0.1.3` (`MTP` only) | `OXIL v0.1.3` (`Dual-Drafter`) | Gain (`OXIL` vs `oMLX`) |
+| :--- | :---: | :---: | :---: | :---: |
+| Warm Turn-2 TTFT (`2K` / `8K`) | `469 ms` / `507 ms` | **`115 ms`** / **`115 ms`** | `121 ms` / `118 ms` | **`4.1 - 4.4x` faster** (`HotSession`) |
+| Warm Turn-2 TTFT (`32K` / `64K`) | `1,051 ms` / `1,583 ms` | **`129 ms`** / **`137 ms`** | `129 ms` / `143 ms` | **`8.1 - 11.6x` faster** (flat `O(1)`) |
+| Warm Turn-2 TTFT (`128K`) | `2,665 ms` | **`127 ms`** | `129 ms` | **`20.9x` faster** |
+| Long-context decode (`32K` / `64K`) | `57.2` / `50.3 tok/s` | `72.8` / `69.1 tok/s` | **`88.3` / `84.8 tok/s`** | **`+54% / +69%`** (`+27% / +37%` MTP parity) |
+| Long-context decode (`128K`) | `43.2 tok/s` | `67.5 tok/s` | **`95.2 tok/s`** | **`2.20x`** (`+56%` MTP parity, both `Heavy` therm) |
+| Mid-context edit (`8K`, identical prompt) | `12.92 s` (`13.04 s` BF16) | `4.08 s` | **`3.91 s`** (`HYPIC`) | **`3.3x` faster** |
+| Cold prefill (`64K` / `128K`) | `564` / `545 tok/s` | `618` / `597 tok/s` | **`673` / `664 tok/s`** | **`+19% / +22%`** (`+9.5%` MTP parity) |
+
+*(Methodology disclosures: (1) `oMLX 0.8.5` and `OXIL MTP-only` both ran under Darwin `Heavy (2)` thermal load across all points, whereas `OXIL Dual-Drafter` ran cooler (`Nominal` through `64K`, `Moderate` at `128K`); (2) because the harness embedded the run label in generated Rust comments, `oMLX` received `+10–12%` longer sweep prompts (`175.4K` tok vs `159.2K` for `OXIL MTP` and `156.9K` for `OXIL Dual` at `128K`), whereas the `8K` mid-edit (`7,997` tok) used identical prompts. Native Rust advantage: `oxil-server` is a compact standalone binary (`7.8 MiB` unpacked / `3.6 MiB` release tarball) with zero Python/`transformers`/`xgrammar` dependencies and never executes `trust_remote_code`. In the same test run, `oMLX 0.8.5` returned HTTP `409` on `ukisai/Swift-Qwen4-35B-A3B-MLX-4bit` due to `language_model.model.mtp.*` keys and on `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` due to missing `xgrammar`.)*
+
 ### 2. Universal Checkpoints + Multimodal Vision & Video (`DFlash2` + `MTP` Enabled)
 
 | Workload | `oQ4e-mtp` (`35.7 GB` RAM) | `lmstudio-community MLX-4bit` (`32.7 GB` RAM) | `ukisai/Swift-Qwen4 MLX-4bit` (`34.4 GB` RAM) | Notes |
@@ -89,7 +105,20 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 | Official OpenAI `HumanEval` (`164/164`, direct greedy, `max_tokens=512`) | **`91.46%` (`150/164` `pass@1`)** | **`131.5 tok/s`** mean (`135.5` median, `33,124` tok) | `scripts/verify_quality.py --humaneval` |
 | Speculative decode parity (`DFlash2` & `MTP`) | **`129/129` bit-exact** (greedy) · Leviathan exact (`TVD < 0.005`) | `109.2 - 132.4 tok/s` (`1.88 - 2.18x`) | `scripts/verify_quality.py --kld` |
 | Long-context KV & cache KLD vs BF16 | `0.000` (short) · `0.053` (`16K` `TQ4`) · `0.070` (`Quest >131K`) · `0.005` (`500K` SSD) | `21/21` exact through EOS at `131K` · `5/5` needles at `986.6K` | `oxil-bench qwen4 --compare-bf16` |
-| 10-Min Continuous Thermal Soak (16" M1 Max, 0 ms idle, 62×450 tok + 5×15K prefill) | Darwin `Heavy (2)` steady-state plateau from min 4-10 (`-19.7%` drift vs cold) | `81.4 -> ~62 tok/s` plateau · **flat RAM `34.52 -> 34.73 GiB`** | `scripts/bench_thermal_soak.py --duration-mins 10` |
+| Long-context `NIAH` (`16K -> 478.5K`, `TQ4`) + `HYPIC 32K` | **`13/13` (`100%`) exact needles** + `HYPIC 32K` **`2/2` needles** (`19,688` tok stitched from NVMe) | **`38.98 GiB`** at `478.5K` (`+6.92 GiB` over `32.06 GiB` boot; `39.18 GiB` at `606.7K` in sweep, `+9.41 MiB/1K` steady-state) | `oxil-bench` + `NIAH` suite |
+| 30-Min Continuous Thermal Soak (`PLE mmap` + `DFlash2`, 275×450 tok + 25×8K prefill) | **`123,750` tok**, `0` errors · **`-2.12%` thermal drift** (`89.44 -> 87.54 tok/s`, Darwin `Heavy (2)`) | Min 1 `85.7` -> Min 30 `88.0 tok/s` · **flat RAM `21.31 -> 22.55 GiB`** (`pressure=ok`) | `scripts/bench_thermal_soak.py --duration-mins 30` |
+
+#### Quantization & `PLE mmap` Showdown (`OpenAI HumanEval 164/164`, `temp = 0.0`, M1 Max 64 GB)
+
+| Checkpoint & `PLE` Mode (`oxil v0.1.3`) | Boot Time | Boot RAM | RAM @ `128K` (~161K tok) | `HumanEval 164/164` | Mean Decode | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `ukisai/Swift-Qwen4 4-bit` (`PLE ram` + `DFlash2`) | `6.05 s` | `32.07 GiB` | `35.49 GiB` | **`147/164` (`89.63%`)** | **`140.8 tok/s`** | `606.7K` tok in `39.18 GiB` |
+| `ukisai/Swift-Qwen4 4-bit` (`PLE mmap` + `DFlash2`) | **`4.06 s`** | **`21.31 GiB`** | **`24.82 GiB`** | **`147/164` (`89.63%`)** | **`139.4 tok/s`** | **`-10.76 GiB` RAM, same `147/164` (`163/164` identical, `PLE KL=0`), `-1.0%` speed** |
+| `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` (`PLE mmap` + `DFlash2`) | `4.56 s` | **`17.30 GiB`** | **`20.82 GiB`** | **`149/164` (`90.85%`)** | `131.2 tok/s` | Low general Aya KL (`0.182` per HF card), best `32-36 GB` long-ctx |
+| **`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`** (`PLE mmap` + `DFlash2`) | `4.06 s` | **`14.47 GiB`** | **`18.09 GiB`** | **`149/164` (`90.85%`)** | **`136.0 tok/s`** | **Best `24 GB` default (`+24.4 pp` HumanEval vs `3bit-text` at same RAM)** |
+| `mlx-community/Qwen4-35B-A3B-3bit-text` (`PLE mmap`, no spec) | `2.55 s` | `14.37 GiB` | `16.30 GiB` (`64K`) | `109/164` (`66.46%`) | `58.6 tok/s` | Uniform 3-bit (no imatrix, no MTP/DFlash); `oQ2.5e` strongly preferred |
+
+*(Speculative ablation on `Swift-Qwen4 4-bit`: `L=1` `60.9` -> `MTP only` `79.9` -> `Dual-Drafter` `99.8` -> **`DFlash2 only` `102.2 tok/s` (`+68%` vs `L=1`)** on coding greedy, and `60.5` -> `88.6 tok/s` (`+46%` vs `L=1`) at official Qwen4 `temp=1.0`. Setting `oxil config set no_mtp true` saves **`1.58 GiB`** on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding/math speed; server-side `MTP` telemetry wins on technical prose (`+11.9%` vs `L=1`, `+6.6%` vs `DFlash2-only`) and tool calls (`+28.5%` vs `L=1`, `+15.5%` vs `DFlash2-only`).)*
 
 ---
 
@@ -142,14 +171,14 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 | Mac RAM | Profile (`oxil setup`) | Primary Recommended Model | Est. Boot RAM | PLE Mode | Pull Preset & Alternatives |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **`96–128 GB+`**<br>*(Mac Studio / Ultra / M2–M4 Max MBP)* | `studio` | [`mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp`](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp)<br>*Near-lossless 8-bit + Vision + MTP, 500K–1M exact `TQ4`* | `~59 GiB` | `ram` | `oxil models pull swift-qwen4-8bit`<br>Alt: `swift-qwen4-6bit` (`~45 GiB`) or `swift-qwen4` (`~2×` tok/s) |
-| **`64 GB`**<br>*(M1–M4 Max)* | `full` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Peak speed (`~90–135 tok/s`), 500K–1M exact, 4-slot pool* | `~33 GiB` | `ram` | `oxil models pull swift-qwen4`<br>6-bit: `swift-qwen4-6bit` + `oxil config set ple_offload mmap` (`~30 GiB`)<br>8-bit: `swift-qwen4-8bit` + `oxil config set ple_offload mmap` (`~37 GiB`) |
-| **`48 GB`**<br>*(M3/M4 Pro/Max)* | `high` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`KL = 0`), 500K–1M exact `TQ4`, safe w/ IDE* | `21.3 GiB`<br>*(measured)* | `mmap` | `oxil models pull swift-qwen4 && oxil config set ple_offload mmap`<br>6-bit: `swift-qwen4-6bit` w/ `mmap` (`~30 GiB`)<br>Zero SSD: `swift-qwen4` w/ `ram` (`~33 GiB`, 64K–128K) |
-| **`32–36 GB`**<br>*(M1–M4 Pro/Max)* | `balanced` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`86–102.6 tok/s` warm / `65.3` cold), 64K–128K (`32K–64K` on 32 GB)* | `21.3 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `oxil models pull swift-qwen4`<br>Base + MTP: `qwen4-oq4e` (`~21.5 GiB`)<br>256K–1M exact: `qwen4-oq3e` (`~17.5 GiB`) |
-| **`24 GB`**<br>*(Air / mini / M4 Pro)* | `compact` | [`mlx-community/Qwen4-35B-A3B-3bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-3bit-text)<br>*Clean 3-bit text-only (no ViT overhead), 32K–64K exact* | `~14.8 GiB` | `auto`<br>(`mmap`) | `oxil models pull qwen4-3bit-text`<br>More ctx + MTP: `qwen4-oq2.5e` (`~14.5 GiB`, 64K–128K) |
+| **`96–128 GB+`**<br>*(Mac Studio / Ultra / M2–M4 Max MBP)* | `studio` | [`mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp`](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp)<br>*Near-lossless 8-bit + Vision + MTP, 500K–1M exact `TQ4`* | `~59 GiB` | `ram` | `oxil models pull swift-qwen4-8bit`<br>Alt: `swift-qwen4-6bit` (`~45 GiB`) or `swift-qwen4` (`32.1 GiB`, `141 tok/s`) |
+| **`64 GB`**<br>*(M1–M4 Max)* | `full` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Peak speed (`140.8 tok/s` HE, `89.6%`), `606K+` exact in `39.2 GiB`* | `32.1 GiB`<br>*(measured)* | `ram` | `oxil models pull swift-qwen4 && oxil models pull dflash2`<br>6-bit: `swift-qwen4-6bit` + `ple_offload mmap` (`~30 GiB`)<br>8-bit: `swift-qwen4-8bit` + `ple_offload mmap` (`~37 GiB`) |
+| **`48 GB`**<br>*(M3/M4 Pro/Max)* | `high` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`89.6%` HE, `139.4 tok/s`), 500K–1M exact `TQ4`* | `21.3 GiB`<br>*(measured)* | `mmap` | `oxil models pull swift-qwen4 && oxil config set ple_offload mmap`<br>6-bit: `swift-qwen4-6bit` w/ `mmap` (`~30 GiB`)<br>Zero SSD: `swift-qwen4` w/ `ram` (`32.1 GiB`, 64K–128K) |
+| **`32–36 GB`**<br>*(M1–M4 Pro/Max)* | `balanced` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Lowest KL, `89.6%` HE, `139.4 tok/s`, 64K–128K (`32K–64K` on 32 GB)* | `21.3 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `#1`: `swift-qwen4` (`21.3 GiB`, lowest KL)<br>`#2`: `qwen4-oq3e` (`17.3 GiB`, `90.9%` HE, `131 tok/s`, `256K–1M` intact)<br>`#3`: `qwen4-oq2.5e` (`14.5 GiB`, `90.9%` HE, `136 tok/s`, max RAM free) |
+| **`24 GB`**<br>*(Air / mini / M4 Pro)* | `compact` | [`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp)<br>*2.5-bit imatrix + fused `2b/3b` Metal + `DFlash2` (`90.9%` HE, `136 tok/s`), `64K–128K` in `18.1 GiB`* | `14.5 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `oxil models pull qwen4-oq2.5e && oxil models pull dflash2`<br>No DFlash2 (`~14.0 GiB`): `oxil config set no_dflash true` |
 | **`< 24 GB`**<br>*(8 / 16 / 18 GB)* | `edge` | *Smaller `4B–14B` native MLX architectures planned for `v0.2`* | `4–10 GiB` | — | See [ADR 0002](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) |
 
-*(Est. Boot RAM includes ~0.5–1.0 GiB MLX runtime overhead above weights. Add `oxil models pull dflash2` (`~0.79 GB`) on 36 GB+ Macs, or 24–32 GB when RAM headroom allows, for lossless ~2× speculative decode.)*
+*(Measured Boot RAM includes `oxil-server` runtime + `DFlash2` + `MTP` overhead via Darwin `phys_footprint`. On tight-memory Macs, `oxil config set no_mtp true` runs `DFlash2`-only mode and saves up to `1.58 GiB` RAM on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding speed.)*
 
 ### 1. Install `oxil` & pull a supported MLX checkpoint
 
@@ -176,7 +205,7 @@ make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 ```bash
 oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and 3-choice Memory Advisor
 oxil setup                      # interactive profile picker (1 / 2 / 3) tailored to your Mac's RAM
-oxil models pull swift-qwen4    # or: qwen4-3bit-text, qwen4-oq3e, qwen4-oq2.5e, qwen4-oq4e, swift-qwen4-6bit, swift-qwen4-8bit
+oxil models pull swift-qwen4    # or: qwen4-oq2.5e (24 GB), qwen4-oq3e (32-36 GB), qwen4-oq4e, swift-qwen4-6bit, swift-qwen4-8bit
 oxil models pull dflash2        # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
 ```
 
@@ -215,6 +244,7 @@ Persist your preferred model path, cache budget, or sampling defaults in `~/.con
 oxil config                                # show all keys, effective values (incl. auto PLE), and source
 oxil config set model_dir ~/models/Qwen4-35B-A3B-MLX-4bit
 oxil config set ple_offload auto           # auto (mmap <= 40 GB, ram > 40 GB) | ram | mmap
+oxil config set no_mtp true                # optional: DFlash2-only mode (-0.5..1.6 GiB RAM, peak code speed)
 oxil config set reasoning high             # off | low | high | xhigh
 oxil config set kv_quant tq4               # tq4 | bf16
 oxil config set ssd_max_gb 64              # NVMe cache cap

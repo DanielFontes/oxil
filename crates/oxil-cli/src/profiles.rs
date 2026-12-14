@@ -3,7 +3,9 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
-use crate::discover::{sysctl_string, unified_ram_bytes};
+use crate::discover::{
+    list_dflash_checkpoints, list_qwen4_checkpoints, sysctl_string, unified_ram_bytes,
+};
 use crate::models;
 use crate::server::ServerConfig;
 use crate::user_config;
@@ -22,7 +24,7 @@ pub enum HardwareTier {
     High,
     /// 32-47 GiB (e.g. 32 / 36 GB: automatic PLE `mmap` unlocks 4-bit Swift-Qwen4 at ~21.3 GiB).
     Balanced,
-    /// 24-31 GiB (24 GB Macs: clean 3-bit text-only / 2.5-bit imatrix + PLE `mmap` at ~14.5-14.8 GiB).
+    /// 24-31 GiB (24 GB Macs: 2.5-bit imatrix `oQ2.5e` + PLE `mmap` + `DFlash2` at 14.47 GiB boot).
     Compact,
     /// Below 24 GiB (8 / 16 / 18 GB Macs: Qwen4-35B too large; dedicated smaller models in v0.2).
     Limited,
@@ -39,13 +41,17 @@ pub struct ProfileOption {
     pub model_preset: Option<&'static str>,
     /// Recommended `ple_offload` setting (`"ram"`, `"mmap"`, or `"auto"`).
     pub ple_offload: &'static str,
+    /// Optional `no_dflash` setting applied by `oxil setup` (`None` preserves user setting).
+    pub no_dflash: Option<bool>,
+    /// Whether `oxil setup --pull` should also pull `dflash2` if not already present locally.
+    pub pull_dflash: bool,
     /// Estimated resident unified memory footprint.
     pub est_ram: &'static str,
     /// Context window and trade-off summary.
     pub trade_off: &'static str,
     /// Copy-paste command or roadmap note.
     pub action_hint: &'static str,
-    /// Whether this option can be applied immediately in `v0.1.2`.
+    /// Whether this option can be applied immediately.
     pub selectable: bool,
 }
 
@@ -101,6 +107,8 @@ const STUDIO_OPTIONS: &[ProfileOption] = &[
         title: "8-bit near-lossless, full RAM (default)",
         model_preset: Some("swift-qwen4-8bit"),
         ple_offload: "ram",
+        no_dflash: None,
+        pull_dflash: true,
         est_ram: "~58-68 GiB",
         trade_off: "500K-1M exact TQ4, 8-bit Swift + Vision + MTP",
         action_hint: "oxil models pull swift-qwen4-8bit && oxil models pull dflash2",
@@ -111,6 +119,8 @@ const STUDIO_OPTIONS: &[ProfileOption] = &[
         title: "6-bit Swift full RAM (quality/speed)",
         model_preset: Some("swift-qwen4-6bit"),
         ple_offload: "ram",
+        no_dflash: None,
+        pull_dflash: true,
         est_ram: "~45-55 GiB",
         trade_off: "6-bit fused Metal, 500K-1M exact TQ4, faster tok/s",
         action_hint: "oxil models pull swift-qwen4-6bit && oxil models pull dflash2",
@@ -121,8 +131,10 @@ const STUDIO_OPTIONS: &[ProfileOption] = &[
         title: "4-bit Swift max tok/s (~2x faster)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "ram",
-        est_ram: "~33-43 GiB",
-        trade_off: "Peak decode speed (90-135+ tok/s), 1M exact TQ4",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "32.1-39 GiB",
+        trade_off: "Peak decode (89.6% HE, 141 tok/s), 606K+ exact TQ4",
         action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2",
         selectable: true,
     },
@@ -134,8 +146,10 @@ const FULL_OPTIONS: &[ProfileOption] = &[
         title: "4-bit Swift max speed, full RAM (def.)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "ram",
-        est_ram: "~33-43 GiB",
-        trade_off: "500K-1M exact TQ4, 4-slot pool, 90-135 tok/s",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "32.1-39 GiB",
+        trade_off: "606K+ exact TQ4 (KL=0), 89.6% HE, 141 tok/s",
         action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2",
         selectable: true,
     },
@@ -144,6 +158,8 @@ const FULL_OPTIONS: &[ProfileOption] = &[
         title: "6-bit Swift via PLE mmap (higher prec.)",
         model_preset: Some("swift-qwen4-6bit"),
         ple_offload: "mmap",
+        no_dflash: None,
+        pull_dflash: false,
         est_ram: "~30-37 GiB",
         trade_off: "6-bit fused Metal, 500K-1M exact TQ4 (KL=0)",
         action_hint: "oxil models pull swift-qwen4-6bit && oxil config set ple_offload mmap",
@@ -154,6 +170,8 @@ const FULL_OPTIONS: &[ProfileOption] = &[
         title: "8-bit near-lossless via PLE mmap",
         model_preset: Some("swift-qwen4-8bit"),
         ple_offload: "mmap",
+        no_dflash: None,
+        pull_dflash: false,
         est_ram: "~37-43 GiB",
         trade_off: "8-bit Swift + MTP, 256K-512K exact TQ4 (-21 GiB)",
         action_hint: "oxil models pull swift-qwen4-8bit && oxil config set ple_offload mmap",
@@ -167,8 +185,10 @@ const HIGH_OPTIONS: &[ProfileOption] = &[
         title: "4-bit Swift via PLE mmap, 1M ctx (def.)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "mmap",
-        est_ram: "~22-29 GiB",
-        trade_off: "500K-1M exact TQ4 (KL=0), safe w/ DFlash2 + IDE",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "21.3-27 GiB",
+        trade_off: "500K-1M exact TQ4 (KL=0), 89.6% HE, 139 tok/s",
         action_hint: "oxil models pull swift-qwen4 && oxil config set ple_offload mmap",
         selectable: true,
     },
@@ -177,6 +197,8 @@ const HIGH_OPTIONS: &[ProfileOption] = &[
         title: "6-bit Swift via PLE mmap (high qual.)",
         model_preset: Some("swift-qwen4-6bit"),
         ple_offload: "mmap",
+        no_dflash: None,
+        pull_dflash: false,
         est_ram: "~30-33 GiB",
         trade_off: "6-bit fused Metal + 128K-256K exact TQ4 (KL=0)",
         action_hint: "oxil models pull swift-qwen4-6bit && oxil config set ple_offload mmap",
@@ -187,7 +209,9 @@ const HIGH_OPTIONS: &[ProfileOption] = &[
         title: "4-bit Swift full RAM (zero SSD reads)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "ram",
-        est_ram: "~32-34 GiB",
+        no_dflash: None,
+        pull_dflash: false,
+        est_ram: "32.1-35 GiB",
         trade_off: "64K-128K exact TQ4, zero SSD (tight w/ DFlash2)",
         action_hint: "oxil models pull swift-qwen4 && oxil config set ple_offload ram",
         selectable: true,
@@ -200,29 +224,35 @@ const BALANCED_OPTIONS: &[ProfileOption] = &[
         title: "4-bit Swift exact, bounded ctx (def.)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "mmap",
-        est_ram: "~21-24 GiB",
-        trade_off: "64K-128K exact TQ4 (36 GB; 32K-64K on 32 GB)",
-        action_hint: "oxil models pull swift-qwen4 && oxil start",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "21.3-25 GiB",
+        trade_off: "Lowest KL, 89.6% HE, 139 tok/s, 64K-128K exact TQ4",
+        action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2 && oxil start",
         selectable: true,
     },
     ProfileOption {
         id: 2,
-        title: "4-bit extended ctx (opt-in KV reduction)",
-        model_preset: Some("swift-qwen4"),
-        ple_offload: "mmap",
-        est_ram: "~24-27 GiB",
-        trade_off: "256K-512K (bounded recall trade-off, planned v0.2)",
-        action_hint: "Planned for v0.2 (use option 1 or 3 today)",
-        selectable: false,
-    },
-    ProfileOption {
-        id: 3,
         title: "3-bit imatrix + 256K-1M intact ctx",
         model_preset: Some("qwen4-oq3e"),
         ple_offload: "mmap",
-        est_ram: "~17-24 GiB",
-        trade_off: "3-bit fused Metal + MTP, 256K-1M pure TQ4 KV",
-        action_hint: "oxil models pull qwen4-oq3e && oxil start",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "17.3-21 GiB",
+        trade_off: "90.9% HE, 131 tok/s, low KL (0.18), 256K-1M TQ4",
+        action_hint: "oxil models pull qwen4-oq3e && oxil models pull dflash2 && oxil start",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 3,
+        title: "2.5-bit imatrix (max headroom & speed)",
+        model_preset: Some("qwen4-oq2.5e"),
+        ple_offload: "mmap",
+        no_dflash: None,
+        pull_dflash: true,
+        est_ram: "14.5-18 GiB",
+        trade_off: "90.9% HE, 136 tok/s, >14 GiB free for IDE/Docker",
+        action_hint: "oxil models pull qwen4-oq2.5e && oxil models pull dflash2 && oxil start",
         selectable: true,
     },
 ];
@@ -230,22 +260,26 @@ const BALANCED_OPTIONS: &[ProfileOption] = &[
 const COMPACT_OPTIONS: &[ProfileOption] = &[
     ProfileOption {
         id: 1,
-        title: "3-bit text-only, safe default (rec.)",
-        model_preset: Some("qwen4-3bit-text"),
+        title: "2.5-bit imatrix + DFlash2 (rec.)",
+        model_preset: Some("qwen4-oq2.5e"),
         ple_offload: "mmap",
-        est_ram: "~14.8 GiB",
-        trade_off: "3-bit fused Metal (no ViT), 32K-64K exact TQ4",
-        action_hint: "oxil models pull qwen4-3bit-text && oxil start",
+        no_dflash: Some(false),
+        pull_dflash: true,
+        est_ram: "14.5-18 GiB",
+        trade_off: "90.9% HE, 136 tok/s, 64K-128K TQ4 (beats 3b +24pp)",
+        action_hint: "oxil models pull qwen4-oq2.5e && oxil models pull dflash2 && oxil start",
         selectable: true,
     },
     ProfileOption {
         id: 2,
-        title: "2.5-bit imatrix + MTP (more headroom)",
+        title: "2.5-bit imatrix, no DFlash2 (-0.5 GiB)",
         model_preset: Some("qwen4-oq2.5e"),
         ple_offload: "mmap",
-        est_ram: "~14.5 GiB",
-        trade_off: "2.5-bit fused Metal + MTP, 64K-128K pure TQ4 KV",
-        action_hint: "oxil models pull qwen4-oq2.5e && oxil start",
+        no_dflash: Some(true),
+        pull_dflash: false,
+        est_ram: "~14.0 GiB",
+        trade_off: "MTP only (no DFlash2), 64K-128K pure TQ4 KV",
+        action_hint: "oxil models pull qwen4-oq2.5e && oxil config set no_dflash true && oxil start",
         selectable: true,
     },
     ProfileOption {
@@ -253,6 +287,8 @@ const COMPACT_OPTIONS: &[ProfileOption] = &[
         title: "Smaller 8-12 GB models (planned v0.2)",
         model_preset: None,
         ple_offload: "mmap",
+        no_dflash: None,
+        pull_dflash: false,
         est_ram: "~8-12 GiB",
         trade_off: "Full DFlash2 + 256K+ ctx w/ IDE on 24 GB (v0.2)",
         action_hint: "Planned for v0.2 (use option 1 or 2 today)",
@@ -265,6 +301,8 @@ const LIMITED_OPTIONS: &[ProfileOption] = &[ProfileOption {
     title: "Smaller 4-10 GB models (planned v0.2)",
     model_preset: None,
     ple_offload: "mmap",
+    no_dflash: None,
+    pull_dflash: false,
     est_ram: "~4-10 GiB",
     trade_off: "Qwen4-35B needs >= 24 GB; smaller models in v0.2",
     action_hint: "Track roadmap: docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md",
@@ -324,7 +362,7 @@ pub fn render_memory_advisor(ram_gib: u64, chip: &str) -> String {
 
 /// Interactive or scripted profile selector (`oxil setup [--choice 1|2|3] [--pull] [--dry-run]`).
 pub fn cmd_setup(
-    _cfg: &ServerConfig,
+    cfg: &ServerConfig,
     choice: Option<u8>,
     pull: bool,
     dry_run: bool,
@@ -354,24 +392,36 @@ pub fn cmd_setup(
     };
     let opt = select_profile_option(options, picked_id)?;
 
+    let needs_dflash_pull =
+        opt.pull_dflash && cfg.dflash_dir.is_none() && list_dflash_checkpoints().is_empty();
     if dry_run {
         println!(
             "\n[dry-run] Would set ple_offload = {} (profile: {})",
             opt.ple_offload, opt.title
         );
+        if let Some(no_df) = opt.no_dflash {
+            println!("[dry-run] Would set no_dflash = {no_df}");
+        }
         if let Some(preset) = opt.model_preset {
             let (repo, _) = models::resolve_pull_spec(preset)?;
             if pull {
                 println!("[dry-run] Would pull {preset} ({repo})");
+                if needs_dflash_pull {
+                    let (df_repo, _) = models::resolve_pull_spec("dflash2")?;
+                    println!("[dry-run] Would pull dflash2 ({df_repo})");
+                }
             } else {
                 println!("[dry-run] Recommended model: {preset} ({repo})");
+                if needs_dflash_pull {
+                    println!("[dry-run] Recommended drafter: dflash2 (`oxil models pull dflash2`)");
+                }
             }
         }
         return Ok(());
     }
 
     let mut saved = user_config::load();
-    saved.ple_offload = Some(opt.ple_offload.to_owned());
+    apply_profile_option(&mut saved, opt);
     user_config::save(&saved)?;
     println!(
         "\nSaved ple_offload = {} in {} (profile: {}).",
@@ -379,17 +429,47 @@ pub fn cmd_setup(
         user_config::config_path().display(),
         opt.title
     );
+    if let Some(no_df) = opt.no_dflash {
+        println!("Saved no_dflash = {no_df}.");
+    }
 
     if let Some(preset) = opt.model_preset {
         if pull {
             models::cmd_pull(preset, None, false, false)?;
+            if needs_dflash_pull {
+                models::cmd_pull("dflash2", None, false, false)?;
+            }
         } else {
-            println!(
-                "Next step: run `oxil models pull {preset}` (if not downloaded) then `oxil start` (or `oxil restart` if already running)."
-            );
+            let (_, folder) = models::resolve_pull_spec(preset)?;
+            let already_local = list_qwen4_checkpoints().iter().any(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&folder))
+            });
+            let dflash_hint = if needs_dflash_pull {
+                " && oxil models pull dflash2"
+            } else {
+                ""
+            };
+            if already_local {
+                println!(
+                    "Model '{folder}' is already downloaded locally. Activate it with: `oxil models use {folder}{dflash_hint}` (then `oxil start` or `oxil restart`)."
+                );
+            } else {
+                println!(
+                    "Next step: run `oxil models pull {preset}{dflash_hint}` then `oxil start` (or `oxil restart` if already running)."
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn apply_profile_option(saved: &mut user_config::UserConfig, opt: &ProfileOption) {
+    saved.ple_offload = Some(opt.ple_offload.to_owned());
+    if let Some(no_df) = opt.no_dflash {
+        saved.no_dflash = Some(no_df);
+    }
 }
 
 fn select_profile_option(

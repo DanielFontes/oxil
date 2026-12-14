@@ -66,7 +66,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-3bit-text|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
+        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
 }
 
@@ -109,8 +109,7 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
         let was_opencode_linked =
             configs::inspect_opencode(&cfg.base_url(), None).0 != "not connected";
         server::cmd_stop(cfg);
-        let reloaded =
-            ServerConfig::from_env(Some(cfg.host.clone()), Some(cfg.port), None, None, false);
+        let reloaded = reload_config_for_use(cfg, is_draft);
         server::cmd_start(&reloaded, &[], false)?;
         if was_opencode_linked
             && let Ok(ep) = client::resolve_endpoint(&reloaded.host, reloaded.port)
@@ -153,10 +152,14 @@ pub fn cmd_pull(
         args.extend(["--exclude".to_owned(), "*.gguf".to_owned()]);
     }
 
+    let disable_xet = should_disable_xet();
     if dry_run {
         println!("Repo : {repo}");
         println!("Dest : {}", dest.display());
         println!("Cmd  : {bin_label} {}", args.join(" "));
+        if disable_xet {
+            println!("Env  : HF_HUB_DISABLE_XET=1 (HTTP(S)_PROXY detected)");
+        }
         if bin_path.is_none() {
             println!(
                 "Note : install `hf` first (`brew install huggingface-cli` or `uv tool install huggingface_hub`)."
@@ -180,10 +183,10 @@ pub fn cmd_pull(
     println!("Downloading {repo} -> {}...", dest.display());
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args);
-    let behind_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-        .into_iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
-    if behind_proxy && std::env::var_os("HF_HUB_DISABLE_XET").is_none() {
+    if disable_xet {
+        println!(
+            "Note: HTTP(S)_PROXY detected; setting HF_HUB_DISABLE_XET=1 for reliable download."
+        );
         cmd.env("HF_HUB_DISABLE_XET", "1");
     }
     let status = cmd
@@ -213,7 +216,7 @@ pub fn cmd_pull(
         "Activated {role} = {display_path} (saved to {}).",
         user_config::config_path().display()
     );
-    if !is_draft && list_dflash_checkpoints().is_empty() {
+    if !is_draft && !saved.no_dflash.unwrap_or(false) && list_dflash_checkpoints().is_empty() {
         println!(
             "Tip: pull optional DFlash2 (~790 MB) for ~2x lossless decode: `oxil models pull dflash2`"
         );
@@ -386,6 +389,27 @@ fn format_caps(m: &CheckpointMeta) -> String {
     } else {
         tags.join(",")
     }
+}
+
+/// Reloads server config after `oxil models use` while preserving explicit CLI `--no-dflash`/`--no-mtp` flags.
+pub(crate) fn reload_config_for_use(cfg: &ServerConfig, is_draft: bool) -> ServerConfig {
+    ServerConfig::from_env(
+        Some(cfg.host.clone()),
+        Some(cfg.port),
+        None,
+        None,
+        !is_draft && cfg.no_dflash,
+        cfg.no_mtp,
+    )
+}
+
+/// Returns `true` when an `HTTP(S)_PROXY` is configured and `HF_HUB_DISABLE_XET` is unset,
+/// avoiding `hf-xet` CAS middleware failures behind local or corporate proxies.
+pub(crate) fn should_disable_xet() -> bool {
+    let behind_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+        .into_iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+    behind_proxy && std::env::var_os("HF_HUB_DISABLE_XET").is_none()
 }
 
 fn find_hf_cli() -> Option<(&'static str, PathBuf, &'static [&'static str])> {

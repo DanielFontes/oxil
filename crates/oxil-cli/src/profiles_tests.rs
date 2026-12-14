@@ -104,12 +104,13 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
     assert!(table_36.contains("balanced (32-36 GB)"));
     assert!(table_36.contains("swift-qwen4"));
     assert!(table_36.contains("qwen4-oq3e"));
-    assert!(table_36.contains("Planned for v0.2"));
+    assert!(table_36.contains("qwen4-oq2.5e"));
+    assert!(!table_36.contains("Planned for v0.2"));
 
     let table_24 = render_memory_advisor(24, "Apple M4 Pro");
     assert!(table_24.contains("compact (24 GB)"));
-    assert!(table_24.contains("qwen4-3bit-text"));
     assert!(table_24.contains("qwen4-oq2.5e"));
+    assert!(!table_24.contains("qwen4-3bit-text"));
     assert!(!table_24.contains("qwen4-oq3e"));
     assert!(table_24.contains("Planned for v0.2"));
 
@@ -179,9 +180,12 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     assert_eq!(parse_choice_input(2, "3\n", &valid), Ok(3));
     assert!(parse_choice_input(4, "abc\n", &valid).is_err());
 
-    // Choice 2 is planned v0.2 on Balanced, selectable on Compact/High/Full/Studio;
+    // All 3 Balanced choices (Swift 4-bit, oQ3e, oQ2.5e) are ready today;
     // Choice 3 is planned v0.2 on Compact (smaller models under 15.3 GiB guard).
-    assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_err());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 1).is_ok());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_ok());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
+    assert!(select_profile_option(HardwareTier::Compact.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
     let compact_3_err = select_profile_option(HardwareTier::Compact.options(), 3)
         .err()
@@ -190,7 +194,18 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
         compact_3_err.contains("--choice 1 or --choice 2") && !compact_3_err.contains("--choice 3"),
         "Compact option 3 error must suggest only ready choices 1/2, got: {compact_3_err}"
     );
-    assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
+    // Verify Compact choice 1 enables DFlash2 and choice 2 disables DFlash2 in UserConfig.
+    let mut cfg = user_config::UserConfig::default();
+    if let Ok(opt2) = select_profile_option(HardwareTier::Compact.options(), 2) {
+        apply_profile_option(&mut cfg, opt2);
+        assert_eq!(cfg.ple_offload.as_deref(), Some("mmap"));
+        assert_eq!(cfg.no_dflash, Some(true));
+    }
+    if let Ok(opt1) = select_profile_option(HardwareTier::Compact.options(), 1) {
+        apply_profile_option(&mut cfg, opt1);
+        assert_eq!(cfg.ple_offload.as_deref(), Some("mmap"));
+        assert_eq!(cfg.no_dflash, Some(false));
+    }
     assert!(select_profile_option(HardwareTier::High.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Studio.options(), 1).is_ok());
@@ -362,13 +377,13 @@ fn setup_subcommand_parses_ple_config_roundtrips_and_cli_flags_override_defaults
     assert_eq!(loaded.ple_offload.as_deref(), Some("mmap"));
     assert_eq!(loaded.ple_cache_mb, Some(64));
 
-    let srv = ServerConfig::from_env(None, None, None, None, false);
+    let srv = ServerConfig::from_env(None, None, None, None, false, false);
     assert_eq!(srv.ple_offload, "mmap");
     assert_eq!(srv.ple_cache_mb, 64);
 
     // Uppercase env var is normalized so clap ValueEnum on oxil-server accepts it.
     env.set("OXIL_PLE_OFFLOAD", std::ffi::OsStr::new("RAM"));
-    let srv_env = ServerConfig::from_env(None, None, None, None, false);
+    let srv_env = ServerConfig::from_env(None, None, None, None, false, false);
     assert_eq!(srv_env.ple_offload, "ram");
     env.remove("OXIL_PLE_OFFLOAD");
 
@@ -432,4 +447,158 @@ fn health_info_deserializes_with_and_without_ple_offload_field() {
     let parsed_legacy: Result<HealthInfo, _> = serde_json::from_str(legacy);
     assert!(parsed_legacy.is_ok());
     assert_eq!(parsed_legacy.ok().and_then(|h| h.ple_offload), None);
+}
+
+#[test]
+fn no_mtp_config_env_and_cli_arg_dedup_roundtrip() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil_cli_nomtp_cfg_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let env = EnvGuard::new(&["OXIL_CONFIG_PATH", "OXIL_NO_MTP"], Some(tmp.clone()));
+    env.set("OXIL_CONFIG_PATH", tmp.as_os_str());
+    env.remove("OXIL_NO_MTP");
+
+    assert!(user_config::cmd_set("no_mtp", "true").is_ok());
+    assert_eq!(user_config::load().no_mtp, Some(true));
+
+    let srv = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(srv.no_mtp);
+
+    // OXIL_NO_MTP=0 explicitly overrides saved config=true.
+    env.set("OXIL_NO_MTP", std::ffi::OsStr::new("0"));
+    let srv_override = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(!srv_override.no_mtp);
+    env.remove("OXIL_NO_MTP");
+
+    let fake_model_dir =
+        std::env::temp_dir().join(format!("oxil_cli_fake_nomtp_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&fake_model_dir);
+    let _ = std::fs::write(fake_model_dir.join("config.json"), "{}");
+    let mut cfg = srv.clone();
+    cfg.model_dir = Some(fake_model_dir.clone());
+    let built_single = build_server_args(&cfg, &[]);
+    let built_dedup = build_server_args(&cfg, &["--no-mtp".to_owned()]);
+    let _ = std::fs::remove_dir_all(&fake_model_dir);
+
+    assert_eq!(
+        built_single
+            .unwrap_or_default()
+            .iter()
+            .filter(|a| *a == "--no-mtp")
+            .count(),
+        1
+    );
+    assert_eq!(
+        built_dedup
+            .unwrap_or_default()
+            .iter()
+            .filter(|a| *a == "--no-mtp")
+            .count(),
+        1
+    );
+
+    assert!(user_config::cmd_unset("no_mtp").is_ok());
+    assert_eq!(user_config::load().no_mtp, None);
+}
+
+#[test]
+fn pull_disables_xet_behind_proxy_unless_explicitly_configured() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = EnvGuard::new(
+        &[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HF_HUB_DISABLE_XET",
+        ],
+        None,
+    );
+    for k in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HF_HUB_DISABLE_XET",
+    ] {
+        env.remove(k);
+    }
+    assert!(!models::should_disable_xet());
+
+    env.set("HTTP_PROXY", std::ffi::OsStr::new("http://127.0.0.1:8888"));
+    assert!(models::should_disable_xet());
+
+    // Respect explicit user override if already set in environment.
+    env.set("HF_HUB_DISABLE_XET", std::ffi::OsStr::new("0"));
+    assert!(!models::should_disable_xet());
+}
+
+#[test]
+fn env_bool_overrides_saved_no_dflash_and_ignores_invalid_source() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil_cli_envbool_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let env = EnvGuard::new(
+        &["OXIL_CONFIG_PATH", "OXIL_NO_DFLASH", "OXIL_NO_MTP"],
+        Some(tmp.clone()),
+    );
+    env.set("OXIL_CONFIG_PATH", tmp.as_os_str());
+    env.remove("OXIL_NO_DFLASH");
+    env.remove("OXIL_NO_MTP");
+
+    assert!(user_config::cmd_set("no_dflash", "true").is_ok());
+    let srv_saved = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(srv_saved.no_dflash);
+
+    // Trimmed `0`/`false` env var overrides saved config=true.
+    env.set("OXIL_NO_DFLASH", std::ffi::OsStr::new(" false "));
+    let srv_off = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(!srv_off.no_dflash);
+    assert_eq!(user_config::src_bool("OXIL_NO_DFLASH", true), "env");
+
+    // Invalid env value falls back to config and reports SOURCE = config (not env).
+    env.set("OXIL_NO_MTP", std::ffi::OsStr::new("bogus"));
+    assert_eq!(user_config::src_bool("OXIL_NO_MTP", true), "config");
+    assert_eq!(user_config::src_bool("OXIL_NO_MTP", false), "default");
+
+    // `reload_config_for_use` preserves CLI --no-mtp and --no-dflash for base models,
+    // while clearing --no-dflash when switching to a DFlash2 drafter.
+    env.remove("OXIL_NO_DFLASH");
+    env.remove("OXIL_NO_MTP");
+    let mut cli_cfg = ServerConfig::from_env(None, None, None, None, true, true);
+    cli_cfg.no_dflash = true;
+    cli_cfg.no_mtp = true;
+    let base_reloaded = models::reload_config_for_use(&cli_cfg, false);
+    assert!(base_reloaded.no_mtp);
+    assert!(base_reloaded.no_dflash);
+    assert!(user_config::cmd_set("no_dflash", "false").is_ok());
+    let draft_reloaded = models::reload_config_for_use(&cli_cfg, true);
+    assert!(draft_reloaded.no_mtp);
+    assert!(!draft_reloaded.no_dflash);
+}
+
+#[test]
+fn doctor_speculative_notes_distinguish_dflash_only_from_l1() {
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, true, true),
+        "DFlash2 ready | MTP disabled (DFlash2-only)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(true, true, true),
+        "DFlash2 disabled | MTP disabled (L=1, no speculative decoding)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, false, true),
+        "no DFlash2 (optional: `oxil models pull dflash2`) | MTP disabled (L=1, no speculative decoding)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, true, false),
+        "DFlash2 ready"
+    );
 }
