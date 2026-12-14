@@ -30,6 +30,7 @@ struct MlxEvalList {
 
 // Runtime & memory
 rust::String mlx_version();
+rust::String mlx_compiled_version();
 bool gpu_is_available();
 std::uint64_t active_memory_bytes();
 std::uint64_t peak_memory_bytes();

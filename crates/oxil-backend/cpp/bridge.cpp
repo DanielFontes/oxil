@@ -1,5 +1,6 @@
 #include "bridge.hpp"
 #include "kernels_pillar_c.hpp"
+#include "mlx/version.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -39,7 +40,19 @@ std::size_t checked_shape_size(rust::Slice<const std::int32_t> dims) {
 
 }  // namespace
 
-rust::String mlx_version() { return rust::String(mx::version()); }
+rust::String mlx_version() {
+  const char* v = mx::version();
+  return v ? rust::String::lossy(v) : rust::String();
+}
+rust::String mlx_compiled_version() {
+#if defined(MLX_VERSION_MAJOR) && defined(MLX_VERSION_MINOR) && defined(MLX_VERSION_PATCH)
+  return rust::String(
+      std::to_string(MLX_VERSION_MAJOR) + "." + std::to_string(MLX_VERSION_MINOR) + "." +
+      std::to_string(MLX_VERSION_PATCH));
+#else
+  return rust::String("");
+#endif
+}
 std::uint64_t recommended_working_set_bytes() {
   if (!mx::is_available(mx::Device::gpu)) {
     return 0;

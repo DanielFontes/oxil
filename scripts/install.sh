@@ -67,6 +67,17 @@ install -m 0755 "${EXTRACTED}/oxil-server" "${INSTALL_DIR}/oxil-server"
 say ""
 say "Installed $("${INSTALL_DIR}/oxil" --version) to ${INSTALL_DIR}"
 
+if ! MLX_OUT="$("${INSTALL_DIR}/oxil-server" --check-mlx 2>&1)"; then
+  case "$MLX_OUT" in
+    *"unexpected argument"*) ;;
+    *)
+      say ""
+      say "Warning: libmlx C++ ABI mismatch detected:"
+      say "$MLX_OUT"
+      ;;
+  esac
+fi
+
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)

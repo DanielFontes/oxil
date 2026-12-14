@@ -18,6 +18,7 @@ pub(crate) mod raw {
         type QuantizedTriple;
 
         fn mlx_version() -> String;
+        fn mlx_compiled_version() -> String;
         fn gpu_is_available() -> bool;
         fn active_memory_bytes() -> u64;
         fn peak_memory_bytes() -> u64;

@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::client::{self, HealthInfo};
-use crate::discover::find_in_path;
+use crate::discover::{find_in_path, find_server_bin};
+use crate::doctor::{MlxProbeResult, is_mlx_older, probe_server_mlx_abi};
 use crate::server::{self, ServerConfig};
 use crate::update::{
     CURRENT_VERSION, RELEASES_PAGE_URL, RELEASES_TAG_PREFIX, SemVer, UpdateCache, cache_path,
@@ -244,10 +245,59 @@ fn run_homebrew_upgrade(
     if let Some(latest) = live_latest
         && !is_newer(latest, CURRENT_VERSION)
     {
-        println!("oxil v{CURRENT_VERSION} is already up to date (latest: v{latest}).");
-        let resolved_bin = resolve_homebrew_bin(prefix, bin_path);
-        maybe_restart_for_drift(cfg, &resolved_bin, CURRENT_VERSION, no_restart)?;
-        return Ok(());
+        match probe_sibling_server_mlx(prefix) {
+            MlxProbeResult::Ok { runtime, .. } | MlxProbeResult::Warn { runtime, .. } => {
+                println!("oxil v{CURRENT_VERSION} is already up to date (latest: v{latest}).");
+                let resolved_bin = resolve_homebrew_bin(prefix, bin_path);
+                maybe_restart_for_drift(
+                    cfg,
+                    &resolved_bin,
+                    CURRENT_VERSION,
+                    Some(&runtime),
+                    false,
+                    no_restart,
+                )?;
+                return Ok(());
+            }
+            MlxProbeResult::Unsupported => {
+                println!("oxil v{CURRENT_VERSION} is already up to date (latest: v{latest}).");
+                let resolved_bin = resolve_homebrew_bin(prefix, bin_path);
+                maybe_restart_for_drift(
+                    cfg,
+                    &resolved_bin,
+                    CURRENT_VERSION,
+                    None,
+                    false,
+                    no_restart,
+                )?;
+                return Ok(());
+            }
+            MlxProbeResult::Incompatible { .. } | MlxProbeResult::DyldLinkError(_) => {
+                let brew = brew_bin.ok_or_else(|| {
+                    "libmlx ABI mismatch detected, but `brew` was not found in PATH.".to_owned()
+                })?;
+                println!(
+                    "oxil v{CURRENT_VERSION} matches latest tag v{latest}, but libmlx ABI check failed; syncing Homebrew..."
+                );
+                run_brew_update(brew)?;
+                if brew_formula_outdated(brew, "oxil") {
+                    run_brew_cmd(brew, &["upgrade", "zach0028/oxil/oxil"])?;
+                }
+                let (mlx_changed, runtime_ver) = heal_homebrew_mlx_after_upgrade(brew, prefix)?;
+                let resolved_bin = resolve_homebrew_bin(prefix, bin_path);
+                let after_ver = query_binary_version(&resolved_bin)
+                    .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+                maybe_restart_for_drift(
+                    cfg,
+                    &resolved_bin,
+                    &after_ver,
+                    runtime_ver.as_deref(),
+                    mlx_changed,
+                    no_restart,
+                )?;
+                return Ok(());
+            }
+        }
     }
 
     let brew = brew_bin.ok_or_else(|| {
@@ -255,25 +305,10 @@ fn run_homebrew_upgrade(
     })?;
 
     println!("Updating Homebrew tap and upgrading zach0028/oxil/oxil...");
-    let update_status = Command::new(brew)
-        .arg("update")
-        .status()
-        .map_err(|e| format!("failed to run `brew update`: {e}"))?;
-    if !update_status.success() {
-        return Err(format!("`brew update` exited with {update_status}"));
-    }
+    run_brew_update(brew)?;
+    run_brew_cmd(brew, &["upgrade", "zach0028/oxil/oxil"])?;
 
-    let upgrade_status = Command::new(brew)
-        .args(["upgrade", "zach0028/oxil/oxil"])
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .status()
-        .map_err(|e| format!("failed to run `brew upgrade zach0028/oxil/oxil`: {e}"))?;
-    if !upgrade_status.success() {
-        return Err(format!(
-            "`brew upgrade zach0028/oxil/oxil` exited with {upgrade_status}"
-        ));
-    }
-
+    let (mlx_changed, runtime_ver) = heal_homebrew_mlx_after_upgrade(brew, prefix)?;
     let new_bin = resolve_homebrew_bin(prefix, bin_path);
     let after_ver = query_binary_version(&new_bin).unwrap_or_else(|| CURRENT_VERSION.to_owned());
 
@@ -303,13 +338,151 @@ fn run_homebrew_upgrade(
         );
     }
 
-    maybe_restart_for_drift(cfg, &new_bin, &after_ver, no_restart)
+    maybe_restart_for_drift(
+        cfg,
+        &new_bin,
+        &after_ver,
+        runtime_ver.as_deref(),
+        mlx_changed,
+        no_restart,
+    )
+}
+
+fn run_brew_update(brew: &Path) -> Result<(), String> {
+    let status = Command::new(brew)
+        .arg("update")
+        .status()
+        .map_err(|e| format!("failed to run `brew update`: {e}"))?;
+    if !status.success() {
+        return Err(format!("`brew update` exited with {status}"));
+    }
+    Ok(())
+}
+
+fn run_brew_cmd(brew: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(brew)
+        .args(args)
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .status()
+        .map_err(|e| format!("failed to run `brew {}`: {e}", args.join(" ")))?;
+    if !status.success() {
+        return Err(format!("`brew {}` exited with {status}", args.join(" ")));
+    }
+    Ok(())
+}
+
+/// Parses `brew outdated --formula --quiet <formula>` output.
+///
+/// Homebrew exits `1` when a named formula IS outdated and `0` when up to date.
+#[must_use]
+pub(crate) fn parse_brew_outdated_output(stdout: &str, code: Option<i32>, formula: &str) -> bool {
+    if !matches!(code, Some(0 | 1)) {
+        return false;
+    }
+    let suffix = format!("/{formula}");
+    stdout.lines().any(|line| {
+        let t = line.trim();
+        t == formula || t.ends_with(&suffix)
+    })
+}
+
+fn brew_formula_outdated(brew: &Path, formula: &str) -> bool {
+    let Ok(out) = Command::new(brew)
+        .args(["outdated", "--formula", "--quiet", formula])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_brew_outdated_output(&stdout, out.status.code(), formula)
+}
+
+/// Probes the upgraded `oxil-server` and only upgrades/installs Homebrew `mlx` when required
+/// to satisfy `oxil-server`'s compiled ABI (never blindly upgrading `mlx` into a newer breaking minor).
+fn heal_homebrew_mlx_after_upgrade(
+    brew: &Path,
+    prefix: &Path,
+) -> Result<(bool, Option<String>), String> {
+    let mut mlx_changed = false;
+    match probe_sibling_server_mlx(prefix) {
+        MlxProbeResult::Ok { runtime, .. } | MlxProbeResult::Warn { runtime, .. } => {
+            return Ok((false, Some(runtime)));
+        }
+        MlxProbeResult::Unsupported => return Ok((false, None)),
+        MlxProbeResult::Incompatible {
+            runtime, compiled, ..
+        } => {
+            if is_mlx_older(&runtime, &compiled) {
+                println!(
+                    "Upgrading Homebrew `mlx` (v{runtime} -> compiled v{compiled}) to align C++ ABI..."
+                );
+                run_brew_cmd(brew, &["upgrade", "mlx"])?;
+                mlx_changed = true;
+            }
+        }
+        MlxProbeResult::DyldLinkError(detail) => {
+            if detail.contains("Library not loaded") {
+                println!("Installing missing Homebrew `mlx` dependency...");
+                run_brew_cmd(brew, &["install", "mlx"])?;
+                mlx_changed = true;
+            } else if brew_formula_outdated(brew, "mlx") {
+                println!("Upgrading Homebrew `mlx` to resolve dynamic link error ({detail})...");
+                run_brew_cmd(brew, &["upgrade", "mlx"])?;
+                mlx_changed = true;
+            }
+        }
+    }
+
+    // Re-probe to verify the upgraded installation is actually ABI-compatible.
+    match probe_sibling_server_mlx(prefix) {
+        MlxProbeResult::Ok { runtime, .. } | MlxProbeResult::Warn { runtime, .. } => {
+            Ok((mlx_changed, Some(runtime)))
+        }
+        MlxProbeResult::Unsupported => Ok((mlx_changed, None)),
+        MlxProbeResult::Incompatible {
+            runtime, compiled, ..
+        } => {
+            if is_mlx_older(&runtime, &compiled) {
+                Err(format!(
+                    "libmlx is still v{runtime} while oxil-server requires v{compiled} \
+                     (check `brew pin mlx` or shadowing libmlx on DYLD_LIBRARY_PATH / MLX_DIR)."
+                ))
+            } else {
+                Err(format!(
+                    "loaded libmlx v{runtime} is newer than oxil-server (compiled against v{compiled}). \
+                     Wait for a rebuilt release at {RELEASES_PAGE_URL} or rebuild from source."
+                ))
+            }
+        }
+        MlxProbeResult::DyldLinkError(detail) => Err(format!(
+            "oxil-server still failed to link libmlx ({detail}). Check {RELEASES_PAGE_URL} or rebuild from source."
+        )),
+    }
+}
+
+fn probe_sibling_server_mlx(prefix: &Path) -> MlxProbeResult {
+    let candidates = [
+        prefix.join("bin").join("oxil-server"),
+        prefix
+            .join("opt")
+            .join("oxil")
+            .join("bin")
+            .join("oxil-server"),
+    ];
+    let bin = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_server_bin().ok());
+    bin.map_or(MlxProbeResult::Unsupported, |p| probe_server_mlx_abi(&p))
 }
 
 fn maybe_restart_for_drift(
     cfg: &ServerConfig,
     new_bin: &Path,
     installed_ver: &str,
+    probed_mlx_runtime: Option<&str>,
+    mlx_changed: bool,
     no_restart: bool,
 ) -> Result<(), String> {
     let Some(pid) = server::running_pid(cfg) else {
@@ -333,7 +506,13 @@ fn maybe_restart_for_drift(
         .version
         .as_deref()
         .is_some_and(|sv| normalize_version(sv) != normalize_version(installed_ver));
-    if !version_changed && !server_drifted {
+    let mlx_drifted = match (health.mlx_version.as_deref(), probed_mlx_runtime) {
+        (Some(live_mlx), Some(disk_mlx)) => {
+            normalize_version(live_mlx) != normalize_version(disk_mlx)
+        }
+        _ => false,
+    };
+    if !version_changed && !server_drifted && !mlx_changed && !mlx_drifted {
         return Ok(());
     }
     if no_restart {

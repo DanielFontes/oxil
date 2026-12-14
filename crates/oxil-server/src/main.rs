@@ -3,10 +3,11 @@
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
-use oxil_backend::{ByteBudget, ComputeBackend, MlxBackend};
+use oxil_backend::{ByteBudget, ComputeBackend, MlxAbiStatus, MlxBackend};
 use oxil_engine::{
     EngineConfig, InferenceEngine, MemoryGuard, MemoryGuardConfig, default_hot_checkpoints,
     default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
@@ -44,6 +45,7 @@ enum VisionArg {
 #[allow(clippy::struct_excessive_bools)]
 #[command(
     name = "oxil-server",
+    version,
     about = "Headless Apple Silicon inference server (OpenAI + Anthropic SSE, HYPIC NVMe, TQ4, MTP)"
 )]
 struct Cli {
@@ -110,6 +112,10 @@ struct Cli {
     /// Discovery-only mode: start `/health` and `/v1/models` without loading model weights.
     #[arg(long, default_value_t = false)]
     no_load: bool,
+
+    /// Check runtime vs compile-time `libmlx` C++ ABI compatibility and exit immediately.
+    #[arg(long, default_value_t = false)]
+    check_mlx: bool,
 
     /// Default sampling temperature when requests omit `temperature` (default: Qwen4 official 1.0 thinking / 0.7 direct).
     #[arg(long)]
@@ -192,8 +198,70 @@ fn build_server_defaults(cli: &Cli) -> ServerDefaults {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn run_check_mlx() -> Result<(), Box<dyn Error>> {
+    match MlxBackend::check_abi() {
+        MlxAbiStatus::Match { runtime, compiled } => {
+            println!("status=ok runtime={runtime} compiled={compiled}");
+            Ok(())
+        }
+        MlxAbiStatus::NewerPatch { runtime, compiled } => {
+            println!(
+                "status=warn runtime={runtime} compiled={compiled} \
+                 hint=if Metal warmup fails, run `oxil upgrade`"
+            );
+            Ok(())
+        }
+        MlxAbiStatus::Incompatible {
+            runtime,
+            compiled,
+            fix_hint,
+        } => {
+            println!("status=incompatible runtime={runtime} compiled={compiled} hint={fix_hint}");
+            Err(format!(
+                "incompatible libmlx runtime {runtime} vs compiled {compiled} (fix: {fix_hint})"
+            )
+            .into())
+        }
+        MlxAbiStatus::Unknown { runtime, compiled } => {
+            println!("status=unknown runtime={runtime} compiled={compiled}");
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.check_mlx {
+        return match run_check_mlx() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("oxil-server: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("oxil-server: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(run_server(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("oxil-server: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -201,7 +269,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let cli = Cli::parse();
     let model_root = expand_tilde(&cli.model_dir);
     let ssd_cache_dir = cli.ssd_cache_dir.as_deref().map(expand_tilde);
     let dflash_dir = cli.dflash_dir.as_deref().map(expand_tilde);

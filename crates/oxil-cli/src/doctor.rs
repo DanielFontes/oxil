@@ -221,11 +221,153 @@ fn check_server_bin() -> CheckRow {
     }
 }
 
-fn check_libmlx() -> CheckRow {
-    if let Some(p) = find_libmlx_dylib() {
-        return CheckRow::ok("libmlx", p.display().to_string());
+/// Parsed result from invoking `oxil-server --check-mlx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MlxProbeResult {
+    /// Runtime `libmlx.dylib` matches compile-time headers.
+    Ok { runtime: String, compiled: String },
+    /// Runtime `libmlx.dylib` is a newer patch in the same `major.minor` series.
+    Warn {
+        runtime: String,
+        compiled: String,
+        hint: String,
+    },
+    /// Runtime `libmlx.dylib` is ABI-incompatible with `oxil-server`.
+    Incompatible {
+        runtime: String,
+        compiled: String,
+        hint: String,
+    },
+    /// Dynamic linker (`dyld`) failed before `main()` (e.g. missing `libmlx` symbol).
+    DyldLinkError(String),
+    /// Server binary does not support `--check-mlx` (older release) or returned unknown status.
+    Unsupported,
+}
+
+/// Probes `oxil-server --check-mlx` to detect `libmlx` C++ ABI mismatches before startup.
+pub(crate) fn probe_server_mlx_abi(server_bin: &Path) -> MlxProbeResult {
+    let Ok(out) = Command::new(server_bin).arg("--check-mlx").output() else {
+        return MlxProbeResult::Unsupported;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_mlx_check_output(&stdout, &stderr, out.status.success())
+}
+
+/// Parses a `libmlx` version string (`"0.32.5"`, `"0.32.4.dev20261201+abc"`, `"v0.32.4-rc1"`)
+/// into `(major, minor, patch)`, matching `oxil_backend::MlxVersion::parse`.
+pub(crate) fn parse_mlx_version_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    let cleaned = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = cleaned.split('.');
+    let major = parse_u32_digits(parts.next()?)?;
+    let minor = parse_u32_digits(parts.next()?)?;
+    let patch_raw = parts.next()?;
+    let patch_len = patch_raw.bytes().take_while(u8::is_ascii_digit).count();
+    let (patch_digits, tail) = patch_raw.split_at(patch_len);
+    if !tail.is_empty() && !tail.starts_with('-') && !tail.starts_with('+') {
+        return None;
     }
-    if let Ok(bin) = find_server_bin()
+    let patch = parse_u32_digits(patch_digits)?;
+    Some((major, minor, patch))
+}
+
+fn parse_u32_digits(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Returns `true` when `runtime` `libmlx` version is strictly older than `compiled`.
+pub(crate) fn is_mlx_older(runtime: &str, compiled: &str) -> bool {
+    matches!(
+        (
+            parse_mlx_version_triple(runtime),
+            parse_mlx_version_triple(compiled)
+        ),
+        (Some(rt), Some(cp)) if rt < cp
+    )
+}
+
+/// Pure parser for `oxil-server --check-mlx` output (unit-testable without spawning binaries).
+pub(crate) fn parse_mlx_check_output(stdout: &str, stderr: &str, success: bool) -> MlxProbeResult {
+    if let Some(line) = stdout.lines().find(|l| l.starts_with("status=")) {
+        let (head, hint) = match line.split_once(" hint=") {
+            Some((h, rest)) => (h, rest.trim().to_owned()),
+            None => (line, String::new()),
+        };
+        let mut status = "";
+        let mut runtime = "";
+        let mut compiled = "";
+        for token in head.split_whitespace() {
+            if let Some(v) = token.strip_prefix("status=") {
+                status = v;
+            } else if let Some(v) = token.strip_prefix("runtime=") {
+                runtime = v;
+            } else if let Some(v) = token.strip_prefix("compiled=") {
+                compiled = v;
+            }
+        }
+        let has_versions = !runtime.is_empty() && !compiled.is_empty();
+        return match status {
+            "ok" if success && has_versions => MlxProbeResult::Ok {
+                runtime: runtime.to_owned(),
+                compiled: compiled.to_owned(),
+            },
+            "warn" if success && has_versions => MlxProbeResult::Warn {
+                runtime: runtime.to_owned(),
+                compiled: compiled.to_owned(),
+                hint: if hint.is_empty() {
+                    "if Metal warmup fails, run `oxil upgrade`".to_owned()
+                } else {
+                    hint
+                },
+            },
+            "incompatible" if has_versions => MlxProbeResult::Incompatible {
+                runtime: runtime.to_owned(),
+                compiled: compiled.to_owned(),
+                hint: if hint.is_empty() {
+                    "run `brew update && brew upgrade mlx`".to_owned()
+                } else {
+                    hint
+                },
+            },
+            _ => MlxProbeResult::Unsupported,
+        };
+    }
+
+    if !success
+        && (stderr.contains("dyld")
+            || stderr.contains("Library not loaded")
+            || stderr.contains("Symbol not found"))
+    {
+        let first = stderr
+            .lines()
+            .find(|l| {
+                l.contains("Symbol not found")
+                    || l.contains("Library not loaded")
+                    || l.contains("dyld")
+            })
+            .unwrap_or("dyld link error")
+            .trim()
+            .to_owned();
+        return MlxProbeResult::DyldLinkError(first);
+    }
+
+    MlxProbeResult::Unsupported
+}
+
+fn check_libmlx() -> CheckRow {
+    let mut lib_label = find_libmlx_dylib().map(|p| p.display().to_string());
+    let mut linked_unverified: Option<String> = None;
+    let server_bin = find_server_bin().ok();
+
+    if lib_label.is_none()
+        && let Some(bin) = &server_bin
         && let Ok(out) = Command::new("otool")
             .args(["-L", &bin.display().to_string()])
             .output()
@@ -239,14 +381,73 @@ fn check_libmlx() -> CheckRow {
                 .unwrap_or("libmlx")
                 .to_owned();
             if Path::new(&linked).is_file() {
-                return CheckRow::ok("libmlx", linked);
+                lib_label = Some(linked);
+            } else {
+                linked_unverified = Some(linked);
             }
-            return CheckRow::warn(
-                "libmlx",
-                format!("linked via {linked} (not found in standard Homebrew paths)"),
-                "verify `brew install mlx` or set `MLX_DIR` if oxil-server fails to start",
-            );
         }
+    }
+
+    let display_label = lib_label
+        .as_deref()
+        .or(linked_unverified.as_deref())
+        .unwrap_or("libmlx.dylib");
+
+    if let Some(bin) = &server_bin {
+        match probe_server_mlx_abi(bin) {
+            MlxProbeResult::Ok { runtime, .. } => {
+                return CheckRow::ok(
+                    "libmlx",
+                    format!("{display_label} (v{runtime}, matches oxil-server)"),
+                );
+            }
+            MlxProbeResult::Warn {
+                runtime,
+                compiled,
+                hint,
+            } => {
+                return CheckRow::warn(
+                    "libmlx",
+                    format!(
+                        "{display_label} (runtime v{runtime} > oxil-server compiled v{compiled})"
+                    ),
+                    hint,
+                );
+            }
+            MlxProbeResult::Incompatible {
+                runtime,
+                compiled,
+                hint,
+            } => {
+                return CheckRow::fail(
+                    "libmlx",
+                    format!(
+                        "{display_label} (runtime v{runtime} incompatible with oxil-server compiled v{compiled})"
+                    ),
+                    hint,
+                );
+            }
+            MlxProbeResult::DyldLinkError(detail) => {
+                let hint = if detail.contains("Library not loaded") {
+                    "install with `brew install mlx` (or verify `MLX_DIR`)"
+                } else {
+                    "run `brew update && brew upgrade mlx` (or `oxil upgrade`)"
+                };
+                return CheckRow::fail("libmlx", format!("{display_label} ({detail})"), hint);
+            }
+            MlxProbeResult::Unsupported => {}
+        }
+    }
+
+    if let Some(label) = lib_label {
+        return CheckRow::ok("libmlx", label);
+    }
+    if let Some(linked) = linked_unverified {
+        return CheckRow::warn(
+            "libmlx",
+            format!("linked via {linked} (not found in standard Homebrew paths)"),
+            "verify `brew install mlx` or set `MLX_DIR` if oxil-server fails to start",
+        );
     }
     CheckRow::fail(
         "libmlx",

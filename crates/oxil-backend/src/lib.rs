@@ -6,6 +6,7 @@
 mod error;
 mod ffi;
 mod ffi_extra;
+mod mlx_abi;
 mod ops_decode_fused;
 mod ops_gdn_int8;
 mod ops_hypic;
@@ -20,6 +21,7 @@ mod tensor;
 mod types;
 
 pub use error::BackendError;
+pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };
@@ -82,8 +84,27 @@ pub struct MlxBackend {
 }
 
 impl MlxBackend {
-    /// Initializes the Metal `libmlx` backend after verifying GPU availability.
+    /// Returns the runtime `libmlx.dylib` version string (`mlx::core::version()`).
+    #[must_use]
+    pub fn runtime_version() -> String {
+        ffi::raw::mlx_version()
+    }
+
+    /// Returns the compile-time `libmlx` header version string (`MLX_VERSION_*`).
+    #[must_use]
+    pub fn compiled_version() -> String {
+        ffi::raw::mlx_compiled_version()
+    }
+
+    /// Checks runtime vs compile-time `libmlx` C++ ABI compatibility without initializing Metal GPU.
+    #[must_use]
+    pub fn check_abi() -> MlxAbiStatus {
+        mlx_abi::probe_current_mlx_abi()
+    }
+
+    /// Initializes the Metal `libmlx` backend after verifying C++ ABI compatibility and GPU availability.
     pub fn new() -> Result<Self, BackendError> {
+        let _ = mlx_abi::enforce_mlx_abi()?;
         if !ffi::raw::gpu_is_available() {
             return Err(BackendError::GpuUnavailable);
         }

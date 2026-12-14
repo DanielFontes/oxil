@@ -14,12 +14,13 @@ use super::{
     server_version_mismatch, server_version_mismatch_compact, update_check_state,
 };
 use crate::client::HealthInfo;
+use crate::doctor::{MlxProbeResult, is_mlx_older, parse_mlx_check_output};
 use crate::profiles::parse_opt_in_updates_input;
 use crate::server::ServerConfig;
 use crate::tests::ENV_LOCK;
 use crate::upgrade::{
     InstallMethod, build_restart_args, detect_install_method, is_verified_oxil_health,
-    parse_cli_version_output, resolve_homebrew_bin,
+    parse_brew_outdated_output, parse_cli_version_output, resolve_homebrew_bin,
 };
 use crate::user_config::{self, UserConfig};
 use crate::watch;
@@ -556,4 +557,89 @@ fn config_set_and_unset_check_updates_persists() {
     assert_eq!(user_config::load().check_updates, None);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_parses_oxil_server_check_mlx_statuses_and_dyld_errors() {
+    assert_eq!(
+        parse_mlx_check_output("status=ok runtime=0.32.5 compiled=0.32.5\n", "", true),
+        MlxProbeResult::Ok {
+            runtime: "0.32.5".to_owned(),
+            compiled: "0.32.5".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        parse_mlx_check_output(
+            "status=warn runtime=0.32.6 compiled=0.32.5 hint=if Metal warmup fails, run `oxil upgrade`\n",
+            "",
+            true,
+        ),
+        MlxProbeResult::Warn {
+            runtime: "0.32.6".to_owned(),
+            compiled: "0.32.5".to_owned(),
+            hint: "if Metal warmup fails, run `oxil upgrade`".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        parse_mlx_check_output(
+            "status=incompatible runtime=0.32.4 compiled=0.32.5 hint=run `brew update && brew upgrade mlx`\n",
+            "Error: incompatible libmlx runtime 0.32.4 vs compiled 0.32.5",
+            false,
+        ),
+        MlxProbeResult::Incompatible {
+            runtime: "0.32.4".to_owned(),
+            compiled: "0.32.5".to_owned(),
+            hint: "run `brew update && brew upgrade mlx`".to_owned(),
+        }
+    );
+
+    assert!(matches!(
+        parse_mlx_check_output(
+            "",
+            "dyld[123]: Symbol not found: __ZN3mlx4core4fast12metal_kernelE\n",
+            false,
+        ),
+        MlxProbeResult::DyldLinkError(msg) if msg.contains("Symbol not found")
+    ));
+
+    // Older oxil-server binaries that do not support `--check-mlx` fall back gracefully.
+    assert_eq!(
+        parse_mlx_check_output(
+            "",
+            "error: unexpected argument '--check-mlx' found\n",
+            false,
+        ),
+        MlxProbeResult::Unsupported
+    );
+
+    // Non-zero exit on `status=warn` or missing `compiled=` must not be misclassified as healthy.
+    assert_eq!(
+        parse_mlx_check_output("status=warn runtime=0.32.6 compiled=0.32.5\n", "", false),
+        MlxProbeResult::Unsupported
+    );
+    assert_eq!(
+        parse_mlx_check_output("status=ok runtime=0.32.5\n", "", true),
+        MlxProbeResult::Unsupported
+    );
+
+    // Permissive MLX version comparison supports `.devYYYYMMDD+hash` and `-rc` tags.
+    assert!(is_mlx_older("0.32.4", "0.32.5"));
+    assert!(is_mlx_older("0.32.4.dev20261201+abc123", "0.32.5"));
+    assert!(is_mlx_older("v0.32.4-rc1", "0.32.5"));
+    assert!(!is_mlx_older("0.32.5", "0.32.5"));
+    assert!(!is_mlx_older("0.33.0", "0.32.5"));
+    assert!(!is_mlx_older("0.32.4foo", "0.32.5"));
+
+    // Homebrew `brew outdated --formula --quiet <name>` exits 1 when outdated, 0 when current.
+    assert!(parse_brew_outdated_output("mlx\n", Some(1), "mlx"));
+    assert!(parse_brew_outdated_output(
+        "zach0028/oxil/oxil\n",
+        Some(1),
+        "oxil"
+    ));
+    assert!(!parse_brew_outdated_output("", Some(0), "mlx"));
+    assert!(!parse_brew_outdated_output("other\n", Some(1), "mlx"));
+    assert!(!parse_brew_outdated_output("mlx\n", Some(2), "mlx"));
 }

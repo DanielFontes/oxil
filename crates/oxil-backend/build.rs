@@ -86,6 +86,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mlx_root = locate_mlx_root()?;
     let include_dir = mlx_root.join("include");
     let lib_dir = mlx_root.join("lib");
+    println!(
+        "cargo:rerun-if-changed={}",
+        include_dir.join("mlx/version.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir.join("libmlx.dylib").display()
+    );
 
     cxx_build::bridges(["src/ffi.rs", "src/ffi_extra.rs"])
         .file("cpp/bridge.cpp")
