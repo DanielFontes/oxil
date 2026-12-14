@@ -10,6 +10,7 @@ use crate::discover::{
 };
 use crate::profiles::format_ple_resolution;
 use crate::server::{ServerConfig, parse_env_bool};
+use crate::update;
 
 /// Persistent overrides stored in `~/.config/oxil/config.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -71,6 +72,9 @@ pub struct UserConfig {
     /// Default `top_k` override (`None` = Qwen4 official `20`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<usize>,
+    /// Opt-in daily GitHub Releases check in interactive `oxil` CLI commands (default: `false` / offline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
 }
 
 /// Returns the user config path (`OXIL_CONFIG_PATH` or `~/.config/oxil/config.json`).
@@ -119,6 +123,13 @@ pub fn cmd_show(active: &ServerConfig) {
     for (k, v, origin) in build_sampling_rows(active, &file_cfg) {
         println!("  {k:<20} {origin:<10} {v}");
     }
+    let upd_state = update::update_check_state(&file_cfg);
+    println!(
+        "  {:<20} {:<10} {}",
+        "check_updates",
+        upd_state.source_label(),
+        upd_state.display_value()
+    );
     println!(
         "\nChange any key: `oxil config set <key> <value>` · Reset one: `oxil config unset <key>`"
     );
@@ -337,6 +348,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
             cfg.top_p = Some(v);
         }
         "top_k" => cfg.top_k = Some(parse_num(value, "top_k")?),
+        "check_updates" => cfg.check_updates = Some(parse_bool(value)?),
         _ => {
             return Err(format!(
                 "unknown config key '{key}'. Run `oxil config show` to list all keys."
@@ -372,6 +384,7 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "temperature" => cfg.temperature = None,
         "top_p" => cfg.top_p = None,
         "top_k" => cfg.top_k = None,
+        "check_updates" => cfg.check_updates = None,
         _ => {
             return Err(format!(
                 "unknown config key '{key}'. Run `oxil config show` to list all keys."

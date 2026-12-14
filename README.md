@@ -231,6 +231,7 @@ oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
 oxil bench --markdown         # standardized Apple Silicon benchmark card (or --quick)
 oxil stats                    # TTFT, decode tok/s, hot-session hit rate
+oxil upgrade                  # check GitHub Releases & upgrade Homebrew install (restarts server)
 oxil stop                     # graceful shutdown + NVMe SSD cache flush
 ```
 
@@ -249,9 +250,12 @@ oxil config set no_mtp true                # optional: DFlash2-only mode (-0.5..
 oxil config set reasoning high             # off | low | high | xhigh
 oxil config set kv_quant tq4               # tq4 | bf16
 oxil config set ssd_max_gb 64              # NVMe cache cap
+oxil config set check_updates true         # optional: opt-in daily GitHub Releases check (offline by default)
 oxil config unset reasoning                # revert one key to auto default
 oxil config reset                          # clear ~/.config/oxil/config.json
 ```
+
+> **Privacy & updates (offline by default)**: `oxil-server` makes zero outbound network calls. By default, `oxil` CLI also makes zero background update requests — run `oxil upgrade` (or `oxil upgrade --check`) whenever you want, or enable optional daily notifications via `oxil config set check_updates true` (single anonymous `HEAD` to GitHub Releases, zero telemetry, always disabled when `OXIL_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, or `CI` is set). You can also click **Watch -> Custom -> Releases** on GitHub for release emails.
 
 Run `oxil restart` after changing saved defaults so the background server picks them up.
 

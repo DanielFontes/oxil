@@ -12,6 +12,7 @@ use crate::discover::{
     expand_tilde, find_server_bin, home_dir, lsof_listener_pid, pid_alive, read_log_tail,
     resolve_dflash_dir, resolve_model_dir, send_signal,
 };
+use crate::update;
 use crate::user_config;
 
 /// Runtime options controlling how `oxil` starts or probes `oxil-server`.
@@ -353,6 +354,11 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
              vision={vis} | dflash={} | mtp={} | ram={gb:.2} GB",
             h.dflash_loaded, h.mtp_loaded
         );
+        if let Some(msg) =
+            update::server_version_mismatch(h.version.as_deref(), update::CURRENT_VERSION)
+        {
+            println!("Note: {msg}");
+        }
     } else {
         println!("oxil: starting (PID {pid})...");
     }

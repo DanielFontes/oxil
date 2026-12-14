@@ -16,6 +16,8 @@ mod profiles;
 mod server;
 mod sse;
 mod stats;
+mod update;
+mod upgrade;
 mod user_config;
 mod watch;
 
@@ -225,6 +227,19 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// Check for new `oxil` releases or upgrade a Homebrew installation (restarts server if running).
+    #[command(about = "Check for a newer oxil release or upgrade Homebrew install")]
+    Upgrade {
+        /// Only check GitHub Releases for a newer version without installing.
+        #[arg(long)]
+        check: bool,
+        /// Upgrade without restarting a running `oxil-server`.
+        #[arg(long)]
+        no_restart: bool,
+        /// Internal hidden helper used by opt-in detached background cache refresh.
+        #[arg(long, hide = true)]
+        refresh_cache: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -312,7 +327,9 @@ fn main() -> ExitCode {
         cli.common.no_mtp,
     );
 
+    let update_handle = update::maybe_begin_check(&cfg, is_update_notice_eligible(&cli.command));
     let res = dispatch(&cfg, cli.command);
+    update_handle.finish_and_notify(res.is_ok());
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -321,6 +338,39 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+fn is_update_notice_eligible(command: &Commands) -> bool {
+    match command {
+        Commands::Start { .. }
+        | Commands::Restart { .. }
+        | Commands::Doctor
+        | Commands::Bench { .. } => true,
+        Commands::Models { action } => {
+            !matches!(action, Some(ModelsAction::Pull { dry_run: true, .. }))
+        }
+        Commands::Status { watch, once, .. } => !*watch && !*once,
+        Commands::Setup { dry_run, .. } => !*dry_run,
+        // `launch list` and `launch editor` return to `main()` without calling `exec()`;
+        // all other `launch` tools and `code` replace the process image via `exec()`, so
+        // spawning a child would leak a `<defunct>` zombie into the launched agent.
+        Commands::Launch {
+            dry_run: false,
+            tool,
+            ..
+        } => tool.eq_ignore_ascii_case("list") || tool.eq_ignore_ascii_case("editor"),
+        Commands::Launch { dry_run: true, .. }
+        | Commands::Code { .. }
+        | Commands::Stop
+        | Commands::Logs
+        | Commands::Stats { .. }
+        | Commands::Serve { .. }
+        | Commands::Cache { .. }
+        | Commands::Ask { .. }
+        | Commands::Disconnect { .. }
+        | Commands::Config { .. }
+        | Commands::Upgrade { .. } => false,
     }
 }
 
@@ -422,5 +472,10 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Upgrade {
+            check,
+            no_restart,
+            refresh_cache,
+        } => upgrade::cmd_upgrade(cfg, check, no_restart, refresh_cache),
     }
 }

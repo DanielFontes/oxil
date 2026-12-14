@@ -1,13 +1,14 @@
 //! Hardware memory tiers, transparent 3-choice advisor, and interactive `oxil setup`.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use crate::discover::{
     list_dflash_checkpoints, list_qwen4_checkpoints, sysctl_string, unified_ram_bytes,
 };
 use crate::models;
 use crate::server::ServerConfig;
+use crate::update::{self, UpdateCheckState};
 use crate::user_config;
 
 /// Unified RAM threshold (GiB) at or below which `auto` offloads PLE to NVMe `mmap`.
@@ -422,6 +423,21 @@ pub fn cmd_setup(
 
     let mut saved = user_config::load();
     apply_profile_option(&mut saved, opt);
+    let prompted_updates = if choice.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && matches!(
+            update::update_check_state(&saved),
+            UpdateCheckState::DisabledDefault
+        ) {
+        let decision = prompt_opt_in_updates();
+        if let Some(val) = decision {
+            saved.check_updates = Some(val);
+        }
+        decision
+    } else {
+        None
+    };
     user_config::save(&saved)?;
     println!(
         "\nSaved ple_offload = {} in {} (profile: {}).",
@@ -431,6 +447,11 @@ pub fn cmd_setup(
     );
     if let Some(no_df) = opt.no_dflash {
         println!("Saved no_dflash = {no_df}.");
+    }
+    if prompted_updates == Some(true) {
+        println!(
+            "Saved check_updates = true (opt-in daily GitHub Releases check, zero telemetry)."
+        );
     }
 
     if let Some(preset) = opt.model_preset {
@@ -536,6 +557,26 @@ fn prompt_choice(options: &[ProfileOption]) -> Result<u8, String> {
         .read_line(&mut line)
         .map_err(|e| format!("failed to read selection: {e}"))?;
     parse_choice_input(bytes_read, &line, &valid)
+}
+
+pub(crate) fn parse_opt_in_updates_input(bytes_read: usize, line: &str) -> Option<bool> {
+    if bytes_read == 0 {
+        return None;
+    }
+    Some(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn prompt_opt_in_updates() -> Option<bool> {
+    print!(
+        "Optional: check GitHub Releases once a day for new oxil versions (no telemetry)? [y/N]: "
+    );
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let bytes_read = io::stdin().lock().read_line(&mut line).ok()?;
+    parse_opt_in_updates_input(bytes_read, &line)
 }
 
 #[cfg(test)]

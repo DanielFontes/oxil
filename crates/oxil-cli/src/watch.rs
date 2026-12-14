@@ -10,6 +10,7 @@ use crate::client;
 use crate::discover::{format_bytes, sysctl_string, unified_ram_bytes};
 use crate::server::{self, ServerConfig};
 use crate::stats;
+use crate::update;
 
 /// Runs the live TUI status dashboard (once when `once == true`, or refreshing every `interval_secs`).
 pub fn cmd_watch(cfg: &ServerConfig, interval_secs: u64, once: bool) -> Result<(), String> {
@@ -70,6 +71,15 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
             out,
             &format!("State    : STOPPED @ {} (run `oxil start`)", cfg.base_url()),
         );
+        if let Some(latest) = update::cached_update_if_opted_in(cfg) {
+            push_row(
+                out,
+                &format!(
+                    "Update   : v{} -> v{latest} available (run: oxil upgrade)",
+                    update::CURRENT_VERSION
+                ),
+            );
+        }
         return;
     };
     let pid = server::running_pid(cfg).map_or_else(|| "?".to_owned(), |p| p.to_string());
@@ -99,6 +109,20 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
             cfg.base_url()
         ),
     );
+    if let Some(msg) =
+        update::server_version_mismatch_compact(h.version.as_deref(), update::CURRENT_VERSION)
+    {
+        push_row(out, &format!("Version  : WARN {msg}"));
+    }
+    if let Some(latest) = update::cached_update_if_opted_in(cfg) {
+        push_row(
+            out,
+            &format!(
+                "Update   : v{} -> v{latest} available (run: oxil upgrade)",
+                update::CURRENT_VERSION
+            ),
+        );
+    }
     push_row(out, &format!("Model    : {model} ({ctx_k}K)"));
     let vis = server::format_vision_status(&h);
     push_row(

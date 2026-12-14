@@ -9,6 +9,9 @@ use serde::Deserialize;
 /// Subset of `GET /health` consumed by `oxil status`, `doctor`, `bench`, and `launch`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct HealthInfo {
+    /// Running `oxil-server` package version string (for CLI/server drift checks).
+    #[serde(default)]
+    pub version: Option<String>,
     /// Underlying `libmlx` version string.
     #[serde(default)]
     pub mlx_version: Option<String>,

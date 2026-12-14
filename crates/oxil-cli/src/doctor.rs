@@ -11,6 +11,9 @@ use crate::discover::{
 };
 use crate::profiles::{HardwareTier, render_memory_advisor};
 use crate::server::{self, ServerConfig};
+use crate::update;
+use crate::upgrade;
+use crate::user_config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Severity {
@@ -58,6 +61,7 @@ impl CheckRow {
 /// Runs all Apple Silicon pre-flight diagnostics and prints a crisp report.
 pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
     let rows = vec![
+        check_oxil_version(),
         check_chip(),
         check_ram(),
         check_macos(),
@@ -112,6 +116,20 @@ pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
         println!("Summary: all checks passed. Your Mac is ready for oxil.");
         Ok(())
     }
+}
+
+fn check_oxil_version() -> CheckRow {
+    let method = upgrade::current_install_method();
+    let saved = user_config::load();
+    let updates_note = update::update_check_state(&saved).doctor_label();
+    CheckRow::ok(
+        "OXIL",
+        format!(
+            "v{} | {} | updates: {updates_note}",
+            update::CURRENT_VERSION,
+            method.label()
+        ),
+    )
 }
 
 fn check_chip() -> CheckRow {
@@ -329,13 +347,16 @@ fn check_server_port(cfg: &ServerConfig) -> CheckRow {
         let ple = h.ple_offload.as_deref().unwrap_or("-");
         let ram = format_bytes(h.phys_footprint_bytes);
         let pres = h.memory_pressure.as_deref().unwrap_or("Normal");
-        return CheckRow::ok(
-            "Server",
-            format!(
-                "running at {} | model={model} | kv={kv} | ple={ple} | ram={ram} ({pres})",
-                cfg.base_url()
-            ),
+        let detail = format!(
+            "running at {} | model={model} | kv={kv} | ple={ple} | ram={ram} ({pres})",
+            cfg.base_url()
         );
+        if let Some(msg) =
+            update::server_version_mismatch(h.version.as_deref(), update::CURRENT_VERSION)
+        {
+            return CheckRow::warn("Server", detail, msg);
+        }
+        return CheckRow::ok("Server", detail);
     }
     if let Some(pid) = server::running_pid(cfg) {
         return CheckRow::fail(
