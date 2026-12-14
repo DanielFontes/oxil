@@ -328,22 +328,13 @@ impl FullAttentionLayer {
                 _ => None,
             };
             if l > 1 && top_blocks.is_none() {
-                let attn = if offset == 0 {
-                    backend.sdpa(queries, keys, values, self.scale, true)?
-                } else {
-                    let past = usize::try_from(offset)
-                        .map_err(|_| ModelError::InvalidShape("negative cache offset".into()))?;
-                    let k_past =
-                        backend.tq4_unpack(&slice_tq4_prefix(backend, k_buf, past)?, 0, true)?;
-                    let v_past =
-                        backend.tq4_unpack(&slice_tq4_prefix(backend, v_buf, past)?, 0, true)?;
-                    let (fk, fv) = (
-                        backend.concat2(&k_past, keys, 2)?,
-                        backend.concat2(&v_past, values, 2)?,
-                    );
-                    backend.sdpa(queries, &fk, &fv, self.scale, true)?
-                };
-                return Ok((attn, cap_v));
+                // Always attend over unpacked TQ4 `[0..cache.offset)` so dense prefill (< 2,052 tok)
+                // matches TQ4 decode (`l == 1`) and sparse prefill (`>= 2,052 tok`) consistently
+                // regardless of chunk boundaries or hot_rewind checkpoints.
+                let end = cache.offset;
+                let fk = backend.tq4_unpack(&slice_tq4_prefix(backend, k_buf, end)?, 0, true)?;
+                let fv = backend.tq4_unpack(&slice_tq4_prefix(backend, v_buf, end)?, 0, true)?;
+                return Ok((backend.sdpa(queries, &fk, &fv, self.scale, true)?, cap_v));
             }
             let out = backend.qsa_tq4_attention(
                 queries,

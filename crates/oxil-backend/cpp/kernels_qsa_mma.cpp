@@ -84,8 +84,10 @@ const std::string kTq4MmaSrc = R"(
       tile_blks[tid] = is_tail ? 0 : ((bi >= n_blks) ? -1
           : ((HAS_SPARSE == 1) ? top_blocks[blk_base + size_t(bi)] : bi));
     }
-    if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
+    // Synchronize all 4 simdgroups from the previous iteration's line-209 `need_rescale` read
+    // BEFORE tid 0 clears `need_rescale` for this tile (eliminating the WAR race on sg 1..3).
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
 
     // Cooperative K unpack in native FP16 (zero FP32->FP16 casts; cached tile_blks).
     {
@@ -153,12 +155,13 @@ const std::string kTq4MmaSrc = R"(
       const float new_m = metal::max(old_m, tmax);
       const float alpha = (old_m == -INFINITY) ? 0.0f : metal::exp(old_m - new_m);
       const float p = (sc == -INFINITY) ? 0.0f : metal::exp(sc - new_m);
-      float tsum = p;
+      const half ph = half(p);
+      float tsum = float(ph);
       tsum += simd_shuffle_xor(tsum, 8);
       tsum += simd_shuffle_xor(tsum, 4);
       tsum += simd_shuffle_xor(tsum, 2);
       tsum += simd_shuffle_xor(tsum, 1);
-      p_s[r * BK + t] = half(p);
+      p_s[r * BK + t] = ph;
       if (t == 0u) {
         if (old_m != -INFINITY && new_m > old_m) {
           atomic_store_explicit(&need_rescale, 1u, memory_order_relaxed);

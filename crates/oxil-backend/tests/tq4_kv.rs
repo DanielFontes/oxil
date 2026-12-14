@@ -275,3 +275,85 @@ fn tq4_sparse_verify_batch_matches_single_and_strided_pack() -> Result<(), Backe
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn tq4_mma_prefill_is_race_free_and_matches_exact_with_late_peaking_logits()
+-> Result<(), BackendError> {
+    let backend = oxil_backend::require_metal_backend!();
+    let (h_q, h_kv, d, h_idx, d_idx) = (16_usize, 2_usize, 256_usize, 4_usize, 128_usize);
+    let scale = 256.0_f32.powf(-0.5);
+    let past_len = 4_050_usize; // non-aligned `4050 % 4 == 2` tail matching hot_rewind audit
+    let l_q = 128_usize;
+    let total_len = past_len + l_q;
+    let k_cap = 4_608_usize;
+    let n_blk = total_len / 4;
+
+    // Craft Q and K so later tiles & tail tokens produce strictly higher attention logits,
+    // forcing `new_m > old_m` (`need_rescale = 1`) on the final sparse tile right before `is_tail`.
+    let q_f32 = vec![0.5_f32; h_q * l_q * d];
+    let q_bf16 = backend
+        .cast_bf16(&backend.tensor_from_f32(&q_f32, &TensorShape::new(vec![1, h_q, l_q, d]))?)?;
+
+    let mut k_f32 = vec![0.0_f32; h_kv * k_cap * d];
+    for h in 0..h_kv {
+        for pos in 0..total_len {
+            let ramp = (pos as f32) / (total_len as f32) * 1.2 - 0.2;
+            let base = (h * k_cap + pos) * d;
+            for dim in 0..d {
+                let jitter = (((pos * 31 + dim * 17 + h * 7) % 19) as f32 - 9.0) * 0.01;
+                k_f32[base + dim] = ramp + jitter;
+            }
+        }
+    }
+    let k_raw = backend.tensor_from_f32(&k_f32, &TensorShape::new(vec![1, h_kv, k_cap, d]))?;
+    let v_raw = make_f32(&backend, h_kv * k_cap * d, vec![1, h_kv, k_cap, d], 77)?;
+    let k_tq = backend.tq4_pack(&k_raw, 0)?;
+    let v_tq = backend.tq4_pack(&v_raw, 0)?;
+    let k_unp = backend.cast_bf16(&backend.tq4_unpack(&k_tq, 0, false)?)?;
+    let v_unp = backend.cast_bf16(&backend.tq4_unpack(&v_tq, 0, false)?)?;
+
+    let qi = backend.cast_bf16(&make_f32(
+        &backend,
+        h_idx * l_q * d_idx,
+        vec![1, h_idx, l_q, d_idx],
+        88,
+    )?)?;
+    let kp = backend.cast_bf16(&make_f32(
+        &backend,
+        (n_blk + 16) * d_idx,
+        vec![1, 1, n_blk + 16, d_idx],
+        89,
+    )?)?;
+    let past_i32 = i32::try_from(past_len).unwrap_or(0);
+    let blks = backend.qsa_select_topk_blocks(
+        &qi,
+        &kp,
+        i32::try_from(n_blk).unwrap_or(0),
+        past_i32,
+        4,
+        512,
+    )?;
+
+    let ref_out =
+        backend.qsa_sparse_attention(&q_bf16, &k_unp, &v_unp, &blks, past_i32, 4, scale)?;
+    let first_mma =
+        backend.qsa_tq4_attention(&q_bf16, &k_tq, &v_tq, Some(&blks), past_i32, 4, scale)?;
+    let diff_vs_ref = backend.rel_l2_diff(&first_mma, &ref_out)?;
+    assert!(
+        diff_vs_ref < 5e-3,
+        "tq4 MMA late-peaking prefill diverged vs exact FP32: rel_l2={diff_vs_ref}"
+    );
+    // Repeat 8 times to catch any nondeterministic threadgroup WAR race across simdgroups.
+    for run in 0..8 {
+        let again =
+            backend.qsa_tq4_attention(&q_bf16, &k_tq, &v_tq, Some(&blks), past_i32, 4, scale)?;
+        let run_diff = backend.rel_l2_diff(&again, &first_mma)?;
+        assert_eq!(
+            run_diff.to_bits(),
+            0,
+            "tq4 MMA nondeterminism on run {run}: rel_l2={run_diff}"
+        );
+    }
+    Ok(())
+}
