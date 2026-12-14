@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,7 +20,9 @@ use oxil_models::{
 use serde::Serialize;
 
 use crate::anthropic::{count_tokens_handler, messages_handler};
+use crate::compat::cors_middleware;
 use crate::openai::chat_completions_handler;
+use crate::sse::unix_timestamp_secs;
 
 /// Default sampling and reasoning presets applied when a client omits optional fields.
 ///
@@ -131,13 +134,17 @@ pub struct HealthResponse {
     pub memory_pressure: &'static str,
 }
 
-/// Single entry inside `GET /v1/models`.
+/// Single entry inside `GET /v1/models` and `GET /v1/models/{id}`.
 #[derive(Debug, Serialize)]
 pub struct ModelSummary {
     /// Model identifier.
     pub id: String,
     /// `OpenAI` object tag (`"model"`).
     pub object: &'static str,
+    /// UNIX epoch timestamp (`OpenAI` `Model.created` compatibility).
+    pub created: u64,
+    /// Owner label (`"oxil"`, `OpenAI` `Model.owned_by` compatibility).
+    pub owned_by: &'static str,
     /// Detected architecture name.
     pub architecture: String,
     /// Whether the model uses hybrid `GatedDeltaNet` + Full Attention layers.
@@ -160,22 +167,45 @@ pub struct ApiError(pub EngineError);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, retry_after) = match &self.0 {
-            EngineError::ContextOverflow { .. } => (StatusCode::BAD_REQUEST, None),
-            EngineError::ModelNotFound(_) => (StatusCode::NOT_FOUND, None),
-            EngineError::Cancelled(_) => (StatusCode::CONFLICT, None),
+        let (status, error_type, error_code, retry_after) = match &self.0 {
+            EngineError::ContextOverflow { .. } => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "context_length_exceeded",
+                None,
+            ),
+            EngineError::ModelNotFound(_) => (
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                "model_not_found",
+                None,
+            ),
+            EngineError::Cancelled(_) => {
+                (StatusCode::CONFLICT, "request_cancelled", "cancelled", None)
+            }
             EngineError::MemoryPressure {
                 retry_after_secs, ..
-            } => (StatusCode::SERVICE_UNAVAILABLE, Some(*retry_after_secs)),
-            EngineError::Kv(_) | EngineError::Model(_) | EngineError::Backend(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, None)
-            }
+            } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "overloaded",
+                Some(*retry_after_secs),
+            ),
+            EngineError::Kv(_) | EngineError::Model(_) | EngineError::Backend(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "internal_error",
+                None,
+            ),
         };
 
         let body = serde_json::json!({
+            "type": "error",
             "error": {
+                "type": error_type,
                 "message": self.0.to_string(),
-                "code": status.as_u16(),
+                "param": serde_json::Value::Null,
+                "code": error_code,
             }
         });
         let mut resp = (status, Json(body)).into_response();
@@ -188,15 +218,17 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Builds the Axum HTTP router for `oxil-server` (64 MiB JSON cap for base64 images/videos).
+/// Builds the Axum HTTP router for `oxil-server` (64 MiB JSON cap for base64 images/videos + CORS).
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(list_models_handler))
+        .route("/v1/models/{*id}", get(get_model_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
@@ -268,24 +300,23 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     })
 }
 
-async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsListResponse> {
+fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
+    let created = unix_timestamp_secs();
     if let Some(eng) = state.engine.as_ref() {
         let info = eng.model_info();
-        return Json(ModelsListResponse {
-            object: "list",
-            data: vec![ModelSummary {
-                id: info.model_id.clone(),
-                object: "model",
-                architecture: info.architecture.clone(),
-                hybrid_gdn: true,
-                context_length: info.max_context_tokens,
-            }],
-        });
+        return vec![ModelSummary {
+            id: info.model_id.clone(),
+            object: "model",
+            created,
+            owned_by: "oxil",
+            architecture: info.architecture.clone(),
+            hybrid_gdn: true,
+            context_length: info.max_context_tokens,
+        }];
     }
 
     let dirs = discover_model_dirs(&state.model_dir);
-    let data = dirs
-        .into_iter()
+    dirs.into_iter()
         .filter_map(|dir| ModelConfig::from_dir(&dir).ok())
         .map(|cfg| {
             let hybrid_gdn = cfg.is_hybrid_gdn();
@@ -298,17 +329,44 @@ async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsL
             ModelSummary {
                 id: cfg.model_id,
                 object: "model",
+                created,
+                owned_by: "oxil",
                 architecture,
                 hybrid_gdn,
                 context_length,
             }
         })
-        .collect();
+        .collect()
+}
 
+async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsListResponse> {
     Json(ModelsListResponse {
         object: "list",
-        data,
+        data: collect_model_summaries(&state),
     })
+}
+
+async fn get_model_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ModelSummary>, ApiError> {
+    let requested = id.trim_matches('/');
+    if requested.is_empty() {
+        return Err(ApiError(EngineError::ModelNotFound(String::new())));
+    }
+    let mut models = collect_model_summaries(&state);
+    if let Some(exact) = models.iter().position(|m| m.id == requested) {
+        return Ok(Json(models.swap_remove(exact)));
+    }
+    if let Some((org, name)) = requested.split_once('/')
+        && !org.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && let Some(found) = models.into_iter().find(|m| m.id == name)
+    {
+        return Ok(Json(found));
+    }
+    Err(ApiError(EngineError::ModelNotFound(requested.to_owned())))
 }
 
 #[cfg(test)]

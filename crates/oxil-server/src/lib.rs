@@ -2,6 +2,7 @@
 
 mod anthropic;
 mod anthropic_sse;
+mod compat;
 mod openai;
 mod routes;
 mod schema;
@@ -328,6 +329,90 @@ mod tests {
             ),
             ReasoningEffort::Off
         );
+        Ok(())
+    }
+
+    #[test]
+    fn negative_sampling_sentinels_object_tool_args_function_role_and_anthropic_media_tool_result()
+    -> Result<(), serde_json::Error> {
+        use oxil_models::{ChatRole, ContentPart, MediaKind};
+
+        // 1. Negative top_k / seed sentinels + object tool arguments + legacy `function_call` & `function` role.
+        let oa: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "top_k": -1,
+                "seed": -1,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "c1", "function": {"name": "read", "arguments": {"path": "a.rs"}}}]
+                    },
+                    {"role": "assistant", "function_call": {"name": "legacy_fn", "arguments": {"x": 1}}},
+                    {"role": "function", "tool_call_id": "c1", "content": "ok"}
+                ]
+            }"#,
+        )?;
+        assert_eq!(oa.top_k, Some(0));
+        assert_eq!(oa.seed, None);
+        assert_eq!(
+            oa.messages[0].tool_calls[0].function.arguments,
+            r#"{"path":"a.rs"}"#
+        );
+        let converted = crate::openai::convert_messages(&oa.messages);
+        assert!(converted.is_ok());
+        if let Ok(msgs) = converted {
+            assert_eq!(msgs[1].tool_calls.len(), 1);
+            assert_eq!(msgs[1].tool_calls[0].name, "legacy_fn");
+            assert_eq!(msgs[1].tool_calls[0].arguments, r#"{"x":1}"#);
+            assert_eq!(msgs[2].role, ChatRole::Tool);
+            assert_eq!(msgs[2].content, "ok");
+        }
+
+        // Large u64 seed (> i64::MAX) and positive top_k stay exact.
+        let big: ChatCompletionRequest = serde_json::from_str(
+            r#"{"top_k": 40, "seed": 18446744073709551615, "messages": [{"role": "user", "content": "hi"}]}"#,
+        )?;
+        assert_eq!(big.top_k, Some(40));
+        assert_eq!(big.seed, Some(u64::MAX));
+
+        // 2. Anthropic top_k: -1 + image inside `tool_result` + `thinking.signature` serialization.
+        let an: AnthropicMessagesRequest = serde_json::from_str(
+            r#"{
+                "top_k": -1,
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": [
+                            {"type": "text", "text": "Screenshot:"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                        ]
+                    }]
+                }]
+            }"#,
+        )?;
+        assert_eq!(an.top_k, Some(0));
+        let an_msgs =
+            crate::anthropic::convert_anthropic_messages(an.system.as_ref(), &an.messages);
+        assert!(an_msgs.is_ok());
+        if let Ok(msgs) = an_msgs {
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].role, ChatRole::Tool);
+            assert_eq!(msgs[0].parts.len(), 2);
+            assert!(matches!(
+                &msgs[0].parts[1],
+                ContentPart::Media(m) if m.kind == MediaKind::Image && m.source == "data:image/png;base64,AAAA"
+            ));
+        }
+
+        let block = crate::schema::AnthropicOutBlock::Thinking {
+            thinking: "step".to_owned(),
+            signature: String::new(),
+        };
+        let block_json = serde_json::to_value(&block)?;
+        assert_eq!(block_json["type"], "thinking");
+        assert_eq!(block_json["signature"], "");
         Ok(())
     }
 }

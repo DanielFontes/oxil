@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::compat::CompatJson;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse, ChatCompletionRequest,
@@ -24,7 +25,7 @@ use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_t
 /// Handles `POST /v1/chat/completions` in JSON or SSE streaming mode.
 pub(crate) async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionRequest>,
+    CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     let engine = state
         .engine
@@ -89,7 +90,7 @@ pub(crate) async fn chat_completions_handler(
     }
 }
 
-fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError> {
+pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(msgs.len());
     for m in msgs {
         let role = match m.role.as_str() {
@@ -97,7 +98,7 @@ fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError
             "developer" => ChatRole::Developer,
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
-            "tool" => ChatRole::Tool,
+            "tool" | "function" => ChatRole::Tool,
             other => {
                 return Err(ApiError(EngineError::Model(
                     oxil_models::ModelError::InvalidShape(format!(
@@ -148,7 +149,7 @@ fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError
             }
             None => (String::new(), Vec::new()),
         };
-        let tool_calls = m
+        let mut tool_calls: Vec<ChatToolCall> = m
             .tool_calls
             .iter()
             .map(|tc| ChatToolCall {
@@ -157,6 +158,15 @@ fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError
                 arguments: tc.function.arguments.clone(),
             })
             .collect();
+        if tool_calls.is_empty()
+            && let Some(fc) = m.function_call.as_ref()
+        {
+            tool_calls.push(ChatToolCall {
+                id: String::new(),
+                name: fc.name.clone(),
+                arguments: fc.arguments.clone(),
+            });
+        }
         out.push(ChatMessage {
             role,
             content,

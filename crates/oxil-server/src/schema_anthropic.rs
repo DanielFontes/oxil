@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::schema::deserialize_null_default;
+use crate::schema::{deserialize_null_default, deserialize_optional_top_k};
 use crate::sse::OxilMetricsJson;
 
 fn deserialize_null_default_max_tokens<'de, D>(deserializer: D) -> Result<usize, D::Error>
@@ -42,8 +42,8 @@ pub struct AnthropicMessagesRequest {
     /// Nucleus sampling threshold.
     #[serde(default)]
     pub top_p: Option<f32>,
-    /// Top-K truncation count.
-    #[serde(default)]
+    /// Top-K truncation count (`-1` or `0` disables top-K truncation).
+    #[serde(default, deserialize_with = "deserialize_optional_top_k")]
     pub top_k: Option<usize>,
     /// Literal stop sequences.
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -147,7 +147,11 @@ pub struct AnthropicContentBlock {
 #[derive(Debug, Deserialize)]
 pub struct AnthropicMediaSource {
     /// Source encoding kind (`"base64"` or `"url"`).
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub kind: String,
     /// MIME type such as `"image/png"`, `"image/jpeg"`, `"video/mp4"`.
     #[serde(default)]
@@ -170,12 +174,22 @@ pub enum AnthropicToolResultBody {
     Blocks(Vec<AnthropicToolTextPart>),
 }
 
-/// Single text or `tool_reference` part inside an Anthropic `tool_result` block array.
+/// Single text, media (`image`/`video`), or `tool_reference` part inside an Anthropic `tool_result` block array.
 #[derive(Debug, Deserialize)]
 pub struct AnthropicToolTextPart {
+    /// Block kind (`"text"`, `"image"`, `"video"`, `"tool_reference"`).
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub kind: String,
     /// Text payload.
     #[serde(default)]
     pub text: Option<String>,
+    /// Media payload when `kind == "image"` or `"video"` inside a `tool_result` (e.g. Claude Code `Read`).
+    #[serde(default)]
+    pub source: Option<AnthropicMediaSource>,
     /// Tool name payload emitted by Claude Code `ToolSearch` (`type: "tool_reference"`).
     #[serde(default)]
     pub tool_name: Option<String>,
@@ -185,7 +199,7 @@ pub struct AnthropicToolTextPart {
 #[serde(tag = "type")]
 pub(crate) enum AnthropicOutBlock {
     #[serde(rename = "thinking")]
-    Thinking { thinking: String },
+    Thinking { thinking: String, signature: String },
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "tool_use")]

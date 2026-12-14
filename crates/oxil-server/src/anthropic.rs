@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::anthropic_sse::{anthropic_stop_reason, build_anthropic_sse};
+use crate::compat::CompatJson;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AnthropicContent, AnthropicMessage, AnthropicMessageResponse, AnthropicMessagesRequest,
@@ -23,7 +24,7 @@ use crate::sse::{OxilMetricsJson, next_request_id};
 /// Handles `POST /v1/messages` in JSON or Anthropic SSE streaming mode.
 pub(crate) async fn messages_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     let engine = state
         .engine
@@ -85,12 +86,18 @@ pub(crate) async fn messages_handler(
 /// Uses a fast lock-free character estimate so concurrent token-count probes never block
 /// active Metal generation on the single-threaded inference worker.
 pub(crate) async fn count_tokens_handler(
-    Json(req): Json<AnthropicMessagesRequest>,
+    CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
     let mut bytes = 0usize;
     for msg in &messages {
         bytes = bytes.saturating_add(msg.content.len() + 16);
+        for part in &msg.parts {
+            match part {
+                ContentPart::Text(t) => bytes = bytes.saturating_add(t.len()),
+                ContentPart::Media(_) => bytes = bytes.saturating_add(2_048),
+            }
+        }
         for tc in &msg.tool_calls {
             bytes = bytes.saturating_add(tc.name.len() + tc.arguments.len() + 16);
         }
@@ -104,7 +111,7 @@ pub(crate) async fn count_tokens_handler(
     Ok(Json(serde_json::json!({ "input_tokens": input_tokens })).into_response())
 }
 
-fn convert_anthropic_messages(
+pub(crate) fn convert_anthropic_messages(
     system: Option<&AnthropicSystem>,
     messages: &[AnthropicMessage],
 ) -> Result<Vec<ChatMessage>, ApiError> {
@@ -188,6 +195,37 @@ fn push_anthropic_system_msg(out: &mut Vec<ChatMessage>, content: &AnthropicCont
     }
 }
 
+fn extract_anthropic_media(
+    kind: &str,
+    src: &crate::schema_anthropic::AnthropicMediaSource,
+) -> Option<MediaInput> {
+    if kind != "image" && kind != "video" {
+        return None;
+    }
+    let raw = if src.kind == "base64" {
+        src.data.as_deref().map(|d| {
+            let default_mime = if kind == "video" {
+                "video/mp4"
+            } else {
+                "image/png"
+            };
+            let mime = src.media_type.as_deref().unwrap_or(default_mime);
+            format!("data:{mime};base64,{d}")
+        })
+    } else {
+        src.url.clone().or_else(|| src.data.clone())
+    }?;
+    let media_kind = if kind == "video" {
+        MediaKind::Video
+    } else {
+        MediaKind::Image
+    };
+    Some(MediaInput {
+        kind: media_kind,
+        source: raw,
+    })
+}
+
 fn push_anthropic_user(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
     match content {
         AnthropicContent::Text(s) => out.push(ChatMessage::text(ChatRole::User, s.clone())),
@@ -197,47 +235,48 @@ fn push_anthropic_user(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
             let mut has_media = false;
             for b in blocks {
                 if b.kind == "tool_result" {
-                    let body = match b.content.as_ref() {
-                        Some(AnthropicToolResultBody::Text(s)) => s.clone(),
-                        Some(AnthropicToolResultBody::Blocks(parts)) => parts
-                            .iter()
-                            .filter_map(|p| {
-                                p.text.clone().or_else(|| {
-                                    p.tool_name.as_ref().map(|n| format!("Loaded tool: {n}"))
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        None => String::new(),
+                    let (body, tool_parts) = match b.content.as_ref() {
+                        Some(AnthropicToolResultBody::Text(s)) => (s.clone(), Vec::new()),
+                        Some(AnthropicToolResultBody::Blocks(parts)) => {
+                            let mut tr_structured = Vec::new();
+                            let mut tr_texts = Vec::new();
+                            let mut tr_has_media = false;
+                            for p in parts {
+                                if let Some(src) = p.source.as_ref()
+                                    && let Some(media) = extract_anthropic_media(&p.kind, src)
+                                {
+                                    tr_has_media = true;
+                                    tr_structured.push(ContentPart::Media(media));
+                                } else if let Some(tx) = p.text.as_deref() {
+                                    tr_texts.push(tx.to_owned());
+                                    tr_structured.push(ContentPart::Text(tx.to_owned()));
+                                } else if let Some(name) = p.tool_name.as_deref() {
+                                    let line = format!("Loaded tool: {name}");
+                                    tr_texts.push(line.clone());
+                                    tr_structured.push(ContentPart::Text(line));
+                                }
+                            }
+                            if tr_has_media {
+                                (String::new(), tr_structured)
+                            } else {
+                                (tr_texts.join("\n"), Vec::new())
+                            }
+                        }
+                        None => (String::new(), Vec::new()),
                     };
                     out.push(ChatMessage {
                         role: ChatRole::Tool,
                         content: body,
-                        parts: Vec::new(),
+                        parts: tool_parts,
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                         tool_call_id: b.tool_use_id.clone(),
                     });
-                } else if (b.kind == "image" || b.kind == "video")
-                    && let Some(src) = b.source.as_ref()
+                } else if let Some(src) = b.source.as_ref()
+                    && let Some(media) = extract_anthropic_media(&b.kind, src)
                 {
-                    let raw = if src.kind == "base64" {
-                        src.data.as_deref().map(|d| {
-                            let mime = src.media_type.as_deref().unwrap_or("image/png");
-                            format!("data:{mime};base64,{d}")
-                        })
-                    } else {
-                        src.url.clone().or_else(|| src.data.clone())
-                    };
-                    if let Some(source) = raw {
-                        has_media = true;
-                        let kind = if b.kind == "video" {
-                            MediaKind::Video
-                        } else {
-                            MediaKind::Image
-                        };
-                        structured.push(ContentPart::Media(MediaInput { kind, source }));
-                    }
+                    has_media = true;
+                    structured.push(ContentPart::Media(media));
                 } else if let Some(tx) = b.text.as_deref() {
                     text_parts.push(tx);
                     structured.push(ContentPart::Text(tx.to_owned()));
@@ -340,6 +379,7 @@ async fn collect_anthropic_json(
     if !thinking_text.is_empty() {
         blocks.push(AnthropicOutBlock::Thinking {
             thinking: thinking_text,
+            signature: String::new(),
         });
     }
     if !content_text.is_empty() || tool_uses.is_empty() {
