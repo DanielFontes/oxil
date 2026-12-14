@@ -264,6 +264,14 @@ std::unique_ptr<MlxArray> op_qmv_q6_l2(
     const MlxArray& w,
     const MlxArray& scales,
     const MlxArray& biases);
+// Exact FP32-accumulating Weight-Outer affine QMV for small batches (`1 <= L <= 8`, `K % 256 == 0`).
+std::unique_ptr<MlxArray> op_qmv_small_batch(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    std::int32_t group_size,
+    std::int32_t bits);
 struct HcDecodeOut;
 std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
     const MlxArray& hyper_in, const MlxArray& prev_branch, const MlxArray& prev_inj,

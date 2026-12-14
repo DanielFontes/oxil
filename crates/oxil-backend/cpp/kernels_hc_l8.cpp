@@ -24,19 +24,31 @@ inline float4 oxil_tg_f4(const threadgroup T* p) {
   const vec<T, 4> v = ((const threadgroup vec<T, 4>*)p)[0];
   return float4(float(v.x), float(v.y), float(v.z), float(v.w));
 }
+template <typename T>
+inline float oxil_hc_dot16(
+    float4 q0, float4 q1, float4 q2, float4 q3, float sc, float bi, const device T* xp) {
+  const float4 x0 = oxil_dev_f4(xp);
+  const float4 x1 = oxil_dev_f4(xp + 4);
+  const float4 x2 = oxil_dev_f4(xp + 8);
+  const float4 x3 = oxil_dev_f4(xp + 12);
+  const float4 sv = x0 + x1 + x2 + x3;
+  const float s = sv.x + sv.y + sv.z + sv.w;
+  return sc * (dot(x0, q0) + dot(x1, q1) + dot(x2, q2) + dot(x3, q3)) + bi * s;
+}
 template <typename T, int K, int SEQ_L>
-inline void oxil_hc_acc4(
-    float4 w0, const device T* xk,
+inline void oxil_hc_acc16(
+    float4 q0, float4 q1, float4 q2, float4 q3,
+    float sc, float bi, const device T* xk,
     thread float& a0, thread float& a1, thread float& a2, thread float& a3,
     thread float& a4, thread float& a5, thread float& a6, thread float& a7) {
-  if constexpr (SEQ_L > 0) a0 += dot(w0, oxil_dev_f4(xk));
-  if constexpr (SEQ_L > 1) a1 += dot(w0, oxil_dev_f4(xk + size_t(K)));
-  if constexpr (SEQ_L > 2) a2 += dot(w0, oxil_dev_f4(xk + 2u * size_t(K)));
-  if constexpr (SEQ_L > 3) a3 += dot(w0, oxil_dev_f4(xk + 3u * size_t(K)));
-  if constexpr (SEQ_L > 4) a4 += dot(w0, oxil_dev_f4(xk + 4u * size_t(K)));
-  if constexpr (SEQ_L > 5) a5 += dot(w0, oxil_dev_f4(xk + 5u * size_t(K)));
-  if constexpr (SEQ_L > 6) a6 += dot(w0, oxil_dev_f4(xk + 6u * size_t(K)));
-  if constexpr (SEQ_L > 7) a7 += dot(w0, oxil_dev_f4(xk + 7u * size_t(K)));
+  if constexpr (SEQ_L > 0) a0 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk);
+  if constexpr (SEQ_L > 1) a1 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + size_t(K));
+  if constexpr (SEQ_L > 2) a2 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 2u * size_t(K));
+  if constexpr (SEQ_L > 3) a3 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 3u * size_t(K));
+  if constexpr (SEQ_L > 4) a4 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 4u * size_t(K));
+  if constexpr (SEQ_L > 5) a5 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 5u * size_t(K));
+  if constexpr (SEQ_L > 6) a6 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 6u * size_t(K));
+  if constexpr (SEQ_L > 7) a7 += oxil_hc_dot16(q0, q1, q2, q3, sc, bi, xk + 7u * size_t(K));
 }
 template <typename T, int R, int HAS_INJ>
 inline void oxil_hc_store_act(
@@ -51,10 +63,15 @@ inline void oxil_hc_store_act(
 }
 template <typename T>
 inline float oxil_hc_up_tok(
-    float4 w0, float4 w1, float4 w2, float4 w3,
+    float4 q0, float4 q1, float4 q2, float4 q3, float sc, float bi,
     const threadgroup T* ap, const device T* xn_tok, size_t nj, uint hl) {
-  float d = dot(w0, oxil_tg_f4(ap)) + dot(w1, oxil_tg_f4(ap + 4))
-          + dot(w2, oxil_tg_f4(ap + 8)) + dot(w3, oxil_tg_f4(ap + 12));
+  const float4 x0 = oxil_tg_f4(ap);
+  const float4 x1 = oxil_tg_f4(ap + 4);
+  const float4 x2 = oxil_tg_f4(ap + 8);
+  const float4 x3 = oxil_tg_f4(ap + 12);
+  const float4 sv = x0 + x1 + x2 + x3;
+  const float s = sv.x + sv.y + sv.z + sv.w;
+  float d = sc * (dot(x0, q0) + dot(x1, q1) + dot(x2, q2) + dot(x3, q3)) + bi * s;
   d += simd_shuffle_down(d, 8);
   d += simd_shuffle_down(d, 4);
   d += simd_shuffle_down(d, 2);
@@ -68,7 +85,8 @@ inline float oxil_hc_up_tok(
 )";
 
 // Launch 2 (65 TGs x 4 SGs = 260 rows, 0 SRAM, 0 barriers): Reads down_w ONCE for all L tokens,
-// streams L2-resident xn [L, 8192] (~131 KB), ~26 regs/thread (zero spill), fuses SiLU & 2*sigmoid.
+// streams L2-resident xn [L, 8192] (~131 KB), matches `kernels_hc.cpp` split-K=4 factored
+// `sc * dot + bi * sum` reduction bit-for-bit, fuses SiLU & 2*sigmoid.
 const std::string kHcDownL8Src = R"(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
@@ -76,53 +94,56 @@ const std::string kHcDownL8Src = R"(
   constexpr int PR = HAS_INJ ? (R + 4) : R;
   if (row >= uint(PR)) return;
 
+  constexpr int STREAM_H = K / 4;
   constexpr uint SCALE_SHIFT = (GS_D == 128) ? 3u : ((GS_D == 64) ? 2u : 1u);
   size_t idx16 = size_t(row) * size_t(K / 16) + size_t(lane);
   size_t g_idx = size_t(row) * size_t(K / GS_D) + size_t(lane >> SCALE_SHIFT);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
 
-  for (int k = 0; k < K; k += 512) {
-    const float sc = float(down_s[g_idx]), bi = float(down_b[g_idx]);
-    const device T* xk = xn + size_t(k) + size_t(lane) * 16u;
-    float4 q0, q1, q2, q3;
-    oxil_load_q16<BITS_D>((const device uint8_t*)down_w, idx16, q0, q1, q2, q3);
-    oxil_hc_acc4<T, K, SEQ_L>(q0 * sc + bi, xk, a0, a1, a2, a3, a4, a5, a6, a7);
-    oxil_hc_acc4<T, K, SEQ_L>(q1 * sc + bi, xk + 4, a0, a1, a2, a3, a4, a5, a6, a7);
-    oxil_hc_acc4<T, K, SEQ_L>(q2 * sc + bi, xk + 8, a0, a1, a2, a3, a4, a5, a6, a7);
-    oxil_hc_acc4<T, K, SEQ_L>(q3 * sc + bi, xk + 12, a0, a1, a2, a3, a4, a5, a6, a7);
-    idx16 += 32u;
-    g_idx += size_t(512 / GS_D);
+  for (int s = 0; s < 4; ++s) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    const int k_base = s * STREAM_H;
+    for (int hk = 0; hk < STREAM_H; hk += 512) {
+      const float sc = float(down_s[g_idx]), bi = float(down_b[g_idx]);
+      const device T* xk = xn + size_t(k_base + hk) + size_t(lane) * 16u;
+      float4 q0, q1, q2, q3;
+      oxil_load_q16<BITS_D>((const device uint8_t*)down_w, idx16, q0, q1, q2, q3);
+      oxil_hc_acc16<T, K, SEQ_L>(q0, q1, q2, q3, sc, bi, xk, a0, a1, a2, a3, a4, a5, a6, a7);
+      idx16 += 32u;
+      g_idx += size_t(512 / GS_D);
+    }
+    if constexpr (SEQ_L > 0) t0 += simd_sum(a0);
+    if constexpr (SEQ_L > 1) t1 += simd_sum(a1);
+    if constexpr (SEQ_L > 2) t2 += simd_sum(a2);
+    if constexpr (SEQ_L > 3) t3 += simd_sum(a3);
+    if constexpr (SEQ_L > 4) t4 += simd_sum(a4);
+    if constexpr (SEQ_L > 5) t5 += simd_sum(a5);
+    if constexpr (SEQ_L > 6) t6 += simd_sum(a6);
+    if constexpr (SEQ_L > 7) t7 += simd_sum(a7);
   }
-  if constexpr (SEQ_L > 0) a0 = simd_sum(a0);
-  if constexpr (SEQ_L > 1) a1 = simd_sum(a1);
-  if constexpr (SEQ_L > 2) a2 = simd_sum(a2);
-  if constexpr (SEQ_L > 3) a3 = simd_sum(a3);
-  if constexpr (SEQ_L > 4) a4 = simd_sum(a4);
-  if constexpr (SEQ_L > 5) a5 = simd_sum(a5);
-  if constexpr (SEQ_L > 6) a6 = simd_sum(a6);
-  if constexpr (SEQ_L > 7) a7 = simd_sum(a7);
   if (lane == 0u) {
     const float inv_hc = float(T(0.25f));
-    if constexpr (SEQ_L > 0) oxil_hc_store_act<T, R, HAS_INJ>(a0, 0, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 1) oxil_hc_store_act<T, R, HAS_INJ>(a1, 1, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 2) oxil_hc_store_act<T, R, HAS_INJ>(a2, 2, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 3) oxil_hc_store_act<T, R, HAS_INJ>(a3, 3, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 4) oxil_hc_store_act<T, R, HAS_INJ>(a4, 4, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 5) oxil_hc_store_act<T, R, HAS_INJ>(a5, 5, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 6) oxil_hc_store_act<T, R, HAS_INJ>(a6, 6, row, inv_hc, acts, inj);
-    if constexpr (SEQ_L > 7) oxil_hc_store_act<T, R, HAS_INJ>(a7, 7, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 0) oxil_hc_store_act<T, R, HAS_INJ>(t0, 0, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 1) oxil_hc_store_act<T, R, HAS_INJ>(t1, 1, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 2) oxil_hc_store_act<T, R, HAS_INJ>(t2, 2, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 3) oxil_hc_store_act<T, R, HAS_INJ>(t3, 3, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 4) oxil_hc_store_act<T, R, HAS_INJ>(t4, 4, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 5) oxil_hc_store_act<T, R, HAS_INJ>(t5, 5, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 6) oxil_hc_store_act<T, R, HAS_INJ>(t6, 6, row, inv_hc, acts, inj);
+    if constexpr (SEQ_L > 7) oxil_hc_store_act<T, R, HAS_INJ>(t7, 7, row, inv_hc, acts, inj);
   }
 )";
 
 // Launch 3 (512 TGs x 2 SGs = 4 half-SIMDs/TG, 4 KB SRAM): Reads up_w ONCE for all L tokens,
-// vectorized vec<T,4> SRAM loads, fuses sigmoid * xn + stream mean.
+// vectorized vec<T,4> SRAM loads, fuses sigmoid * xn + stream mean (factored sc*dot + bi*sum).
 const std::string kHcUpMixL8Src = R"(
   constexpr int HC = 4, R = 256;
   constexpr size_t ROW_U16B = size_t(R / 16), ROW_GROUPS = size_t(R / GS_U);
   constexpr uint SCALE_SHIFT = (GS_U == 128) ? 3u : ((GS_U == 64) ? 2u : 1u);
 
-  threadgroup T tg_acts[SEQ_L * R];
+  alignas(16) threadgroup T tg_acts[SEQ_L * R];
   const uint gy = threadgroup_position_in_grid.y;
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
@@ -146,16 +167,15 @@ const std::string kHcUpMixL8Src = R"(
     const float bi = float(up_b[nj * ROW_GROUPS + gq]);
     float4 q0, q1, q2, q3;
     oxil_load_q16<BITS_U>((const device uint8_t*)up_w, nj * ROW_U16B + size_t(hl), q0, q1, q2, q3);
-    const float4 w0 = q0 * sc + bi, w1 = q1 * sc + bi, w2 = q2 * sc + bi, w3 = q3 * sc + bi;
     const threadgroup T* a_hl = tg_acts + size_t(hl) * 16u;
-    if constexpr (SEQ_L > 0) m0 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl, xn, nj, hl);
-    if constexpr (SEQ_L > 1) m1 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + R, xn + k_stride, nj, hl);
-    if constexpr (SEQ_L > 2) m2 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 2 * R, xn + 2u * k_stride, nj, hl);
-    if constexpr (SEQ_L > 3) m3 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 3 * R, xn + 3u * k_stride, nj, hl);
-    if constexpr (SEQ_L > 4) m4 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 4 * R, xn + 4u * k_stride, nj, hl);
-    if constexpr (SEQ_L > 5) m5 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 5 * R, xn + 5u * k_stride, nj, hl);
-    if constexpr (SEQ_L > 6) m6 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 6 * R, xn + 6u * k_stride, nj, hl);
-    if constexpr (SEQ_L > 7) m7 += oxil_hc_up_tok<T>(w0, w1, w2, w3, a_hl + 7 * R, xn + 7u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 0) m0 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl, xn, nj, hl);
+    if constexpr (SEQ_L > 1) m1 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + R, xn + k_stride, nj, hl);
+    if constexpr (SEQ_L > 2) m2 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 2 * R, xn + 2u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 3) m3 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 3 * R, xn + 3u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 4) m4 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 4 * R, xn + 4u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 5) m5 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 5 * R, xn + 5u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 6) m6 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 6 * R, xn + 6u * k_stride, nj, hl);
+    if constexpr (SEQ_L > 7) m7 += oxil_hc_up_tok<T>(q0, q1, q2, q3, sc, bi, a_hl + 7 * R, xn + 7u * k_stride, nj, hl);
   }
   if (hl == 0u) {
     if constexpr (SEQ_L > 0) mixed[size_t(h_idx)] = T(m0 * 0.25f);

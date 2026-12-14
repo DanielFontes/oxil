@@ -254,6 +254,24 @@ fn metal_moe_verify_l8_matches_unfused_distinct_and_overlap() -> Result<(), Back
     let ref_bf = unfused_moe_ref(&backend, &x_bf, &w_bf)?;
     let diff_bf = backend.rel_l2_diff(&fused_bf, &ref_bf)?;
     assert!(diff_bf < 1e-2, "moe_verify L=8 BF16 rel_l2={diff_bf}");
+
+    // Strict L=8 vs 8x L=1 parity check (verifies SH_SPLIT=2 vs SEQ_L=2 SPLIT_HALVES exactness).
+    let mut singles = Vec::with_capacity(8);
+    for t in 0..8_i32 {
+        let xt = backend.slice(
+            &x_bf,
+            &[0, t, 0],
+            &[1, t + 1, i32::try_from(k).unwrap_or(512)],
+        )?;
+        singles.push(backend.moe_decode_fused(&xt, &w_bf)?);
+    }
+    let cat_l1 = backend.concat_many(&singles, 1)?;
+    let l8_vs_l1 = backend.rel_l2_diff(&fused_bf, &cat_l1)?;
+    assert_eq!(
+        l8_vs_l1.to_bits(),
+        0,
+        "moe_decode_fused L=8 vs 8x L=1 BF16 mismatch: rel_l2={l8_vs_l1}"
+    );
     Ok(())
 }
 
@@ -337,6 +355,105 @@ fn metal_hc_decode_l8_matches_unfused_fp32_and_bf16() -> Result<(), BackendError
         assert!(backend.rel_l2_diff(&out.updated_hyper, &eh)? < tol);
         assert!(backend.rel_l2_diff(&out.injection_weights, &ei)? < tol);
         assert!(backend.rel_l2_diff(&out.mixed_input, &em)? < tol);
+
+        // Strict L=4/8 vs sequential L=1 bit-exact parity (`kernels_hc_l8` vs `kernels_hc`).
+        let mut s_mixed = Vec::with_capacity(seq_len);
+        let mut s_inj = Vec::with_capacity(seq_len);
+        let k_i32 = i32::try_from(k).unwrap_or(0);
+        let h_i32 = i32::try_from(h).unwrap_or(0);
+        for t in 0..i32::try_from(seq_len).unwrap_or(0) {
+            let xt = backend.slice(&x, &[0, t, 0], &[1, t + 1, k_i32])?;
+            let pbt = backend.slice(&pb, &[0, t, 0], &[1, t + 1, h_i32])?;
+            let pit = backend.slice(&pi, &[0, t, 0], &[1, t + 1, 4])?;
+            let pwt = HcPendingWrite {
+                branch: &pbt,
+                injection_weights: &pit,
+                emit_updated_hyper: true,
+            };
+            let o1 = backend.hc_decode_fused(&xt, Some(&pwt), &weights)?;
+            s_mixed.push(o1.mixed_input);
+            s_inj.push(o1.injection_weights);
+        }
+        let cat_m = backend.concat_many(&s_mixed, 1)?;
+        let cat_i = backend.concat_many(&s_inj, 1)?;
+        let dm = backend.rel_l2_diff(&out.mixed_input, &cat_m)?;
+        let di = backend.rel_l2_diff(&out.injection_weights, &cat_i)?;
+        if bf16 {
+            assert_eq!(
+                dm.to_bits(),
+                0,
+                "hc_decode_fused L={seq_len} vs L=1 BF16 mixed mismatch (bits={bits}): {dm}"
+            );
+            assert_eq!(
+                di.to_bits(),
+                0,
+                "hc_decode_fused L={seq_len} vs L=1 BF16 inj mismatch (bits={bits}): {di}"
+            );
+        } else {
+            assert!(
+                dm < 1e-6 && di < 1e-6,
+                "hc_decode_fused L={seq_len} vs L=1 FP32 mismatch (bits={bits}): dm={dm} di={di}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn metal_qmv_small_batch_matches_m1_qmv_exact_across_bitwidths() -> Result<(), BackendError> {
+    let backend = oxil_backend::require_metal_backend!();
+    let cases = [
+        (8_usize, 259_usize, 2048_usize, 8_i32, 64_i32, true),
+        (8, 256, 2048, 6, 64, true),
+        (8, 256, 4096, 4, 64, true),
+        (7, 131, 1024, 3, 64, true),
+        (5, 128, 512, 2, 32, true),
+        (3, 129, 1024, 5, 128, true),
+        (8, 256, 2048, 8, 64, false),
+        (4, 128, 1024, 4, 32, false),
+    ];
+    for (seq_len, n, k, bits, gs, bf16) in cases {
+        let x = make_tensor(
+            &backend,
+            seq_len * k,
+            vec![1, seq_len, k],
+            500 + seq_len,
+            bf16,
+        )?;
+        let w = make_tensor(
+            &backend,
+            n * k,
+            vec![n, k],
+            600 + usize::try_from(bits).unwrap_or(0),
+            bf16,
+        )?;
+        let q = backend.quantize_affine(&w, gs, bits)?;
+        let fast = backend.qmv_small_batch(&x, &q.weight, &q.scales, &q.biases, gs, bits)?;
+
+        let qargs = QuantArgs {
+            group_size: gs,
+            bits,
+            mode: "affine",
+        };
+        let mut m1_rows = Vec::with_capacity(seq_len);
+        let k_i32 = i32::try_from(k).unwrap_or(0);
+        for t in 0..i32::try_from(seq_len).unwrap_or(0) {
+            let xt = backend.slice(&x, &[0, t, 0], &[1, t + 1, k_i32])?;
+            m1_rows.push(backend.quantized_matmul(
+                &xt,
+                &q.weight,
+                &q.scales,
+                Some(&q.biases),
+                qargs,
+            )?);
+        }
+        let ref_m1 = backend.concat_many(&m1_rows, 1)?;
+        let diff = backend.rel_l2_diff(&fast, &ref_m1)?;
+        let tol = if bf16 { 1e-4 } else { 1e-5 };
+        assert!(
+            diff < tol,
+            "qmv_small_batch L={seq_len} N={n} K={k} b={bits} gs={gs} bf16={bf16}: rel_l2={diff}"
+        );
     }
     Ok(())
 }

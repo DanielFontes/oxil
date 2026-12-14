@@ -160,7 +160,8 @@ const std::string kMoeDownCombineSrc = R"(
 
   if (slot >= TOPK) {
     if constexpr (SEQ_L == 2) {
-      oxil_qmv_rows_l2<T, NS, RPS, 0, BITS_S, GS_S>(
+      constexpr bool MATCH_L1_SPLIT = (BITS_S == 8 && NS >= 512 && (NS % 512) == 0);
+      oxil_qmv_rows_l2<T, NS, RPS, 0, BITS_S, GS_S, MATCH_L1_SPLIT>(
           (const device uint8_t*)sd_w, sd_s, sd_b, size_t(out_row),
           (const device uint8_t*)sd_w, sd_s, sd_b, size_t(out_row),
           y0 + size_t(TOPK * NI), y1 + size_t(TOPK * NI), lane, res0, res1);

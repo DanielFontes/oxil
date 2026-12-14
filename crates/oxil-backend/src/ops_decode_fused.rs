@@ -311,6 +311,30 @@ impl MlxBackend {
         )?))
     }
 
+    /// Exact FP32-accumulating Weight-Outer affine QMV for small batches (`1 <= L <= 8`,
+    /// `K % 256 == 0`, `bits in {2,3,4,5,6,8}`, `group_size in {32,64,128}`), preserving exact
+    /// parity with `M = 1` `qmv_fast` while reading weights once across all `L` tokens.
+    pub fn qmv_small_batch(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi_extra::raw_extra::op_qmv_small_batch(
+                &x.inner,
+                &w.inner,
+                &scales.inner,
+                &biases.inner,
+                group_size,
+                bits,
+            )?,
+        ))
+    }
+
     /// 1-launch Metal `DFlash2` K-tap grouped causal dynamic convolution (exact FP32 accumulation).
     pub fn dflash_grouped_conv(
         &self,

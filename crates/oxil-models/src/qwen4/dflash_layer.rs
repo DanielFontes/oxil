@@ -105,7 +105,7 @@ impl DFlashDecoderLayer {
             to_i32(cfg.head_dim)?,
         );
         let kv_w = n_kv * d;
-        let kv = self.kv_proj.forward(backend, ctx_h)?;
+        let kv = self.kv_proj.forward_qmm(backend, ctx_h)?;
         let k_raw = backend.reshape(
             &backend.slice(&kv, &[0, 0, 0], &[1, ni, kv_w])?,
             &[1, ni, n_kv, d],
@@ -153,8 +153,8 @@ impl DFlashDecoderLayer {
         } else {
             None
         };
-        let q_raw = backend.reshape(&self.q_proj.forward(backend, &x)?, &[1, bi, n_q, d])?;
-        let kv = self.kv_proj.forward(backend, &x)?;
+        let q_raw = backend.reshape(&self.q_proj.forward_qmm(backend, &x)?, &[1, bi, n_q, d])?;
+        let kv = self.kv_proj.forward_qmm(backend, &x)?;
         let k_raw = backend.reshape(
             &backend.slice(&kv, &[0, 0, 0], &[1, bi, kv_w])?,
             &[1, bi, n_kv, d],
@@ -194,7 +194,7 @@ impl DFlashDecoderLayer {
         let attn = backend.sdpa(&q_rot, &k_full, &v_full, attn_scale, cfg.is_causal)?;
         let merged =
             backend.reshape(&backend.transpose(&attn, &[0, 2, 1, 3])?, &[1, bi, n_q * d])?;
-        let mut attn_out = self.o_proj.forward(backend, &merged)?;
+        let mut attn_out = self.o_proj.forward_qmm(backend, &merged)?;
         if let (Some(conv), Some(d1)) = (self.attention_conv.as_ref(), attn_d1.as_ref()) {
             attn_out = conv.finish(backend, &attn_out, d1)?;
         }
@@ -208,9 +208,9 @@ impl DFlashDecoderLayer {
         } else {
             None
         };
-        let gu = self.gate_up_proj.forward(backend, &x)?;
+        let gu = self.gate_up_proj.forward_qmm(backend, &x)?;
         let act = backend.swiglu_split(&gu)?;
-        let mut mlp_out = self.down_proj.forward(backend, &act)?;
+        let mut mlp_out = self.down_proj.forward_qmm(backend, &act)?;
         if let (Some(conv), Some(d1)) = (self.mlp_conv.as_ref(), mlp_d1.as_ref()) {
             mlp_out = conv.finish(backend, &mlp_out, d1)?;
         }

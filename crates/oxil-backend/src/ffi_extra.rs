@@ -218,6 +218,15 @@ pub(crate) mod raw_extra {
             biases: &MlxArray,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        fn op_qmv_small_batch(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         fn op_dflash_grouped_conv(
             x: &MlxArray,
             delta_f32: &MlxArray,

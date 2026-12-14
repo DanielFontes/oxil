@@ -18,6 +18,169 @@ inline float4 oxil_to_f4(vec<T, 4> v) {
 }
 )";
 
+const std::string kSmallBatchQmvHeader = R"(
+using namespace metal;
+
+template <typename T>
+inline float4 oxil_to_f4(vec<T, 4> v) {
+  return float4(float(v.x), float(v.y), float(v.z), float(v.w));
+}
+
+template <int BITS>
+inline void oxil_load_q8(
+    const device uint8_t* w, size_t idx8, thread float4& q0, thread float4& q1) {
+  if constexpr (BITS == 8) {
+    const uint2 v = ((const device uint2*)w)[idx8];
+    const uchar4 a = as_type<uchar4>(v.x);
+    const uchar4 b = as_type<uchar4>(v.y);
+    q0 = float4(float(a.x), float(a.y), float(a.z), float(a.w));
+    q1 = float4(float(b.x), float(b.y), float(b.z), float(b.w));
+  } else if constexpr (BITS == 4) {
+    const uint32_t v = ((const device uint32_t*)w)[idx8];
+    q0 = float4(float(v & 0xfu), float((v >> 4) & 0xfu),
+                float((v >> 8) & 0xfu), float((v >> 12) & 0xfu));
+    q1 = float4(float((v >> 16) & 0xfu), float((v >> 20) & 0xfu),
+                float((v >> 24) & 0xfu), float((v >> 28) & 0xfu));
+  } else if constexpr (BITS == 6) {
+    const device uint16_t* p = ((const device uint16_t*)w) + idx8 * 3u;
+    const uint32_t u0 = uint32_t(p[0]), u1 = uint32_t(p[1]), u2 = uint32_t(p[2]);
+    q0 = float4(float(u0 & 0x3fu), float((u0 >> 6) & 0x3fu),
+                float((u0 >> 12) | ((u1 & 3u) << 4)), float((u1 >> 2) & 0x3fu));
+    q1 = float4(float((u1 >> 8) & 0x3fu), float((u1 >> 14) | ((u2 & 0xfu) << 2)),
+                float((u2 >> 4) & 0x3fu), float((u2 >> 10) & 0x3fu));
+  } else if constexpr (BITS == 3) {
+    const device uint8_t* p = w + idx8 * 3u;
+    const uint32_t v = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
+    q0 = float4(float(v & 7u), float((v >> 3) & 7u),
+                float((v >> 6) & 7u), float((v >> 9) & 7u));
+    q1 = float4(float((v >> 12) & 7u), float((v >> 15) & 7u),
+                float((v >> 18) & 7u), float((v >> 21) & 7u));
+  } else if constexpr (BITS == 2) {
+    const uint32_t v = uint32_t(((const device uint16_t*)w)[idx8]);
+    q0 = float4(float(v & 3u), float((v >> 2) & 3u),
+                float((v >> 4) & 3u), float((v >> 6) & 3u));
+    q1 = float4(float((v >> 8) & 3u), float((v >> 10) & 3u),
+                float((v >> 12) & 3u), float((v >> 14) & 3u));
+  } else if constexpr (BITS == 5) {
+    const device uint8_t* p = w + idx8 * 5u;
+    const uint32_t lo = uint32_t(p[0]) | (uint32_t(p[1]) << 8)
+                      | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    const uint32_t hi = uint32_t(p[4]);
+    q0 = float4(float(lo & 0x1fu), float((lo >> 5) & 0x1fu),
+                float((lo >> 10) & 0x1fu), float((lo >> 15) & 0x1fu));
+    q1 = float4(float((lo >> 20) & 0x1fu), float((lo >> 25) & 0x1fu),
+                float((lo >> 30) | ((hi & 7u) << 2)), float((hi >> 3) & 0x1fu));
+  }
+}
+
+template <typename T>
+inline void oxil_qmv_dual_q8(
+    const device vec<T, 4>* xp,
+    float4 q0a, float4 q0b, float sc0, float bi0,
+    float4 q1a, float4 q1b, float sc1, float bi1,
+    thread float& a, thread float& b) {
+  const float4 xa = oxil_to_f4(xp[0]);
+  const float4 xb = oxil_to_f4(xp[1]);
+  const float4 sv = xa + xb;
+  const float s = sv.x + sv.y + sv.z + sv.w;
+  a += sc0 * (dot(xa, q0a) + dot(xb, q0b)) + bi0 * s;
+  b += sc1 * (dot(xa, q1a) + dot(xb, q1b)) + bi1 * s;
+}
+
+template <typename T>
+inline void oxil_qmv_single_q8(
+    const device vec<T, 4>* xp,
+    float4 q0a, float4 q0b, float sc0, float bi0, thread float& a) {
+  const float4 xa = oxil_to_f4(xp[0]);
+  const float4 xb = oxil_to_f4(xp[1]);
+  const float4 sv = xa + xb;
+  const float s = sv.x + sv.y + sv.z + sv.w;
+  a += sc0 * (dot(xa, q0a) + dot(xb, q0b)) + bi0 * s;
+}
+
+template <typename T, int SEQ_L>
+inline void oxil_qmv_store_row(
+    float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7,
+    uint row, uint lane, device T* out, int n) {
+  if constexpr (SEQ_L > 0) { float v = simd_sum(a0); if (lane == 0u) out[size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 1) { float v = simd_sum(a1); if (lane == 0u) out[size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 2) { float v = simd_sum(a2); if (lane == 0u) out[2u * size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 3) { float v = simd_sum(a3); if (lane == 0u) out[3u * size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 4) { float v = simd_sum(a4); if (lane == 0u) out[4u * size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 5) { float v = simd_sum(a5); if (lane == 0u) out[5u * size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 6) { float v = simd_sum(a6); if (lane == 0u) out[6u * size_t(n) + size_t(row)] = T(v); }
+  if constexpr (SEQ_L > 7) { float v = simd_sum(a7); if (lane == 0u) out[7u * size_t(n) + size_t(row)] = T(v); }
+}
+)";
+
+// Compact-register, zero-SRAM, zero-barrier Weight-Outer FP32 affine QMV for small batches
+// (`1 <= SEQ_L <= 8`, `K % 256 == 0`, `BITS in {2,3,4,5,6,8}`, `GS in {32,64,128}`).
+// 2 SGs/TG x 2 rows/SG = 4 rows/TG, VPT=8 (BLOCK=256). Holds 2 unpacked quantized weight rows
+// and streams L1-resident `x[0..SEQ_L]` across both rows using exact factored FP32
+// `sc * dot(x, q) + bi * sum(x)` (matching M=1 MLX `qmv_fast` bit-for-bit in BF16) with
+// dynamic `N = w_shape[0]` (zero per-shape Metal JIT shader recompilations).
+const std::string kQmvSmallBatchSrc = R"(
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const int N = w_shape[0];
+  const uint row0 = threadgroup_position_in_grid.y * 4u + sg * 2u;
+  if (row0 >= uint(N)) return;
+  const uint row1 = row0 + 1u;
+  const bool has_row1 = row1 < uint(N);
+
+  constexpr uint SCALE_SHIFT = (GS == 128) ? 4u : ((GS == 64) ? 3u : 2u);
+  constexpr size_t ROW_IDX8 = size_t(K / 8);
+  constexpr size_t ROW_GRP = size_t(K / GS);
+  constexpr size_t X_TOK_V4 = size_t(K / 4);
+  const device uint8_t* wb = (const device uint8_t*)w;
+  size_t idx8 = size_t(row0) * ROW_IDX8 + size_t(lane);
+  size_t g_idx = size_t(row0) * ROW_GRP + size_t(lane >> SCALE_SHIFT);
+  const device vec<T, 4>* xp = ((const device vec<T, 4>*)x) + size_t(lane) * 2u;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  if (has_row1) {
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    for (int k = 0; k < K; k += 256) {
+      const float sc0 = float(scales[g_idx]), bi0 = float(biases[g_idx]);
+      const float sc1 = float(scales[g_idx + ROW_GRP]), bi1 = float(biases[g_idx + ROW_GRP]);
+      float4 q0a, q0b, q1a, q1b;
+      oxil_load_q8<BITS>(wb, idx8, q0a, q0b);
+      oxil_load_q8<BITS>(wb, idx8 + ROW_IDX8, q1a, q1b);
+      if constexpr (SEQ_L > 0) oxil_qmv_dual_q8<T>(xp, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a0, b0);
+      if constexpr (SEQ_L > 1) oxil_qmv_dual_q8<T>(xp + X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a1, b1);
+      if constexpr (SEQ_L > 2) oxil_qmv_dual_q8<T>(xp + 2u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a2, b2);
+      if constexpr (SEQ_L > 3) oxil_qmv_dual_q8<T>(xp + 3u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a3, b3);
+      if constexpr (SEQ_L > 4) oxil_qmv_dual_q8<T>(xp + 4u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a4, b4);
+      if constexpr (SEQ_L > 5) oxil_qmv_dual_q8<T>(xp + 5u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a5, b5);
+      if constexpr (SEQ_L > 6) oxil_qmv_dual_q8<T>(xp + 6u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a6, b6);
+      if constexpr (SEQ_L > 7) oxil_qmv_dual_q8<T>(xp + 7u * X_TOK_V4, q0a, q0b, sc0, bi0, q1a, q1b, sc1, bi1, a7, b7);
+      idx8 += 32u;
+      g_idx += size_t(256 / GS);
+      xp += 64u;
+    }
+    oxil_qmv_store_row<T, SEQ_L>(a0, a1, a2, a3, a4, a5, a6, a7, row0, lane, out, N);
+    oxil_qmv_store_row<T, SEQ_L>(b0, b1, b2, b3, b4, b5, b6, b7, row1, lane, out, N);
+  } else {
+    for (int k = 0; k < K; k += 256) {
+      const float sc0 = float(scales[g_idx]), bi0 = float(biases[g_idx]);
+      float4 q0a, q0b;
+      oxil_load_q8<BITS>(wb, idx8, q0a, q0b);
+      if constexpr (SEQ_L > 0) oxil_qmv_single_q8<T>(xp, q0a, q0b, sc0, bi0, a0);
+      if constexpr (SEQ_L > 1) oxil_qmv_single_q8<T>(xp + X_TOK_V4, q0a, q0b, sc0, bi0, a1);
+      if constexpr (SEQ_L > 2) oxil_qmv_single_q8<T>(xp + 2u * X_TOK_V4, q0a, q0b, sc0, bi0, a2);
+      if constexpr (SEQ_L > 3) oxil_qmv_single_q8<T>(xp + 3u * X_TOK_V4, q0a, q0b, sc0, bi0, a3);
+      if constexpr (SEQ_L > 4) oxil_qmv_single_q8<T>(xp + 4u * X_TOK_V4, q0a, q0b, sc0, bi0, a4);
+      if constexpr (SEQ_L > 5) oxil_qmv_single_q8<T>(xp + 5u * X_TOK_V4, q0a, q0b, sc0, bi0, a5);
+      if constexpr (SEQ_L > 6) oxil_qmv_single_q8<T>(xp + 6u * X_TOK_V4, q0a, q0b, sc0, bi0, a6);
+      if constexpr (SEQ_L > 7) oxil_qmv_single_q8<T>(xp + 7u * X_TOK_V4, q0a, q0b, sc0, bi0, a7);
+      idx8 += 32u;
+      g_idx += size_t(256 / GS);
+      xp += 64u;
+    }
+    oxil_qmv_store_row<T, SEQ_L>(a0, a1, a2, a3, a4, a5, a6, a7, row0, lane, out, N);
+  }
+)";
+
 // Compact-register 6-bit affine QMV for L=2 (MTP k=1 verify) sharing the 413 MB lm_head weight
 // read across both tokens. Stores x in native vec<T,4> (half the registers for bf16 -> ~28
 // regs/thread!), VPT=16 (BLOCK=512 -> 4 K-iters for K=2048), RPS=4, 2 SGs/TG = 8 rows/TG.
@@ -134,6 +297,67 @@ std::unique_ptr<MlxArray> op_qmv_q6_l2(
       {32, (n / 8) * 2, 1},
       {32, 2, 1},
       {{"T", dt}, {"K", k}, {"N", n}},
+      std::nullopt,
+      false,
+      {});
+  return std::make_unique<MlxArray>(std::move(outs.at(0)));
+}
+
+std::unique_ptr<MlxArray> op_qmv_small_batch(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    std::int32_t group_size,
+    std::int32_t bits) {
+  static const auto k_small = mx::fast::metal_kernel(
+      "oxil_qmv_small_batch",
+      {"x", "w", "scales", "biases"},
+      {"out"},
+      kQmvSmallBatchSrc,
+      kSmallBatchQmvHeader);
+
+  const int gs = static_cast<int>(group_size);
+  const int b = static_cast<int>(bits);
+  const bool valid_b = (b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8);
+  const bool valid_gs = (gs == 32 || gs == 64 || gs == 128);
+  if (!valid_b || !valid_gs) {
+    throw std::invalid_argument("op_qmv_small_batch expects bits in {2,3,4,5,6,8} and gs in {32,64,128}");
+  }
+  if (x.inner.ndim() != 3 || x.inner.shape(0) != 1 || x.inner.shape(1) < 1 || x.inner.shape(1) > 8) {
+    throw std::invalid_argument("op_qmv_small_batch expects x shape [1, 1..=8, K]");
+  }
+  const int seq_len = x.inner.shape(1);
+  const int k = x.inner.shape(2);
+  if (w.inner.ndim() != 2 || scales.inner.ndim() != 2 || biases.inner.ndim() != 2) {
+    return std::make_unique<MlxArray>(mx::quantized_matmul(
+        x.inner, w.inner, scales.inner, biases.inner, true, gs, b, "affine"));
+  }
+  const int n = w.inner.shape(0);
+  if (k <= 0 || k % 256 != 0 || n <= 0) {
+    throw std::invalid_argument("op_qmv_small_batch requires K > 0 (K % 256 == 0) and N > 0");
+  }
+  mx::Dtype dt = x.inner.dtype();
+  const bool dt_ok = (dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32);
+  if (!dt_ok || dt != scales.inner.dtype() || dt != biases.inner.dtype() ||
+      w.inner.dtype() != mx::uint32 || w.inner.shape(1) != (k * b) / 32 ||
+      scales.inner.shape(0) != n || scales.inner.shape(1) != k / gs ||
+      biases.inner.shape(0) != n || biases.inner.shape(1) != k / gs) {
+    return std::make_unique<MlxArray>(mx::quantized_matmul(
+        x.inner, w.inner, scales.inner, biases.inner, true, gs, b, "affine"));
+  }
+  mx::array x_c = mx::contiguous(x.inner);
+  mx::array w_c = mx::contiguous(w.inner);
+  mx::array s_c = mx::contiguous(scales.inner);
+  mx::array b_c = mx::contiguous(biases.inner);
+  const int n_tgs = (n + 3) / 4;
+  auto outs = k_small(
+      {x_c, w_c, s_c, b_c},
+      {mx::Shape{1, seq_len, n}},
+      {dt},
+      {32, n_tgs * 2, 1},
+      {32, 2, 1},
+      {{"T", dt}, {"K", k}, {"BITS", b}, {"GS", gs}, {"SEQ_L", seq_len}},
       std::nullopt,
       false,
       {});

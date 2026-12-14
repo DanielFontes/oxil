@@ -148,7 +148,7 @@ impl DFlash2DraftModel {
             target_hidden.clone()
         };
 
-        let projected = self.fc.forward(backend, &trimmed)?;
+        let projected = self.fc.forward_qmm(backend, &trimmed)?;
         let ctx_h = backend.rms_norm(&projected, &self.hidden_norm, self.config.rms_norm_eps)?;
 
         let n_kv = to_i32(self.config.num_key_value_heads)?;
@@ -226,7 +226,7 @@ impl DFlash2DraftModel {
 
         let normed = backend.rms_norm(&hidden, &self.norm, self.config.rms_norm_eps)?;
         let proposal_hs = backend.slice(&normed, &[0, 1, 0], &[1, bi, hi])?;
-        let logits = target.lm_head.forward(backend, &proposal_hs)?;
+        let logits = target.lm_head.forward_qmm(backend, &proposal_hs)?;
         self.selector.select_path(
             backend,
             &logits,

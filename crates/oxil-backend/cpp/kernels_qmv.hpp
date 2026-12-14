@@ -327,7 +327,8 @@ inline void oxil_qdot_l2(
   out1 += scale * a1 + sum1 * bias;
 }
 
-template <typename T, int K, int NA, int NB, int BITS, int GS, typename PtrSa, typename PtrSb>
+template <typename T, int K, int NA, int NB, int BITS, int GS, bool SPLIT_HALVES = false,
+          typename PtrSa, typename PtrSb>
 METAL_FUNC void oxil_qmv_rows_l2(
     const device uint8_t* wa, PtrSa sa, PtrSa ba, size_t row_a,
     const device uint8_t* wb, PtrSb sb, PtrSb bb, size_t row_b,
@@ -346,6 +347,34 @@ METAL_FUNC void oxil_qmv_rows_l2(
   wb += row_b * ROW_BYTES + lane_w; sb += row_b * ROW_GROUPS + lane_g; bb += row_b * ROW_GROUPS + lane_g;
   x0 += size_t(lane) * size_t(VPT); x1 += size_t(lane) * size_t(VPT);
   float xt0[VPT], xt1[VPT];
+  if constexpr (SPLIT_HALVES) {
+    float hi0[NA + NB], hi1[NA + NB];
+    for (int r = 0; r < NA + NB; ++r) { res0[r] = 0.0f; res1[r] = 0.0f; hi0[r] = 0.0f; hi1[r] = 0.0f; }
+    for (int k = 0; k < K; k += BLOCK) {
+      float s0 = oxil_load_vec<T, VPT, BITS>(x0, xt0);
+      float s1 = oxil_load_vec<T, VPT, BITS>(x1, xt1);
+      const bool second = (k >= K / 2);
+      for (int row = 0; row < NA + NB; ++row) {
+        const bool a = row < NA;
+        const size_t r = size_t(a ? row : row - NA);
+        const device uint8_t* wl = (a ? wa : wb) + r * ROW_BYTES;
+        float sc = a ? float(sa[r * ROW_GROUPS]) : float(sb[r * ROW_GROUPS]);
+        float bi = a ? float(ba[r * ROW_GROUPS]) : float(bb[r * ROW_GROUPS]);
+        oxil_qdot_l2<VPT, BITS>(
+            wl, xt0, s0, xt1, s1, sc, bi,
+            second ? hi0[row] : res0[row], second ? hi1[row] : res1[row]);
+      }
+      wa += BLOCK_BYTES; wb += BLOCK_BYTES;
+      sa += size_t(BLOCK / GS); ba += size_t(BLOCK / GS);
+      sb += size_t(BLOCK / GS); bb += size_t(BLOCK / GS);
+      x0 += size_t(BLOCK); x1 += size_t(BLOCK);
+    }
+    for (int r = 0; r < NA + NB; ++r) {
+      res0[r] = simd_sum(res0[r]) + simd_sum(hi0[r]);
+      res1[r] = simd_sum(res1[r]) + simd_sum(hi1[r]);
+    }
+    return;
+  }
   for (int r = 0; r < NA + NB; ++r) { res0[r] = 0.0f; res1[r] = 0.0f; }
   for (int k = 0; k < K; k += BLOCK) {
     float s0 = oxil_load_vec<T, VPT, BITS>(x0, xt0);

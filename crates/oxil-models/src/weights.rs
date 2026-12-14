@@ -338,13 +338,31 @@ impl LinearWeights {
             } => {
                 if let Some(b) = biases.as_ref()
                     && mode == "affine"
-                    && *group_size == 64
-                    && *bits == 6
-                    && let [1, 2, k] = x.shape().as_slice()
-                    && k % 512 == 0
-                    && self.out_rows().is_multiple_of(8)
+                    && let [1, seq_len, k] = x.shape().as_slice()
+                    && *k > 0
                 {
-                    return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
+                    if *seq_len == 2
+                        && k % 512 == 0
+                        && *group_size == 64
+                        && *bits == 6
+                        && self.out_rows().is_multiple_of(8)
+                    {
+                        return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
+                    }
+                    if (3..=8).contains(seq_len)
+                        && k % 256 == 0
+                        && matches!(*bits, 2 | 3 | 4 | 5 | 6 | 8)
+                        && matches!(*group_size, 32 | 64 | 128)
+                    {
+                        return Ok(backend.qmv_small_batch(
+                            x,
+                            weight,
+                            scales,
+                            b,
+                            *group_size,
+                            *bits,
+                        )?);
+                    }
                 }
                 let q = QuantArgs {
                     group_size: *group_size,
@@ -357,6 +375,37 @@ impl LinearWeights {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
                     outs.push(part.forward(backend, x)?);
+                }
+                Ok(backend.concat_many(&outs, -1)?)
+            }
+        }
+    }
+
+    /// Applies the linear projection directly via MLX `quantized_matmul` (skipping the FP32
+    /// `qmv_small_batch` parity path). Used by speculative draft proposals (`DFlash2`), whose
+    /// output is always verified losslessly by the target model.
+    pub fn forward_qmm(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
+        match self {
+            Self::Dense(w) => Ok(backend.linear_dense(x, w)?),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+                mode,
+            } => {
+                let q = QuantArgs {
+                    group_size: *group_size,
+                    bits: *bits,
+                    mode,
+                };
+                Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
+            }
+            Self::ConcatRows(parts) => {
+                let mut outs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    outs.push(part.forward_qmm(backend, x)?);
                 }
                 Ok(backend.concat_many(&outs, -1)?)
             }
