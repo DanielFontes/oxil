@@ -6,8 +6,10 @@
 mod error;
 mod ffi;
 mod ffi_extra;
+mod ffi_fitq;
 mod mlx_abi;
 mod ops_decode_fused;
+mod ops_fitq;
 mod ops_gdn_int8;
 mod ops_hypic;
 mod ops_kernels;
@@ -24,6 +26,9 @@ pub use error::BackendError;
 pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
+};
+pub use ops_fitq::{
+    FitqMoeDecodeParams, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams,
 };
 pub use ops_gdn_int8::{GdnAffineInt8, QuantizedInt8};
 pub use ops_hypic::{EvalBatch, GdnAffineChunk, filter_active_heads};

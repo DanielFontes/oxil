@@ -54,8 +54,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=MLX_DIR");
     println!("cargo:rerun-if-changed=src/ffi.rs");
     println!("cargo:rerun-if-changed=src/ffi_extra.rs");
+    println!("cargo:rerun-if-changed=src/ffi_fitq.rs");
     println!("cargo:rerun-if-changed=cpp/bridge.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels.hpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq.hpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_common.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels_qmv.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels_moe_common.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels_pillar_c.hpp");
@@ -82,6 +85,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=cpp/kernels_gdn_verify.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_qmv_fast.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_dflash.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_rot_repack.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_qmv.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_gemm.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_moe.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_fitq_moe_prefill.cpp");
 
     let mlx_root = locate_mlx_root()?;
     let include_dir = mlx_root.join("include");
@@ -95,7 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         lib_dir.join("libmlx.dylib").display()
     );
 
-    cxx_build::bridges(["src/ffi.rs", "src/ffi_extra.rs"])
+    cxx_build::bridges(["src/ffi.rs", "src/ffi_extra.rs", "src/ffi_fitq.rs"])
         .file("cpp/bridge.cpp")
         .file("cpp/ops_nn.cpp")
         .file("cpp/ops_hypic.cpp")
@@ -118,6 +126,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file("cpp/kernels_sampling.cpp")
         .file("cpp/kernels_gdn_verify.cpp")
         .file("cpp/kernels_qmv_fast.cpp")
+        .file("cpp/kernels_fitq_rot_repack.cpp")
+        .file("cpp/kernels_fitq_qmv.cpp")
+        .file("cpp/kernels_fitq_gemm.cpp")
+        .file("cpp/kernels_fitq_moe.cpp")
+        .file("cpp/kernels_fitq_moe_prefill.cpp")
         .include("cpp")
         .flag("-isystem")
         .flag(include_dir.to_string_lossy().as_ref())

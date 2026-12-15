@@ -4,6 +4,7 @@ use oxil_backend::{MlxBackend, Tensor};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::GdnLayerCache;
 use crate::qwen4::hypic_probe::{PendingGdnCapture, PendingGdnSeam};
 use crate::weights::{LinearWeights, WeightStore};
@@ -381,6 +382,11 @@ impl GatedDeltaNetLayer {
         )?;
         let flat = backend.reshape(&normed, &[batch, seq_len, value_dim])?;
         self.out_proj.forward(backend, &flat)
+    }
+
+    pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        self.in_proj_all.collect_trellis_signatures(out);
+        self.out_proj.collect_trellis_signatures(out);
     }
 }
 

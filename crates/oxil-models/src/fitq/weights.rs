@@ -3,11 +3,34 @@
 //! Kept in `fitq::weights` and boxed inside [`crate::LinearWeights`] /
 //! [`crate::SwitchLinearWeights`] so affine and dense hot paths incur zero enum bloat.
 
-use oxil_backend::{EvalBatch, MlxBackend, Tensor};
+use oxil_backend::{
+    EvalBatch, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams, MlxBackend, Tensor,
+};
 
 use crate::ModelError;
 use crate::fitq::code::TrellisCode;
 use crate::weights::{LinearWeights, SwitchLinearWeights};
+
+/// Distinct Metal shader specialization signature collected per layer for boot warmup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TrellisWarmupSig {
+    /// Dense FITQ trellis linear projection (`op_trellis_qmv` / `op_trellis_gemm`).
+    Linear {
+        code: TrellisCode,
+        rot_in: u16,
+        rot_out: u16,
+    },
+    /// Dense FITQ `plain8` linear projection (`op_fitq_plain8_{qmv,gemm}`).
+    Plain8 { rot_in: u16, rot_out: u16 },
+    /// Stacked `MoE` FITQ trellis projection (`op_trellis_moe_{routed_decode,prefill}`).
+    Switch {
+        code: TrellisCode,
+        rot_in: u16,
+        rot_out: u16,
+        shared_isign: bool,
+        is_mixed: bool,
+    },
+}
 
 /// Computes a 32-byte `blake3` digest over a slice of little-endian `u32` sign words.
 #[must_use]
@@ -61,6 +84,22 @@ impl TrellisLinear {
             batch.push(s);
         }
     }
+
+    /// Borrows Metal kernel parameters for this projection.
+    #[must_use]
+    pub fn as_backend_params(&self) -> FitqTrellisLinearParams<'_> {
+        FitqTrellisLinearParams {
+            words: &self.words,
+            rscale: &self.rscale,
+            isign: self.isign.as_ref(),
+            osign: self.osign.as_ref(),
+            out_features: self.out_features,
+            in_features: self.in_features,
+            code_id: self.code.code_id(),
+            rot_in: i32::from(self.rot_in),
+            rot_out: i32::from(self.rot_out),
+        }
+    }
 }
 
 /// Dense FITQ `plain8` rotated unsigned-8-bit linear projection (`s_row * (u8 - 128)`, §5.2).
@@ -95,6 +134,19 @@ impl Plain8Linear {
         }
         if let Some(ref s) = self.osign {
             batch.push(s);
+        }
+    }
+
+    /// Borrows Metal kernel parameters for this `plain8` projection.
+    #[must_use]
+    pub fn as_backend_params(&self) -> FitqPlain8LinearParams<'_> {
+        FitqPlain8LinearParams {
+            q: &self.q,
+            rscale: &self.rscale,
+            isign: self.isign.as_ref(),
+            osign: self.osign.as_ref(),
+            rot_in: i32::from(self.rot_in),
+            rot_out: i32::from(self.rot_out),
         }
     }
 }
@@ -139,6 +191,24 @@ impl TrellisSwitchLinear {
             batch.push(s);
         }
     }
+
+    /// Borrows Metal kernel parameters for this homogeneous stacked expert projection.
+    #[must_use]
+    pub fn as_switch_proj(&self) -> FitqSwitchProj<'_> {
+        FitqSwitchProj {
+            words: &self.words,
+            rscale: &self.rscale,
+            isign: self.isign.as_ref(),
+            osign: self.osign.as_ref(),
+            out_features: self.out_features,
+            in_features: self.in_features,
+            rot_in: i32::from(self.rot_in),
+            rot_out: i32::from(self.rot_out),
+            shared_isign: self.shared_isign,
+            code_id: self.code.code_id(),
+            mixed: None,
+        }
+    }
 }
 
 /// Heterogeneous stacked `MoE` trellis projection where individual experts may use different FITQ
@@ -158,6 +228,10 @@ pub struct TrellisMixedSwitchLinear {
     pub expert_codes: Vec<TrellisCode>,
     /// Prefix-sum offsets in `u32` elements into `words` (`len == num_experts + 1`).
     pub word_offsets: Vec<u64>,
+    /// Resident `U8 [E]` GPU copy of `expert_codes` (code IDs `0..=6`) for zero-alloc dispatch.
+    pub expert_codes_gpu: Tensor,
+    /// Resident `I64 [E + 1]` GPU copy of `word_offsets` for zero-alloc dispatch.
+    pub word_offsets_gpu: Tensor,
     /// Flat `U32` slab holding repacked words for all `E` experts contiguously.
     pub words: Tensor,
     /// `F32` `[E, N]` effective row scales.
@@ -175,11 +249,31 @@ impl TrellisMixedSwitchLinear {
     pub fn push_eval(&self, batch: &mut EvalBatch) {
         batch.push(&self.words);
         batch.push(&self.rscale);
+        batch.push(&self.expert_codes_gpu);
+        batch.push(&self.word_offsets_gpu);
         if let Some(ref s) = self.isign {
             batch.push(s);
         }
         if let Some(ref s) = self.osign {
             batch.push(s);
+        }
+    }
+
+    /// Borrows Metal kernel parameters for this heterogeneous per-expert projection.
+    #[must_use]
+    pub fn as_switch_proj(&self) -> FitqSwitchProj<'_> {
+        FitqSwitchProj {
+            words: &self.words,
+            rscale: &self.rscale,
+            isign: self.isign.as_ref(),
+            osign: self.osign.as_ref(),
+            out_features: self.out_features,
+            in_features: self.in_features,
+            rot_in: i32::from(self.rot_in),
+            rot_out: i32::from(self.rot_out),
+            shared_isign: self.shared_isign,
+            code_id: 0,
+            mixed: Some((&self.expert_codes_gpu, &self.word_offsets_gpu)),
         }
     }
 }
@@ -323,6 +417,8 @@ pub(crate) fn fuse_trellis_switch_pair(
         || t1.isign.is_some() != t2.isign.is_some()
         || t1.isign_digest != t2.isign_digest
         || has_osign != t2.osign.is_some()
+        || t1.words.shape().len() != 3
+        || t2.words.shape().len() != 3
         || rot_out == 0
         || !t1.out_features.is_multiple_of(rot_out)
         || !t2.out_features.is_multiple_of(rot_out)

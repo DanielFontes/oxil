@@ -11,8 +11,8 @@ use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
 use crate::fitq::weights::hash_sign_bytes_blake3;
 use crate::fitq::{
-    OqhConfig, Plain8Linear, TrellisCode, TrellisLinear, TrellisSwitchLinear, deduce_oqh_v2_spec,
-    validate_no_oqh_v1_keys,
+    OqhConfig, Plain8Linear, TrellisCode, TrellisLinear, TrellisSwitchLinear, TrellisWarmupSig,
+    deduce_oqh_v2_spec, validate_no_oqh_v1_keys,
 };
 use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
 use crate::mmap_weights::MmapQuantizedTable;
@@ -528,9 +528,8 @@ impl LinearWeights {
                 };
                 Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
             }
-            Self::Trellis(_) | Self::Plain8(_) => Err(ModelError::UnsupportedFormat(
-                "FITQ trellis/plain8 Metal forward kernels are not yet enabled (PR B)".into(),
-            )),
+            Self::Trellis(t) => Ok(backend.fitq_trellis_linear(x, &t.as_backend_params())?),
+            Self::Plain8(p) => Ok(backend.fitq_plain8_linear(x, &p.as_backend_params())?),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -562,9 +561,8 @@ impl LinearWeights {
                 };
                 Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
             }
-            Self::Trellis(_) | Self::Plain8(_) => Err(ModelError::UnsupportedFormat(
-                "FITQ trellis/plain8 Metal forward kernels are not yet enabled (PR B)".into(),
-            )),
+            Self::Trellis(t) => Ok(backend.fitq_trellis_linear(x, &t.as_backend_params())?),
+            Self::Plain8(p) => Ok(backend.fitq_plain8_linear(x, &p.as_backend_params())?),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -572,6 +570,27 @@ impl LinearWeights {
                 }
                 Ok(backend.concat_many(&outs, -1)?)
             }
+        }
+    }
+
+    /// Collects distinct `(Linear/Plain8, code, rot_in, rot_out)` signatures for boot shader warmup.
+    pub(crate) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        match self {
+            Self::Trellis(t) => out.push(TrellisWarmupSig::Linear {
+                code: t.code,
+                rot_in: t.rot_in,
+                rot_out: t.rot_out,
+            }),
+            Self::Plain8(p) => out.push(TrellisWarmupSig::Plain8 {
+                rot_in: p.rot_in,
+                rot_out: p.rot_out,
+            }),
+            Self::ConcatRows(parts) => {
+                for part in parts {
+                    part.collect_trellis_signatures(out);
+                }
+            }
+            Self::Dense(_) | Self::Quantized { .. } => {}
         }
     }
 }
@@ -670,9 +689,16 @@ impl EmbeddingWeights {
                     mode,
                 },
             )?),
-            Self::Int8Row { .. } | Self::PackedRow { .. } => Err(ModelError::UnsupportedFormat(
-                "FITQ int8row/packedrow GPU embedding kernels are not yet enabled (PR B)".into(),
-            )),
+            Self::Int8Row { q, rscale } => Ok(backend.fitq_decode_int8row(q, rscale, indices)?),
+            Self::PackedRow {
+                code,
+                cols,
+                words,
+                rscale,
+                ..
+            } => {
+                Ok(backend.fitq_decode_packedrow(words, rscale, indices, *cols, code.code_id())?)
+            }
         }
     }
 
@@ -706,9 +732,28 @@ impl EmbeddingWeights {
                     args,
                 )?)
             }
-            Self::Int8Row { .. } | Self::PackedRow { .. } => Err(ModelError::UnsupportedFormat(
-                "FITQ int8row/packedrow GPU embedding kernels are not yet enabled (PR B)".into(),
-            )),
+            Self::Int8Row { q, rscale } => {
+                let cols = i32::try_from(q.shape().get(1).copied().unwrap_or(0))
+                    .map_err(|_| ModelError::InvalidShape("int8row cols overflow i32".into()))?;
+                let q_row = backend.slice(q, &[row_idx, 0], &[row_idx + 1, cols])?;
+                let rs_row = backend.slice(rscale, &[row_idx], &[row_idx + 1])?;
+                let zero = backend.tensor_from_i32(&[0], &TensorShape::new(vec![1]))?;
+                Ok(backend.fitq_decode_int8row(&q_row, &rs_row, &zero)?)
+            }
+            Self::PackedRow {
+                code,
+                cols,
+                words,
+                rscale,
+                ..
+            } => {
+                let row_w = i32::try_from(words.shape().get(1).copied().unwrap_or(0))
+                    .map_err(|_| ModelError::InvalidShape("packedrow words overflow i32".into()))?;
+                let w_row = backend.slice(words, &[row_idx, 0], &[row_idx + 1, row_w])?;
+                let rs_row = backend.slice(rscale, &[row_idx], &[row_idx + 1])?;
+                let zero = backend.tensor_from_i32(&[0], &TensorShape::new(vec![1]))?;
+                Ok(backend.fitq_decode_packedrow(&w_row, &rs_row, &zero, *cols, code.code_id())?)
+            }
         }
     }
 

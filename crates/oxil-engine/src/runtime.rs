@@ -1,7 +1,9 @@
 //! Dedicated Metal worker state initialization (model, tokenizer, `DFlash2`/`MTP`, `HYPIC` SSD).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -42,7 +44,9 @@ pub(crate) struct WorkerRuntime {
     pub(crate) media_cache: MediaCache,
     pub(crate) media_cfg: MediaConfig,
     pub(crate) telemetry: TelemetrySink,
-    pub(crate) model_id: String,
+    /// Checkpoint-digest-qualified namespace key for `HypicStore` so in-place weight updates
+    /// (e.g. swapping `oQ3e` -> `oQ3h` in the same directory) never poison cached KV/GDN prefixes.
+    pub(crate) cache_namespace: String,
     pub(crate) max_context_tokens: usize,
     pub(crate) kv_mode: KvQuantMode,
     pub(crate) chunk_tokens: usize,
@@ -82,6 +86,8 @@ pub(crate) fn init_runtime(
     let mlx_version = backend.version();
     let model_cfg = ModelConfig::from_dir(&cfg.model_dir)?;
     let model_id = model_cfg.model_id;
+    let weight_digest = checkpoint_weight_digest(&cfg.model_dir);
+    let cache_namespace = format!("{model_id}@w:{weight_digest}");
 
     let phys_ram = physical_memory_bytes();
     let ple_backing = cfg.ple_offload.resolve(phys_ram);
@@ -183,7 +189,7 @@ pub(crate) fn init_runtime(
             ..MediaConfig::default()
         },
         telemetry,
-        model_id,
+        cache_namespace,
         max_context_tokens,
         kv_mode: cfg.kv_mode,
         chunk_tokens: cfg.chunk_tokens.max(512),
@@ -197,4 +203,198 @@ pub(crate) fn init_runtime(
         reclaim_pending: shared.reclaim_pending,
     };
     Ok((runtime, InitResult { info, vision_cfg }))
+}
+
+/// Computes a fast, deterministic 16-hex-char `blake3` fingerprint over the checkpoint's config
+/// and weight manifest/header bytes so `HYPIC` SSD cache prefixes are scoped to exact weights.
+fn checkpoint_weight_digest(model_dir: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let cfg_path = model_dir.join("config.json");
+    if let Ok(bytes) = fs::read(&cfg_path) {
+        hasher.update(b"config.json\0");
+        hasher.update(&bytes);
+    }
+    let index_path = model_dir.join("model.safetensors.index.json");
+    let single_st_path = model_dir.join("model.safetensors");
+    if let Ok(bytes) = fs::read(&index_path) {
+        hasher.update(b"index.json\0");
+        hasher.update(&bytes);
+        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(map) = root
+                .get("weight_map")
+                .and_then(serde_json::Value::as_object)
+        {
+            let mut shards: Vec<&str> =
+                map.values().filter_map(serde_json::Value::as_str).collect();
+            shards.sort_unstable();
+            shards.dedup();
+            for shard in shards {
+                hasher.update(shard.as_bytes());
+                let shard_path = model_dir.join(shard);
+                hash_safetensors_head(&mut hasher, &shard_path);
+            }
+        }
+    } else if single_st_path.is_file() {
+        hasher.update(b"model.safetensors\0");
+        hash_safetensors_head(&mut hasher, &single_st_path);
+    } else if let Some(fitq_path) = find_first_fitq_file(model_dir) {
+        hash_fitq_header(&mut hasher, &fitq_path);
+    }
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..16].to_owned()
+}
+
+fn hash_up_to(file: &mut fs::File, hasher: &mut blake3::Hasher, max_bytes: usize) {
+    let mut rem = max_bytes;
+    let mut buf = [0u8; 4096];
+    while rem > 0 {
+        let want = rem.min(buf.len());
+        match file.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                rem -= n;
+            }
+        }
+    }
+}
+
+fn hash_safetensors_head(hasher: &mut blake3::Hasher, path: &Path) {
+    let Ok(mut file) = fs::File::open(path) else {
+        return;
+    };
+    if let Ok(meta) = file.metadata() {
+        hasher.update(&meta.len().to_le_bytes());
+    }
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return;
+    }
+    hasher.update(&len_buf);
+    let hlen = usize::try_from(u64::from_le_bytes(len_buf))
+        .unwrap_or(0)
+        .min(1_048_576);
+    hash_up_to(&mut file, hasher, hlen.saturating_add(4096));
+}
+
+fn find_first_fitq_file(model_dir: &Path) -> Option<PathBuf> {
+    let default_path = model_dir.join("model.fitq");
+    if default_path.is_file() {
+        return Some(default_path);
+    }
+    let mut found: Vec<PathBuf> = fs::read_dir(model_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "fitq"))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+fn hash_fitq_header(hasher: &mut blake3::Hasher, path: &Path) {
+    hasher.update(b"fitq\0");
+    let Ok(mut file) = fs::File::open(path) else {
+        return;
+    };
+    if let Ok(meta) = file.metadata() {
+        hasher.update(&meta.len().to_le_bytes());
+    }
+    let mut preamble = [0u8; 16];
+    if file.read_exact(&mut preamble).is_err() {
+        return;
+    }
+    hasher.update(&preamble);
+    let hdr_len_u64 = u64::from_le_bytes([
+        preamble[8],
+        preamble[9],
+        preamble[10],
+        preamble[11],
+        preamble[12],
+        preamble[13],
+        preamble[14],
+        preamble[15],
+    ]);
+    let hdr_len = usize::try_from(hdr_len_u64)
+        .unwrap_or(0)
+        .min(32 * 1024 * 1024);
+    hash_up_to(&mut file, hasher, hdr_len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_weight_digest_detects_in_place_updates() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("oxil_weight_digest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#)?;
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"shard-0.safetensors","b":"shard-1.safetensors"}}"#,
+        )?;
+        fs::write(
+            dir.join("shard-0.safetensors"),
+            b"\x08\x00\x00\x00\x00\x00\x00\x00{}old_w0",
+        )?;
+        fs::write(
+            dir.join("shard-1.safetensors"),
+            b"\x08\x00\x00\x00\x00\x00\x00\x00{}old_w1",
+        )?;
+        let d1 = checkpoint_weight_digest(&dir);
+        assert_eq!(d1.len(), 16);
+        assert_eq!(d1, checkpoint_weight_digest(&dir));
+
+        // Same size, modified shard 1 bytes -> must change digest!
+        fs::write(
+            dir.join("shard-1.safetensors"),
+            b"\x08\x00\x00\x00\x00\x00\x00\x00{}new_w1",
+        )?;
+        let d2 = checkpoint_weight_digest(&dir);
+        assert_ne!(d1, d2);
+
+        // Config change (e.g., oQ3e -> oQ3h) -> must change digest!
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","omlx_oqh":{"version":2}}"#,
+        )?;
+        let d3 = checkpoint_weight_digest(&dir);
+        assert_ne!(d2, d3);
+
+        // Auxiliary .fitq next to model.safetensors must NOT mask model.safetensors edits.
+        let single_dir = std::env::temp_dir().join(format!(
+            "oxil_weight_digest_fitq_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&single_dir);
+        fs::create_dir_all(&single_dir)?;
+        fs::write(single_dir.join("aux.fitq"), b"FITQ\x01\x00\x00\x00\x00")?;
+        fs::write(single_dir.join("model.safetensors"), b"safetensors_a")?;
+        let s1 = checkpoint_weight_digest(&single_dir);
+        fs::write(single_dir.join("model.safetensors"), b"safetensors_b")?;
+        assert_ne!(s1, checkpoint_weight_digest(&single_dir));
+
+        // Pure .fitq directory hashes the full header beyond the 16-byte preamble.
+        fs::remove_file(single_dir.join("model.safetensors"))?;
+        let mut fitq_blob = Vec::new();
+        fitq_blob.extend_from_slice(b"FITQ");
+        fitq_blob.extend_from_slice(&1u32.to_le_bytes());
+        let hdr_a = vec![b' '; 48];
+        fitq_blob.extend_from_slice(&(hdr_a.len() as u64).to_le_bytes());
+        fitq_blob.extend_from_slice(&hdr_a);
+        fs::write(single_dir.join("model.fitq"), &fitq_blob)?;
+        let f1 = checkpoint_weight_digest(&single_dir);
+        fitq_blob[16 + 20] = b'X';
+        fs::write(single_dir.join("model.fitq"), &fitq_blob)?;
+        assert_ne!(f1, checkpoint_weight_digest(&single_dir));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&single_dir);
+        Ok(())
+    }
 }

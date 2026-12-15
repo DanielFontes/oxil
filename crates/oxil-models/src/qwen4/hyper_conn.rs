@@ -4,6 +4,7 @@ use oxil_backend::{HcDecodeWeights, HcPendingWrite, MlxBackend, Tensor};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::TrellisWarmupSig;
 use crate::weights::{LinearWeights, WeightStore};
 use crate::weights_fuse::fuse_linears_along_rows;
 
@@ -269,6 +270,11 @@ impl GatedResidual {
             bits_up: bits_u,
             gs_up: gs_u,
         }))
+    }
+
+    pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        self.down_proj.collect_trellis_signatures(out);
+        self.input_mix_weight_up.collect_trellis_signatures(out);
     }
 }
 

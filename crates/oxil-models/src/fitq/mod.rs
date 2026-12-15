@@ -30,6 +30,7 @@ pub use rotation::{
     FitqExactDType, f8_e4m3_to_f32, f8_e5m2_to_f32, fwht_f64_in_place, rowwise_ok, unpack_signs,
     unrotate_f64_to_f32,
 };
+pub(crate) use weights::TrellisWarmupSig;
 pub use weights::{
     Plain8Linear, TrellisLinear, TrellisMixedSwitchLinear, TrellisSwitchLinear,
     hash_u32_slice_blake3,

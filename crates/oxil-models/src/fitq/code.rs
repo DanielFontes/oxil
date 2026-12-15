@@ -101,6 +101,20 @@ impl TrellisCode {
         }
     }
 
+    /// Canonical integer code identifier passed to Metal kernels (`0=t2` .. `6=t6`).
+    #[must_use]
+    pub const fn code_id(self) -> i32 {
+        match self {
+            Self::T2 => 0,
+            Self::T2p5 => 1,
+            Self::T3 => 2,
+            Self::T3p5 => 3,
+            Self::T4 => 4,
+            Self::T5 => 5,
+            Self::T6 => 6,
+        }
+    }
+
     /// Nominal bits per weight (`2.0` .. `6.0`).
     #[must_use]
     pub const fn bits_per_weight(self) -> f32 {

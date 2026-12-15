@@ -1,10 +1,10 @@
 //! Load-time quantized weight fusion with per-layer GPU cache draining (64 GB RAM safe).
 
-use oxil_backend::{EvalBatch, MlxBackend, QuantArgs, Tensor};
+use oxil_backend::{EvalBatch, FitqSwitchProj, MlxBackend, QuantArgs, Tensor};
 
 use crate::ModelError;
 use crate::fitq::weights::{fuse_plain8_run, fuse_trellis_run, fuse_trellis_switch_pair};
-use crate::fitq::{TrellisCode, TrellisMixedSwitchLinear, TrellisSwitchLinear};
+use crate::fitq::{TrellisCode, TrellisMixedSwitchLinear, TrellisSwitchLinear, TrellisWarmupSig};
 use crate::weights::{EmbeddingWeights, LinearWeights};
 
 /// Stacked `MoE` expert projection supporting both dense (`gather_mm`) and MLX quantized (`gather_qmm`) weights.
@@ -49,6 +49,47 @@ impl SwitchLinearWeights {
         }
     }
 
+    /// Returns `true` if this switch-linear uses FITQ trellis weights (homogeneous or mixed).
+    #[must_use]
+    pub const fn is_trellis(&self) -> bool {
+        matches!(self, Self::Trellis(_) | Self::TrellisMixed(_))
+    }
+
+    /// Borrows `(num_experts, FitqSwitchProj)` if this switch-linear uses FITQ trellis weights.
+    #[must_use]
+    pub fn as_trellis_switch_proj(&self) -> Option<(usize, FitqSwitchProj<'_>)> {
+        match self {
+            Self::Trellis(t) => Some((t.num_experts, t.as_switch_proj())),
+            Self::TrellisMixed(tm) => Some((tm.num_experts, tm.as_switch_proj())),
+            Self::Dense(_) | Self::Quantized { .. } => None,
+        }
+    }
+
+    /// Collects distinct stacked `Switch` trellis signatures for boot shader warmup.
+    pub(crate) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        match self {
+            Self::Trellis(t) => out.push(TrellisWarmupSig::Switch {
+                code: t.code,
+                rot_in: t.rot_in,
+                rot_out: t.rot_out,
+                shared_isign: t.shared_isign,
+                is_mixed: false,
+            }),
+            Self::TrellisMixed(tm) => {
+                for &code in &tm.expert_codes {
+                    out.push(TrellisWarmupSig::Switch {
+                        code,
+                        rot_in: tm.rot_in,
+                        rot_out: tm.rot_out,
+                        shared_isign: tm.shared_isign,
+                        is_mixed: true,
+                    });
+                }
+            }
+            Self::Dense(_) | Self::Quantized { .. } => {}
+        }
+    }
+
     /// Applies selected expert projections to `x` using `rhs_indices`.
     pub fn forward(
         &self,
@@ -79,9 +120,54 @@ impl SwitchLinearWeights {
                 },
                 sorted_indices,
             )?),
-            Self::Trellis(_) | Self::TrellisMixed(_) => Err(ModelError::UnsupportedFormat(
-                "FITQ trellis MoE Metal kernels are not yet enabled (PR B)".into(),
-            )),
+            Self::Trellis(_) | Self::TrellisMixed(_) => {
+                self.forward_trellis(backend, x, rhs_indices, sorted_indices)
+            }
+        }
+    }
+
+    fn forward_trellis(
+        &self,
+        backend: &MlxBackend,
+        x: &Tensor,
+        rhs_indices: &Tensor,
+        sorted_indices: bool,
+    ) -> Result<Tensor, ModelError> {
+        let Some((num_experts, proj)) = self.as_trellis_switch_proj() else {
+            return Err(ModelError::InvalidShape(
+                "expected trellis switch linear".into(),
+            ));
+        };
+        if !sorted_indices {
+            return Err(ModelError::UnsupportedFormat(
+                "FITQ trellis SwitchLinear requires sorted_indices = true (use moe_sort_tokens_with_inv or fused decode)".into(),
+            ));
+        }
+        let x_shape = x.shape();
+        let (m_tot, k_in) = match x_shape.as_slice() {
+            [m, 1, k] | [m, k] => (*m, *k),
+            _ => {
+                return Err(ModelError::InvalidShape(format!(
+                    "trellis SwitchLinear sorted forward expects [M, 1, K] or [M, K], got {x_shape:?}"
+                )));
+            }
+        };
+        let m_i32 = i32::try_from(m_tot)
+            .map_err(|_| ModelError::InvalidShape("M_tot overflows i32".into()))?;
+        let k_i32 =
+            i32::try_from(k_in).map_err(|_| ModelError::InvalidShape("K overflows i32".into()))?;
+        let n_i32 = i32::try_from(proj.out_features)
+            .map_err(|_| ModelError::InvalidShape("out_features overflows i32".into()))?;
+        let x_2d = if x_shape.len() == 2 {
+            x.clone()
+        } else {
+            backend.reshape(x, &[m_i32, k_i32])?
+        };
+        let y_2d = backend.fitq_trellis_moe_prefill(&x_2d, rhs_indices, num_experts, &proj)?;
+        if x_shape.len() == 3 {
+            Ok(backend.reshape(&y_2d, &[m_i32, 1, n_i32])?)
+        } else {
+            Ok(y_2d)
         }
     }
 }
@@ -102,6 +188,7 @@ enum FusionKey {
         rot_out: u16,
         has_isign: bool,
         has_osign: bool,
+        osign_ndim: Option<usize>,
         isign_digest: [u8; 32],
     },
     Plain8 {
@@ -110,6 +197,7 @@ enum FusionKey {
         rot_out: u16,
         has_isign: bool,
         has_osign: bool,
+        osign_ndim: Option<usize>,
         isign_digest: [u8; 32],
     },
 }
@@ -148,6 +236,7 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
                 rot_out: t.rot_out,
                 has_isign: t.isign.is_some(),
                 has_osign,
+                osign_ndim: t.osign.as_ref().map(|o| o.shape().len()),
                 isign_digest: t.isign_digest,
             })
         }
@@ -169,6 +258,7 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
                 rot_out: p.rot_out,
                 has_isign: p.isign.is_some(),
                 has_osign,
+                osign_ndim: p.osign.as_ref().map(|o| o.shape().len()),
                 isign_digest: p.isign_digest,
             })
         }

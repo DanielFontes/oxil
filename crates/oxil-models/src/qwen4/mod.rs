@@ -416,3 +416,7 @@ fn join_prefix(root: &str, suffix: &str) -> String {
         format!("{root}.{suffix}")
     }
 }
+
+#[cfg(test)]
+#[path = "oqh_e2e_tests.rs"]
+mod oqh_e2e_tests;

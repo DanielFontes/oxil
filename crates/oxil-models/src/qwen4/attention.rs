@@ -4,6 +4,7 @@ use oxil_backend::{MlxBackend, QsaDecodePrepParams, Tensor, Tq4Tensor};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::AttentionLayerCache;
 use crate::qwen4::cache_tq4::{KvQuantMode, slice_tq4_prefix, to_i32};
 pub use crate::qwen4::qsa_indexer::QsaStepCapture;
@@ -373,6 +374,11 @@ impl FullAttentionLayer {
             _ => backend.sdpa(queries, &full_k, &full_v, self.scale, l > 1)?,
         };
         Ok((out, None))
+    }
+
+    pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        self.qkv_idx_proj.collect_trellis_signatures(out);
+        self.o_proj.collect_trellis_signatures(out);
     }
 }
 

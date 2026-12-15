@@ -4,11 +4,13 @@
 //! resident weights so every `(bits, group_size, dtype, router_quant)` Metal specialization matches
 //! both `oQ4e-mtp` and `lmstudio-4bit` (`< 0.5 s`, `< 20 MB` transient, cleared before returning).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
+use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::{AttentionLayerCache, GdnLayerCache, LayerCache};
 use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
 use crate::qwen4::dflash::DFlash2DraftModel;
@@ -133,7 +135,7 @@ impl Qwen4MoeModel {
         Ok(t0.elapsed().as_secs_f64())
     }
 
-    fn representative_layer_indices(&self) -> Vec<usize> {
+    pub(super) fn representative_layer_indices(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(3);
         if let Some(i) = self
             .layers
@@ -159,6 +161,29 @@ impl Qwen4MoeModel {
             && !out.contains(&i)
         {
             out.push(i);
+        }
+        // Cover every distinct FITQ trellis / plain8 `(kind, code, rot_in, rot_out)` present in
+        // deeper layers so neither Linear nor MoE PSOs collide or miss warmup.
+        let mut seen: HashSet<TrellisWarmupSig> = HashSet::new();
+        let mut layer_sigs = Vec::new();
+        for &idx in &out {
+            collect_layer_trellis_sigs(&self.layers[idx], &mut layer_sigs);
+            seen.extend(layer_sigs.drain(..));
+        }
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if out.contains(&idx) {
+                continue;
+            }
+            collect_layer_trellis_sigs(layer, &mut layer_sigs);
+            let mut introduces_new = false;
+            for sig in layer_sigs.drain(..) {
+                if seen.insert(sig) {
+                    introduces_new = true;
+                }
+            }
+            if introduces_new {
+                out.push(idx);
+            }
         }
         out
     }
@@ -285,4 +310,17 @@ impl Qwen4MoeModel {
         let _ = dflash.propose_block(self, backend, TokenId(1), &ring, 0.0, &[])?;
         Ok(())
     }
+}
+
+fn collect_layer_trellis_sigs(layer: &Qwen4DecoderLayer, out: &mut Vec<TrellisWarmupSig>) {
+    if let Some(ref ple) = layer.ple {
+        ple.collect_trellis_signatures(out);
+    }
+    layer.attn_hc.collect_trellis_signatures(out);
+    match layer.attn_branch {
+        AttentionBranch::Gdn(ref gdn) => gdn.collect_trellis_signatures(out),
+        AttentionBranch::Full(ref attn) => attn.collect_trellis_signatures(out),
+    }
+    layer.mlp_hc.collect_trellis_signatures(out);
+    layer.mlp.collect_trellis_signatures(out);
 }

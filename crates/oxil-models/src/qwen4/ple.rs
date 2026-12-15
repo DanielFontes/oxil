@@ -4,6 +4,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::GdnLayerCache;
 use crate::qwen4::ple_backing::PleBacking;
 use crate::qwen4::ple_config::{PleHashParams, ResolvedPleBacking, load_or_derive_hash_params};
@@ -295,6 +296,10 @@ impl PleLayer {
             }
         }
         out
+    }
+
+    pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        self.kv_proj.collect_trellis_signatures(out);
     }
 }
 

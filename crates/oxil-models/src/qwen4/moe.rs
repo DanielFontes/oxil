@@ -1,9 +1,10 @@
 //! Qwen4 sparse `MoE` block with fused `gate+up` weights and `SwiGLU` Metal kernel.
 
-use oxil_backend::{ComputeBackend, MlxBackend, MoeDecodeWeights, Tensor};
+use oxil_backend::{ComputeBackend, FitqMoeDecodeParams, MlxBackend, MoeDecodeWeights, Tensor};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::TrellisWarmupSig;
 use crate::weights::{LinearWeights, SwitchLinearWeights, WeightStore};
 use crate::weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_rows};
 
@@ -104,13 +105,15 @@ impl SparseMoeLayer {
         let shape = x.shape();
         let batch_usize = shape.first().copied().unwrap_or(1);
         let seq_usize = shape.get(1).copied().unwrap_or(1);
-        if shape.len() == 3
-            && batch_usize == 1
-            && (1..=8).contains(&seq_usize)
-            && self.norm_topk_prob
-            && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
-        {
-            return Ok(fused_out);
+        if shape.len() == 3 && batch_usize == 1 && (1..=8).contains(&seq_usize) {
+            if self.norm_topk_prob
+                && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
+            {
+                return Ok(fused_out);
+            }
+            if let Some(trellis_out) = self.try_forward_trellis_decode(backend, x)? {
+                return Ok(trellis_out);
+            }
         }
 
         let top_k = i32::try_from(self.top_k)
@@ -131,7 +134,7 @@ impl SparseMoeLayer {
         let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
 
         let total_routes = batch_usize * seq_usize * self.top_k;
-        if total_routes >= 64 {
+        if total_routes >= 64 || self.switch_gate_up.is_trellis() || self.switch_down.is_trellis() {
             let (sorted_x, sorted_idx, inv_order) =
                 backend.moe_sort_tokens_with_inv(x, &indices)?;
             let gate_up = self
@@ -279,5 +282,49 @@ impl SparseMoeLayer {
                 gs_gate: gate_group_size,
             },
         )?))
+    }
+
+    fn try_forward_trellis_decode(
+        &self,
+        backend: &MlxBackend,
+        x: &Tensor,
+    ) -> Result<Option<Tensor>, ModelError> {
+        let (Some((ne_gu, gate_up)), Some((ne_dn, down))) = (
+            self.switch_gate_up.as_trellis_switch_proj(),
+            self.switch_down.as_trellis_switch_proj(),
+        ) else {
+            return Ok(None);
+        };
+        if ne_gu != ne_dn || self.top_k == 0 || self.top_k > 16 || self.top_k > ne_gu {
+            return Ok(None);
+        }
+        let router_logits = self.router.forward(backend, x)?;
+        let shared_gu = self.shared_gate_up.forward(backend, x)?;
+        let shared_act = backend.swiglu_split(&shared_gu)?;
+        let shared_out = self.shared_down_proj.forward(backend, &shared_act)?;
+        let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
+        let out = backend.fitq_trellis_moe_routed_decode(
+            x,
+            &FitqMoeDecodeParams {
+                num_experts: ne_gu,
+                top_k: self.top_k,
+                norm_topk_prob: self.norm_topk_prob,
+                router_logits: &router_logits,
+                shared_out: &shared_out,
+                shared_gate_logit: &shared_gate_logit,
+                gate_up,
+                down,
+            },
+        )?;
+        Ok(Some(out))
+    }
+
+    pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
+        self.router.collect_trellis_signatures(out);
+        self.switch_gate_up.collect_trellis_signatures(out);
+        self.switch_down.collect_trellis_signatures(out);
+        self.shared_gate_up.collect_trellis_signatures(out);
+        self.shared_down_proj.collect_trellis_signatures(out);
+        self.shared_expert_gate.collect_trellis_signatures(out);
     }
 }
