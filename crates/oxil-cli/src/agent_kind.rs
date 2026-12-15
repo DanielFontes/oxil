@@ -50,7 +50,7 @@ impl AgentKind {
             "open-webui" | "openwebui" | "webui" => Some(Self::OpenWebui),
             "cherry-studio" | "cherry" | "cherrystudio" => Some(Self::CherryStudio),
             "msty" | "msty-studio" => Some(Self::Msty),
-            "editor" | "ide" | "roo" | "vscode" => Some(Self::Editor),
+            "editor" | "ide" | "roo" | "vscode" | "copilot" => Some(Self::Editor),
             _ => None,
         }
     }
@@ -162,7 +162,7 @@ impl AgentKind {
             Self::OpenWebui => "pip install open-webui  (or Docker with OPENAI_API_BASE_URL)",
             Self::CherryStudio => "https://cherry-ai.com (macOS app)",
             Self::Msty => "https://msty.app (macOS app)",
-            Self::Editor => "VS Code / Roo Code / Continue / Zed / JetBrains",
+            Self::Editor => "VS Code Copilot / Roo Code / Continue / Zed / JetBrains",
         }
     }
 
@@ -183,4 +183,17 @@ impl AgentKind {
         Self::Msty,
         Self::Editor,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentKind;
+
+    #[test]
+    fn parses_vscode_and_copilot_aliases_to_editor() {
+        assert_eq!(AgentKind::parse("editor"), Some(AgentKind::Editor));
+        assert_eq!(AgentKind::parse("vscode"), Some(AgentKind::Editor));
+        assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Editor));
+        assert_eq!(AgentKind::parse("COPILOT"), Some(AgentKind::Editor));
+    }
 }

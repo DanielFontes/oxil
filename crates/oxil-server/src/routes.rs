@@ -158,8 +158,12 @@ pub struct ModelSummary {
     pub architecture: String,
     /// Whether the model uses hybrid `GatedDeltaNet` + Full Attention layers.
     pub hybrid_gdn: bool,
-    /// Maximum supported context window in tokens.
+    /// Maximum supported context window in tokens (Ollama / LM Studio / LocalAI convention).
     pub context_length: usize,
+    /// Maximum supported context window in tokens (vLLM / LiteLLM convention).
+    pub max_model_len: usize,
+    /// Maximum supported context window in tokens (generic gateway / IDE convention).
+    pub context_window: usize,
 }
 
 /// `OpenAI`-compatible list response for `GET /v1/models`.
@@ -321,6 +325,8 @@ fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
             architecture: info.architecture.clone(),
             hybrid_gdn: true,
             context_length: info.max_context_tokens,
+            max_model_len: info.max_context_tokens,
+            context_window: info.max_context_tokens,
         }];
     }
 
@@ -343,6 +349,8 @@ fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
                 architecture,
                 hybrid_gdn,
                 context_length,
+                max_model_len: context_length,
+                context_window: context_length,
             }
         })
         .collect()

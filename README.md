@@ -306,7 +306,7 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
 | **Open WebUI** | `oxil launch open-webui` | Launches `open-webui serve` on port `3000` wired to `OPENAI_API_BASE_URL` |
 | **Cherry Studio** | `oxil launch cherry-studio` | Starts `oxil`, prints provider fields, opens `Cherry Studio.app` |
 | **Msty** | `oxil launch msty` | Starts `oxil`, prints provider fields, opens `Msty.app` |
-| **VS Code / Roo / Continue / Zed / JetBrains** | `oxil launch editor` | Prints ready-to-paste OpenAI & Anthropic endpoint settings |
+| **VS Code Copilot / Roo / Continue / Zed / JetBrains** | `oxil launch copilot` *(or `editor`)* | Prints ready-to-paste OpenAI & Anthropic endpoint settings (1M context) |
 
 `oxil launch list` reports installed/connected status for every tool above, `--dry-run` prints the exact command and environment without launching, and `oxil disconnect <opencode|openclaw|hermes>` restores your original config.
 
@@ -345,6 +345,23 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
   }
 }
 ```
+
+</details>
+
+<details>
+<summary>VS Code GitHub Copilot (<code>github-copilot-llm-gateway</code>, full 1M context)</summary>
+
+OXIL serves `Qwen4-35B-A3B` at its full `1,048,576` (`1M`) context natively and advertises `context_length`, `max_model_len`, and `context_window` on `GET /v1/models`. If your gateway still falls back to `262K` (`262144`), add an explicit entry in VS Code `settings.json` matching the model ID returned by `curl -s http://127.0.0.1:8080/v1/models`:
+
+```json
+{
+  "github.copilot.llm-gateway.modelContextWindows": {
+    "Swift-Qwen4-35B-A3B-MLX-4bit": 1048576
+  }
+}
+```
+
+Run `oxil launch copilot` to print your active Base URL, model ID, and exact context window.
 
 </details>
 

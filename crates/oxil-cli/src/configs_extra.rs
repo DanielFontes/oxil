@@ -229,7 +229,7 @@ pub fn parse_hermes_model_yaml(yaml: &str) -> std::collections::BTreeMap<String,
     out
 }
 
-/// Prints ready-to-paste `OpenAI`-compatible settings for IDEs (VS Code, Roo Code, Continue, Zed, `JetBrains`).
+/// Prints ready-to-paste `OpenAI`-compatible settings for IDEs (VS Code Copilot, Roo Code, Continue, Zed, `JetBrains`).
 pub fn print_editor_settings(ep: &ServerEndpoint) {
     let v1 = format!("{}/v1", ep.base_url);
     println!(
@@ -238,13 +238,14 @@ pub fn print_editor_settings(ep: &ServerEndpoint) {
          \x20 Anthropic URL   {}\n\
          \x20 Model           {}\n\
          \x20 API key         oxil\n\
-         \x20 Context window  {} tokens\n\n\
-         \x20 Roo Code / Cline / Kilo (VS Code)  API Provider: OpenAI Compatible, URL + Model above\n\
-         \x20 Continue (~/.continue/config.yaml) provider: openai, model: {}, apiBase: {v1}\n\
-         \x20 Zed (settings.json)                language_models.openai_compatible.oxil.api_url = \"{v1}\"\n\
-         \x20 JetBrains AI Assistant             Third-party AI providers -> OpenAI-compatible, URL {v1}\n\n\
+         \x20 Context window  {} tokens (reported via context_length / max_model_len / context_window)\n\n\
+         \x20 VS Code Copilot (LLM Gateway)        settings.json -> \"github.copilot.llm-gateway.modelContextWindows\": {{ \"{}\": {} }}\n\
+         \x20 Roo Code / Cline / Kilo (VS Code)    API Provider: OpenAI Compatible, URL + Model above\n\
+         \x20 Continue (~/.continue/config.yaml)   provider: openai, model: {}, apiBase: {v1}\n\
+         \x20 Zed (settings.json)                  language_models.openai_compatible.oxil.api_url = \"{v1}\"\n\
+         \x20 JetBrains AI Assistant               Third-party AI providers -> OpenAI-compatible, URL {v1}\n\n\
          oxil-server stays running in the background (stop with: oxil stop).",
-        ep.base_url, ep.model_id, ep.context_length, ep.model_id
+        ep.base_url, ep.model_id, ep.context_length, ep.model_id, ep.context_length, ep.model_id
     );
 }
 

@@ -312,7 +312,7 @@ mod tests {
                 .contains("access-control-allow-origin")
         );
 
-        // 2. GET /v1/models includes OpenAI `created` + `owned_by`.
+        // 2. GET /v1/models includes OpenAI `created` + `owned_by` and standard context-window keys.
         let list = send_raw(
             addr,
             "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n",
@@ -321,6 +321,9 @@ mod tests {
         assert!(list.starts_with("HTTP/1.1 200"));
         assert!(list.contains("\"owned_by\":\"oxil\""));
         assert!(list.contains("\"created\":"));
+        assert!(list.contains("\"context_length\":1048576"));
+        assert!(list.contains("\"max_model_len\":1048576"));
+        assert!(list.contains("\"context_window\":1048576"));
         assert!(
             list.to_ascii_lowercase()
                 .contains("access-control-allow-origin: http://localhost:3000")
@@ -334,6 +337,8 @@ mod tests {
         .await?;
         assert!(hit.starts_with("HTTP/1.1 200"));
         assert!(hit.contains("\"id\":\"Demo-Qwen4\""));
+        assert!(hit.contains("\"max_model_len\":1048576"));
+        assert!(hit.contains("\"context_window\":1048576"));
 
         let trail = send_raw(
             addr,
