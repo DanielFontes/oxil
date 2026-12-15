@@ -361,6 +361,24 @@ pub fn render_memory_advisor(ram_gib: u64, chip: &str) -> String {
     out
 }
 
+/// Returns an optional, strictly opt-in trellis (`oQh v2` / open `FITQ v1.0`) footer hint
+/// displayed below the Memory Advisor table while keeping all Choice 1 defaults on affine MLX.
+#[must_use]
+pub const fn render_trellis_opt_in_hint(ram_gib: u64) -> Option<&'static str> {
+    match HardwareTier::from_ram_gib(ram_gib) {
+        HardwareTier::Compact => Some(
+            "Opt-in trellis (higher precision at ~14 GiB PLE mmap): `oxil models pull qwen4-oq2.5h` (oQh v2)",
+        ),
+        HardwareTier::Balanced => Some(
+            "Opt-in trellis (4-bit class precision at 3-bit RAM): `oxil models pull qwen4-oq3h` (oQh v2, ~16.9 GiB) | `oxil models pull qwen4-fitq-4bpw` (FITQ v1.0, ~17.8 GiB)",
+        ),
+        HardwareTier::High | HardwareTier::Full | HardwareTier::Studio => Some(
+            "Opt-in trellis (oQh v2 / open FITQ v1.0): `oxil models pull qwen4-oq3h` | `qwen4-oq4h` | `qwen4-fitq-4bpw`",
+        ),
+        HardwareTier::Limited => None,
+    }
+}
+
 /// Interactive or scripted profile selector (`oxil setup [--choice 1|2|3] [--pull] [--dry-run]`).
 pub fn cmd_setup(
     cfg: &ServerConfig,
@@ -380,6 +398,9 @@ pub fn cmd_setup(
     let options = tier.options();
 
     print!("{}", render_memory_advisor(ram_gib, &chip));
+    if let Some(hint) = render_trellis_opt_in_hint(ram_gib) {
+        println!("{hint}");
+    }
 
     if options.iter().all(|o| !o.selectable) {
         return Err(format!(

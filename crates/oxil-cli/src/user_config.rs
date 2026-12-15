@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::discover::{
-    expand_tilde, home_dir, resolve_dflash_dir, resolve_model_dir, unified_ram_bytes,
+    expand_tilde, home_dir, normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir,
+    unified_ram_bytes,
 };
 use crate::profiles::format_ple_resolution;
 use crate::server::{ServerConfig, parse_env_bool};
@@ -295,7 +296,11 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
     let mut cfg = load();
     let k = key.trim().to_ascii_lowercase().replace('-', "_");
     match k.as_str() {
-        "model_dir" => cfg.model_dir = Some(validate_checkpoint_dir(value)?),
+        "model_dir" => {
+            let expanded = expand_tilde(value.trim());
+            let norm = normalize_checkpoint_path(&expanded)?;
+            cfg.model_dir = Some(norm.display().to_string());
+        }
         "dflash_dir" => cfg.dflash_dir = Some(validate_checkpoint_dir(value)?),
         "no_dflash" => cfg.no_dflash = Some(parse_bool(value)?),
         "no_mtp" => cfg.no_mtp = Some(parse_bool(value)?),

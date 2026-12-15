@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cache;
+use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir};
 use crate::client;
 use crate::discover::{
     find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
-    macos_version, sysctl_string, unified_ram_bytes,
+    macos_version, normalize_checkpoint_path, same_path, sysctl_string, unified_ram_bytes,
 };
-use crate::profiles::{HardwareTier, render_memory_advisor};
+use crate::profiles::{
+    HardwareTier, PLE_AUTO_MMAP_THRESHOLD_GIB, render_memory_advisor, render_trellis_opt_in_hint,
+};
 use crate::server::{self, ServerConfig};
 use crate::update;
 use crate::upgrade;
@@ -101,6 +104,9 @@ pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
         let chip =
             sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_owned());
         print!("{}", render_memory_advisor(gib, &chip));
+        if let Some(opt_in) = render_trellis_opt_in_hint(gib) {
+            println!("{opt_in}");
+        }
         println!(
             "Configure interactively: `oxil setup` | PLE: `oxil config set ple_offload auto|ram|mmap` | DFlash2-only (-0.5..1.6 GiB): `oxil config set no_mtp true`\n"
         );
@@ -480,12 +486,26 @@ fn find_libmlx_dylib() -> Option<PathBuf> {
 fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
     let qwen_models = list_qwen4_checkpoints();
     let dflash_models = list_dflash_checkpoints();
-    let pinned = cfg
-        .model_dir
-        .as_ref()
-        .filter(|p| p.join("config.json").is_file());
+    let pinned_norm = match &cfg.model_dir {
+        Some(raw_pinned) => match normalize_checkpoint_path(raw_pinned) {
+            Ok(norm) => Some(norm),
+            Err(msg) => {
+                return CheckRow::fail(
+                    "Checkpoints",
+                    msg,
+                    "pass a valid Qwen4 checkpoint folder (or single .fitq directory) with config.json",
+                );
+            }
+        },
+        None => None,
+    };
     let total = qwen_models.len()
-        + usize::from(pinned.is_some() && !qwen_models.iter().any(|p| Some(p) == pinned));
+        + usize::from(
+            pinned_norm.is_some()
+                && !qwen_models
+                    .iter()
+                    .any(|p| same_path(Some(p.as_path()), pinned_norm.as_deref())),
+        );
     if total == 0 {
         return CheckRow::fail(
             "Checkpoints",
@@ -493,13 +513,63 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             "run `oxil setup` or `oxil models pull swift-qwen4` (optional: `oxil models pull dflash2`)",
         );
     }
-    let active_name = pinned
-        .or_else(|| qwen_models.first())
+    let active_dir = pinned_norm
+        .as_deref()
+        .or_else(|| qwen_models.first().map(PathBuf::as_path));
+    let active_name = active_dir
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("qwen4");
     let dflash_present = cfg.dflash_dir.is_some() || !dflash_models.is_empty();
     let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
+    let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
+    let ple_mode = cfg.ple_offload.trim();
+    let effective_mmap = ple_mode.eq_ignore_ascii_case("mmap")
+        || (ple_mode.eq_ignore_ascii_case("auto")
+            && ram_gib.is_some_and(|g| g <= PLE_AUTO_MMAP_THRESHOLD_GIB));
+
+    if let Some(dir) = active_dir {
+        let probe = inspect_checkpoint_dir(dir);
+        let base_detail = format!(
+            "{total} Qwen4 model(s) (active: {active_name} [{}]) | {spec_note}",
+            probe.format.badge()
+        );
+        match probe.format {
+            CheckpointFormat::OqhV1Unsupported => {
+                return CheckRow::fail(
+                    "Checkpoints",
+                    base_detail,
+                    "legacy oQh v1 is unsupported; pull an oQh v2 preset (`oxil models pull qwen4-oq3h` or `qwen4-oq2.5h`)",
+                );
+            }
+            CheckpointFormat::FitqAmbiguous(count) => {
+                return CheckRow::fail(
+                    "Checkpoints",
+                    format!("{base_detail} ({count} .fitq files in folder)"),
+                    "keep exactly one .fitq file per model directory",
+                );
+            }
+            CheckpointFormat::FitqUnsupported => {
+                return CheckRow::fail(
+                    "Checkpoints",
+                    base_detail,
+                    "invalid or unsupported .fitq container version (FITQ v1.0 required)",
+                );
+            }
+            CheckpointFormat::StandardAffine
+            | CheckpointFormat::OqhV2
+            | CheckpointFormat::FitqV1 => {}
+        }
+        if probe.has_unquantized_ple {
+            let hint = "unquantized ~41 GB BF16 PLE table (`-ngram-mtp`) cannot use PLE mmap; switch to `swift-qwen4` / `qwen4-oq3h` / `qwen4-oq2.5h` or pass `ple_offload ram` on 96+ GB Macs";
+            return if effective_mmap {
+                CheckRow::fail("Checkpoints", base_detail, hint)
+            } else {
+                CheckRow::warn("Checkpoints", base_detail, hint)
+            };
+        }
+        return CheckRow::ok("Checkpoints", base_detail);
+    }
     CheckRow::ok(
         "Checkpoints",
         format!("{total} Qwen4 model(s) (active: {active_name}) | {spec_note}"),

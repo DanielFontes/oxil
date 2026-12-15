@@ -4,25 +4,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::checkpoint_info::{CheckpointProbe, inspect_checkpoint_dir};
 use crate::client;
 use crate::configs;
 use crate::discover::{
     dir_size_bytes, expand_tilde, find_in_path, format_bytes, home_dir, is_dflash_dir,
-    list_dflash_checkpoints, list_qwen4_checkpoints, resolve_dflash_dir, resolve_model_dir,
+    list_dflash_checkpoints, list_qwen4_checkpoints, normalize_checkpoint_path, resolve_dflash_dir,
+    resolve_model_dir, same_path,
 };
 use crate::server::{self, ServerConfig};
 use crate::user_config;
 
-/// Inspected metadata for a local MLX checkpoint directory.
+/// Column width wide enough for every [`crate::checkpoint_info::CheckpointFormat::badge`] variant.
+const FORMAT_COL_WIDTH: usize = 20;
+
+/// Inspected metadata for a local MLX / FITQ checkpoint directory.
 #[derive(Debug, Clone)]
 struct CheckpointMeta {
     name: String,
     path: PathBuf,
     is_dflash: bool,
     size_bytes: u64,
-    bits: Option<u64>,
-    has_vision: bool,
-    has_mtp: bool,
+    probe: CheckpointProbe,
 }
 
 /// Lists all discovered `Qwen4` base models and `DFlash2` draft models on this Mac.
@@ -39,13 +42,18 @@ pub fn cmd_list(cfg: &ServerConfig) {
         resolve_dflash_dir(cfg)
     };
 
-    println!("oxil models\n\n  Base models (Qwen4 MLX):");
+    println!("oxil models\n\n  Base models (Qwen4 MLX / FITQ):");
     if base_paths.is_empty() {
         println!("    (none found — run `oxil setup` or `oxil models pull swift-qwen4`)");
     } else {
         println!(
-            "    {:<2} {:<38} {:<10} {:<16} PATH",
-            "", "NAME", "SIZE", "CAPS"
+            "    {:<2} {:<38} {:<10} {:<w$} {:<18} PATH",
+            "",
+            "NAME",
+            "SIZE",
+            "FORMAT",
+            "CAPS",
+            w = FORMAT_COL_WIDTH
         );
         for p in &base_paths {
             let meta = inspect_checkpoint(p, false);
@@ -68,16 +76,31 @@ pub fn cmd_list(cfg: &ServerConfig) {
     println!(
         "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
+    println!(
+        "Opt-in trellis (oQh v2 / open FITQ v1.0): `oxil models pull qwen4-oq3h|qwen4-oq2.5h|qwen4-oq4h|qwen4-fitq-4bpw`"
+    );
 }
 
 fn print_row(meta: &CheckpointMeta, active: bool) {
     let mark = if active { "*" } else { " " };
+    let fmt_badge = if meta.is_dflash {
+        "dflash2"
+    } else {
+        meta.probe.format.badge()
+    };
+    let warn_suffix = if !meta.is_dflash && meta.probe.has_unquantized_ple {
+        " [WARN: 41 GB BF16 PLE]"
+    } else {
+        ""
+    };
     println!(
-        "    {mark:<2} {:<38} {:<10} {:<16} {}",
+        "    {mark:<2} {:<38} {:<10} {:<w$} {:<18} {}{warn_suffix}",
         meta.name,
         format_bytes(meta.size_bytes),
+        fmt_badge,
         format_caps(meta),
-        compact_home(&meta.path)
+        compact_home(&meta.path),
+        w = FORMAT_COL_WIDTH
     );
 }
 
@@ -125,7 +148,8 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
 
 /// Downloads a verified preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
 /// `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`,
-/// `qwen4-3bit`, `qwen4-oq2.5e`, `dflash2`) or `HuggingFace` `org/repo` via `hf`.
+/// `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`,
+/// `qwen4-fitq-4bpw`, `dflash2`) or `HuggingFace` `org/repo` via `hf`.
 pub fn cmd_pull(
     target: &str,
     dir: Option<&Path>,
@@ -227,7 +251,8 @@ pub fn cmd_pull(
 
 /// Resolves a clean pull preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
 /// `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`,
-/// `qwen4-3bit`, `qwen4-oq2.5e`, `dflash2`) or `org/repo` to `(repo, folder)`.
+/// `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`,
+/// `qwen4-fitq-4bpw`, `dflash2`) or `HuggingFace` `org/repo` to `(repo, folder)`.
 pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     let mapped = match q.to_ascii_lowercase().as_str() {
@@ -250,6 +275,15 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         "qwen4-oq2.5e" | "oq2.5e" | "oq2.5e-mtp" | "qwen4-2bit" | "2bit" => {
             "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp"
         }
+        // Opt-in trellis presets (oQh v2 & open FITQ v1.0; strictly verified non-uncensored,
+        // non-`-ngram-mtp`, and oQh v2 only).
+        "qwen4-oq4h" | "oq4h" | "oq4h-mtp" => "Jundot/Qwen4-35B-A3B-oQ4h-mtp",
+        "qwen4-oq3h" | "oq3h" | "oq3h-mtp" => "Jundot/Qwen4-35B-A3B-oQ3h-mtp",
+        "qwen4-oq2.5h" | "oq2.5h" | "oq2.5h-mtp" => "Jundot/Qwen4-35B-A3B-oQ2.5h-mtp",
+        "qwen4-oq2h" | "oq2h" | "oq2h-mtp" => "Jundot/Qwen4-35B-A3B-oQ2h-mtp",
+        "qwen4-fitq-4bpw" | "qwen4-fitq" | "fitq-4bpw" | "fitq" => {
+            "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw"
+        }
         _ => q,
     };
     if let Some((org, repo)) = mapped.split_once('/')
@@ -260,14 +294,15 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-3bit`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`, `qwen4-fitq-4bpw`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 
 fn resolve_model_query(cfg: &ServerConfig, query: &str) -> Result<PathBuf, String> {
     let direct = expand_tilde(query.trim());
-    if direct.join("config.json").is_file() {
-        return Ok(fs::canonicalize(&direct).unwrap_or(direct));
+    if direct.exists() {
+        let normalized = normalize_checkpoint_path(&direct)?;
+        return Ok(fs::canonicalize(&normalized).unwrap_or(normalized));
     }
     let mut all = collect_with_pinned(list_qwen4_checkpoints(), cfg.model_dir.as_ref());
     all.extend(collect_with_pinned(
@@ -318,10 +353,10 @@ fn match_checkpoint_query(candidates: &[PathBuf], query: &str) -> Result<PathBuf
 
 fn collect_with_pinned(mut out: Vec<PathBuf>, pinned: Option<&PathBuf>) -> Vec<PathBuf> {
     if let Some(p) = pinned
-        && p.join("config.json").is_file()
-        && !out.iter().any(|x| same_path(Some(x), Some(p)))
+        && let Ok(norm) = normalize_checkpoint_path(p)
+        && !out.iter().any(|x| same_path(Some(x), Some(&norm)))
     {
-        out.insert(0, p.clone());
+        out.insert(0, norm);
     }
     out
 }
@@ -332,41 +367,12 @@ fn inspect_checkpoint(dir: &Path, is_dflash: bool) -> CheckpointMeta {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_owned();
-    let val = fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-    let bits = val.as_ref().and_then(|v| {
-        v.pointer("/quantization/bits")
-            .or_else(|| v.pointer("/quantization_config/bits"))
-            .and_then(serde_json::Value::as_u64)
-    });
-    let index_raw = fs::read_to_string(dir.join("model.safetensors.index.json")).ok();
-    let has_vision = match &index_raw {
-        Some(raw) => raw.contains("\"visual.") || raw.contains("vision_tower"),
-        None => {
-            dir.join("preprocessor_config.json").is_file()
-                || val
-                    .as_ref()
-                    .is_some_and(|v| v.get("vision_config").is_some())
-        }
-    };
-    let has_mtp = match &index_raw {
-        Some(raw) => raw.contains("\"mtp.") || raw.contains(".mtp."),
-        None => val.as_ref().is_some_and(|v| {
-            v.pointer("/text_config/mtp_num_hidden_layers")
-                .or_else(|| v.get("num_nextn_predict_layers"))
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|n| n > 0)
-        }),
-    };
     CheckpointMeta {
         name,
         path: dir.to_path_buf(),
         is_dflash,
         size_bytes: dir_size_bytes(dir),
-        bits,
-        has_vision,
-        has_mtp,
+        probe: inspect_checkpoint_dir(dir),
     }
 }
 
@@ -375,13 +381,13 @@ fn format_caps(m: &CheckpointMeta) -> String {
         return "speculative".to_owned();
     }
     let mut tags = Vec::new();
-    if let Some(b) = m.bits {
-        tags.push(format!("{b}-bit"));
+    if let Some(ref b) = m.probe.bits_label {
+        tags.push(b.clone());
     }
-    if m.has_vision {
+    if m.probe.has_vision {
         tags.push("vision".to_owned());
     }
-    if m.has_mtp {
+    if m.probe.has_mtp {
         tags.push("mtp".to_owned());
     }
     if tags.is_empty() {
@@ -419,15 +425,6 @@ fn find_hf_cli() -> Option<(&'static str, PathBuf, &'static [&'static str])> {
         .or_else(|| {
             find_in_path("uvx").map(|p| ("uvx", p, &["--from", "huggingface_hub", "hf"][..]))
         })
-}
-
-fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
-    };
-    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    ca == cb
 }
 
 fn compact_home(p: &Path) -> String {
@@ -489,5 +486,24 @@ mod tests {
         );
         assert!(match_checkpoint_query(&cands, "qwen4-35b").is_err());
         assert!(match_checkpoint_query(&cands, "llama").is_err());
+    }
+
+    #[test]
+    fn format_column_width_fits_every_checkpoint_format_badge() {
+        use crate::checkpoint_info::CheckpointFormat;
+        for fmt in [
+            CheckpointFormat::StandardAffine,
+            CheckpointFormat::OqhV2,
+            CheckpointFormat::OqhV1Unsupported,
+            CheckpointFormat::FitqV1,
+            CheckpointFormat::FitqUnsupported,
+            CheckpointFormat::FitqAmbiguous(2),
+        ] {
+            assert!(
+                fmt.badge().chars().count() <= FORMAT_COL_WIDTH,
+                "badge '{}' exceeds FORMAT_COL_WIDTH={FORMAT_COL_WIDTH}",
+                fmt.badge()
+            );
+        }
     }
 }

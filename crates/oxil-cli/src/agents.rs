@@ -175,10 +175,17 @@ fn resolve_endpoint_or_dry(cfg: &ServerConfig, dry_run: bool) -> Result<ServerEn
         let model_id = cfg
             .model_dir
             .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("Qwen4-35B-A3B-MLX-4bit")
-            .to_owned();
+            .and_then(|p| {
+                crate::discover::normalize_checkpoint_path(p)
+                    .ok()
+                    .or_else(|| Some(p.clone()))
+            })
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "Qwen4-35B-A3B-MLX-4bit".to_owned());
         return Ok(ServerEndpoint {
             base_url: cfg.base_url(),
             model_id,

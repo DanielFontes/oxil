@@ -667,3 +667,124 @@ fn vision_config_env_dedup_and_health_backwards_compat() -> Result<(), serde_jso
     );
     Ok(())
 }
+
+#[test]
+fn opt_in_trellis_presets_strict_policy_and_fitq_path_normalization() {
+    for (preset, expected_repo, expected_dir) in [
+        (
+            "qwen4-oq4h",
+            "Jundot/Qwen4-35B-A3B-oQ4h-mtp",
+            "Qwen4-35B-A3B-oQ4h-mtp",
+        ),
+        (
+            "oq4h",
+            "Jundot/Qwen4-35B-A3B-oQ4h-mtp",
+            "Qwen4-35B-A3B-oQ4h-mtp",
+        ),
+        (
+            "qwen4-oq3h",
+            "Jundot/Qwen4-35B-A3B-oQ3h-mtp",
+            "Qwen4-35B-A3B-oQ3h-mtp",
+        ),
+        (
+            "oq3h",
+            "Jundot/Qwen4-35B-A3B-oQ3h-mtp",
+            "Qwen4-35B-A3B-oQ3h-mtp",
+        ),
+        (
+            "qwen4-oq2.5h",
+            "Jundot/Qwen4-35B-A3B-oQ2.5h-mtp",
+            "Qwen4-35B-A3B-oQ2.5h-mtp",
+        ),
+        (
+            "qwen4-oq2h",
+            "Jundot/Qwen4-35B-A3B-oQ2h-mtp",
+            "Qwen4-35B-A3B-oQ2h-mtp",
+        ),
+        (
+            "qwen4-fitq-4bpw",
+            "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw",
+            "Qwen4-35B-A3B-FITQ-4.00bpw",
+        ),
+        (
+            "fitq-4bpw",
+            "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw",
+            "Qwen4-35B-A3B-FITQ-4.00bpw",
+        ),
+    ] {
+        let resolved = models::resolve_pull_spec(preset).ok();
+        assert_eq!(
+            resolved,
+            Some((expected_repo.to_owned(), expected_dir.to_owned())),
+            "mismatch for trellis preset {preset}"
+        );
+        let lower = expected_repo.to_ascii_lowercase();
+        for banned in [
+            "uncensored",
+            "abliterat",
+            "atomicchat",
+            "dsif2012",
+            "-ngram-mtp",
+            "mlx-community/qwen4-35b-a3b-oq4h-mtp",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "preset {preset} must not resolve to disallowed repo '{banned}'"
+            );
+        }
+    }
+
+    // Strict Opt-In Rule: Choice 1 across every hardware tier stays standard MLX affine.
+    for tier in [
+        HardwareTier::Studio,
+        HardwareTier::Full,
+        HardwareTier::High,
+        HardwareTier::Balanced,
+        HardwareTier::Compact,
+        HardwareTier::Limited,
+    ] {
+        if let Some(first) = tier.options().first()
+            && let Some(preset) = first.model_preset
+        {
+            assert!(
+                !preset.contains("oq2h")
+                    && !preset.contains("oq2.5h")
+                    && !preset.contains("oq3h")
+                    && !preset.contains("oq4h")
+                    && !preset.contains("fitq"),
+                "tier {tier:?} Choice 1 must stay affine MLX, got '{preset}'"
+            );
+        }
+    }
+
+    assert!(render_trellis_opt_in_hint(16).is_none());
+    assert!(render_trellis_opt_in_hint(24).is_some_and(|h| h.contains("qwen4-oq2.5h")));
+    assert!(
+        render_trellis_opt_in_hint(36)
+            .is_some_and(|h| h.contains("qwen4-oq3h") && h.contains("qwen4-fitq-4bpw"))
+    );
+    assert!(
+        render_trellis_opt_in_hint(64)
+            .is_some_and(|h| h.contains("qwen4-oq4h") && h.contains("qwen4-fitq-4bpw"))
+    );
+
+    // Direct .fitq path normalizes to its parent directory when unambiguous.
+    let tmp_dir = std::env::temp_dir().join(format!("oxil_cli_fitq_norm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let _ = std::fs::write(tmp_dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#);
+    let mut fitq_hdr = Vec::from(&b"FITQ"[..]);
+    fitq_hdr.extend_from_slice(&1u32.to_le_bytes());
+    fitq_hdr.extend_from_slice(&48u64.to_le_bytes());
+    fitq_hdr.extend_from_slice(&[b' '; 48]);
+    let f1 = tmp_dir.join("model.fitq");
+    let _ = std::fs::write(&f1, &fitq_hdr);
+    let expected_canon = std::fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
+    assert_eq!(
+        crate::discover::normalize_checkpoint_path(&f1).ok(),
+        Some(expected_canon)
+    );
+    let _ = std::fs::write(tmp_dir.join("extra.fitq"), &fitq_hdr);
+    assert!(crate::discover::normalize_checkpoint_path(&f1).is_err());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

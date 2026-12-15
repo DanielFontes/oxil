@@ -84,9 +84,11 @@ impl ServerConfig {
             .or(saved.port)
             .unwrap_or(8080);
         let model_dir = model_dir
+            .map(|p| expand_tilde(&p.display().to_string()))
             .or_else(|| env_str("OXIL_MODEL_DIR").map(|s| expand_tilde(&s)))
             .or_else(|| saved.model_dir.map(|s| expand_tilde(&s)));
         let dflash_dir = dflash_dir
+            .map(|p| expand_tilde(&p.display().to_string()))
             .or_else(|| env_str("OXIL_DFLASH_DIR").map(|s| expand_tilde(&s)))
             .or_else(|| saved.dflash_dir.map(|s| expand_tilde(&s)));
         let no_dflash = no_dflash

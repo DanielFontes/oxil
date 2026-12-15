@@ -4,6 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::checkpoint_info::{
+    CheckpointFormat, has_safetensors_weights, inspect_checkpoint_dir, inspect_fitq_preamble,
+    list_fitq_files,
+};
 use crate::server::ServerConfig;
 
 /// Returns the user's home directory from `HOME`.
@@ -118,16 +122,68 @@ pub fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
+/// Compares two optional paths after resolving symlinks and relative segments.
+#[must_use]
+pub fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+/// Normalizes a checkpoint path override: accepts a model directory containing `config.json`
+/// or a direct `*.fitq` file whose parent directory contains `config.json` and no conflicting weights.
+pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
+    if raw.is_file() && raw.extension().and_then(|e| e.to_str()) == Some("fitq") {
+        let parent = raw
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.join("config.json").is_file() {
+            return Err(format!(
+                "FITQ folder {} does not contain config.json next to {}",
+                parent.display(),
+                raw.display()
+            ));
+        }
+        if has_safetensors_weights(parent) {
+            return Err(format!(
+                "folder {} contains both .safetensors and {}; keep .fitq in its own model folder",
+                parent.display(),
+                raw.display()
+            ));
+        }
+        let fitqs = list_fitq_files(parent);
+        if fitqs.len() > 1 {
+            return Err(format!(
+                "ambiguous FITQ folder {} contains {} .fitq files; keep one .fitq file per model directory",
+                parent.display(),
+                fitqs.len()
+            ));
+        }
+        if inspect_fitq_preamble(raw) != CheckpointFormat::FitqV1 {
+            return Err(format!(
+                "{} is not a valid FITQ v1.0 container",
+                raw.display()
+            ));
+        }
+        return Ok(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+    }
+    if raw.join("config.json").is_file() {
+        return Ok(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
+    }
+    Err(format!(
+        "model directory {} does not contain config.json",
+        raw.display()
+    ))
+}
+
 /// Resolves the target `Qwen4` MLX checkpoint directory from CLI flag, env, or standard roots.
 pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
     if let Some(dir) = &cfg.model_dir {
-        if dir.join("config.json").is_file() {
-            return Ok(dir.clone());
-        }
-        return Err(format!(
-            "model directory {} does not contain config.json",
-            dir.display()
-        ));
+        return normalize_checkpoint_path(dir);
     }
     list_qwen4_checkpoints().into_iter().next().ok_or_else(|| {
         "no supported Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models.\n\
@@ -153,7 +209,16 @@ pub fn list_qwen4_checkpoints() -> Vec<PathBuf> {
     }
     found.sort_by_key(|p| {
         let lower = p.to_string_lossy().to_ascii_lowercase();
-        let rank = if lower.contains("mlx-4bit") {
+        let probe = inspect_checkpoint_dir(p);
+        let rank = if probe.format.is_unsupported() {
+            4
+        } else if matches!(
+            probe.format,
+            CheckpointFormat::OqhV2 | CheckpointFormat::FitqV1
+        ) {
+            // Strict Opt-In Rule: keep all standard MLX affine tiers ahead of trellis.
+            3
+        } else if lower.contains("mlx-4bit") {
             0
         } else if lower.contains("oq4e") {
             1
@@ -234,7 +299,7 @@ fn collect_checkpoints(
 }
 
 fn is_qwen4_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
-    if is_dflash_checkpoint(dir, val) {
+    if looks_like_dflash(dir, val) {
         return false;
     }
     let mt = val
@@ -249,7 +314,7 @@ fn is_qwen4_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
     mt.to_ascii_lowercase().contains("qwen4")
 }
 
-fn is_dflash_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
+fn looks_like_dflash(dir: &Path, val: &serde_json::Value) -> bool {
     val.get("dflash_config").is_some()
         || val
             .get("model_type")
@@ -259,6 +324,15 @@ fn is_dflash_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.to_ascii_lowercase().contains("dflash"))
+}
+
+fn is_dflash_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
+    if !looks_like_dflash(dir, val) {
+        return false;
+    }
+    // Standalone `.fitq` drafters are out of scope for v0.1.7 (ADR 0003 §4); only auto-discover
+    // safetensors DFlash2 checkpoints (preserving config-only test dirs with no `.fitq` files).
+    has_safetensors_weights(dir) || list_fitq_files(dir).is_empty()
 }
 
 /// Returns true if process `pid` exists on this host.
