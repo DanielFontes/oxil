@@ -364,3 +364,49 @@ fn parses_doctor_models_cache_ask_bench_and_watch_subcommands() {
         }
     }
 }
+
+#[test]
+fn agent_kind_slug_round_trips_through_parse() {
+    const ALL: [AgentKind; 14] = [
+        AgentKind::Opencode,
+        AgentKind::OpencodeDesktop,
+        AgentKind::Claude,
+        AgentKind::Aider,
+        AgentKind::Cline,
+        AgentKind::Kilo,
+        AgentKind::Openhands,
+        AgentKind::Openclaw,
+        AgentKind::Hermes,
+        AgentKind::Openwork,
+        AgentKind::OpenWebui,
+        AgentKind::CherryStudio,
+        AgentKind::Msty,
+        AgentKind::Editor,
+    ];
+    for kind in ALL {
+        assert_eq!(AgentKind::parse(kind.slug()), Some(kind), "{}", kind.slug());
+    }
+}
+
+#[test]
+fn agent_kind_parse_accepts_aliases_case_insensitively() {
+    assert_eq!(AgentKind::parse("OpenCode"), Some(AgentKind::Opencode));
+    assert_eq!(
+        AgentKind::parse("OPENCODE-APP"),
+        Some(AgentKind::OpencodeDesktop)
+    );
+    assert_eq!(AgentKind::parse("Claude-Code"), Some(AgentKind::Claude));
+    assert_eq!(AgentKind::parse("kilocode"), Some(AgentKind::Kilo));
+    assert_eq!(AgentKind::parse("webui"), Some(AgentKind::OpenWebui));
+    assert_eq!(AgentKind::parse("cherry"), Some(AgentKind::CherryStudio));
+    assert_eq!(AgentKind::parse("msty-studio"), Some(AgentKind::Msty));
+    assert_eq!(AgentKind::parse("vscode"), Some(AgentKind::Editor));
+    assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Editor));
+}
+
+#[test]
+fn agent_kind_parse_rejects_unknown_tokens() {
+    assert_eq!(AgentKind::parse(""), None);
+    assert_eq!(AgentKind::parse("unknown-tool"), None);
+    assert_eq!(AgentKind::parse("opencodex"), None);
+}
