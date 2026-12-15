@@ -243,7 +243,11 @@ impl GatedDeltaNetLayer {
         let state_len = to_i32(self.conv_kernel_size - 1)?;
 
         let fused = self.in_proj_all.forward(backend, input)?;
-        if batch == 1 && self.conv_kernel_size == 4 && self.head_k_dim == self.head_v_dim {
+        if batch == 1
+            && self.conv_kernel_size == 4
+            && self.head_k_dim == self.head_v_dim
+            && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
+        {
             return self.prepare_inputs_fused(backend, &fused, cache, seq_len);
         }
 

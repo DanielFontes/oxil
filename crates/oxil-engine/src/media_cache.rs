@@ -118,10 +118,10 @@ pub(crate) fn prepare_multimodal_inputs(
         return Ok(None);
     }
     let vision_cfg = rt.model.vision_config().cloned().ok_or_else(|| {
-        EngineError::Model(ModelError::InvalidShape(
+        EngineError::InvalidRequest(
             "vision is disabled (--vision off) or this checkpoint has no vision_tower weights"
                 .into(),
-        ))
+        )
     })?;
 
     // Pass 1: gather every `MediaCache` hit before any miss can invoke `guard_before_vision_load`

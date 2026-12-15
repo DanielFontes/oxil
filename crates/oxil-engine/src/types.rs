@@ -226,6 +226,10 @@ pub enum EngineError {
         limit: usize,
     },
 
+    /// Malformed or semantically invalid client request (HTTP 400).
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// Request was cancelled by client disconnect or model unload.
     #[error("request {0:?} cancelled")]
     Cancelled(RequestId),

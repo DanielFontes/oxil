@@ -26,6 +26,12 @@ pub(crate) async fn messages_handler(
     State(state): State<Arc<AppState>>,
     CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
+    if req.messages.is_empty() {
+        return Err(ApiError(EngineError::InvalidRequest(
+            "`messages` must contain at least one message".into(),
+        )));
+    }
+    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
     let engine = state
         .engine
         .as_ref()
@@ -40,7 +46,6 @@ pub(crate) async fn messages_handler(
     let msg_id = format!("msg_oxil_{}", req_id.0);
     let cancel = CancellationToken::new();
 
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
     let disable_tools = req
         .tool_choice
         .as_ref()
@@ -142,11 +147,9 @@ pub(crate) fn convert_anthropic_messages(
             "assistant" => push_anthropic_assistant(&mut out, &m.content),
             "system" | "developer" => push_anthropic_system_msg(&mut out, &m.content),
             other => {
-                return Err(ApiError(EngineError::Model(
-                    oxil_models::ModelError::InvalidShape(format!(
-                        "unsupported Anthropic role: {other}"
-                    )),
-                )));
+                return Err(ApiError(EngineError::InvalidRequest(format!(
+                    "unsupported Anthropic role: {other}"
+                ))));
             }
         }
     }

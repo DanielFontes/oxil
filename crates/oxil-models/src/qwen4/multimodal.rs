@@ -5,6 +5,7 @@ use std::path::Path;
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 
 use crate::ModelError;
+use crate::config::ModelConfig;
 use crate::qwen4::cache::{LayerCache, Qwen4Cache};
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::{DFlashKvRing, DFlashTapMode};
@@ -137,11 +138,18 @@ impl Qwen4MoeModel {
                         .into(),
                 ));
             };
+            let quant = ModelConfig::from_dir(model_dir)
+                .map(|c| c.quantization)
+                .unwrap_or_default();
             let mut store = WeightStore::open(model_dir)?;
-            let loaded = Qwen4VisionTower::load_optional(backend, &mut store, Some(cfg))?
-                .ok_or_else(|| {
-                    ModelError::MissingWeight("vision_tower.patch_embed.proj.weight".into())
-                })?;
+            let loaded =
+                Qwen4VisionTower::load_optional_with_quant(backend, &mut store, Some(cfg), &quant)?
+                    .ok_or_else(|| {
+                        ModelError::MissingWeight(
+                            "vision_tower.patch_embed.proj.weight (or model.visual.patch_embed.proj.weight)"
+                                .into(),
+                        )
+                    })?;
             drop(store);
             backend.clear_cache();
             self.vision_tower = Some(loaded);

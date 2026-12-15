@@ -31,11 +31,20 @@ impl SparseMoeLayer {
         config: &Qwen4MoeTextConfig,
         quant: &QuantizationMap,
     ) -> Result<Self, ModelError> {
+        let fitq_experts_prefix = store.fitq_names().map(|n| {
+            let trimmed = n.experts.trim_matches('.');
+            let rel = trimmed.strip_prefix("mlp.").unwrap_or(trimmed);
+            format!("{prefix}.{rel}")
+        });
         let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
         let prefused_switch_prefix = format!("{prefix}.switch_mlp.gate_up_proj");
-        let (switch_gate_up, switch_down, eval_switch_gate_up) = if store
-            .contains(&fused_experts_key)
+        let (switch_gate_up, switch_down, eval_switch_gate_up) = if let Some(ref exp_prefix) =
+            fitq_experts_prefix
+            && store.has_fitq_routed_experts(exp_prefix)
         {
+            let (gu, dn) = store.take_fitq_routed_experts(exp_prefix, config.num_experts)?;
+            (gu, dn, false)
+        } else if store.contains(&fused_experts_key) {
             let gu = store.take_switch_linear_dense(&fused_experts_key)?;
             let dn = store.take_switch_linear_dense(&format!("{prefix}.experts.down_proj"))?;
             (gu, dn, true)
@@ -295,7 +304,14 @@ impl SparseMoeLayer {
         ) else {
             return Ok(None);
         };
-        if ne_gu != ne_dn || self.top_k == 0 || self.top_k > 16 || self.top_k > ne_gu {
+        if ne_gu != ne_dn
+            || self.top_k == 0
+            || self.top_k > 16
+            || self.top_k > ne_gu
+            || !down
+                .in_features
+                .is_multiple_of(usize::try_from(gate_up.rot_out).unwrap_or(1))
+        {
             return Ok(None);
         }
         let router_logits = self.router.forward(backend, x)?;

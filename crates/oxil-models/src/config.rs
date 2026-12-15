@@ -343,18 +343,26 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Reads and parses `config.json` from a local model directory.
+    /// Reads and parses `config.json` from a local model directory (or parent of a `.fitq` file).
     pub fn from_dir(model_dir: &Path) -> Result<Self, ModelError> {
-        let cfg_path = model_dir.join("config.json");
+        let (dir, _) = crate::split_fitq_file_path(model_dir);
+        let cfg_path = dir.join("config.json");
         let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
             path: cfg_path.clone(),
             source,
         })?;
-        let model_id = model_dir
+        let model_id = dir
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_owned();
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                fs::canonicalize(dir).ok().and_then(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned)
+                })
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
         Self::from_json_str(&model_id, &raw)
     }
 

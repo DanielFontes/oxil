@@ -7,13 +7,14 @@ use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, Tensor, TensorShape};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
+use crate::fitq::{MmapFitqTable, TrellisCode, gather_sharded_fitq_rows};
 use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 use crate::qwen4::hypic_probe::concat_axis;
 use crate::qwen4::ple_config::ResolvedPleBacking;
 use crate::row_cache::{QuantizedRowCache, RowCacheStats};
 use crate::weights::{EmbeddingWeights, WeightStore};
 
-/// Underlying storage for PLE n-gram embedding tables (`Ram` or `Mmap`).
+/// Underlying storage for PLE n-gram embedding tables (`Ram`, safetensors `Mmap`, or FITQ `MmapFitq`).
 pub(super) enum PleBacking {
     Ram {
         shard_offsets: Vec<usize>,
@@ -26,10 +27,16 @@ pub(super) enum PleBacking {
         cache: Mutex<QuantizedRowCache>,
         per_head_layout: bool,
     },
+    MmapFitq {
+        shard_offsets: Vec<usize>,
+        tables: Vec<MmapFitqTable>,
+        cache: Mutex<QuantizedRowCache>,
+        per_head_layout: bool,
+    },
 }
 
 impl PleBacking {
-    /// Loads PLE tables in either sharded (`shards.0..N-1`) or per-head (`0..15`) key layout.
+    /// Loads PLE tables in sharded (`shards.0..N-1` / FITQ `shard_0..N-1`) or per-head (`0..15`) layout.
     pub(super) fn load(
         backend: &MlxBackend,
         store: &mut WeightStore,
@@ -40,21 +47,54 @@ impl PleBacking {
         row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
         let (prefixes, per_head_layout) = resolve_table_prefixes(store, emb_prefix, config)?;
-        let all_quantized = prefixes
-            .iter()
-            .all(|p| store.contains(&format!("{p}.scales")));
-        if backing == ResolvedPleBacking::Mmap && !all_quantized {
-            return Err(ModelError::UnsupportedFormat(
-                "PLE mmap offload requires quantized PLE shards (with `.scales`); \
-                 this checkpoint keeps the 20B PLE table unquantized (~41 GB BF16, e.g. `-ngram-mtp`). \
-                 Use a standard quantized checkpoint (such as `oQ3h-mtp` / `oQ2.5h-mtp`) or pass \
-                 `--ple-offload ram` explicitly on a 96+ GB Mac."
-                    .into(),
-            ));
-        }
-        let use_mmap = backing == ResolvedPleBacking::Mmap;
-
-        if use_mmap {
+        if backing == ResolvedPleBacking::Mmap {
+            if store.is_fitq() {
+                let all_fitq_quant = prefixes.iter().all(|p| store.is_fitq_mmap_table(p));
+                if !all_fitq_quant {
+                    return Err(ModelError::UnsupportedFormat(
+                        "PLE mmap offload on `.fitq` requires `int8row` or `packedrow` PLE shards; \
+                         this checkpoint stores PLE shards as unquantized `exact` tensors (~41 GB). \
+                         Pass `--ple-offload ram` explicitly on a 96+ GB Mac."
+                            .into(),
+                    ));
+                }
+                let mut tables = Vec::with_capacity(prefixes.len());
+                let mut shard_offsets = Vec::with_capacity(prefixes.len() + 1);
+                shard_offsets.push(0usize);
+                let mut running = 0usize;
+                for prefix in &prefixes {
+                    let tbl = store.open_mmap_fitq_table(prefix)?;
+                    running = running.checked_add(tbl.num_rows()).ok_or_else(|| {
+                        ModelError::InvalidShape("PLE total rows overflow".into())
+                    })?;
+                    shard_offsets.push(running);
+                    tables.push(tbl);
+                }
+                let max_row_bytes = tables
+                    .iter()
+                    .map(MmapFitqTable::packed_row_bytes)
+                    .max()
+                    .unwrap_or(0);
+                let cache = QuantizedRowCache::new(row_cache_bytes, max_row_bytes);
+                return Ok(Self::MmapFitq {
+                    shard_offsets,
+                    tables,
+                    cache: Mutex::new(cache),
+                    per_head_layout,
+                });
+            }
+            let all_quantized = prefixes
+                .iter()
+                .all(|p| store.contains(&format!("{p}.scales")));
+            if !all_quantized {
+                return Err(ModelError::UnsupportedFormat(
+                    "PLE mmap offload requires quantized PLE shards (with `.scales`); \
+                     this checkpoint keeps the 20B PLE table unquantized (~41 GB BF16, e.g. `-ngram-mtp`). \
+                     Use a standard quantized checkpoint (such as `oQ3h-mtp` / `oQ2.5h-mtp`) or pass \
+                     `--ple-offload ram` explicitly on a 96+ GB Mac."
+                        .into(),
+                ));
+            }
             let mut tables = Vec::with_capacity(prefixes.len());
             let mut shard_offsets = Vec::with_capacity(prefixes.len() + 1);
             shard_offsets.push(0usize);
@@ -108,12 +148,14 @@ impl PleBacking {
     }
 
     pub(super) const fn is_mmap(&self) -> bool {
-        matches!(self, Self::Mmap { .. })
+        matches!(self, Self::Mmap { .. } | Self::MmapFitq { .. })
     }
 
     pub(super) fn total_rows(&self) -> usize {
         let offsets = match self {
-            Self::Ram { shard_offsets, .. } | Self::Mmap { shard_offsets, .. } => shard_offsets,
+            Self::Ram { shard_offsets, .. }
+            | Self::Mmap { shard_offsets, .. }
+            | Self::MmapFitq { shard_offsets, .. } => shard_offsets,
         };
         offsets.last().copied().unwrap_or(0)
     }
@@ -130,6 +172,11 @@ impl PleBacking {
                 per_head_layout: true,
                 ..
             } => Some(tables.iter().map(MmapQuantizedTable::num_rows).collect()),
+            Self::MmapFitq {
+                tables,
+                per_head_layout: true,
+                ..
+            } => Some(tables.iter().map(MmapFitqTable::num_rows).collect()),
             _ => None,
         }
     }
@@ -137,7 +184,7 @@ impl PleBacking {
     pub(super) fn cache_stats(&self) -> Option<RowCacheStats> {
         match self {
             Self::Ram { .. } => None,
-            Self::Mmap { cache, .. } => {
+            Self::Mmap { cache, .. } | Self::MmapFitq { cache, .. } => {
                 let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 Some(guard.stats())
             }
@@ -182,6 +229,24 @@ impl PleBacking {
                 };
                 Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?])?)
             }
+            Self::MmapFitq {
+                shard_offsets,
+                tables,
+                cache,
+                ..
+            } => {
+                let mut lookups = Vec::with_capacity(flat_ids.len());
+                for &global_id in flat_ids {
+                    let (tid, local_id) =
+                        resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
+                    lookups.push((tid, local_id));
+                }
+                let flat = {
+                    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                    gather_sharded_fitq_rows(backend, tables, &lookups, Some(&mut guard))?
+                };
+                Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?])?)
+            }
         }
     }
 }
@@ -191,8 +256,11 @@ fn resolve_table_prefixes(
     emb_prefix: &str,
     config: &Qwen4MoeTextConfig,
 ) -> Result<(Vec<String>, bool), ModelError> {
-    let sharded_0 = format!("{emb_prefix}.ngram_embedding.shards.0.weight");
-    if store.contains(&sharded_0) {
+    let has_table = |base: &str| {
+        store.contains(&format!("{base}.weight")) || (store.is_fitq() && store.contains(base))
+    };
+    let sharded_0 = format!("{emb_prefix}.ngram_embedding.shards.0");
+    if has_table(&sharded_0) {
         if config.split_ngram_parts == 0 {
             return Err(ModelError::InvalidShape(
                 "PLE sharded layout requires split_ngram_parts >= 1".into(),
@@ -203,8 +271,20 @@ fn resolve_table_prefixes(
             .collect();
         return Ok((prefixes, false));
     }
-    let per_head_0 = format!("{emb_prefix}.ngram_embedding.0.weight");
-    if store.contains(&per_head_0) {
+    let fitq_shard_0 = format!("{emb_prefix}.ngram_embedding.shard_0");
+    if has_table(&fitq_shard_0) {
+        if config.split_ngram_parts == 0 {
+            return Err(ModelError::InvalidShape(
+                "PLE sharded layout requires split_ngram_parts >= 1".into(),
+            ));
+        }
+        let prefixes = (0..config.split_ngram_parts)
+            .map(|idx| format!("{emb_prefix}.ngram_embedding.shard_{idx}"))
+            .collect();
+        return Ok((prefixes, false));
+    }
+    let per_head_0 = format!("{emb_prefix}.ngram_embedding.0");
+    if has_table(&per_head_0) {
         let total_heads = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
         if total_heads == 0 {
             return Err(ModelError::InvalidShape(
@@ -217,7 +297,7 @@ fn resolve_table_prefixes(
         return Ok((prefixes, true));
     }
     Err(ModelError::MissingWeight(format!(
-        "{sharded_0} (or {per_head_0}); checkpoint appears to have stripped PLE tables"
+        "{sharded_0}.weight (or {fitq_shard_0}.weight / {per_head_0}.weight); checkpoint appears to have stripped PLE tables"
     )))
 }
 
@@ -301,6 +381,19 @@ fn lookup_ram_small_batch(
     seq_len: usize,
     ple_embed_dim: usize,
 ) -> Result<Option<Tensor>, ModelError> {
+    if matches!(
+        shards.first(),
+        Some(EmbeddingWeights::Int8Row { .. } | EmbeddingWeights::PackedRow { .. })
+    ) {
+        return lookup_ram_small_batch_fitq(
+            backend,
+            shard_offsets,
+            shards,
+            flat_ids,
+            seq_len,
+            ple_embed_dim,
+        );
+    }
     let mut w_rows = Vec::with_capacity(flat_ids.len());
     let mut s_rows = Vec::with_capacity(flat_ids.len());
     let mut b_rows = Vec::with_capacity(flat_ids.len());
@@ -349,6 +442,57 @@ fn lookup_ram_small_batch(
             mode,
         },
     )?;
+    Ok(Some(backend.reshape(
+        &flat,
+        &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?],
+    )?))
+}
+
+fn lookup_ram_small_batch_fitq(
+    backend: &MlxBackend,
+    shard_offsets: &[usize],
+    shards: &[EmbeddingWeights],
+    flat_ids: &[usize],
+    seq_len: usize,
+    ple_embed_dim: usize,
+) -> Result<Option<Tensor>, ModelError> {
+    if flat_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut data_rows = Vec::with_capacity(flat_ids.len());
+    let mut rs_rows = Vec::with_capacity(flat_ids.len());
+    let mut kind: Option<Option<(TrellisCode, usize)>> = None;
+    for &global_id in flat_ids {
+        let (shard_idx, local_usize) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
+        let shard = shards.get(shard_idx).ok_or_else(|| {
+            ModelError::InvalidShape(format!("PLE shard index {shard_idx} out of bounds"))
+        })?;
+        let Some((dr, rs, row_kind)) = shard.slice_fitq_row(backend, to_i32(local_usize)?)? else {
+            return Ok(None);
+        };
+        if let Some(prev) = kind {
+            if prev != row_kind {
+                return Ok(None);
+            }
+        } else {
+            kind = Some(row_kind);
+        }
+        data_rows.push(dr);
+        rs_rows.push(rs);
+    }
+    let Some(row_kind) = kind else {
+        return Ok(None);
+    };
+    let data_cat = concat_axis(backend, &data_rows, 0)?;
+    let rs_cat = concat_axis(backend, &rs_rows, 0)?;
+    let iota: Vec<i32> = (0..flat_ids.len()).map(to_i32).collect::<Result<_, _>>()?;
+    let idx_t = backend.tensor_from_i32(&iota, &TensorShape::new(vec![flat_ids.len()]))?;
+    let flat = match row_kind {
+        None => backend.fitq_decode_int8row(&data_cat, &rs_cat, &idx_t)?,
+        Some((code, cols)) => {
+            backend.fitq_decode_packedrow(&data_cat, &rs_cat, &idx_t, cols, code.code_id())?
+        }
+    };
     Ok(Some(backend.reshape(
         &flat,
         &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?],

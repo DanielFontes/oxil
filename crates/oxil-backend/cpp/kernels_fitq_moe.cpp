@@ -48,12 +48,14 @@ const std::string kMoeTopkDedupSrc = R"(
     for (uint j = 0u; j < TOPK; ++j) {
       float best = -INFINITY;
       uint best_i = 0xFFFFFFFFu;
+      uint first_untaken = 0xFFFFFFFFu;
       for (uint e = lane; e < NE; e += 32u) {
         bool taken = false;
         for (uint k = 0u; k < j; ++k) {
           if (sel_i[k] == e) { taken = true; break; }
         }
         if (!taken) {
+          if (e < first_untaken) first_untaken = e;
           const float prob = metal::precise::exp(float(row[e]) - maxval) * inv_denom;
           if (prob > best || (prob == best && e < best_i)) {
             best = prob;
@@ -63,9 +65,10 @@ const std::string kMoeTopkDedupSrc = R"(
       }
       const float gbest = simd_max(best);
       const uint gbest_i = simd_min((best == gbest) ? best_i : 0xFFFFFFFFu);
-      sel_i[j] = (gbest_i < NE) ? gbest_i : 0u;
-      sel_p[j] = gbest;
-      total += gbest;
+      const uint fallback_i = simd_min(first_untaken);
+      sel_i[j] = (gbest_i < NE) ? gbest_i : ((fallback_i < NE) ? fallback_i : j);
+      sel_p[j] = (gbest_i < NE) ? gbest : 0.0f;
+      total += sel_p[j];
     }
 
     if (lane == 0u) {
@@ -112,17 +115,161 @@ const std::string kMoeTopkDedupSrc = R"(
   }
 )";
 
+// Register-resident, zero-spill quad-group MoE dot helpers compiled with `#pragma unroll`
+// so `FitqGroupWords` stays 100% in scalar registers and `x_rot` is loaded once per tile.
+// Dispatching `code` outside the tile loop eliminates mixed-code inner-loop branching while
+// preserving the exact `(cg, cq)` accumulation order for 0-ULP `L=8 == L=1` parity.
+const std::string kMoeHelpersHeader = fitq::kFitqCommonHeader + R"(
+template <int C>
+inline void fitq_moe_qg_1(
+    const device uint32_t* w_exp, uint tr, uint g, uint k_tiles, uint n_col_groups,
+    const device half4* x_h4, size_t x_row_v4, uint lane,
+    const device float* rs_row, threadgroup float* smem_tok, uint loc_base) {
+  constexpr uint W = uint(fitq_tile_words<C>());
+  constexpr float CENTRE = fitq_centre_f32<C>();
+  const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint cg = 0u; cg < n_col_groups; ++cg) {
+    const uint tile_off = cg << 5u;
+    const uint gw = min(32u, k_tiles - tile_off);
+    if (lane < gw) {
+      const device uint4* grp_u4 =
+          (const device uint4*)(w_exp + tr_base + size_t(tile_off) * size_t(W));
+      FitqGroupWords fw;
+      fitq_load_group_words<C>(grp_u4, gw, lane, g, fw);
+      const size_t base_v4 = x_row_v4 + size_t(tile_off + lane) * 4u;
+      #pragma unroll
+      for (uint cq = 0u; cq < 4u; ++cq) {
+        const float4 xv = float4(x_h4[base_v4 + size_t(cq)]);
+        a0 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, cq))) - float4(CENTRE), xv);
+        a1 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq))) - float4(CENTRE), xv);
+        a2 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq))) - float4(CENTRE), xv);
+        a3 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq))) - float4(CENTRE), xv);
+      }
+    }
+  }
+  const float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
+  if (lane == 0u) {
+    smem_tok[loc_base] = s0 * rs_row[0];
+    smem_tok[loc_base + 1u] = s1 * rs_row[1];
+    smem_tok[loc_base + 2u] = s2 * rs_row[2];
+    smem_tok[loc_base + 3u] = s3 * rs_row[3];
+  }
+}
+
+template <int C>
+inline void fitq_moe_qg_2(
+    const device uint32_t* w_exp, uint tr, uint g, uint k_tiles, uint n_col_groups,
+    const device half4* x_h4, size_t x_row0_v4, size_t x_row1_v4, uint lane,
+    const device float* rs_row, threadgroup float* smem_tok0, threadgroup float* smem_tok1, uint loc_base) {
+  constexpr uint W = uint(fitq_tile_words<C>());
+  constexpr float CENTRE = fitq_centre_f32<C>();
+  const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  for (uint cg = 0u; cg < n_col_groups; ++cg) {
+    const uint tile_off = cg << 5u;
+    const uint gw = min(32u, k_tiles - tile_off);
+    if (lane < gw) {
+      const device uint4* grp_u4 =
+          (const device uint4*)(w_exp + tr_base + size_t(tile_off) * size_t(W));
+      FitqGroupWords fw;
+      fitq_load_group_words<C>(grp_u4, gw, lane, g, fw);
+      const size_t t_v4 = size_t(tile_off + lane) * 4u;
+      #pragma unroll
+      for (uint cq = 0u; cq < 4u; ++cq) {
+        const float4 xv0 = float4(x_h4[x_row0_v4 + t_v4 + size_t(cq)]);
+        const float4 xv1 = float4(x_h4[x_row1_v4 + t_v4 + size_t(cq)]);
+        float4 wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, cq))) - float4(CENTRE);
+        a0 += dot(wv, xv0); b0 += dot(wv, xv1);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq))) - float4(CENTRE);
+        a1 += dot(wv, xv0); b1 += dot(wv, xv1);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq))) - float4(CENTRE);
+        a2 += dot(wv, xv0); b2 += dot(wv, xv1);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq))) - float4(CENTRE);
+        a3 += dot(wv, xv0); b3 += dot(wv, xv1);
+      }
+    }
+  }
+  const float sa0 = simd_sum(a0), sa1 = simd_sum(a1), sa2 = simd_sum(a2), sa3 = simd_sum(a3);
+  const float sb0 = simd_sum(b0), sb1 = simd_sum(b1), sb2 = simd_sum(b2), sb3 = simd_sum(b3);
+  if (lane == 0u) {
+    const float r0 = rs_row[0], r1 = rs_row[1], r2 = rs_row[2], r3 = rs_row[3];
+    smem_tok0[loc_base] = sa0 * r0;
+    smem_tok0[loc_base + 1u] = sa1 * r1;
+    smem_tok0[loc_base + 2u] = sa2 * r2;
+    smem_tok0[loc_base + 3u] = sa3 * r3;
+    smem_tok1[loc_base] = sb0 * r0;
+    smem_tok1[loc_base + 1u] = sb1 * r1;
+    smem_tok1[loc_base + 2u] = sb2 * r2;
+    smem_tok1[loc_base + 3u] = sb3 * r3;
+  }
+}
+
+template <int C, int MAX_CNT>
+inline void fitq_moe_qg_run(
+    const device uint32_t* w_exp, uint tr, uint g, uint k_tiles, uint n_col_groups,
+    const device half4* x_h4, size_t x_stride_v4, thread const uint* x_rows, uint cnt, uint lane,
+    const device float* rs_row, threadgroup float* smem, uint loc_base) {
+  if constexpr (MAX_CNT == 1) {
+    fitq_moe_qg_1<C>(
+        w_exp, tr, g, k_tiles, n_col_groups, x_h4, size_t(x_rows[0]) * x_stride_v4,
+        lane, rs_row, smem, loc_base);
+  } else if (cnt == 1u) {
+    fitq_moe_qg_1<C>(
+        w_exp, tr, g, k_tiles, n_col_groups, x_h4, size_t(x_rows[0]) * x_stride_v4,
+        lane, rs_row, smem, loc_base);
+  } else {
+    for (uint j = 0u; j < cnt; j += 2u) {
+      if (j + 1u < cnt) {
+        fitq_moe_qg_2<C>(
+            w_exp, tr, g, k_tiles, n_col_groups, x_h4,
+            size_t(x_rows[j]) * x_stride_v4, size_t(x_rows[j + 1u]) * x_stride_v4,
+            lane, rs_row, smem + j * 128u, smem + (j + 1u) * 128u, loc_base);
+      } else {
+        fitq_moe_qg_1<C>(
+            w_exp, tr, g, k_tiles, n_col_groups, x_h4,
+            size_t(x_rows[j]) * x_stride_v4,
+            lane, rs_row, smem + j * 128u, loc_base);
+      }
+    }
+  }
+}
+
+template <int IS_MIXED, int CODE, int MAX_CNT>
+inline void fitq_moe_qg_dispatch(
+    int code, const device uint32_t* w_exp, uint tr, uint g, uint k_tiles, uint n_col_groups,
+    const device half4* x_h4, size_t x_stride_v4, thread const uint* x_rows, uint cnt, uint lane,
+    const device float* rs_row, threadgroup float* smem, uint loc_base) {
+  if constexpr (IS_MIXED == 0) {
+    fitq_moe_qg_run<CODE, MAX_CNT>(
+        w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base);
+  } else {
+    switch (code) {
+      case 0: fitq_moe_qg_run<0, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 1: fitq_moe_qg_run<1, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 2: fitq_moe_qg_run<2, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 3: fitq_moe_qg_run<3, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 4: fitq_moe_qg_run<4, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 5: fitq_moe_qg_run<5, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      default: fitq_moe_qg_run<6, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+    }
+  }
+}
+)";
+
 // Stage 3: Deduplicated routed `gate_up + FWHT + osign + SwiGLU` reading each unique expert ONCE
-// across all `cnt` (1..8) matching tokens. Supports both homogeneous (`oQh v2`) and mixed-code (`.fitq`).
-// 4 SGs/TG = 128 threads, 8.0 KB TG SRAM, 0-ULP `L=8 == L=1` parity.
+// across all `cnt` (1..8) matching tokens. 8 SGs/TG (256 threads): SGs 0..3 compute `gate` while
+// SGs 4..7 compute `up` in parallel, with `MAX_CNT = 1` (1 KB SRAM) for `L = 1` and 0-ULP `L=8 == L=1`.
 const std::string kMoeGateUpSwigluSrc = R"(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint blk = threadgroup_position_in_grid.y;
   const uint u = threadgroup_position_in_grid.z;
 
-  const uint cnt = uniq_cnt[u];
-  if (cnt == 0u) return;
+  const uint raw_cnt = uniq_cnt[u];
+  if (raw_cnt == 0u) return;
+  const uint cnt = (MAX_CNT == 1) ? 1u : min(raw_cnt, uint(MAX_CNT));
 
   const uint K = uint(meta[0]);
   const uint NI = uint(meta[1]);
@@ -133,8 +280,8 @@ const std::string kMoeGateUpSwigluSrc = R"(
   if (blk_row0 >= NI) return;
 
   const uint e = uniq_exp[u];
-  uint x_rows[8];
-  uint pair_idxs[8];
+  uint x_rows[MAX_CNT];
+  uint pair_idxs[MAX_CNT];
   for (uint j = 0u; j < cnt; ++j) {
     const uint packed = uniq_pairs[u * 8u + j];
     const uint tok = packed >> 8u;
@@ -148,7 +295,6 @@ const std::string kMoeGateUpSwigluSrc = R"(
   const uint n_col_groups = (k_tiles + 31u) >> 5u;
   const int code = (IS_MIXED != 0) ? int(expert_codes[e]) : CODE;
   const uint W = (IS_MIXED != 0) ? uint(fitq_tile_words_dyn(code)) : uint(fitq_tile_words<CODE>());
-  const float CENTRE = (IS_MIXED != 0) ? fitq_centre_dyn(code) : fitq_centre_f32<CODE>();
 
   const size_t exp_word_base = (IS_MIXED != 0)
       ? size_t(word_offsets[e])
@@ -160,111 +306,38 @@ const std::string kMoeGateUpSwigluSrc = R"(
   const device half4* x_h4 = (const device half4*)x_rot;
   const size_t x_stride_v4 = size_t(K >> 2u);
 
-  threadgroup float smem_g[8][128];
-  threadgroup float smem_u[8][128];
+  threadgroup float smem_g[MAX_CNT * 128];
+  threadgroup float smem_u[MAX_CNT * 128];
 
   const uint n_qgs = BLK >> 2u;
-  const uint tr_gate_base = blk_row0 >> 4u;
-  const uint tr_up_base = (NI + blk_row0) >> 4u;
+  const bool is_up = (sg >= 4u);
+  const uint sub_sg = sg & 3u;
+  const uint tr_base = is_up ? ((NI + blk_row0) >> 4u) : (blk_row0 >> 4u);
+  const device float* rs_half = is_up ? (rs_exp + size_t(NI + blk_row0)) : (rs_exp + size_t(blk_row0));
+  threadgroup float* smem_dst = is_up ? smem_u : smem_g;
 
-  // Pass 1: gate rows [blk_row0 .. blk_row0 + BLK)
-  for (uint qg = sg; qg < n_qgs; qg += 4u) {
-    const uint tr = tr_gate_base + (qg >> 2u);
+  for (uint qg = sub_sg; qg < n_qgs; qg += 4u) {
+    const uint tr = tr_base + (qg >> 2u);
     const uint g = qg & 3u;
-    const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
-    float acc[4][8];
-    for (uint r = 0u; r < 4u; ++r) {
-      for (uint j = 0u; j < cnt; ++j) acc[r][j] = 0.0f;
-    }
-    for (uint cg = 0u; cg < n_col_groups; ++cg) {
-      const uint tile_off = cg << 5u;
-      const uint gw = min(32u, k_tiles - tile_off);
-      if (lane < gw) {
-        const device uint4* grp_u4 =
-            (const device uint4*)(w_exp + tr_base + size_t(tile_off) * size_t(W));
-        FitqGroupWords fw;
-        if constexpr (IS_MIXED != 0) fitq_load_group_words_dyn(code, grp_u4, gw, lane, g, fw);
-        else fitq_load_group_words<CODE>(grp_u4, gw, lane, g, fw);
-        const size_t x_tile_v4 = size_t(tile_off + lane) * 4u;
-        for (uint r = 0u; r < 4u; ++r) {
-          for (uint cq = 0u; cq < 4u; ++cq) {
-            const uint32_t d = (IS_MIXED != 0)
-                ? fitq_step_d_dyn(code, fw, r * 4u + cq)
-                : fitq_step_d<CODE>(fw, r * 4u + cq);
-            const float4 wf = float4(as_type<uchar4>(d)) - float4(CENTRE);
-            const size_t col_v4 = x_tile_v4 + size_t(cq);
-            for (uint j = 0u; j < cnt; ++j) {
-              acc[r][j] += dot(wf, float4(x_h4[size_t(x_rows[j]) * x_stride_v4 + col_v4]));
-            }
-          }
-        }
-      }
-    }
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint loc = qg * 4u + r;
-      const float sc = rs_exp[blk_row0 + loc];
-      for (uint j = 0u; j < cnt; ++j) {
-        const float sv = simd_sum(acc[r][j]);
-        if (lane == 0u) smem_g[j][loc] = sv * sc;
-      }
-    }
-  }
-
-  // Pass 2: up rows [NI + blk_row0 .. NI + blk_row0 + BLK)
-  for (uint qg = sg; qg < n_qgs; qg += 4u) {
-    const uint tr = tr_up_base + (qg >> 2u);
-    const uint g = qg & 3u;
-    const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
-    float acc[4][8];
-    for (uint r = 0u; r < 4u; ++r) {
-      for (uint j = 0u; j < cnt; ++j) acc[r][j] = 0.0f;
-    }
-    for (uint cg = 0u; cg < n_col_groups; ++cg) {
-      const uint tile_off = cg << 5u;
-      const uint gw = min(32u, k_tiles - tile_off);
-      if (lane < gw) {
-        const device uint4* grp_u4 =
-            (const device uint4*)(w_exp + tr_base + size_t(tile_off) * size_t(W));
-        FitqGroupWords fw;
-        if constexpr (IS_MIXED != 0) fitq_load_group_words_dyn(code, grp_u4, gw, lane, g, fw);
-        else fitq_load_group_words<CODE>(grp_u4, gw, lane, g, fw);
-        const size_t x_tile_v4 = size_t(tile_off + lane) * 4u;
-        for (uint r = 0u; r < 4u; ++r) {
-          for (uint cq = 0u; cq < 4u; ++cq) {
-            const uint32_t d = (IS_MIXED != 0)
-                ? fitq_step_d_dyn(code, fw, r * 4u + cq)
-                : fitq_step_d<CODE>(fw, r * 4u + cq);
-            const float4 wf = float4(as_type<uchar4>(d)) - float4(CENTRE);
-            const size_t col_v4 = x_tile_v4 + size_t(cq);
-            for (uint j = 0u; j < cnt; ++j) {
-              acc[r][j] += dot(wf, float4(x_h4[size_t(x_rows[j]) * x_stride_v4 + col_v4]));
-            }
-          }
-        }
-      }
-    }
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint loc = qg * 4u + r;
-      const float sc = rs_exp[NI + blk_row0 + loc];
-      for (uint j = 0u; j < cnt; ++j) {
-        const float sv = simd_sum(acc[r][j]);
-        if (lane == 0u) smem_u[j][loc] = sv * sc;
-      }
-    }
+    const uint loc = qg * 4u;
+    fitq_moe_qg_dispatch<IS_MIXED, CODE, MAX_CNT>(
+        code, w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4,
+        x_rows, cnt, lane, rs_half + size_t(loc), smem_dst, loc);
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Epilogue: register-only FWHT + osign + SwiGLU directly into `act[pair_idx, blk_row0..+BLK]`.
   const uint c_loc = lane * 4u;
-  for (uint j = sg; j < cnt; j += 4u) {
+  for (uint j = sg; j < cnt; j += 8u) {
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
     if (c_loc < BLK) {
-      g0 = smem_g[j][c_loc]; g1 = smem_g[j][c_loc + 1u];
-      g2 = smem_g[j][c_loc + 2u]; g3 = smem_g[j][c_loc + 3u];
-      u0 = smem_u[j][c_loc]; u1 = smem_u[j][c_loc + 1u];
-      u2 = smem_u[j][c_loc + 2u]; u3 = smem_u[j][c_loc + 3u];
+      const uint soff = j * 128u + c_loc;
+      g0 = smem_g[soff]; g1 = smem_g[soff + 1u];
+      g2 = smem_g[soff + 2u]; g3 = smem_g[soff + 3u];
+      u0 = smem_u[soff]; u1 = smem_u[soff + 1u];
+      u2 = smem_u[soff + 2u]; u3 = smem_u[soff + 3u];
     }
     fitq_fwht_simd_v4_dyn(rot_out, g0, g1, g2, g3, lane);
     fitq_fwht_simd_v4_dyn(rot_out, u0, u1, u2, u3, lane);
@@ -287,15 +360,16 @@ const std::string kMoeGateUpSwigluSrc = R"(
 )";
 
 // Stage 5: Deduplicated routed `down + FWHT + osign` reading each unique expert ONCE across `cnt`.
-// 4 SGs/TG = 128 threads, 4.0 KB TG SRAM, 0-ULP `L=8 == L=1` parity.
+// 8 SGs/TG (256 threads), `MAX_CNT = 1` (0.5 KB SRAM) for `L = 1`, 0-ULP `L=8 == L=1` parity.
 const std::string kMoeDownSrc = R"(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint blk = threadgroup_position_in_grid.y;
   const uint u = threadgroup_position_in_grid.z;
 
-  const uint cnt = uniq_cnt[u];
-  if (cnt == 0u) return;
+  const uint raw_cnt = uniq_cnt[u];
+  if (raw_cnt == 0u) return;
+  const uint cnt = (MAX_CNT == 1) ? 1u : min(raw_cnt, uint(MAX_CNT));
 
   const uint NI = uint(meta[0]);
   const uint N = uint(meta[1]);
@@ -306,7 +380,7 @@ const std::string kMoeDownSrc = R"(
   if (blk_row0 >= N) return;
 
   const uint e = uniq_exp[u];
-  uint pair_idxs[8];
+  uint pair_idxs[MAX_CNT];
   for (uint j = 0u; j < cnt; ++j) {
     const uint packed = uniq_pairs[u * 8u + j];
     pair_idxs[j] = (packed >> 8u) * TOPK + (packed & 0xFFu);
@@ -316,7 +390,6 @@ const std::string kMoeDownSrc = R"(
   const uint n_col_groups = (k_tiles + 31u) >> 5u;
   const int code = (IS_MIXED != 0) ? int(expert_codes[e]) : CODE;
   const uint W = (IS_MIXED != 0) ? uint(fitq_tile_words_dyn(code)) : uint(fitq_tile_words<CODE>());
-  const float CENTRE = (IS_MIXED != 0) ? fitq_centre_dyn(code) : fitq_centre_f32<CODE>();
 
   const size_t exp_word_base = (IS_MIXED != 0)
       ? size_t(word_offsets[e])
@@ -328,61 +401,29 @@ const std::string kMoeDownSrc = R"(
   const device half4* a_h4 = (const device half4*)act_rot;
   const size_t a_stride_v4 = size_t(NI >> 2u);
 
-  threadgroup float smem[8][128];
+  threadgroup float smem[MAX_CNT * 128];
 
   const uint n_qgs = BLK >> 2u;
   const uint tr_base_row = blk_row0 >> 4u;
 
-  for (uint qg = sg; qg < n_qgs; qg += 4u) {
+  for (uint qg = sg; qg < n_qgs; qg += 8u) {
     const uint tr = tr_base_row + (qg >> 2u);
     const uint g = qg & 3u;
-    const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
-    float acc[4][8];
-    for (uint r = 0u; r < 4u; ++r) {
-      for (uint j = 0u; j < cnt; ++j) acc[r][j] = 0.0f;
-    }
-    for (uint cg = 0u; cg < n_col_groups; ++cg) {
-      const uint tile_off = cg << 5u;
-      const uint gw = min(32u, k_tiles - tile_off);
-      if (lane < gw) {
-        const device uint4* grp_u4 =
-            (const device uint4*)(w_exp + tr_base + size_t(tile_off) * size_t(W));
-        FitqGroupWords fw;
-        if constexpr (IS_MIXED != 0) fitq_load_group_words_dyn(code, grp_u4, gw, lane, g, fw);
-        else fitq_load_group_words<CODE>(grp_u4, gw, lane, g, fw);
-        const size_t a_tile_v4 = size_t(tile_off + lane) * 4u;
-        for (uint r = 0u; r < 4u; ++r) {
-          for (uint cq = 0u; cq < 4u; ++cq) {
-            const uint32_t d = (IS_MIXED != 0)
-                ? fitq_step_d_dyn(code, fw, r * 4u + cq)
-                : fitq_step_d<CODE>(fw, r * 4u + cq);
-            const float4 wf = float4(as_type<uchar4>(d)) - float4(CENTRE);
-            const size_t col_v4 = a_tile_v4 + size_t(cq);
-            for (uint j = 0u; j < cnt; ++j) {
-              acc[r][j] += dot(wf, float4(a_h4[size_t(pair_idxs[j]) * a_stride_v4 + col_v4]));
-            }
-          }
-        }
-      }
-    }
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint loc = qg * 4u + r;
-      const float sc = rs_exp[blk_row0 + loc];
-      for (uint j = 0u; j < cnt; ++j) {
-        const float sv = simd_sum(acc[r][j]);
-        if (lane == 0u) smem[j][loc] = sv * sc;
-      }
-    }
+    const uint loc = qg * 4u;
+    fitq_moe_qg_dispatch<IS_MIXED, CODE, MAX_CNT>(
+        code, w_exp, tr, g, k_tiles, n_col_groups, a_h4, a_stride_v4,
+        pair_idxs, cnt, lane, rs_exp + size_t(blk_row0 + loc), smem, loc);
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint c_loc = lane * 4u;
-  for (uint j = sg; j < cnt; j += 4u) {
+  for (uint j = sg; j < cnt; j += 8u) {
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (c_loc < BLK) {
-      v0 = smem[j][c_loc]; v1 = smem[j][c_loc + 1u];
-      v2 = smem[j][c_loc + 2u]; v3 = smem[j][c_loc + 3u];
+      const uint soff = j * 128u + c_loc;
+      v0 = smem[soff]; v1 = smem[soff + 1u];
+      v2 = smem[soff + 2u]; v3 = smem[soff + 3u];
     }
     fitq_fwht_simd_v4_dyn(rot_out, v0, v1, v2, v3, lane);
     if (c_loc < BLK) {
@@ -460,14 +501,14 @@ std::unique_ptr<MlxArray> op_trellis_moe_routed_decode(
        "expert_codes", "word_offsets", "meta"},
       {"act"},
       kMoeGateUpSwigluSrc,
-      fitq::kFitqCommonHeader);
+      kMoeHelpersHeader);
   static const auto k_dn = mx::fast::metal_kernel(
       "oxil_fitq_moe_down",
       {"act_rot", "uniq_exp", "uniq_cnt", "uniq_pairs", "words", "rscale", "osign",
        "expert_codes", "word_offsets", "meta"},
       {"down_out"},
       kMoeDownSrc,
-      fitq::kFitqCommonHeader);
+      kMoeHelpersHeader);
   static const auto k_comb = mx::fast::metal_kernel(
       "oxil_fitq_moe_combine",
       {"down_out", "scores", "shared_out", "shared_gate_logit", "meta"},
@@ -642,14 +683,16 @@ std::unique_ptr<MlxArray> op_trellis_moe_routed_decode(
   mx::array gu_wo_c = is_mixed_gu ? mx::contiguous(gu_word_offsets.inner) : mx::zeros({1}, mx::int64);
   mx::array gu_meta = mx::array({k_dim, ni_dim, top_k, gu_rot_out, gu_blk}, mx::int32);
 
+  const int max_cnt = (seq_len == 1) ? 1 : 8;
   auto l3 = k_gu(
       {x_rot, l1.at(2), l1.at(3), l1.at(4), gu_w_v, gu_rs_v, gu_os_v, gu_ec_c, gu_wo_c, gu_meta},
       {mx::Shape{p_pairs, ni_dim}},
       {dt},
-      {32, gu_n_blks * 4, p_pairs},
-      {32, 4, 1},
+      {32, gu_n_blks * 8, p_pairs},
+      {32, 8, 1},
       {{"CODE", is_mixed_gu ? 0 : gu_cid},
        {"IS_MIXED", is_mixed_gu ? 1 : 0},
+       {"MAX_CNT", max_cnt},
        {"SHARED_ISIGN", gu_shared_isign ? 1 : 0},
        {"HAS_OSIGN", use_gu_os ? 1 : 0},
        {"T", dt}},
@@ -686,10 +729,11 @@ std::unique_ptr<MlxArray> op_trellis_moe_routed_decode(
       {act_rot, l1.at(2), l1.at(3), l1.at(4), dn_w_v, dn_rs_v, dn_os_v, dn_ec_c, dn_wo_c, dn_meta},
       {mx::Shape{p_pairs, n_dim}},
       {mx::float32},
-      {32, dn_n_blks * 4, p_pairs},
-      {32, 4, 1},
+      {32, dn_n_blks * 8, p_pairs},
+      {32, 8, 1},
       {{"CODE", is_mixed_dn ? 0 : dn_cid},
        {"IS_MIXED", is_mixed_dn ? 1 : 0},
+       {"MAX_CNT", max_cnt},
        {"HAS_OSIGN", use_dn_os ? 1 : 0}},
       std::nullopt,
       false,

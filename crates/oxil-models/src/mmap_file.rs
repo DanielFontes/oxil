@@ -137,6 +137,66 @@ impl MmapFile {
                 source,
             })
     }
+
+    /// Clones a `pread`-only file descriptor handle with zero virtual memory mapping so long-lived
+    /// streaming tables (e.g., 20 GB FITQ PLE shards) do not pin the load-time `mmap` in `vm_map`.
+    pub fn clone_pread_handle(&self) -> Result<PreadFile, ModelError> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|source| ModelError::ConfigIo {
+                path: self.path.clone(),
+                source,
+            })?;
+        Ok(PreadFile {
+            path: self.path.clone(),
+            file,
+            len: self.len,
+        })
+    }
+}
+
+/// Read-only POSIX `pread` file handle with zero `mmap` virtual memory footprint (`Send + Sync`).
+pub struct PreadFile {
+    path: PathBuf,
+    file: File,
+    len: usize,
+}
+
+impl PreadFile {
+    /// Returns the total length in bytes of the backing file.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the backing file is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reads `dst.len()` bytes at `offset` via lock-free POSIX `pread` (`FileExt::read_exact_at`).
+    pub fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ModelError> {
+        let _end = offset
+            .checked_add(dst.len())
+            .filter(|&e| e <= self.len)
+            .ok_or_else(|| {
+                ModelError::InvalidShape(format!(
+                    "pread range [{offset}..+{len}] out of bounds for {file_len}-byte file",
+                    len = dst.len(),
+                    file_len = self.len
+                ))
+            })?;
+        let off_u64 = u64::try_from(offset)
+            .map_err(|_| ModelError::InvalidShape("pread offset overflows u64".into()))?;
+        self.file
+            .read_exact_at(dst, off_u64)
+            .map_err(|source| ModelError::ConfigIo {
+                path: self.path.clone(),
+                source,
+            })
+    }
 }
 
 impl Drop for MmapFile {

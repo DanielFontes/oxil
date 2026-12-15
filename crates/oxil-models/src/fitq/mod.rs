@@ -8,6 +8,9 @@ pub mod container;
 mod container_checks;
 mod container_validate;
 pub mod json_scan;
+pub mod loader;
+mod loader_moe;
+pub mod mmap_table;
 pub mod oqh;
 pub mod rotation;
 pub mod sha256;
@@ -22,6 +25,8 @@ pub use container::{
     DecodedFitqTensor, FITQ_CONTAINER_VERSION, FITQ_MAGIC, FitqDrafterMeta, FitqFile, FitqHeader,
     FitqNames, FitqPartSpan, FitqSourceFile, FitqTensorKind, FitqTensorRecord,
 };
+pub use loader::FitqWeightSource;
+pub use mmap_table::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
 pub use oqh::{
     OqhConfig, OqhTensorSpec, deduce_oqh_v2_spec, dequantize_oqh_v2_dense_cpu,
     validate_no_oqh_v1_keys,
@@ -35,20 +40,3 @@ pub use weights::{
     Plain8Linear, TrellisLinear, TrellisMixedSwitchLinear, TrellisSwitchLinear,
     hash_u32_slice_blake3,
 };
-
-/// Normalized checkpoint tensor path layout across MLX `.safetensors` and native `.fitq` models.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelLayout {
-    /// Optional top-level wrapper prefix (e.g. `"language_model"` or `""`).
-    pub root_prefix: String,
-    /// Prefix immediately before `<layer_idx>` (e.g. `"language_model.model.layers."`).
-    pub layers_prefix: String,
-    /// Relative subpath under a layer for routed experts (e.g. `"mlp.switch_mlp"` or `"mlp.experts"`).
-    pub experts_subpath: String,
-    /// Full tensor key or prefix for token embeddings.
-    pub embedding_key: String,
-    /// Full tensor key or prefix for the output language-modeling head.
-    pub head_key: String,
-    /// `true` when loaded from a single `.fitq` container instead of `.safetensors`.
-    pub is_fitq: bool,
-}

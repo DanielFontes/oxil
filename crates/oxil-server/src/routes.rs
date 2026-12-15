@@ -187,6 +187,12 @@ impl IntoResponse for ApiError {
                 "context_length_exceeded",
                 None,
             ),
+            EngineError::InvalidRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request",
+                None,
+            ),
             EngineError::ModelNotFound(_) => (
                 StatusCode::NOT_FOUND,
                 "not_found_error",

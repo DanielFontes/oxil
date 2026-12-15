@@ -92,13 +92,14 @@ pub(crate) fn init_runtime(
     let phys_ram = physical_memory_bytes();
     let ple_backing = cfg.ple_offload.resolve(phys_ram);
     let requested_vision = cfg.vision_mode.resolve();
-    let model = Qwen4MoeModel::load_with_options(
+    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
         &cfg.model_dir,
         Qwen4LoadOptions {
             ple_backing,
             ple_row_cache_bytes: cfg.ple_row_cache_bytes,
             vision_mode: requested_vision,
         },
+        cfg.enable_mtp,
     )?;
     let max_context_tokens = model.config().max_position_embeddings;
     // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
@@ -111,11 +112,6 @@ pub(crate) fn init_runtime(
         .as_deref()
         .map(|d| DFlash2DraftModel::load(d, cfg.dflash_q8, DFlashTapMode::PostNextHcMix))
         .transpose()?;
-    let mtp = if cfg.enable_mtp {
-        MtpDraftModel::load_optional(&cfg.model_dir)?
-    } else {
-        None
-    };
 
     let warmup_secs =
         model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
@@ -209,13 +205,19 @@ pub(crate) fn init_runtime(
 /// and weight manifest/header bytes so `HYPIC` SSD cache prefixes are scoped to exact weights.
 fn checkpoint_weight_digest(model_dir: &Path) -> String {
     let mut hasher = blake3::Hasher::new();
-    let cfg_path = model_dir.join("config.json");
+    let (dir, is_direct_fitq) = oxil_models::split_fitq_file_path(model_dir);
+    let cfg_path = dir.join("config.json");
     if let Ok(bytes) = fs::read(&cfg_path) {
         hasher.update(b"config.json\0");
         hasher.update(&bytes);
     }
-    let index_path = model_dir.join("model.safetensors.index.json");
-    let single_st_path = model_dir.join("model.safetensors");
+    if is_direct_fitq {
+        hash_fitq_header(&mut hasher, model_dir);
+        let hex = hasher.finalize().to_hex();
+        return hex.as_str()[..16].to_owned();
+    }
+    let index_path = dir.join("model.safetensors.index.json");
+    let single_st_path = dir.join("model.safetensors");
     if let Ok(bytes) = fs::read(&index_path) {
         hasher.update(b"index.json\0");
         hasher.update(&bytes);
@@ -230,14 +232,14 @@ fn checkpoint_weight_digest(model_dir: &Path) -> String {
             shards.dedup();
             for shard in shards {
                 hasher.update(shard.as_bytes());
-                let shard_path = model_dir.join(shard);
+                let shard_path = dir.join(shard);
                 hash_safetensors_head(&mut hasher, &shard_path);
             }
         }
     } else if single_st_path.is_file() {
         hasher.update(b"model.safetensors\0");
         hash_safetensors_head(&mut hasher, &single_st_path);
-    } else if let Some(fitq_path) = find_first_fitq_file(model_dir) {
+    } else if let Some(fitq_path) = find_first_fitq_file(dir) {
         hash_fitq_header(&mut hasher, &fitq_path);
     }
     let hex = hasher.finalize().to_hex();

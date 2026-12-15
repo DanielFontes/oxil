@@ -27,6 +27,12 @@ pub(crate) async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
     CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
+    if req.messages.is_empty() {
+        return Err(ApiError(EngineError::InvalidRequest(
+            "`messages` must contain at least one message".into(),
+        )));
+    }
+    let messages = convert_messages(&req.messages)?;
     let engine = state
         .engine
         .as_ref()
@@ -42,7 +48,6 @@ pub(crate) async fn chat_completions_handler(
     let created = unix_timestamp_secs();
     let cancel = CancellationToken::new();
 
-    let messages = convert_messages(&req.messages)?;
     let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
     let effort = state.defaults.resolve_effort(enable_thinking, req_effort);
     let preserve_thinking = req.resolve_preserve_thinking();
@@ -104,11 +109,9 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
             "assistant" => ChatRole::Assistant,
             "tool" | "function" => ChatRole::Tool,
             other => {
-                return Err(ApiError(EngineError::Model(
-                    oxil_models::ModelError::InvalidShape(format!(
-                        "unsupported chat role: {other}"
-                    )),
-                )));
+                return Err(ApiError(EngineError::InvalidRequest(format!(
+                    "unsupported chat role: {other}"
+                ))));
             }
         };
         let (content, parts) = match m.content.as_ref() {

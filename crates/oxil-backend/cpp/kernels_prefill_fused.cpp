@@ -145,7 +145,9 @@ const std::string kGdnPrefillPrepSrc = R"(
     float ss = simd_sum(yt * yt);
     if (lane == 0u) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = metal::rsqrt(part[0] + part[1] + part[2] + part[3] + 1e-6f);
+    float tot = 0.0f;
+    for (uint s = 0u; s < uint(D / 32); ++s) tot += part[s];
+    const float inv = metal::rsqrt(tot + 1e-6f);
     const float q_unit = float(T(yt * inv));
     q_out[(size_t(tok) * size_t(HK) + size_t(tg)) * size_t(D) + size_t(t)] =
         T(q_unit * float(T(metal::rsqrt(float(D)))));
@@ -153,25 +155,29 @@ const std::string kGdnPrefillPrepSrc = R"(
     float ss = simd_sum(yt * yt);
     if (lane == 0u) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = metal::rsqrt(part[0] + part[1] + part[2] + part[3] + 1e-6f);
+    float tot = 0.0f;
+    for (uint s = 0u; s < uint(D / 32); ++s) tot += part[s];
+    const float inv = metal::rsqrt(tot + 1e-6f);
     k_out[(size_t(tok) * size_t(HK) + size_t(tg - uint(HK))) * size_t(D) + size_t(t)] =
         T(yt * inv);
   } else {
     v_out[(size_t(tok) * size_t(HV) + size_t(tg - uint(2 * HK))) * size_t(D) + size_t(t)] = T(yt);
   }
 
-  if (tg == 0u && t < uint(HV)) {
+  if (tg == 0u) {
     const device T* f_tok = fused + size_t(tok) * f_stride;
-    const float b_raw = float(f_tok[size_t(CONV_DIM + Z_DIM) + size_t(t)]);
-    const float a_raw = float(f_tok[size_t(CONV_DIM + Z_DIM + HV) + size_t(t)]);
-    const float eb = 1.0f / (1.0f + metal::precise::exp(metal::abs(b_raw)));
-    beta_out[size_t(tok) * size_t(HV) + size_t(t)] = T((b_raw < 0.0f) ? eb : (1.0f - eb));
-    const float sum_t = float(T(a_raw + float(dt_bias[t])));
-    const float sp_f = (sum_t > 0.0f)
-        ? (sum_t + metal::precise::log(1.0f + metal::precise::exp(-sum_t)))
-        : metal::precise::log(1.0f + metal::precise::exp(sum_t));
-    g_out[size_t(tok) * size_t(HV) + size_t(t)] =
-        metal::precise::exp(-metal::precise::exp(float(a_log[t])) * float(T(sp_f)));
+    for (uint h = t; h < uint(HV); h += uint(D)) {
+      const float b_raw = float(f_tok[size_t(CONV_DIM + Z_DIM) + size_t(h)]);
+      const float a_raw = float(f_tok[size_t(CONV_DIM + Z_DIM + HV) + size_t(h)]);
+      const float eb = 1.0f / (1.0f + metal::precise::exp(metal::abs(b_raw)));
+      beta_out[size_t(tok) * size_t(HV) + size_t(h)] = T((b_raw < 0.0f) ? eb : (1.0f - eb));
+      const float sum_t = float(T(a_raw + float(dt_bias[h])));
+      const float sp_f = (sum_t > 0.0f)
+          ? (sum_t + metal::precise::log(1.0f + metal::precise::exp(-sum_t)))
+          : metal::precise::log(1.0f + metal::precise::exp(sum_t));
+      g_out[size_t(tok) * size_t(HV) + size_t(h)] =
+          metal::precise::exp(-metal::precise::exp(float(a_log[h])) * float(T(sp_f)));
+    }
   }
 )";
 
@@ -314,6 +320,9 @@ std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
       kGdnPrefillPrepSrc);
 
   int hk = num_k_heads, hv = num_v_heads, d = head_dim;
+  if (d != 32 && d != 64 && d != 96 && d != 128) {
+    throw std::invalid_argument("op_gdn_prefill_prep requires head_dim in {32, 64, 96, 128}");
+  }
   int conv_dim = (2 * hk + hv) * d;
   int n_tgs = 2 * hk + hv;
   int l_seq = fused_qkvzba.inner.shape(1);

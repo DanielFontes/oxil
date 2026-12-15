@@ -16,6 +16,7 @@ mod tokenizer_hf;
 mod tool_call;
 mod vision_config;
 mod weights;
+mod weights_embed;
 mod weights_fuse;
 
 use std::fs;
@@ -34,12 +35,13 @@ pub use config::{
     LayerKind, ModelArchitecture, ModelConfig, QuantizationMap, QuantizationSpec,
     Qwen4MoeTextConfig, RopeParameters,
 };
+pub use fitq::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
 pub use media::{
     ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,
     preprocess_media, smart_resize,
 };
 pub use media_video::MediaExpansion;
-pub use mmap_file::{MmapFile, MmapTensor2D, SafetensorsMmap, TensorMeta};
+pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
@@ -102,6 +104,21 @@ pub enum ModelError {
     /// Underlying KV cache error.
     #[error(transparent)]
     Kv(#[from] oxil_kv::KvError),
+}
+
+/// Resolves a direct `.fitq` file path (even if not yet checked on disk) to `(parent_dir, true)`,
+/// or returns `(path, false)` for normal checkpoint directories.
+#[must_use]
+pub fn split_fitq_file_path(path: &Path) -> (&Path, bool) {
+    if !path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("fitq") {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        (dir, true)
+    } else {
+        (path, false)
+    }
 }
 
 /// Discovers model directories (flat or `<org>/<model>`) containing a `config.json`.

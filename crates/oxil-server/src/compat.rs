@@ -377,6 +377,37 @@ mod tests {
         assert!(no_ct.starts_with("HTTP/1.1 415"));
         assert!(no_ct.contains("\"code\":\"unsupported_media_type\""));
 
+        // 5. Empty `messages: []` and unsupported roles return HTTP 400 `invalid_request_error` on both APIs.
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"Demo-Qwen4","messages":[]}"#,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"Demo-Qwen4","messages":[{"role":"bogus","content":"hi"}]}"#,
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"Demo-Qwen4","max_tokens":16,"messages":[]}"#,
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"Demo-Qwen4","max_tokens":16,"messages":[{"role":"bogus","content":"hi"}]}"#,
+            ),
+        ] {
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = send_raw(addr, &raw).await?;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for {path} {body}, got: {resp}"
+            );
+            assert!(resp.contains("\"type\":\"invalid_request_error\""));
+        }
+
         srv.abort();
         Ok(())
     }

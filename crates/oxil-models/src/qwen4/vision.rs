@@ -3,32 +3,45 @@
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape};
 
 use crate::ModelError;
+use crate::config::QuantizationMap;
 use crate::qwen4::mrope::build_vit_2d_axial_rope;
 use crate::vision_config::VisionConfig;
-use crate::weights::WeightStore;
+use crate::weights::{EmbeddingWeights, LinearWeights, WeightStore};
 
 const VIT_LN_EPS: f32 = 1e-6;
 
+/// Resolves the vision tower tensor prefix across MLX (`vision_tower`), HF/FITQ (`model.visual`),
+/// and flat (`visual`) checkpoint layouts.
+pub(crate) fn resolve_vision_prefix(store: &WeightStore) -> Option<&'static str> {
+    ["vision_tower", "model.visual", "visual"]
+        .into_iter()
+        .find(|prefix| store.contains(&format!("{prefix}.patch_embed.proj.weight")))
+}
+
 struct AffineLinear {
-    weight: Tensor,
+    weight: LinearWeights,
     bias: Tensor,
 }
 
 impl AffineLinear {
-    fn load(store: &mut WeightStore, prefix: &str) -> Result<Self, ModelError> {
+    fn load(
+        store: &mut WeightStore,
+        prefix: &str,
+        quant: &QuantizationMap,
+    ) -> Result<Self, ModelError> {
         Ok(Self {
-            weight: store.take_tensor(&format!("{prefix}.weight"))?,
+            weight: store.take_linear(prefix, quant)?,
             bias: store.take_tensor(&format!("{prefix}.bias"))?,
         })
     }
 
     fn forward(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
-        let y = backend.linear_dense(x, &self.weight)?;
+        let y = self.weight.forward(backend, x)?;
         Ok(backend.add(&y, &self.bias)?)
     }
 
     fn push_eval(&self, ev: &mut oxil_backend::EvalBatch) {
-        ev.push(&self.weight);
+        self.weight.push_eval(ev);
         ev.push(&self.bias);
     }
 }
@@ -76,14 +89,18 @@ struct VitGeometry {
 }
 
 impl VisionBlock {
-    fn load(store: &mut WeightStore, prefix: &str) -> Result<Self, ModelError> {
+    fn load(
+        store: &mut WeightStore,
+        prefix: &str,
+        quant: &QuantizationMap,
+    ) -> Result<Self, ModelError> {
         Ok(Self {
             norm1: AffineNorm::load(store, &format!("{prefix}.norm1"))?,
-            qkv: AffineLinear::load(store, &format!("{prefix}.attn.qkv"))?,
-            proj: AffineLinear::load(store, &format!("{prefix}.attn.proj"))?,
+            qkv: AffineLinear::load(store, &format!("{prefix}.attn.qkv"), quant)?,
+            proj: AffineLinear::load(store, &format!("{prefix}.attn.proj"), quant)?,
             norm2: AffineNorm::load(store, &format!("{prefix}.norm2"))?,
-            fc1: AffineLinear::load(store, &format!("{prefix}.mlp.linear_fc1"))?,
-            fc2: AffineLinear::load(store, &format!("{prefix}.mlp.linear_fc2"))?,
+            fc1: AffineLinear::load(store, &format!("{prefix}.mlp.linear_fc1"), quant)?,
+            fc2: AffineLinear::load(store, &format!("{prefix}.mlp.linear_fc2"), quant)?,
         })
     }
 
@@ -152,19 +169,31 @@ pub struct Qwen4VisionTower {
 }
 
 impl Qwen4VisionTower {
-    /// Loads `vision_tower.*` BF16 weights when present in `store`; returns `Ok(None)` on text-only models.
+    /// Loads `vision_tower.*` / `model.visual.*` weights (BF16 or FITQ `int8row`/`plain8`/`packed`)
+    /// when present in `store`; returns `Ok(None)` on text-only models.
     pub fn load_optional(
         backend: &MlxBackend,
         store: &mut WeightStore,
         config: Option<&VisionConfig>,
     ) -> Result<Option<Self>, ModelError> {
+        Self::load_optional_with_quant(backend, store, config, &QuantizationMap::default())
+    }
+
+    /// Loads `vision_tower.*` / `model.visual.*` weights using `quant` for any quantized safetensors
+    /// linear layers and native FITQ `int8row`/`plain8`/`packed` paths on `.fitq` containers.
+    pub fn load_optional_with_quant(
+        backend: &MlxBackend,
+        store: &mut WeightStore,
+        config: Option<&VisionConfig>,
+        quant: &QuantizationMap,
+    ) -> Result<Option<Self>, ModelError> {
         let Some(cfg) = config else {
             return Ok(None);
         };
-        if !store.contains("vision_tower.patch_embed.proj.weight") {
+        let Some(v_prefix) = resolve_vision_prefix(store) else {
             return Ok(None);
-        }
-        let raw_proj = store.take_tensor("vision_tower.patch_embed.proj.weight")?;
+        };
+        let raw_proj = store.take_tensor(&format!("{v_prefix}.patch_embed.proj.weight"))?;
         let ordered_proj = if raw_proj.shape().as_slice()
             == [
                 cfg.hidden_size,
@@ -181,8 +210,16 @@ impl Qwen4VisionTower {
             &ordered_proj,
             &[to_i32(cfg.hidden_size)?, to_i32(cfg.patch_elements())?],
         )?;
-        let patch_bias = store.take_tensor("vision_tower.patch_embed.proj.bias")?;
-        let pos_embed = store.take_tensor("vision_tower.pos_embed.weight")?;
+        let patch_bias = store.take_tensor(&format!("{v_prefix}.patch_embed.proj.bias"))?;
+        let pos_embed = match store.take_embedding(&format!("{v_prefix}.pos_embed"), quant)? {
+            EmbeddingWeights::Dense(t) => t,
+            emb => {
+                let rows = emb.row_count();
+                let all_rows: Vec<i32> = (0..rows).map(to_i32).collect::<Result<_, _>>()?;
+                let idx = backend.tensor_from_i32(&all_rows, &TensorShape::new(vec![rows]))?;
+                emb.forward(backend, &idx)?
+            }
+        };
 
         let mut blocks = Vec::with_capacity(cfg.depth);
         let mut ev = backend.eval_batch();
@@ -190,7 +227,7 @@ impl Qwen4VisionTower {
         ev.push(&patch_bias);
         ev.push(&pos_embed);
         for idx in 0..cfg.depth {
-            let blk = VisionBlock::load(store, &format!("vision_tower.blocks.{idx}"))?;
+            let blk = VisionBlock::load(store, &format!("{v_prefix}.blocks.{idx}"), quant)?;
             blk.push_eval(&mut ev);
             blocks.push(blk);
             if (idx + 1) % 9 == 0 {
@@ -198,9 +235,11 @@ impl Qwen4VisionTower {
                 ev = backend.eval_batch();
             }
         }
-        let merger_norm = AffineNorm::load(store, "vision_tower.merger.norm")?;
-        let merger_fc1 = AffineLinear::load(store, "vision_tower.merger.linear_fc1")?;
-        let merger_fc2 = AffineLinear::load(store, "vision_tower.merger.linear_fc2")?;
+        let merger_norm = AffineNorm::load(store, &format!("{v_prefix}.merger.norm"))?;
+        let merger_fc1 =
+            AffineLinear::load(store, &format!("{v_prefix}.merger.linear_fc1"), quant)?;
+        let merger_fc2 =
+            AffineLinear::load(store, &format!("{v_prefix}.merger.linear_fc2"), quant)?;
         merger_norm.push_eval(&mut ev);
         merger_fc1.push_eval(&mut ev);
         merger_fc2.push_eval(&mut ev);

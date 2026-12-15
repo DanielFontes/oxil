@@ -45,11 +45,13 @@ struct AddedTokenEntry {
 }
 
 impl Qwen4Tokenizer {
-    /// Loads `tiktoken.model` or `HuggingFace` `tokenizer.json` (+ `tokenizer_config.json`) from `model_dir`.
+    /// Loads `tiktoken.model` or `HuggingFace` `tokenizer.json` (+ `tokenizer_config.json`) from `model_dir`
+    /// (or the parent folder of a `.fitq` file).
     #[allow(clippy::too_many_lines)]
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
-        let tiktoken_path = model_dir.join("tiktoken.model");
-        let hf_path = model_dir.join("tokenizer.json");
+        let (dir, _) = crate::split_fitq_file_path(model_dir);
+        let tiktoken_path = dir.join("tiktoken.model");
+        let hf_path = dir.join("tokenizer.json");
         let (encoder, mut decoder, mut known_specials) = if tiktoken_path.is_file() {
             let (enc, dec) = load_tiktoken_vocab(&tiktoken_path)?;
             (enc, dec, HashMap::new())
@@ -67,7 +69,7 @@ impl Qwen4Tokenizer {
         };
 
         let num_base = decoder.len();
-        let cfg_path = model_dir.join("tokenizer_config.json");
+        let cfg_path = dir.join("tokenizer_config.json");
         let cfg: TokenizerConfigFile = if cfg_path.is_file() {
             let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
                 path: cfg_path,

@@ -14,16 +14,21 @@ namespace {
 // 4 SGs/TG = 128 threads = 1 tile-row (16 output rows); each SG owns 1 quad-group (4 rows).
 // Zero TG SRAM, zero barriers, dynamic (N, K, S), deterministic S(N, K) independent of SEQ_L
 // -> mathematically 0-ULP bit-exact `L=8 == L=1` parity!
+// Batches `SEQ_L` into parallel `grid.z` slices (`L_TILE <= 4` for `t2..t3`, `L_TILE <= 2` for
+// split codes `t3p5..t6`) so `acc[4][L_TILE]` stays register-resident with zero stack spill.
 const std::string kTrellisQmvStage1Src = R"(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint tr = threadgroup_position_in_grid.y;
-  const uint split_id = threadgroup_position_in_grid.z;
+  const uint z_id = threadgroup_position_in_grid.z;
   const uint N = uint(meta[0]);
   const uint K = uint(meta[1]);
   const uint S = uint(meta[2]);
+  const uint total_l = uint(meta[3]);
+  const uint split_id = z_id % S;
+  const uint l_base = (z_id / S) * uint(L_TILE);
   const uint n_tile_rows = N >> 4u;
-  if (tr >= n_tile_rows || split_id >= S) return;
+  if (tr >= n_tile_rows || split_id >= S || l_base >= total_l) return;
 
   constexpr uint W = uint(fitq_tile_words<CODE>());
   constexpr float CENTRE = fitq_centre_f32<CODE>();
@@ -36,9 +41,11 @@ const std::string kTrellisQmvStage1Src = R"(
   const size_t x_stride_v4 = size_t(K >> 2u);
   const size_t tr_word_base = size_t(tr) * size_t(k_tiles) * size_t(W);
 
-  float acc[4][SEQ_L];
+  float acc[4][L_TILE];
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
-    for (uint l = 0u; l < uint(SEQ_L); ++l) {
+    #pragma unroll
+    for (uint l = 0u; l < uint(L_TILE); ++l) {
       acc[r][l] = 0.0f;
     }
   }
@@ -52,34 +59,43 @@ const std::string kTrellisQmvStage1Src = R"(
       FitqGroupWords fw;
       fitq_load_group_words<CODE>(grp_u4, gw, lane, sg, fw);
       const size_t x_tile_v4 = size_t(tile_off + lane) * 4u;
-      for (uint r = 0u; r < 4u; ++r) {
-        for (uint cq = 0u; cq < 4u; ++cq) {
-          const uint32_t d = fitq_step_d<CODE>(fw, r * 4u + cq);
-          const float4 wf = float4(as_type<uchar4>(d)) - float4(CENTRE);
-          const size_t col_v4 = x_tile_v4 + size_t(cq);
-          if constexpr (SEQ_L > 0) acc[r][0] += dot(wf, float4(x_h4[col_v4]));
-          if constexpr (SEQ_L > 1) acc[r][1] += dot(wf, float4(x_h4[x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 2) acc[r][2] += dot(wf, float4(x_h4[2u * x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 3) acc[r][3] += dot(wf, float4(x_h4[3u * x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 4) acc[r][4] += dot(wf, float4(x_h4[4u * x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 5) acc[r][5] += dot(wf, float4(x_h4[5u * x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 6) acc[r][6] += dot(wf, float4(x_h4[6u * x_stride_v4 + col_v4]));
-          if constexpr (SEQ_L > 7) acc[r][7] += dot(wf, float4(x_h4[7u * x_stride_v4 + col_v4]));
+      #pragma unroll
+      for (uint cq = 0u; cq < 4u; ++cq) {
+        const size_t col_v4 = x_tile_v4 + size_t(cq);
+        const float4 w0 = float4(as_type<uchar4>(fitq_step_d<CODE>(fw, cq))) - float4(CENTRE);
+        const float4 w1 = float4(as_type<uchar4>(fitq_step_d<CODE>(fw, 4u + cq))) - float4(CENTRE);
+        const float4 w2 = float4(as_type<uchar4>(fitq_step_d<CODE>(fw, 8u + cq))) - float4(CENTRE);
+        const float4 w3 = float4(as_type<uchar4>(fitq_step_d<CODE>(fw, 12u + cq))) - float4(CENTRE);
+        #pragma unroll
+        for (uint l = 0u; l < uint(L_TILE); ++l) {
+          const uint tok = l_base + l;
+          if (tok < total_l) {
+            const float4 xv = float4(x_h4[size_t(tok) * x_stride_v4 + col_v4]);
+            acc[0][l] += dot(w0, xv);
+            acc[1][l] += dot(w1, xv);
+            acc[2][l] += dot(w2, xv);
+            acc[3][l] += dot(w3, xv);
+          }
         }
       }
     }
   }
 
+  #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
     const uint row = (tr << 4u) + (sg << 2u) + r;
     const float sc = (DIRECT_OUT != 0) ? rscale[row] : 1.0f;
-    for (uint l = 0u; l < uint(SEQ_L); ++l) {
-      const float sum_v = simd_sum(acc[r][l]);
-      if (lane == 0u) {
-        if constexpr (DIRECT_OUT != 0) {
-          out[size_t(l) * size_t(N) + size_t(row)] = T(sum_v * sc);
-        } else {
-          out[(size_t(l) * size_t(S) + size_t(split_id)) * size_t(N) + size_t(row)] = T(sum_v);
+    #pragma unroll
+    for (uint l = 0u; l < uint(L_TILE); ++l) {
+      const uint tok = l_base + l;
+      if (tok < total_l) {
+        const float sum_v = simd_sum(acc[r][l]);
+        if (lane == 0u) {
+          if constexpr (DIRECT_OUT != 0) {
+            out[size_t(tok) * size_t(N) + size_t(row)] = T(sum_v * sc);
+          } else {
+            out[(size_t(tok) * size_t(S) + size_t(split_id)) * size_t(N) + size_t(row)] = T(sum_v);
+          }
         }
       }
     }
@@ -316,17 +332,22 @@ std::unique_ptr<MlxArray> op_trellis_qmv(
   const bool direct_out = (split_k == 1 && rot_out == 1);
   mx::array w_c = mx::contiguous(words.inner);
   mx::array rs_c = mx::contiguous(rscale.inner);
-  mx::array meta = mx::array({n_rows, k_cols, split_k}, mx::int32);
+  mx::array meta = mx::array({n_rows, k_cols, split_k, seq_len}, mx::int32);
   const int n_tile_rows = n_rows / 16;
+  // Cap per-thread token tile (`L_TILE <= 2` for split codes `t3p5..t6` with `seq_len > 2`,
+  // `<= 4` for `t2..t3`) so all 7 codes stay 100% register-resident with zero stack spill.
+  const int max_l_tile = (cid >= 3) ? 2 : 4;
+  const int l_tile = std::min(seq_len, max_l_tile);
+  const int l_blocks = (seq_len + l_tile - 1) / l_tile;
 
   if (direct_out) {
     auto outs = k_qmv(
         {x_rot, w_c, rs_c, meta},
         {mx::Shape{seq_len, n_rows}},
         {out_dt},
-        {32, n_tile_rows * 4, 1},
+        {32, n_tile_rows * 4, l_blocks},
         {32, 4, 1},
-        {{"CODE", cid}, {"SEQ_L", seq_len}, {"DIRECT_OUT", 1}, {"T", out_dt}},
+        {{"CODE", cid}, {"L_TILE", l_tile}, {"DIRECT_OUT", 1}, {"T", out_dt}},
         std::nullopt,
         false,
         {});
@@ -337,9 +358,9 @@ std::unique_ptr<MlxArray> op_trellis_qmv(
       {x_rot, w_c, rs_c, meta},
       {mx::Shape{seq_len, split_k, n_rows}},
       {mx::float32},
-      {32, n_tile_rows * 4, split_k},
+      {32, n_tile_rows * 4, split_k * l_blocks},
       {32, 4, 1},
-      {{"CODE", cid}, {"SEQ_L", seq_len}, {"DIRECT_OUT", 0}, {"T", mx::float32}},
+      {{"CODE", cid}, {"L_TILE", l_tile}, {"DIRECT_OUT", 0}, {"T", mx::float32}},
       std::nullopt,
       false,
       {});

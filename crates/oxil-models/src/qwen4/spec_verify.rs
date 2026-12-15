@@ -64,6 +64,7 @@ impl GatedDeltaNetLayer {
         let (prev_conv, fused_qkv, q_norm, k_norm, values, decay, beta, out_gate) =
             if self.conv_kernel_size == 4
                 && self.head_k_dim == self.head_v_dim
+                && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
                 && let Some(prev_conv) = cache.conv_state.clone()
             {
                 let fused = self.in_proj_all.forward(backend, input)?;

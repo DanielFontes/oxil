@@ -156,14 +156,25 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
-    if root.join("config.json").is_file() {
-        let cfg = ModelConfig::from_dir(root)
-            .map_err(|e| format!("invalid checkpoint at {}: {e}", root.display()))?;
+    let (effective_root, is_direct_fitq) = oxil_models::split_fitq_file_path(root);
+    if is_direct_fitq && !root.is_file() {
+        return Err(format!(
+            "FITQ checkpoint file not found: {}",
+            root.display()
+        ));
+    }
+    if effective_root.join("config.json").is_file() {
+        let cfg = ModelConfig::from_dir(effective_root)
+            .map_err(|e| format!("invalid checkpoint at {}: {e}", effective_root.display()))?;
         return match cfg.architecture {
-            ModelArchitecture::Qwen4Moe(_) => Ok(root.to_path_buf()),
+            ModelArchitecture::Qwen4Moe(_) => Ok(if is_direct_fitq {
+                root.to_path_buf()
+            } else {
+                effective_root.to_path_buf()
+            }),
             ModelArchitecture::Unsupported { model_type } => Err(format!(
                 "unsupported architecture `{model_type}` at {}. oxil v0.1 supports `qwen4_moe` MLX checkpoints (e.g. `hf download lmstudio-community/Qwen4-35B-A3B-MLX-4bit`).",
-                root.display()
+                effective_root.display()
             )),
         };
     }
@@ -386,7 +397,9 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     let defaults = build_server_defaults(&cli);
 
     let state = Arc::new(AppState {
-        model_dir: model_root,
+        model_dir: oxil_models::split_fitq_file_path(&model_root)
+            .0
+            .to_path_buf(),
         memory_guard,
         mlx_version: mlx_version.clone(),
         engine,

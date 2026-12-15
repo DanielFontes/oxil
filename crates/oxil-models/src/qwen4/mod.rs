@@ -157,11 +157,21 @@ impl Qwen4MoeModel {
     }
 
     /// Loads a `Qwen4-35B-A3B` checkpoint with explicit PLE backing (`Ram` or `Mmap`) and cache budget.
-    #[allow(clippy::too_many_lines)]
     pub fn load_with_options(
         model_dir: &Path,
         options: Qwen4LoadOptions,
     ) -> Result<Self, ModelError> {
+        Ok(Self::load_with_options_and_mtp(model_dir, options, false)?.0)
+    }
+
+    /// Loads a `Qwen4-35B-A3B` checkpoint and optionally its bundled [`MtpDraftModel`] from a
+    /// single [`WeightStore`] pass (avoiding duplicate `.fitq` / safetensors mapping at boot).
+    #[allow(clippy::too_many_lines)]
+    pub fn load_with_options_and_mtp(
+        model_dir: &Path,
+        options: Qwen4LoadOptions,
+        load_mtp: bool,
+    ) -> Result<(Self, Option<MtpDraftModel>), ModelError> {
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {
             return Err(ModelError::UnsupportedArchitecture(model_cfg.model_id));
@@ -169,18 +179,12 @@ impl Qwen4MoeModel {
         let quant = &model_cfg.quantization;
         let mut store = WeightStore::open(model_dir)?;
 
-        let root_prefix = if store.contains("language_model.model.embed_tokens.weight") {
-            "language_model"
-        } else {
-            ""
-        };
-        let model_prefix = join_prefix(root_prefix, "model");
-        let embed_tokens =
-            store.take_embedding(&join_prefix(&model_prefix, "embed_tokens"), quant)?;
+        let layout = resolve_qwen4_layout(&store);
+        let embed_tokens = store.take_embedding(&layout.embed, quant)?;
         let backend = MlxBackend::new()?;
         let mut layers = Vec::with_capacity(text_cfg.num_hidden_layers);
         for idx in 0..text_cfg.num_hidden_layers {
-            let l_prefix = format!("{model_prefix}.layers.{idx}");
+            let l_prefix = format!("{}.{idx}", layout.layers);
             let ple = text_cfg
                 .ple_layer_ids
                 .iter()
@@ -252,14 +256,14 @@ impl Qwen4MoeModel {
         let hyper_connection_mixer = GatedResidual::load(
             &backend,
             &mut store,
-            &join_prefix(&model_prefix, "hyper_connection_mixer"),
+            &join_prefix(&layout.model, "hyper_connection_mixer"),
             &text_cfg,
             quant,
             false,
         )?;
-        let lm_head = store.take_linear(&join_prefix(root_prefix, "lm_head"), quant)?;
+        let lm_head = store.take_linear(&layout.head, quant)?;
         let has_vision_weights =
-            model_cfg.vision.is_some() && store.contains("vision_tower.patch_embed.proj.weight");
+            model_cfg.vision.is_some() && vision::resolve_vision_prefix(&store).is_some();
         let vision_mode = has_vision_weights.then_some(options.vision_mode);
         let vision_config = if has_vision_weights && options.vision_mode != ResolvedVisionMode::Off
         {
@@ -269,10 +273,23 @@ impl Qwen4MoeModel {
         };
         let vision_tower =
             if options.vision_mode == ResolvedVisionMode::Eager && vision_config.is_some() {
-                Qwen4VisionTower::load_optional(&backend, &mut store, vision_config.as_ref())?
+                Qwen4VisionTower::load_optional_with_quant(
+                    &backend,
+                    &mut store,
+                    vision_config.as_ref(),
+                    quant,
+                )?
             } else {
                 None
             };
+        let mtp = if load_mtp {
+            MtpDraftModel::load_optional_from_store(&backend, &mut store, &text_cfg, quant)?
+        } else {
+            None
+        };
+        // Drop the load-time WeightStore before warmup so large `.fitq` / safetensors mmaps are
+        // unmapped immediately while PLE `PreadFile` handles stay live.
+        drop(store);
         let mut ev = backend.eval_batch();
         embed_tokens.push_eval(&mut ev);
         lm_head.push_eval(&mut ev);
@@ -291,7 +308,7 @@ impl Qwen4MoeModel {
             vision_tokens: model_cfg.vision_tokens,
         };
         model.warmup_quest_shaders(&backend)?;
-        Ok(model)
+        Ok((model, mtp))
     }
 
     /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.
@@ -409,6 +426,68 @@ impl Qwen4MoeModel {
     }
 }
 
+struct Qwen4TensorLayout {
+    model: String,
+    embed: String,
+    layers: String,
+    head: String,
+}
+
+fn resolve_qwen4_layout(store: &WeightStore) -> Qwen4TensorLayout {
+    if let Some(names) = store.fitq_names() {
+        let embed = names
+            .embedding
+            .strip_suffix(".weight")
+            .unwrap_or(&names.embedding)
+            .to_owned();
+        let layers = names.layers.trim_end_matches('.').to_owned();
+        let model = if let Some(prefix) = layers.strip_suffix(".layers") {
+            prefix.to_owned()
+        } else if layers == "layers" {
+            String::new()
+        } else if let Some(prefix) = embed.strip_suffix(".embed_tokens") {
+            prefix.to_owned()
+        } else if embed == "embed_tokens" {
+            String::new()
+        } else {
+            "model".to_owned()
+        };
+        let head = names
+            .head
+            .strip_suffix(".weight")
+            .unwrap_or(&names.head)
+            .to_owned();
+        return Qwen4TensorLayout {
+            model,
+            embed,
+            layers,
+            head,
+        };
+    }
+    if store.contains("language_model.model.embed_tokens.weight") {
+        return Qwen4TensorLayout {
+            model: "language_model.model".to_owned(),
+            embed: "language_model.model.embed_tokens".to_owned(),
+            layers: "language_model.model.layers".to_owned(),
+            head: "language_model.lm_head".to_owned(),
+        };
+    }
+    if store.contains("model.language_model.embed_tokens.weight") {
+        return Qwen4TensorLayout {
+            model: "model.language_model".to_owned(),
+            embed: "model.language_model.embed_tokens".to_owned(),
+            layers: "model.language_model.layers".to_owned(),
+            head: "lm_head".to_owned(),
+        };
+    }
+    Qwen4TensorLayout {
+        model: "model".to_owned(),
+        embed: "model.embed_tokens".to_owned(),
+        layers: "model.layers".to_owned(),
+        head: "lm_head".to_owned(),
+    }
+}
+
 fn join_prefix(root: &str, suffix: &str) -> String {
     if root.is_empty() {
         suffix.to_owned()
@@ -416,6 +495,14 @@ fn join_prefix(root: &str, suffix: &str) -> String {
         format!("{root}.{suffix}")
     }
 }
+
+#[cfg(test)]
+#[path = "fitq_test_builder.rs"]
+mod fitq_test_builder;
+
+#[cfg(test)]
+#[path = "fitq_native_e2e_tests.rs"]
+mod fitq_native_e2e_tests;
 
 #[cfg(test)]
 #[path = "oqh_e2e_tests.rs"]

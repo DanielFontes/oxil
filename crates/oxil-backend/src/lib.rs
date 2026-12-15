@@ -83,7 +83,7 @@ pub trait ComputeBackend {
 }
 
 /// Apple Silicon backend directly bridging to `libmlx` over C++20 `cxx`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MlxBackend {
     _private: (),
 }

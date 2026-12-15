@@ -9,13 +9,15 @@ use serde::Deserialize;
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
+use crate::fitq::loader::dir_has_fitq_file;
 use crate::fitq::weights::hash_sign_bytes_blake3;
 use crate::fitq::{
-    OqhConfig, Plain8Linear, TrellisCode, TrellisLinear, TrellisSwitchLinear, TrellisWarmupSig,
-    deduce_oqh_v2_spec, validate_no_oqh_v1_keys,
+    FitqNames, FitqWeightSource, MmapFitqTable, OqhConfig, Plain8Linear, TrellisLinear,
+    TrellisSwitchLinear, TrellisWarmupSig, deduce_oqh_v2_spec, validate_no_oqh_v1_keys,
 };
 use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
 use crate::mmap_weights::MmapQuantizedTable;
+pub use crate::weights_embed::EmbeddingWeights;
 pub use crate::weights_fuse::SwitchLinearWeights;
 
 #[derive(Debug, Deserialize)]
@@ -23,24 +25,45 @@ struct SafetensorsIndex {
     weight_map: HashMap<String, String>,
 }
 
-/// Lazy sharded `.safetensors` repository moving tensors directly into model layers.
+/// Lazy sharded `.safetensors` or single-file `.fitq` repository moving tensors into model layers.
 pub struct WeightStore {
     model_dir: PathBuf,
     weight_map: HashMap<String, String>,
     shards: HashMap<String, SafetensorsShard>,
     mmap_shards: HashMap<String, SafetensorsMmap>,
+    fitq: Option<FitqWeightSource>,
     backend: MlxBackend,
     norms_are_pre_folded: bool,
     oqh: Option<OqhConfig>,
 }
 
 impl WeightStore {
-    /// Opens a checkpoint directory containing either `model.safetensors.index.json`
-    /// or a single `model.safetensors` file.
+    /// Opens a checkpoint directory containing `model.safetensors.index.json`,
+    /// a single `model.safetensors` file, or a single FITQ v1.0 `*.fitq` file.
     pub fn open(model_dir: &Path) -> Result<Self, ModelError> {
         let backend = MlxBackend::new()?;
-        let oqh = load_optional_oqh_config(model_dir)?;
+        let (folder, is_fitq_file) = crate::split_fitq_file_path(model_dir);
+        if is_fitq_file {
+            return Self::open_fitq_inner(model_dir, folder, backend, false);
+        }
+
         let index_path = model_dir.join("model.safetensors.index.json");
+        let single_name = "model.safetensors".to_owned();
+        let single_path = model_dir.join(&single_name);
+        let has_safetensors = index_path.is_file() || single_path.is_file();
+        let has_fitq = dir_has_fitq_file(model_dir);
+
+        if has_safetensors && has_fitq {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "hybrid checkpoint directory {} contains both .safetensors and .fitq weight files; remove one format",
+                model_dir.display()
+            )));
+        }
+        if !has_safetensors && has_fitq {
+            return Self::open_fitq_inner(model_dir, model_dir, backend, false);
+        }
+
+        let oqh = load_optional_oqh_config(model_dir)?;
         if index_path.is_file() {
             let raw = fs::read_to_string(&index_path).map_err(|source| ModelError::ConfigIo {
                 path: index_path.clone(),
@@ -54,14 +77,13 @@ impl WeightStore {
                 weight_map: index.weight_map,
                 shards: HashMap::new(),
                 mmap_shards: HashMap::new(),
+                fitq: None,
                 backend,
                 norms_are_pre_folded,
                 oqh,
             });
         }
 
-        let single_name = "model.safetensors".to_owned();
-        let single_path = model_dir.join(&single_name);
         let shard = SafetensorsShard::load(&single_path)?;
         let mut weight_map = HashMap::new();
         for key in shard.keys() {
@@ -76,27 +98,106 @@ impl WeightStore {
             weight_map,
             shards,
             mmap_shards: HashMap::new(),
+            fitq: None,
             backend,
             norms_are_pre_folded,
             oqh,
         })
     }
 
+    fn open_fitq_inner(
+        path: &Path,
+        folder: &Path,
+        backend: MlxBackend,
+        verify_hashes: bool,
+    ) -> Result<Self, ModelError> {
+        let fitq = FitqWeightSource::open(path, backend.clone(), verify_hashes)?;
+        Ok(Self {
+            model_dir: folder.to_path_buf(),
+            weight_map: HashMap::new(),
+            shards: HashMap::new(),
+            mmap_shards: HashMap::new(),
+            fitq: Some(fitq),
+            backend,
+            norms_are_pre_folded: false,
+            oqh: None,
+        })
+    }
+
+    /// Returns `true` when backed by a native single-file FITQ v1.0 container.
+    #[must_use]
+    pub const fn is_fitq(&self) -> bool {
+        self.fitq.is_some()
+    }
+
+    /// Returns the FITQ §4.2.3 `meta.names` map when backed by a native `.fitq` container.
+    #[must_use]
+    pub fn fitq_names(&self) -> Option<&FitqNames> {
+        self.fitq.as_ref().map(FitqWeightSource::names)
+    }
+
     /// Returns `true` if `key` exists in the checkpoint index.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
+        if let Some(ref fitq) = self.fitq {
+            return fitq.contains(key);
+        }
         self.weight_map.contains_key(key)
     }
 
     /// Returns `true` if a linear or switch-linear projection exists under `prefix`
-    /// (standard `.weight` or `oQh` v2 `.tq_words`).
+    /// (standard `.weight`, `oQh` v2 `.tq_words`, or FITQ v1.0 `packed`/`plain8`/`exact`).
     #[must_use]
     pub fn has_linear(&self, prefix: &str) -> bool {
+        if let Some(ref fitq) = self.fitq {
+            return fitq.has_linear(prefix);
+        }
         self.contains(&format!("{prefix}.weight")) || self.contains(&format!("{prefix}.tq_words"))
+    }
+
+    /// Returns `true` if `prefix` resolves to a FITQ `int8row` or `packedrow` table.
+    #[must_use]
+    pub fn is_fitq_mmap_table(&self, prefix: &str) -> bool {
+        self.fitq
+            .as_ref()
+            .is_some_and(|fitq| fitq.is_mmap_table(prefix))
+    }
+
+    /// Returns `true` if FITQ §8.2 per-expert records `{experts_prefix}.0.{gate_up,down}` exist.
+    #[must_use]
+    pub fn has_fitq_routed_experts(&self, experts_prefix: &str) -> bool {
+        self.fitq
+            .as_ref()
+            .is_some_and(|fitq| fitq.has_routed_experts(experts_prefix))
+    }
+
+    /// Loads per-expert FITQ §8.2 routed projections (`gate_up`, `down`).
+    pub fn take_fitq_routed_experts(
+        &mut self,
+        experts_prefix: &str,
+        num_experts: usize,
+    ) -> Result<(SwitchLinearWeights, SwitchLinearWeights), ModelError> {
+        let fitq = self
+            .fitq
+            .as_ref()
+            .ok_or_else(|| ModelError::UnsupportedFormat("not a native FITQ checkpoint".into()))?;
+        fitq.take_routed_experts(experts_prefix, num_experts)
+    }
+
+    /// Opens a zero-copy `pread` [`MmapFitqTable`] inside a native `.fitq` container.
+    pub fn open_mmap_fitq_table(&mut self, prefix: &str) -> Result<MmapFitqTable, ModelError> {
+        let fitq = self
+            .fitq
+            .as_ref()
+            .ok_or_else(|| ModelError::UnsupportedFormat("not a native FITQ checkpoint".into()))?;
+        fitq.open_mmap_table(prefix)
     }
 
     /// Loads the owning shard on demand and moves `key` out (zero copy).
     pub fn take_tensor(&mut self, key: &str) -> Result<Tensor, ModelError> {
+        if let Some(ref fitq) = self.fitq {
+            return fitq.take_tensor(key);
+        }
         let shard_name = self
             .weight_map
             .get(key)
@@ -164,12 +265,15 @@ impl WeightStore {
         Ok((weight, Some((scales, biases, spec))))
     }
 
-    /// Loads either a trellis (`oQh` v2), quantized, or dense linear projection under `prefix`.
+    /// Loads either a FITQ v1.0, trellis (`oQh` v2), quantized, or dense linear projection under `prefix`.
     pub fn take_linear(
         &mut self,
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<LinearWeights, ModelError> {
+        if let Some(ref fitq) = self.fitq {
+            return fitq.take_linear(prefix);
+        }
         if self.contains(&format!("{prefix}.tq_words")) {
             return self.take_oqh_v2_linear(prefix);
         }
@@ -229,12 +333,15 @@ impl WeightStore {
         })))
     }
 
-    /// Loads a quantized or dense embedding table under `prefix`.
+    /// Loads a FITQ (`int8row`/`packedrow`), quantized, or dense embedding table under `prefix`.
     pub fn take_embedding(
         &mut self,
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<EmbeddingWeights, ModelError> {
+        if let Some(ref fitq) = self.fitq {
+            return fitq.take_embedding(prefix);
+        }
         let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
         Ok(match q {
             Some((scales, biases, spec)) => EmbeddingWeights::Quantized {
@@ -255,6 +362,11 @@ impl WeightStore {
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<SwitchLinearWeights, ModelError> {
+        if self.fitq.is_some() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "take_switch_linear('{prefix}') is not supported on native .fitq checkpoints; use take_fitq_routed_experts"
+            )));
+        }
         if self.contains(&format!("{prefix}.tq_words")) {
             return self.take_oqh_v2_switch_linear(prefix);
         }
@@ -326,6 +438,11 @@ impl WeightStore {
         &mut self,
         key: &str,
     ) -> Result<SwitchLinearWeights, ModelError> {
+        if self.fitq.is_some() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "take_switch_linear_dense('{key}') is not supported on native .fitq checkpoints; use take_fitq_routed_experts"
+            )));
+        }
         Ok(SwitchLinearWeights::Dense(self.take_tensor(key)?))
     }
 
@@ -336,6 +453,11 @@ impl WeightStore {
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<MmapQuantizedTable, ModelError> {
+        if self.fitq.is_some() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "open_mmap_quantized_table('{prefix}') is for .safetensors checkpoints; use open_mmap_fitq_table on .fitq"
+            )));
+        }
         let weight = self.open_mmap_view_2d(&format!("{prefix}.weight"))?;
         let scales = self.open_mmap_view_2d(&format!("{prefix}.scales"))?;
         let biases_key = format!("{prefix}.biases");
@@ -611,188 +733,4 @@ pub(crate) fn detect_pre_folded_norms(weight_map: &HashMap<String, String>) -> b
             || k.contains(".ngram_embedding.shards.")
             || k.ends_with(".block_inject_weight.weight")
     })
-}
-
-/// Embedding table supporting both dense and MLX quantized checkpoints.
-pub enum EmbeddingWeights {
-    /// Unquantized embedding matrix `[vocab, dims]`.
-    Dense(Tensor),
-    /// Quantized embedding matrix dequantized row-wise on lookup.
-    Quantized {
-        /// Packed quantized rows.
-        weight: Tensor,
-        /// Per-group scales.
-        scales: Tensor,
-        /// Optional affine biases.
-        biases: Option<Tensor>,
-        /// Bit-width per element.
-        bits: i32,
-        /// Quantization group size.
-        group_size: i32,
-        /// Quantization mode string.
-        mode: String,
-    },
-    /// FITQ `int8row` lookup table (`rscale[r] * (u8[r, c] - 128)`, §5.3).
-    Int8Row {
-        /// `U8` `[rows, cols]` table entries.
-        q: Tensor,
-        /// `F32` `[rows]` per-row scales.
-        rscale: Tensor,
-    },
-    /// FITQ `packedrow` trellis lookup table (§5.6).
-    PackedRow {
-        /// FITQ trellis code type (`t2`..`t6`).
-        code: TrellisCode,
-        /// Number of rows.
-        rows: usize,
-        /// Embedding width (`cols % 32 == 0`).
-        cols: usize,
-        /// `U32` `[rows, row_words(cols, code)]` trellis stream words.
-        words: Tensor,
-        /// `F32` `[rows]` effective per-row scales (`scale * unit`).
-        rscale: Tensor,
-    },
-}
-
-impl EmbeddingWeights {
-    /// Number of rows stored in this embedding table.
-    #[must_use]
-    pub fn row_count(&self) -> usize {
-        match self {
-            Self::Dense(w) | Self::Quantized { weight: w, .. } => {
-                w.shape().first().copied().unwrap_or(0)
-            }
-            Self::Int8Row { q, .. } => q.shape().first().copied().unwrap_or(0),
-            Self::PackedRow { rows, .. } => *rows,
-        }
-    }
-
-    /// Looks up rows specified by integer `indices`.
-    pub fn forward(&self, backend: &MlxBackend, indices: &Tensor) -> Result<Tensor, ModelError> {
-        match self {
-            Self::Dense(w) => Ok(backend.take_axis(w, indices, 0)?),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                bits,
-                group_size,
-                mode,
-            } => Ok(backend.quantized_embedding(
-                indices,
-                weight,
-                scales,
-                biases.as_ref(),
-                QuantArgs {
-                    group_size: *group_size,
-                    bits: *bits,
-                    mode,
-                },
-            )?),
-            Self::Int8Row { q, rscale } => Ok(backend.fitq_decode_int8row(q, rscale, indices)?),
-            Self::PackedRow {
-                code,
-                cols,
-                words,
-                rscale,
-                ..
-            } => {
-                Ok(backend.fitq_decode_packedrow(words, rscale, indices, *cols, code.code_id())?)
-            }
-        }
-    }
-
-    /// Looks up a single row via zero-copy `mx::slice` + `dequantize`, avoiding MLX's 50 MB
-    /// command-buffer flush on large embedding tables during 1-token decode.
-    pub fn forward_single(&self, backend: &MlxBackend, row_idx: i32) -> Result<Tensor, ModelError> {
-        match self {
-            Self::Dense(w) => {
-                let cols = i32::try_from(w.shape().get(1).copied().unwrap_or(0))
-                    .map_err(|_| ModelError::InvalidShape("embedding dim overflows i32".into()))?;
-                Ok(backend.slice(w, &[row_idx, 0], &[row_idx + 1, cols])?)
-            }
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                bits,
-                group_size,
-                mode,
-            } => {
-                let args = QuantArgs {
-                    group_size: *group_size,
-                    bits: *bits,
-                    mode,
-                };
-                Ok(backend.quantized_embedding_single_row(
-                    row_idx,
-                    weight,
-                    scales,
-                    biases.as_ref(),
-                    args,
-                )?)
-            }
-            Self::Int8Row { q, rscale } => {
-                let cols = i32::try_from(q.shape().get(1).copied().unwrap_or(0))
-                    .map_err(|_| ModelError::InvalidShape("int8row cols overflow i32".into()))?;
-                let q_row = backend.slice(q, &[row_idx, 0], &[row_idx + 1, cols])?;
-                let rs_row = backend.slice(rscale, &[row_idx], &[row_idx + 1])?;
-                let zero = backend.tensor_from_i32(&[0], &TensorShape::new(vec![1]))?;
-                Ok(backend.fitq_decode_int8row(&q_row, &rs_row, &zero)?)
-            }
-            Self::PackedRow {
-                code,
-                cols,
-                words,
-                rscale,
-                ..
-            } => {
-                let row_w = i32::try_from(words.shape().get(1).copied().unwrap_or(0))
-                    .map_err(|_| ModelError::InvalidShape("packedrow words overflow i32".into()))?;
-                let w_row = backend.slice(words, &[row_idx, 0], &[row_idx + 1, row_w])?;
-                let rs_row = backend.slice(rscale, &[row_idx], &[row_idx + 1])?;
-                let zero = backend.tensor_from_i32(&[0], &TensorShape::new(vec![1]))?;
-                Ok(backend.fitq_decode_packedrow(&w_row, &rs_row, &zero, *cols, code.code_id())?)
-            }
-        }
-    }
-
-    /// Slices one quantized row `(w_row, s_row, b_row, group_size, bits, mode)` without
-    /// dequantizing so multi-shard PLE lookups can batch all 16 rows into one `dequantize`.
-    #[allow(clippy::type_complexity)]
-    pub fn slice_quantized_row(
-        &self,
-        backend: &MlxBackend,
-        row_idx: i32,
-    ) -> Result<Option<(Tensor, Tensor, Option<Tensor>, i32, i32, &str)>, ModelError> {
-        let Self::Quantized {
-            weight,
-            scales,
-            biases,
-            bits,
-            group_size,
-            mode,
-        } = self
-        else {
-            return Ok(None);
-        };
-        let wc = i32::try_from(weight.shape().get(1).copied().unwrap_or(0))
-            .map_err(|_| ModelError::InvalidShape("weight cols overflow i32".into()))?;
-        let sc = i32::try_from(scales.shape().get(1).copied().unwrap_or(0))
-            .map_err(|_| ModelError::InvalidShape("scales cols overflow i32".into()))?;
-        let w_row = backend.slice(weight, &[row_idx, 0], &[row_idx + 1, wc])?;
-        let s_row = backend.slice(scales, &[row_idx, 0], &[row_idx + 1, sc])?;
-        let b_row = match biases {
-            Some(b) => Some(backend.slice(b, &[row_idx, 0], &[row_idx + 1, sc])?),
-            None => None,
-        };
-        Ok(Some((
-            w_row,
-            s_row,
-            b_row,
-            *group_size,
-            *bits,
-            mode.as_str(),
-        )))
-    }
 }

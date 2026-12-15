@@ -52,6 +52,9 @@ mod tests {
 
         let nf = ApiError(EngineError::ModelNotFound("missing".into())).into_response();
         assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+
+        let inv = ApiError(EngineError::InvalidRequest("empty messages".into())).into_response();
+        assert_eq!(inv.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

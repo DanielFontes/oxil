@@ -19,7 +19,7 @@ use crate::fitq::container_checks::{check_integrity, check_source_files, check_v
 use crate::fitq::container_validate::{align64, check_layout, json_exact_u64, parse_record};
 use crate::fitq::json_scan::validate_no_dup_keys_and_top_spans;
 use crate::fitq::rotation::{FitqExactDType, unpack_signs, unrotate_f64_to_f32};
-use crate::mmap_file::MmapFile;
+use crate::mmap_file::{MmapFile, PreadFile};
 
 /// 4-byte ASCII container magic (`"FITQ"`, FITQ §3.1).
 pub const FITQ_MAGIC: &[u8; 4] = b"FITQ";
@@ -215,6 +215,21 @@ impl FitqFile {
     /// Opens a `.fitq` file or a model folder containing exactly one `*.fitq` file, running every
     /// §11.1 structural, integrity, and value validation check before returning.
     pub fn open(path: &Path, verify_hashes: bool) -> Result<Self, ModelError> {
+        Self::open_inner(path, verify_hashes, true)
+    }
+
+    /// Opens a `.fitq` container for low-RAM serving boot: enforces full preamble, JSON
+    /// duplicate-key, schema, layout, `signature`, `weights_sha256`, and `source_files` checks
+    /// while deferring full-table `scale`/`packedrow` payload scans until each tensor/row is read.
+    pub fn open_lazy(path: &Path) -> Result<Self, ModelError> {
+        Self::open_inner(path, false, false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        verify_hashes: bool,
+        check_all_values: bool,
+    ) -> Result<Self, ModelError> {
         let (folder, file_path) = resolve_fitq_path(path)?;
         let file_len = fs::metadata(&file_path)
             .map_err(|source| ModelError::ConfigIo {
@@ -275,7 +290,9 @@ impl FitqFile {
             verify_hashes,
         )?;
         let source_files = check_source_files(meta_obj, &folder)?;
-        check_values(&tensors, payload)?;
+        if check_all_values {
+            check_values(&tensors, payload)?;
+        }
 
         Ok(Self {
             path: file_path,
@@ -313,10 +330,10 @@ impl FitqFile {
         self.mmap.len()
     }
 
-    /// Returns the underlying shared [`MmapFile`] handle (for zero-copy `pread` PLE tables).
-    #[must_use]
-    pub fn mmap_handle(&self) -> Arc<MmapFile> {
-        Arc::clone(&self.mmap)
+    /// Opens a `pread`-only descriptor handle with zero `mmap` retention (so dropping `FitqFile`
+    /// immediately unmaps the load-time mapping while PLE streaming stays live).
+    pub fn open_pread_handle(&self) -> Result<Arc<PreadFile>, ModelError> {
+        Ok(Arc::new(self.mmap.clone_pread_handle()?))
     }
 
     /// Returns the validated [`FitqHeader`].

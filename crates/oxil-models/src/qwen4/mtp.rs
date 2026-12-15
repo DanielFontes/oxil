@@ -5,7 +5,7 @@ use std::path::Path;
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 
 use crate::ModelError;
-use crate::config::{ModelArchitecture, ModelConfig, Qwen4MoeTextConfig};
+use crate::config::{ModelArchitecture, ModelConfig, QuantizationMap, Qwen4MoeTextConfig};
 use crate::qwen4::attention::FullAttentionLayer;
 use crate::qwen4::cache::{AttentionLayerCache, LayerCache, Qwen4Cache};
 use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
@@ -37,17 +37,29 @@ impl MtpDraftModel {
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {
             return Ok(None);
         };
-        let quant = &model_cfg.quantization;
+        let backend = MlxBackend::new()?;
         let mut store = WeightStore::open(model_dir)?;
-        let mtp_prefix = if store.contains("mtp.fc_embedding.weight") {
+        Self::load_optional_from_store(&backend, &mut store, &text_cfg, &model_cfg.quantization)
+    }
+
+    /// Loads bundled `mtp.*` weights from an already-open [`WeightStore`] without re-opening
+    /// `.fitq` or `.safetensors` files.
+    pub(crate) fn load_optional_from_store(
+        backend: &MlxBackend,
+        store: &mut WeightStore,
+        text_cfg: &Qwen4MoeTextConfig,
+        quant: &QuantizationMap,
+    ) -> Result<Option<Self>, ModelError> {
+        let mtp_prefix = if store.has_linear("mtp.fc_embedding") {
             "mtp"
-        } else if store.contains("language_model.model.mtp.fc_embedding.weight") {
+        } else if store.has_linear("language_model.model.mtp.fc_embedding") {
             "language_model.model.mtp"
+        } else if store.has_linear("model.language_model.mtp.fc_embedding") {
+            "model.language_model.mtp"
         } else {
             return Ok(None);
         };
 
-        let backend = MlxBackend::new()?;
         let pre_fc_norm_embedding =
             store.take_tensor(&format!("{mtp_prefix}.pre_fc_norm_embedding.weight"))?;
         let pre_fc_norm_hidden =
@@ -57,35 +69,34 @@ impl MtpDraftModel {
 
         let l0 = format!("{mtp_prefix}.layers.0");
         let attn_hc = GatedResidual::load(
-            &backend,
-            &mut store,
+            backend,
+            store,
             &format!("{l0}.attn_hyper_connection"),
-            &text_cfg,
+            text_cfg,
             quant,
             true,
         )?;
         let attn_branch = AttentionBranch::Full(FullAttentionLayer::load(
-            &backend,
-            &mut store,
+            backend,
+            store,
             &format!("{l0}.self_attn"),
-            &text_cfg,
+            text_cfg,
             quant,
         )?);
         let mlp_hc = GatedResidual::load(
-            &backend,
-            &mut store,
+            backend,
+            store,
             &format!("{l0}.mlp_hyper_connection"),
-            &text_cfg,
+            text_cfg,
             quant,
             true,
         )?;
-        let mlp =
-            SparseMoeLayer::load(&backend, &mut store, &format!("{l0}.mlp"), &text_cfg, quant)?;
+        let mlp = SparseMoeLayer::load(backend, store, &format!("{l0}.mlp"), text_cfg, quant)?;
         let hyper_connection_mixer = GatedResidual::load(
-            &backend,
-            &mut store,
+            backend,
+            store,
             &format!("{mtp_prefix}.hyper_connection_mixer"),
-            &text_cfg,
+            text_cfg,
             quant,
             false,
         )?;
@@ -98,7 +109,7 @@ impl MtpDraftModel {
         backend.clear_cache();
 
         Ok(Some(Self::from_parts(
-            &text_cfg,
+            text_cfg,
             pre_fc_norm_embedding,
             pre_fc_norm_hidden,
             fc_embedding,

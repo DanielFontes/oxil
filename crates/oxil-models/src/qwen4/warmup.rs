@@ -118,6 +118,23 @@ impl Qwen4MoeModel {
         // 4. Optional DFlash2 (L=8 verify + HC L=8 + GDN multi + QSA SPLITS=8 + 5-layer draft).
         if let Some(df) = dflash {
             self.warmup_dflash_path(backend, &rep_indices, &mut slots, df)?;
+        } else if mtp.is_none() && self.has_trellis_layers(&rep_indices) {
+            // Plain trellis mode (no MTP/DFlash2): pre-compile `MAX_CNT = 8` MoE and multi-token
+            // `L_TILE` QMV shaders at boot so Turn-2+ hot-delta (`L in 2..=8`) never stalls on JIT.
+            let tok4 = [TokenId(1); 4];
+            let mut h4 = self.embed_and_tile(backend, &tok4)?;
+            let mut p4 = None;
+            for (&idx, slot) in rep_indices.iter().zip(slots.iter_mut()) {
+                let (nh, np) =
+                    self.layers[idx].warmup_verify_step(backend, &h4, p4, &tok4, slot)?;
+                h4 = nh;
+                p4 = np;
+            }
+            let m4 = self
+                .hyper_connection_mixer
+                .mix_only_decode(backend, &h4, p4.as_ref())?;
+            let logits4 = self.lm_head.forward(backend, &m4)?;
+            backend.eval(&logits4)?;
         }
 
         // 5. Optional Vision Tower (1x2x2 patches = 1 merged token -> compiles all 27 ViT blocks).
@@ -186,6 +203,17 @@ impl Qwen4MoeModel {
             }
         }
         out
+    }
+
+    fn has_trellis_layers(&self, rep_indices: &[usize]) -> bool {
+        let mut sigs = Vec::new();
+        for &idx in rep_indices {
+            collect_layer_trellis_sigs(&self.layers[idx], &mut sigs);
+            if !sigs.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     fn new_layer_cache(
