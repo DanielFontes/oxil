@@ -210,6 +210,8 @@ oxil models pull dflash2        # optional DFlash2 draft model (~0.79 GB, ~2x lo
 ```
 
 > **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Pull it directly with `oxil models pull swift-qwen4 && oxil models pull dflash2`.
+>
+> **Opt-in Trellis Quantization (`v0.1.7` — `FITQ v1.0` & `oQh v2`)**: OXIL ships a clean-room Metal trellis engine (`t2`..`t6` + `plain8` + `int8row`/`packedrow` `pread` PLE mmap + `0-ULP L=8` DFlash2 verify) alongside standard affine MLX. Try opt-in presets via `oxil models pull qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, or `qwen4-fitq-4bpw` (or pass a direct `*.fitq` file path to `--model-dir`). Legacy `oQh v1` is rejected with an upgrade hint. See [ADR 0003](docs/adr/0003-universal-fitq-trellis-engine.md).
 
 *(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
