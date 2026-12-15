@@ -45,7 +45,7 @@ impl GatedResidual {
             store.take_linear(&format!("{prefix}.input_mix_weight_up"), quant)?;
         let (hc_lowrank, down_proj, has_fused_inject) = if use_combine {
             let inject_prefix = format!("{prefix}.block_inject_weight");
-            if store.contains(&format!("{inject_prefix}.weight")) {
+            if store.has_linear(&inject_prefix) {
                 let hc_lowrank = down.out_rows();
                 let inject = store.take_linear(&inject_prefix, quant)?;
                 (

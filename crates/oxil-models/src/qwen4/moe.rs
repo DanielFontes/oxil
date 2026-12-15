@@ -31,11 +31,16 @@ impl SparseMoeLayer {
         quant: &QuantizationMap,
     ) -> Result<Self, ModelError> {
         let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
+        let prefused_switch_prefix = format!("{prefix}.switch_mlp.gate_up_proj");
         let (switch_gate_up, switch_down, eval_switch_gate_up) = if store
             .contains(&fused_experts_key)
         {
             let gu = store.take_switch_linear_dense(&fused_experts_key)?;
             let dn = store.take_switch_linear_dense(&format!("{prefix}.experts.down_proj"))?;
+            (gu, dn, true)
+        } else if store.has_linear(&prefused_switch_prefix) {
+            let gu = store.take_switch_linear(&prefused_switch_prefix, quant)?;
+            let dn = store.take_switch_linear(&format!("{prefix}.switch_mlp.down_proj"), quant)?;
             (gu, dn, true)
         } else {
             let switch_gate =
@@ -47,9 +52,18 @@ impl SparseMoeLayer {
             (gu, dn, false)
         };
 
-        let shared_gate = store.take_linear(&format!("{prefix}.shared_expert.gate_proj"), quant)?;
-        let shared_up = store.take_linear(&format!("{prefix}.shared_expert.up_proj"), quant)?;
-        let shared_gate_up = fuse_linears_along_rows(backend, vec![shared_gate, shared_up])?;
+        let prefused_shared_prefix = format!("{prefix}.shared_expert.gate_up_proj");
+        let (shared_gate_up, eval_shared_gate_up) = if store.has_linear(&prefused_shared_prefix) {
+            (store.take_linear(&prefused_shared_prefix, quant)?, true)
+        } else {
+            let shared_gate =
+                store.take_linear(&format!("{prefix}.shared_expert.gate_proj"), quant)?;
+            let shared_up = store.take_linear(&format!("{prefix}.shared_expert.up_proj"), quant)?;
+            (
+                fuse_linears_along_rows(backend, vec![shared_gate, shared_up])?,
+                false,
+            )
+        };
 
         let router = store.take_linear(&format!("{prefix}.gate"), quant)?;
         let shared_down_proj =
@@ -59,6 +73,9 @@ impl SparseMoeLayer {
         let mut ev = backend.eval_batch();
         if eval_switch_gate_up {
             switch_gate_up.push_eval(&mut ev);
+        }
+        if eval_shared_gate_up {
+            shared_gate_up.push_eval(&mut ev);
         }
         router.push_eval(&mut ev);
         switch_down.push_eval(&mut ev);

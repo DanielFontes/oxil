@@ -3,6 +3,8 @@
 use oxil_backend::{EvalBatch, MlxBackend, QuantArgs, Tensor};
 
 use crate::ModelError;
+use crate::fitq::weights::{fuse_plain8_run, fuse_trellis_run, fuse_trellis_switch_pair};
+use crate::fitq::{TrellisCode, TrellisMixedSwitchLinear, TrellisSwitchLinear};
 use crate::weights::{EmbeddingWeights, LinearWeights};
 
 /// Stacked `MoE` expert projection supporting both dense (`gather_mm`) and MLX quantized (`gather_qmm`) weights.
@@ -24,6 +26,10 @@ pub enum SwitchLinearWeights {
         /// Quantization mode string.
         mode: String,
     },
+    /// Homogeneous FITQ / `oQh` v2 stacked trellis expert matrix (all experts share one code).
+    Trellis(Box<TrellisSwitchLinear>),
+    /// Heterogeneous FITQ v1.0 stacked trellis expert matrix (per-expert codes, §8.2).
+    TrellisMixed(Box<TrellisMixedSwitchLinear>),
 }
 
 impl SwitchLinearWeights {
@@ -73,6 +79,9 @@ impl SwitchLinearWeights {
                 },
                 sorted_indices,
             )?),
+            Self::Trellis(_) | Self::TrellisMixed(_) => Err(ModelError::UnsupportedFormat(
+                "FITQ trellis MoE Metal kernels are not yet enabled (PR B)".into(),
+            )),
         }
     }
 }
@@ -85,6 +94,23 @@ enum FusionKey {
         group_size: i32,
         mode: String,
         has_bias: bool,
+    },
+    Trellis {
+        code: TrellisCode,
+        in_features: usize,
+        rot_in: u16,
+        rot_out: u16,
+        has_isign: bool,
+        has_osign: bool,
+        isign_digest: [u8; 32],
+    },
+    Plain8 {
+        in_features: usize,
+        rot_in: u16,
+        rot_out: u16,
+        has_isign: bool,
+        has_osign: bool,
+        isign_digest: [u8; 32],
     },
 }
 
@@ -103,6 +129,49 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
             mode: mode.clone(),
             has_bias: biases.is_some(),
         }),
+        LinearWeights::Trellis(t) => {
+            let rot_out = usize::from(t.rot_out);
+            let has_osign = t.osign.is_some();
+            if rot_out == 0
+                || !t.out_features.is_multiple_of(rot_out)
+                || !t.out_features.is_multiple_of(16)
+                || (has_osign && !t.out_features.is_multiple_of(32))
+                || t.words.shape().len() != 2
+                || t.words.shape().first().copied() != Some(t.out_features)
+            {
+                return None;
+            }
+            Some(FusionKey::Trellis {
+                code: t.code,
+                in_features: t.in_features,
+                rot_in: t.rot_in,
+                rot_out: t.rot_out,
+                has_isign: t.isign.is_some(),
+                has_osign,
+                isign_digest: t.isign_digest,
+            })
+        }
+        LinearWeights::Plain8(p) => {
+            let rot_out = usize::from(p.rot_out);
+            let has_osign = p.osign.is_some();
+            if rot_out == 0
+                || !p.out_features.is_multiple_of(rot_out)
+                || !p.out_features.is_multiple_of(16)
+                || (has_osign && !p.out_features.is_multiple_of(32))
+                || p.q.shape().len() != 2
+                || p.q.shape().first().copied() != Some(p.out_features)
+            {
+                return None;
+            }
+            Some(FusionKey::Plain8 {
+                in_features: p.in_features,
+                rot_in: p.rot_in,
+                rot_out: p.rot_out,
+                has_isign: p.isign.is_some(),
+                has_osign,
+                isign_digest: p.isign_digest,
+            })
+        }
         LinearWeights::ConcatRows(_) => None,
     }
 }
@@ -146,6 +215,12 @@ fn fuse_homogeneous_run(
         batch.push(&fused_w);
         batch.eval()?;
         return Ok(LinearWeights::Dense(fused_w));
+    }
+    if matches!(run.first(), Some(LinearWeights::Trellis(_))) {
+        return fuse_trellis_run(backend, run);
+    }
+    if matches!(run.first(), Some(LinearWeights::Plain8(_))) {
+        return fuse_plain8_run(backend, run);
     }
 
     let mut weights = Vec::with_capacity(run.len());
@@ -208,10 +283,11 @@ fn fuse_homogeneous_run(
 /// Concatenates [`LinearWeights`] along the output-row dimension (`axis = 0`), evaluates the
 /// fused buffers immediately, and drops the source tensors.
 ///
-/// Homogeneous lists collapse into a single `Dense` or `Quantized` matmul. Heterogeneous lists
-/// (such as `oQ3e` / `oQ8e` layers with mixed bit-widths or group sizes across `qkv`/`z`/`b`/`a`
-/// or `down`/`inject`) fuse every contiguous compatible run and return [`LinearWeights::ConcatRows`].
-pub(crate) fn fuse_linears_along_rows(
+/// Homogeneous lists collapse into a single `Dense`, `Quantized`, `Trellis`, or `Plain8` matmul.
+/// Heterogeneous lists (such as `oQ3e` / `oQ8e` / `oQh` layers with mixed bit-widths, group sizes,
+/// or distinct input sign vectors) fuse every contiguous compatible run and return
+/// [`LinearWeights::ConcatRows`].
+pub fn fuse_linears_along_rows(
     backend: &MlxBackend,
     items: Vec<LinearWeights>,
 ) -> Result<LinearWeights, ModelError> {
@@ -229,7 +305,7 @@ pub(crate) fn fuse_linears_along_rows(
 
     for item in flat {
         let key = linear_fusion_key(&item);
-        if current_key.is_some() && key != current_key {
+        if !current_run.is_empty() && (key.is_none() || key != current_key) {
             let finished = std::mem::take(&mut current_run);
             groups.push(fuse_homogeneous_run(backend, finished)?);
         }
@@ -251,7 +327,7 @@ pub(crate) fn fuse_linears_along_rows(
 
 /// Concatenates two stacked `MoE` [`SwitchLinearWeights`] (`gate` + `up`) along `axis = 1`
 /// (`[num_experts, out_rows, in_packed]`), evaluates immediately, and drops the inputs.
-pub(crate) fn fuse_switch_linears_along_rows(
+pub fn fuse_switch_linears_along_rows(
     backend: &MlxBackend,
     first: SwitchLinearWeights,
     second: SwitchLinearWeights,
@@ -309,8 +385,11 @@ pub(crate) fn fuse_switch_linears_along_rows(
                 mode: mode1,
             })
         }
+        (SwitchLinearWeights::Trellis(t1), SwitchLinearWeights::Trellis(t2)) => {
+            fuse_trellis_switch_pair(backend, *t1, *t2)
+        }
         _ => Err(ModelError::InvalidShape(
-            "cannot fuse dense and quantized switch linears".into(),
+            "cannot fuse incompatible switch linear kinds".into(),
         )),
     }
 }
@@ -400,6 +479,14 @@ impl EmbeddingWeights {
                     batch.push(b);
                 }
             }
+            Self::Int8Row { q, rscale } => {
+                batch.push(q);
+                batch.push(rscale);
+            }
+            Self::PackedRow { words, rscale, .. } => {
+                batch.push(words);
+                batch.push(rscale);
+            }
         }
     }
 }
@@ -421,6 +508,8 @@ impl LinearWeights {
                     batch.push(b);
                 }
             }
+            Self::Trellis(t) => t.push_eval(batch),
+            Self::Plain8(p) => p.push_eval(batch),
             Self::ConcatRows(parts) => {
                 for part in parts {
                     part.push_eval(batch);
@@ -447,6 +536,8 @@ impl SwitchLinearWeights {
                     batch.push(b);
                 }
             }
+            Self::Trellis(t) => t.push_eval(batch),
+            Self::TrellisMixed(tm) => tm.push_eval(batch),
         }
     }
 }

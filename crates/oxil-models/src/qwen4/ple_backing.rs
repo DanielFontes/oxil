@@ -40,10 +40,19 @@ impl PleBacking {
         row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
         let (prefixes, per_head_layout) = resolve_table_prefixes(store, emb_prefix, config)?;
-        let use_mmap = backing == ResolvedPleBacking::Mmap
-            && prefixes
-                .iter()
-                .all(|p| store.contains(&format!("{p}.scales")));
+        let all_quantized = prefixes
+            .iter()
+            .all(|p| store.contains(&format!("{p}.scales")));
+        if backing == ResolvedPleBacking::Mmap && !all_quantized {
+            return Err(ModelError::UnsupportedFormat(
+                "PLE mmap offload requires quantized PLE shards (with `.scales`); \
+                 this checkpoint keeps the 20B PLE table unquantized (~41 GB BF16, e.g. `-ngram-mtp`). \
+                 Use a standard quantized checkpoint (such as `oQ3h-mtp` / `oQ2.5h-mtp`) or pass \
+                 `--ple-offload ram` explicitly on a 96+ GB Mac."
+                    .into(),
+            ));
+        }
+        let use_mmap = backing == ResolvedPleBacking::Mmap;
 
         if use_mmap {
             let mut tables = Vec::with_capacity(prefixes.len());

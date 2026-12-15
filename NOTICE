@@ -1,0 +1,35 @@
+OXIL
+Copyright 2026 oxil contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+--------------------------------------------------------------------------------
+Third-Party Specifications and Format Conventions
+--------------------------------------------------------------------------------
+
+1. FITQ (Fewest-Instruction Trellis Quantization)
+   https://github.com/Morrowmake/fitq
+   Copyright 2026 Morrowmake
+
+   OXIL's `.fitq` container reader, storage kinds, rotation rules, and
+   trellis code decoders (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)
+   are a clean-room Rust and Metal implementation of the FITQ Specification
+   v1.0 (`FORMAT.md`), licensed under the Creative Commons Attribution 4.0
+   International License (CC BY 4.0).
+
+   The conformance test fixtures under `crates/oxil-models/tests/fixtures/fitq/`
+   (`rows.fitq`, `ends.fitq`, `drafter.fitq`, `EXPECTED.json`, and
+   `section_6_8_vectors.txt`, extracted verbatim from `FORMAT.md` §6.8) are
+   redistributed unmodified from `Morrowmake/fitq` under CC BY 4.0 (see
+   `crates/oxil-models/tests/fixtures/fitq/LICENSE-CC-BY-4.0.txt`).
+
+2. oQh Format v2 Checkpoint Convention
+   https://github.com/jundot/omlx
+   Copyright 2025-2026 oMLX contributors
+   Licensed under the Apache License, Version 2.0
+
+   OXIL's compatibility with `oQh` format v2 `.safetensors` checkpoints
+   (`config.json["omlx_oqh"]` with `version: 2`, and the `tq_words`,
+   `tq_rscale`, `tq_isign`, `tq_osign` tensor naming and pre-repacked
+   tile-group layout) follows the open checkpoint convention established
+   by the oMLX project. OXIL's Metal kernels are written clean-room for
+   OXIL's native C++/Metal backend.

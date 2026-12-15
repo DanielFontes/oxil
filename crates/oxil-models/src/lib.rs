@@ -2,6 +2,7 @@
 
 mod chat_template;
 mod config;
+pub mod fitq;
 mod media;
 mod media_video;
 mod mmap_file;
@@ -59,6 +60,7 @@ pub use tool_call::{
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
+pub use weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_rows};
 
 /// Errors encountered while reading, validating, or running model checkpoints.
 #[derive(Debug, Error)]
@@ -84,6 +86,10 @@ pub enum ModelError {
     /// Checkpoint architecture is not supported by this loader.
     #[error("unsupported model architecture: {0}")]
     UnsupportedArchitecture(String),
+
+    /// Checkpoint weight container or quantization format is invalid or unsupported.
+    #[error("unsupported or invalid checkpoint format: {0}")]
+    UnsupportedFormat(String),
 
     /// Tensor shape or dimension invariant was violated.
     #[error("invalid tensor shape: {0}")]

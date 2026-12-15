@@ -9,6 +9,11 @@ use serde::Deserialize;
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
+use crate::fitq::weights::hash_sign_bytes_blake3;
+use crate::fitq::{
+    OqhConfig, Plain8Linear, TrellisCode, TrellisLinear, TrellisSwitchLinear, deduce_oqh_v2_spec,
+    validate_no_oqh_v1_keys,
+};
 use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
 use crate::mmap_weights::MmapQuantizedTable;
 pub use crate::weights_fuse::SwitchLinearWeights;
@@ -26,6 +31,7 @@ pub struct WeightStore {
     mmap_shards: HashMap<String, SafetensorsMmap>,
     backend: MlxBackend,
     norms_are_pre_folded: bool,
+    oqh: Option<OqhConfig>,
 }
 
 impl WeightStore {
@@ -33,6 +39,7 @@ impl WeightStore {
     /// or a single `model.safetensors` file.
     pub fn open(model_dir: &Path) -> Result<Self, ModelError> {
         let backend = MlxBackend::new()?;
+        let oqh = load_optional_oqh_config(model_dir)?;
         let index_path = model_dir.join("model.safetensors.index.json");
         if index_path.is_file() {
             let raw = fs::read_to_string(&index_path).map_err(|source| ModelError::ConfigIo {
@@ -40,6 +47,7 @@ impl WeightStore {
                 source,
             })?;
             let index: SafetensorsIndex = serde_json::from_str(&raw)?;
+            validate_no_oqh_v1_keys(index.weight_map.keys().map(String::as_str))?;
             let norms_are_pre_folded = detect_pre_folded_norms(&index.weight_map);
             return Ok(Self {
                 model_dir: model_dir.to_path_buf(),
@@ -48,6 +56,7 @@ impl WeightStore {
                 mmap_shards: HashMap::new(),
                 backend,
                 norms_are_pre_folded,
+                oqh,
             });
         }
 
@@ -58,6 +67,7 @@ impl WeightStore {
         for key in shard.keys() {
             weight_map.insert(key, single_name.clone());
         }
+        validate_no_oqh_v1_keys(weight_map.keys().map(String::as_str))?;
         let norms_are_pre_folded = detect_pre_folded_norms(&weight_map);
         let mut shards = HashMap::new();
         shards.insert(single_name, shard);
@@ -68,6 +78,7 @@ impl WeightStore {
             mmap_shards: HashMap::new(),
             backend,
             norms_are_pre_folded,
+            oqh,
         })
     }
 
@@ -75,6 +86,13 @@ impl WeightStore {
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
         self.weight_map.contains_key(key)
+    }
+
+    /// Returns `true` if a linear or switch-linear projection exists under `prefix`
+    /// (standard `.weight` or `oQh` v2 `.tq_words`).
+    #[must_use]
+    pub fn has_linear(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.weight")) || self.contains(&format!("{prefix}.tq_words"))
     }
 
     /// Loads the owning shard on demand and moves `key` out (zero copy).
@@ -146,12 +164,15 @@ impl WeightStore {
         Ok((weight, Some((scales, biases, spec))))
     }
 
-    /// Loads either a quantized or dense linear projection under `prefix`.
+    /// Loads either a trellis (`oQh` v2), quantized, or dense linear projection under `prefix`.
     pub fn take_linear(
         &mut self,
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<LinearWeights, ModelError> {
+        if self.contains(&format!("{prefix}.tq_words")) {
+            return self.take_oqh_v2_linear(prefix);
+        }
         let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
         Ok(match q {
             Some((scales, biases, spec)) => LinearWeights::Quantized {
@@ -164,6 +185,48 @@ impl WeightStore {
             },
             None => LinearWeights::Dense(weight),
         })
+    }
+
+    fn take_oqh_v2_linear(&mut self, prefix: &str) -> Result<LinearWeights, ModelError> {
+        let words_key = format!("{prefix}.tq_words");
+        let rscale_key = format!("{prefix}.tq_rscale");
+        let isign_key = format!("{prefix}.tq_isign");
+        let osign_key = format!("{prefix}.tq_osign");
+        self.require_safetensors_dtype(&words_key, "U32")?;
+        self.require_safetensors_dtype(&rscale_key, "F32")?;
+        self.require_safetensors_dtype(&isign_key, "U32")?;
+        self.require_safetensors_dtype(&osign_key, "U32")?;
+        let isign_digest = self.hash_safetensors_bytes(&isign_key)?;
+        let words = self.take_tensor(&words_key)?;
+        let rscale = self.take_tensor(&rscale_key)?;
+        let isign = self.take_tensor(&isign_key)?;
+        let osign = self.take_tensor(&osign_key)?;
+        let declared = self.oqh.as_ref().and_then(|c| c.resolve(prefix));
+        let spec = deduce_oqh_v2_spec(
+            prefix,
+            &words.shape(),
+            &rscale.shape(),
+            &isign.shape(),
+            &osign.shape(),
+            declared,
+        )?;
+        if spec.num_experts.is_some() {
+            return Err(ModelError::InvalidShape(format!(
+                "{prefix}: expected 2D dense oQh v2 tensor, got 3D MoE tensor"
+            )));
+        }
+        Ok(LinearWeights::Trellis(Box::new(TrellisLinear {
+            code: spec.code,
+            out_features: spec.out_features,
+            in_features: spec.in_features,
+            rot_in: spec.rot_in,
+            rot_out: spec.rot_out,
+            words,
+            rscale,
+            isign: Some(isign),
+            osign: Some(osign),
+            isign_digest,
+        })))
     }
 
     /// Loads a quantized or dense embedding table under `prefix`.
@@ -186,12 +249,15 @@ impl WeightStore {
         })
     }
 
-    /// Loads a stacked `MoE` expert projection (`SwitchLinear`, quantized or dense) under `prefix`.
+    /// Loads a stacked `MoE` expert projection (`SwitchLinear`, trellis `oQh` v2, quantized, or dense).
     pub fn take_switch_linear(
         &mut self,
         prefix: &str,
         quant_map: &QuantizationMap,
     ) -> Result<SwitchLinearWeights, ModelError> {
+        if self.contains(&format!("{prefix}.tq_words")) {
+            return self.take_oqh_v2_switch_linear(prefix);
+        }
         let (weight, q) = self.take_optional_quant(prefix, quant_map)?;
         Ok(match q {
             Some((scales, biases, spec)) => SwitchLinearWeights::Quantized {
@@ -204,6 +270,55 @@ impl WeightStore {
             },
             None => SwitchLinearWeights::Dense(weight),
         })
+    }
+
+    fn take_oqh_v2_switch_linear(
+        &mut self,
+        prefix: &str,
+    ) -> Result<SwitchLinearWeights, ModelError> {
+        let words_key = format!("{prefix}.tq_words");
+        let rscale_key = format!("{prefix}.tq_rscale");
+        let isign_key = format!("{prefix}.tq_isign");
+        let osign_key = format!("{prefix}.tq_osign");
+        self.require_safetensors_dtype(&words_key, "U32")?;
+        self.require_safetensors_dtype(&rscale_key, "F32")?;
+        self.require_safetensors_dtype(&isign_key, "U32")?;
+        self.require_safetensors_dtype(&osign_key, "U32")?;
+        let isign_digest = self.hash_safetensors_bytes(&isign_key)?;
+        let words = self.take_tensor(&words_key)?;
+        let rscale = self.take_tensor(&rscale_key)?;
+        let isign = self.take_tensor(&isign_key)?;
+        let osign = self.take_tensor(&osign_key)?;
+        let declared = self.oqh.as_ref().and_then(|c| c.resolve(prefix));
+        let spec = deduce_oqh_v2_spec(
+            prefix,
+            &words.shape(),
+            &rscale.shape(),
+            &isign.shape(),
+            &osign.shape(),
+            declared,
+        )?;
+        let num_experts = spec.num_experts.ok_or_else(|| {
+            ModelError::InvalidShape(format!(
+                "{prefix}: expected 3D MoE oQh v2 tensor, got 2D dense tensor"
+            ))
+        })?;
+        Ok(SwitchLinearWeights::Trellis(Box::new(
+            TrellisSwitchLinear {
+                code: spec.code,
+                num_experts,
+                out_features: spec.out_features,
+                in_features: spec.in_features,
+                rot_in: spec.rot_in,
+                rot_out: spec.rot_out,
+                words,
+                rscale,
+                isign: Some(isign),
+                osign: Some(osign),
+                shared_isign: spec.shared_isign,
+                isign_digest,
+            },
+        )))
     }
 
     /// Loads an unquantized stacked `MoE` expert tensor by exact key (e.g., `*.experts.gate_up_proj`).
@@ -233,7 +348,7 @@ impl WeightStore {
         MmapQuantizedTable::new(weight, scales, biases, &spec)
     }
 
-    fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
+    fn open_mmap_shard_for_key(&mut self, key: &str) -> Result<&SafetensorsMmap, ModelError> {
         let shard_name = self
             .weight_map
             .get(key)
@@ -244,12 +359,46 @@ impl WeightStore {
             let mapped = SafetensorsMmap::open(&shard_path)?;
             self.mmap_shards.insert(shard_name.clone(), mapped);
         }
-        let shard = self
-            .mmap_shards
+        self.mmap_shards
             .get(&shard_name)
-            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
-        shard.view_2d(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))
     }
+
+    fn require_safetensors_dtype(&mut self, key: &str, expected: &str) -> Result<(), ModelError> {
+        let shard = self.open_mmap_shard_for_key(key)?;
+        let meta = shard
+            .meta(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        if meta.dtype_name != expected {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "{key}: expected safetensors dtype {expected}, got {}",
+                meta.dtype_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn hash_safetensors_bytes(&mut self, key: &str) -> Result<[u8; 32], ModelError> {
+        let shard = self.open_mmap_shard_for_key(key)?;
+        Ok(hash_sign_bytes_blake3(shard.tensor_bytes(key)?))
+    }
+
+    fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
+        self.open_mmap_shard_for_key(key)?.view_2d(key)
+    }
+}
+
+fn load_optional_oqh_config(model_dir: &Path) -> Result<Option<OqhConfig>, ModelError> {
+    let cfg_path = model_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
+        path: cfg_path,
+        source,
+    })?;
+    let root: serde_json::Value = serde_json::from_str(&raw)?;
+    OqhConfig::parse_from_root(&root)
 }
 
 fn resolve_or_default(quant_map: &QuantizationMap, prefix: &str) -> QuantizationSpec {
@@ -282,8 +431,12 @@ pub enum LinearWeights {
         /// Quantization mode string.
         mode: String,
     },
+    /// FITQ / `oQh` v2 trellis-coded projection.
+    Trellis(Box<TrellisLinear>),
+    /// FITQ `plain8` rotated unsigned-8-bit projection.
+    Plain8(Box<Plain8Linear>),
     /// Heterogeneous row-concatenated linear projections (e.g. mixed-bit or mixed-group-size
-    /// `oQ3e` / `oQ8e` layers where contiguous compatible groups are still fused).
+    /// `oQ3e` / `oQ8e` / `oQh` layers where contiguous compatible groups are still fused).
     ConcatRows(Vec<Self>),
 }
 
@@ -295,6 +448,8 @@ impl LinearWeights {
             Self::Dense(w) | Self::Quantized { weight: w, .. } => {
                 w.shape().first().copied().unwrap_or(0)
             }
+            Self::Trellis(t) => t.out_features,
+            Self::Plain8(p) => p.out_features,
             Self::ConcatRows(parts) => parts.iter().map(Self::out_rows).sum(),
         }
     }
@@ -304,7 +459,9 @@ impl LinearWeights {
     pub const fn as_dense(&self) -> Option<&Tensor> {
         match self {
             Self::Dense(w) => Some(w),
-            Self::Quantized { .. } | Self::ConcatRows(_) => None,
+            Self::Quantized { .. } | Self::Trellis(_) | Self::Plain8(_) | Self::ConcatRows(_) => {
+                None
+            }
         }
     }
 
@@ -371,6 +528,9 @@ impl LinearWeights {
                 };
                 Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
             }
+            Self::Trellis(_) | Self::Plain8(_) => Err(ModelError::UnsupportedFormat(
+                "FITQ trellis/plain8 Metal forward kernels are not yet enabled (PR B)".into(),
+            )),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -402,6 +562,9 @@ impl LinearWeights {
                 };
                 Ok(backend.quantized_matmul(x, weight, scales, biases.as_ref(), q)?)
             }
+            Self::Trellis(_) | Self::Plain8(_) => Err(ModelError::UnsupportedFormat(
+                "FITQ trellis/plain8 Metal forward kernels are not yet enabled (PR B)".into(),
+            )),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -450,6 +613,26 @@ pub enum EmbeddingWeights {
         /// Quantization mode string.
         mode: String,
     },
+    /// FITQ `int8row` lookup table (`rscale[r] * (u8[r, c] - 128)`, §5.3).
+    Int8Row {
+        /// `U8` `[rows, cols]` table entries.
+        q: Tensor,
+        /// `F32` `[rows]` per-row scales.
+        rscale: Tensor,
+    },
+    /// FITQ `packedrow` trellis lookup table (§5.6).
+    PackedRow {
+        /// FITQ trellis code type (`t2`..`t6`).
+        code: TrellisCode,
+        /// Number of rows.
+        rows: usize,
+        /// Embedding width (`cols % 32 == 0`).
+        cols: usize,
+        /// `U32` `[rows, row_words(cols, code)]` trellis stream words.
+        words: Tensor,
+        /// `F32` `[rows]` effective per-row scales (`scale * unit`).
+        rscale: Tensor,
+    },
 }
 
 impl EmbeddingWeights {
@@ -460,6 +643,8 @@ impl EmbeddingWeights {
             Self::Dense(w) | Self::Quantized { weight: w, .. } => {
                 w.shape().first().copied().unwrap_or(0)
             }
+            Self::Int8Row { q, .. } => q.shape().first().copied().unwrap_or(0),
+            Self::PackedRow { rows, .. } => *rows,
         }
     }
 
@@ -485,6 +670,9 @@ impl EmbeddingWeights {
                     mode,
                 },
             )?),
+            Self::Int8Row { .. } | Self::PackedRow { .. } => Err(ModelError::UnsupportedFormat(
+                "FITQ int8row/packedrow GPU embedding kernels are not yet enabled (PR B)".into(),
+            )),
         }
     }
 
@@ -518,6 +706,9 @@ impl EmbeddingWeights {
                     args,
                 )?)
             }
+            Self::Int8Row { .. } | Self::PackedRow { .. } => Err(ModelError::UnsupportedFormat(
+                "FITQ int8row/packedrow GPU embedding kernels are not yet enabled (PR B)".into(),
+            )),
         }
     }
 

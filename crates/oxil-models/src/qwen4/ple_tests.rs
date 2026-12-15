@@ -275,3 +275,66 @@ fn ple_layer_rejects_zero_vocab_and_oversized_hash_range() -> Result<(), ModelEr
     assert!(res.is_err(), "expected PleLayer::load to reject vocab=0");
     Ok(())
 }
+
+#[test]
+fn ple_mmap_refuses_unquantized_ple_instead_of_silently_loading_ram() -> Result<(), ModelError> {
+    let b = oxil_backend::require_metal_backend!();
+    let dir_guard = TempDirGuard::new("dense_ple_mmap")?;
+    let dir = &dir_guard.0;
+    let cfg_json = r#"{
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "hidden_size": 64, "hc_count": 2, "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+            "num_experts": 4, "num_experts_per_tok": 2, "max_position_embeddings": 1024,
+            "ple_layer_ids": [2], "ple_embed_dim": 128, "ple_conv_kernel_size": 2,
+            "ngram_size": 2, "heads_per_ngram": 2, "split_ngram_parts": 1,
+            "ngram_vocab_size_base": 10, "seed": 1234,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2,
+            "linear_key_head_dim": 32, "linear_value_head_dim": 32, "vocab_size": 100
+        }
+    }"#;
+    let cfg = ModelConfig::from_json_str("dense-ple", cfg_json)?;
+    let ModelArchitecture::Qwen4Moe(text) = cfg.architecture else {
+        return Err(ModelError::UnsupportedArchitecture("expected qwen4".into()));
+    };
+    let mut shard = SafetensorsShard::new_empty();
+    let prefix = "model.layers.1.ple";
+    let emb = format!("{prefix}.ple_embedding");
+    shard.insert(
+        &format!("{emb}.layer_multipliers"),
+        &b.tensor_from_i64(&[17, 29], &TensorShape::new(vec![2]))?,
+    );
+    shard.insert(
+        &format!("{emb}.ngram_heads_vocab_sizes"),
+        &b.tensor_from_i64(&[13, 13], &TensorShape::new(vec![2]))?,
+    );
+    shard.insert(
+        &format!("{emb}.ngram_heads_offsets"),
+        &b.tensor_from_i64(&[0, 13], &TensorShape::new(vec![2]))?,
+    );
+    // Unquantized BF16 PLE shard (no `.scales`), mimicking `-ngram-mtp` 41 GB checkpoints.
+    shard.insert(
+        &format!("{emb}.ngram_embedding.shards.0.weight"),
+        &synth_bf16(&b, 26, 64, 90)?,
+    );
+    shard.save(&dir.join("model.safetensors"))?;
+
+    let mut store = WeightStore::open(dir)?;
+    let res = PleLayer::load(
+        &b,
+        &mut store,
+        prefix,
+        &text,
+        &cfg.quantization,
+        0,
+        ResolvedPleBacking::Mmap,
+        4096,
+    );
+    assert!(
+        matches!(res, Err(ModelError::UnsupportedFormat(_))),
+        "expected UnsupportedFormat refusing silent 41 GB RAM load"
+    );
+    Ok(())
+}

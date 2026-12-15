@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ModelError;
+use crate::fitq::OqhConfig;
 use crate::vision_config::{VisionConfig, VisionSpecialTokens};
 
 /// Attention mechanism used by a single layer in a hybrid model.
@@ -333,6 +334,8 @@ pub struct ModelConfig {
     pub architecture: ModelArchitecture,
     /// Global and per-tensor mixed-precision quantization parameters.
     pub quantization: QuantizationMap,
+    /// Optional `oQh` format v2 trellis tensor metadata (`config.json["omlx_oqh"]`).
+    pub oqh: Option<OqhConfig>,
     /// Optional Vision Transformer encoder configuration (`vision_config`).
     pub vision: Option<VisionConfig>,
     /// Special multimodal boundary and pad token IDs.
@@ -364,6 +367,7 @@ impl ModelConfig {
             .unwrap_or("unknown")
             .to_owned();
         let quantization = QuantizationMap::from_value(&root);
+        let oqh = OqhConfig::parse_from_root(&root)?;
 
         let architecture = match model_type.as_str() {
             "qwen4_moe" | "qwen4_moe_text" => {
@@ -383,6 +387,7 @@ impl ModelConfig {
             model_id: model_id.to_owned(),
             architecture,
             quantization,
+            oqh,
             vision,
             vision_tokens,
         })
