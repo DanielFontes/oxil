@@ -106,6 +106,48 @@ impl MlxBackend {
         Ok(prep)
     }
 
+    /// 2-branch speculative tree variant of [`Self::qsa_decode_prep`] applying tree-depth `RoPE`
+    /// positions (`trunk = 0..trunk_len`, `alt = trunk_len..L` at depths `fork_idx + 1 + r`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_decode_prep_tree(
+        &self,
+        fused: &Tensor,
+        q_norm: &Tensor,
+        k_norm: &Tensor,
+        q_idx_norm: &Tensor,
+        params: QsaDecodePrepParams,
+        trunk_len: i32,
+        fork_idx: i32,
+    ) -> Result<QsaDecodePrep, BackendError> {
+        let mut raw = raw_extra::op_qsa_decode_prep_tree(
+            &fused.inner,
+            &q_norm.inner,
+            &k_norm.inner,
+            &q_idx_norm.inner,
+            params.num_heads,
+            params.num_kv_heads,
+            params.head_dim,
+            params.idx_heads,
+            params.idx_dim,
+            params.offset,
+            params.rope_theta,
+            params.eps,
+            false,
+            trunk_len,
+            fork_idx,
+        )?;
+        let mut pin = raw
+            .as_mut()
+            .ok_or_else(|| BackendError::InvalidShape("null QsaDecodePrepOut".into()))?;
+        Ok(QsaDecodePrep {
+            queries: Tensor::from_raw(raw_extra::qsa_prep_take_q(pin.as_mut())),
+            keys: Tensor::from_raw(raw_extra::qsa_prep_take_k(pin.as_mut())),
+            values: Tensor::from_raw(raw_extra::qsa_prep_take_v(pin.as_mut())),
+            q_idx_rot: Tensor::from_raw(raw_extra::qsa_prep_take_q_idx(pin.as_mut())),
+            raw_k_idx: Tensor::from_raw(raw_extra::qsa_prep_take_k_idx(pin)),
+        })
+    }
+
     /// Same 1-launch fused QSA prep, additionally returning post-`k_norm` pre-`RoPE` keys
     /// `[1, num_kv_heads, L, head_dim]` for zero-overhead `HYPIC-Qwen4` chunk capture.
     pub fn qsa_capture_prep(
@@ -142,14 +184,17 @@ impl MlxBackend {
             params.eps,
             emit_pre_rope,
         )?;
+        let mut pin = raw
+            .as_mut()
+            .ok_or_else(|| BackendError::InvalidShape("null QsaDecodePrepOut".into()))?;
         let prep = QsaDecodePrep {
-            queries: Tensor::from_raw(raw_extra::qsa_prep_take_q(raw.pin_mut())),
-            keys: Tensor::from_raw(raw_extra::qsa_prep_take_k(raw.pin_mut())),
-            values: Tensor::from_raw(raw_extra::qsa_prep_take_v(raw.pin_mut())),
-            q_idx_rot: Tensor::from_raw(raw_extra::qsa_prep_take_q_idx(raw.pin_mut())),
-            raw_k_idx: Tensor::from_raw(raw_extra::qsa_prep_take_k_idx(raw.pin_mut())),
+            queries: Tensor::from_raw(raw_extra::qsa_prep_take_q(pin.as_mut())),
+            keys: Tensor::from_raw(raw_extra::qsa_prep_take_k(pin.as_mut())),
+            values: Tensor::from_raw(raw_extra::qsa_prep_take_v(pin.as_mut())),
+            q_idx_rot: Tensor::from_raw(raw_extra::qsa_prep_take_q_idx(pin.as_mut())),
+            raw_k_idx: Tensor::from_raw(raw_extra::qsa_prep_take_k_idx(pin.as_mut())),
         };
-        let pre_rope_k = Tensor::from_raw(raw_extra::qsa_prep_take_pre_rope_k(raw.pin_mut()));
+        let pre_rope_k = Tensor::from_raw(raw_extra::qsa_prep_take_pre_rope_k(pin));
         Ok((prep, pre_rope_k))
     }
 

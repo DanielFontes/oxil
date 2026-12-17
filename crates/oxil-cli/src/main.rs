@@ -273,6 +273,9 @@ enum ModelsAction {
         /// Download without saving as the active model in `~/.config/oxil/config.json`.
         #[arg(long)]
         no_use: bool,
+        /// Skip auto-bundling the companion `DFlash2` drafter (`~790 MB`) alongside `Qwen4` models.
+        #[arg(long)]
+        no_dflash: bool,
     },
 }
 
@@ -417,7 +420,14 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 dir,
                 dry_run,
                 no_use,
-            } => models::cmd_pull(&target, dir.as_deref(), dry_run, no_use),
+                no_dflash,
+            } => models::cmd_pull(
+                &target,
+                dir.as_deref(),
+                dry_run,
+                no_use,
+                no_dflash || cfg.no_dflash,
+            ),
         },
         Commands::Cache { action } => match action.unwrap_or(CacheAction::Status) {
             CacheAction::Status => {

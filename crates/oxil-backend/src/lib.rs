@@ -5,10 +5,12 @@
 
 mod error;
 mod ffi;
+mod ffi_direct;
 mod ffi_extra;
 mod ffi_fitq;
 mod mlx_abi;
 mod ops_decode_fused;
+mod ops_direct;
 mod ops_fitq;
 mod ops_gdn_int8;
 mod ops_hypic;
@@ -27,6 +29,7 @@ pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };
+pub use ops_direct::{GpuCapabilities, GpuExecTier, MetalBufInfo};
 pub use ops_fitq::{
     FitqMoeDecodeParams, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams,
 };
@@ -36,6 +39,7 @@ pub use ops_kernels::GdnDecodePrep;
 pub use ops_qsa_decode::{QsaDecodePrep, QsaDecodePrepParams};
 pub use ops_qsa_quest::QsaQuestSelectParams;
 pub use ops_tq4::Tq4Tensor;
+pub use oxil_metal;
 pub use tensor::{GdnStepOutput, PreparedSafetensorsShard, QuantArgs, SafetensorsShard, Tensor};
 pub use types::{ByteBudget, HeadIdx, LayerIdx, MemoryStats, RawDType, TensorShape, TokenId};
 
@@ -105,6 +109,12 @@ impl MlxBackend {
     #[must_use]
     pub fn check_abi() -> MlxAbiStatus {
         mlx_abi::probe_current_mlx_abi()
+    }
+
+    /// Resets MLX's peak GPU memory high-water mark so per-request `gpu_peak_gb` telemetry
+    /// measures the current request instead of the process-lifetime maximum.
+    pub fn reset_peak_memory(&self) {
+        ffi::raw::reset_peak_memory();
     }
 
     /// Initializes the Metal `libmlx` backend after verifying C++ ABI compatibility and GPU availability.

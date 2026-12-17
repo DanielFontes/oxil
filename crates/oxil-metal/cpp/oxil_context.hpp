@@ -1,0 +1,106 @@
+#pragma once
+
+#include "oxil_types.hpp"
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#endif
+
+namespace oxil::metal {
+
+struct GpuCaps {
+  std::string device_name;
+  std::uint32_t apple_family = 0;
+  std::uint32_t gpu_cores = 0;
+  std::uint32_t os_major = 0;
+  std::uint32_t os_minor = 0;
+  std::uint32_t os_patch = 0;
+  std::uint64_t recommended_working_set_bytes = 0;
+  bool has_metal32_bfloat = false;
+  bool has_metal4_queue = false;
+  bool has_metal4_nax = false;
+  bool has_residency_set = false;
+  bool binary_archive_active = false;
+  GpuTier tier = GpuTier::Apple78Metal31;
+};
+
+#ifdef __OBJC__
+
+// Clean-room singleton Metal 3.1/3.2/4.0 execution context (zero libmlx dependencies).
+class OxilContext {
+ public:
+  static OxilContext& instance();
+
+  id<MTLDevice> device() const noexcept { return device_; }
+  id<MTLCommandQueue> queue_m3() const noexcept { return queue_m3_; }
+#if OXIL_HAS_METAL4_SDK
+  id<MTL4CommandQueue> queue_m4() const noexcept API_AVAILABLE(macos(26.0)) { return queue_m4_; }
+#endif
+  const GpuCaps& caps() const noexcept { return caps_; }
+
+  // Fast lock-checked cache lookup without building shader source.
+  id<MTLComputePipelineState> find_pipeline(const std::string& cache_key) const;
+
+  // Compiles (or fetches from cache / MTLBinaryArchive) a compute pipeline state.
+  // `lang_ver`: 0 = default (3.1), 32 = Metal 3.2 (bfloat), 40 = Metal 4.0 (MPP NAX).
+  id<MTLComputePipelineState> get_pipeline(
+      const std::string& cache_key,
+      const char* source_utf8,
+      const char* fn_name_utf8,
+      std::uint32_t lang_ver = 31);
+
+  // Registers an externally owned MTLBuffer (or its parent MTLHeap if sub-allocated)
+  // in the static weights residency set (up to 85% working-set budget).
+  void pin_weight_buffer(id<MTLBuffer> buf);
+  void commit_weight_residency();
+  void clear_weight_residency();
+  std::uint64_t resident_weight_count() const;
+  std::uint64_t weight_residency_epoch() const;
+  bool weight_residency_capped() const;
+
+  // Attaches static weight residency set to a Metal 3 command buffer (no-op if unsupported).
+  void attach_residency_m3(id<MTLCommandBuffer> cb);
+
+  // Flushes any newly compiled pipelines into the atomic on-disk MTLBinaryArchive.
+  void flush_binary_archive();
+
+ private:
+  OxilContext();
+  void init_binary_archive();
+  void init_residency();
+
+  id<MTLDevice> device_ = nil;
+  id<MTLCommandQueue> queue_m3_ = nil;
+#if OXIL_HAS_METAL4_SDK
+  id<MTL4CommandQueue> queue_m4_ API_AVAILABLE(macos(26.0)) = nil;
+#endif
+  id<MTLBinaryArchive> archive_ = nil;
+  std::string archive_path_;
+  bool archive_dirty_ = false;
+
+  GpuCaps caps_;
+
+  mutable std::mutex pso_mu_;
+  std::unordered_map<std::string, id<MTLComputePipelineState>> pso_cache_;
+  mutable std::mutex archive_mu_;
+
+  mutable std::mutex res_mu_;
+  id weight_res_set_ = nil; // id<MTLResidencySet> on macOS 15+
+  std::unordered_map<const void*, std::uint64_t> weight_allocs_;
+  std::uint64_t weight_bytes_ = 0;
+  std::uint64_t max_residency_bytes_ = 0;
+  std::uint64_t res_epoch_ = 1;
+  bool weight_res_dirty_ = false;
+  bool weight_residency_capped_ = false;
+};
+
+#endif
+
+}  // namespace oxil::metal

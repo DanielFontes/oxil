@@ -1,0 +1,631 @@
+//! Clean-room direct Apple Metal 3.1/3.2/4.0 execution engine for OXIL hot decode (`zero libmlx`).
+
+mod ffi;
+
+pub use ffi::raw::{
+    DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
+    Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,
+    Qwen4PlanDesc, Qwen4PleDesc, Qwen4QsaDesc, Qwen4StepOut,
+};
+
+use thiserror::Error;
+
+/// Errors raised by the direct Metal execution engine.
+#[derive(Debug, Error)]
+pub enum MetalError {
+    /// Metal runtime, shader compilation, or argument validation failure.
+    #[error("oxil-metal error: {0}")]
+    Runtime(String),
+}
+
+impl From<cxx::Exception> for MetalError {
+    fn from(exc: cxx::Exception) -> Self {
+        Self::Runtime(exc.what().to_owned())
+    }
+}
+
+/// Hardware execution tier selected automatically for the current Apple Silicon GPU & macOS SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuTier {
+    /// Apple7/Apple8 (M1/M2): Metal 3.1 with dynamic-exponent FP16 MMA + FP32 accumulation.
+    Apple78Metal31,
+    /// Apple9 (M3/M4, macOS 15+): Metal 3.2 native `bfloat` + `simdgroup_bfloat8x8` + INT-pipe Q4.
+    Apple9Metal32,
+    /// Apple10/Apple11 (M5/M6, macOS 26.2+): Metal 4.0 + MPP Neural Accelerators (`uint4b_format`).
+    Apple10Metal4,
+}
+
+impl GpuTier {
+    /// Human-readable short identifier for `/health` and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apple78Metal31 => "apple7-8-metal3.1",
+            Self::Apple9Metal32 => "apple9-metal3.2",
+            Self::Apple10Metal4 => "apple10-metal4-nax",
+        }
+    }
+}
+
+/// Detected Apple Silicon Metal capabilities for the active host GPU.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MetalCaps {
+    /// Metal GPU device display name (e.g. `"Apple M1 Max"`).
+    pub device_name: String,
+    /// Apple GPU family generation (`7` = M1, `8` = M2, `9` = M3/M4, `10` = M5, `11` = M6).
+    pub apple_family: u32,
+    /// Hardware GPU core count read from IOKit.
+    pub gpu_cores: u32,
+    /// macOS major version.
+    pub os_major: u32,
+    /// macOS minor version.
+    pub os_minor: u32,
+    /// macOS patch version.
+    pub os_patch: u32,
+    /// Metal `recommendedMaxWorkingSetSize` in bytes.
+    pub recommended_working_set_bytes: u64,
+    /// `true` on Apple9+ running macOS 15+ (`bfloat` + `simdgroup_bfloat8x8`).
+    pub has_metal32_bfloat: bool,
+    /// `true` when `MTL4CommandQueue` is available at runtime (macOS 26+).
+    pub has_metal4_queue: bool,
+    /// `true` when Apple10+ Neural Accelerators (`mpp::tensor_ops::matmul2d`) are available.
+    pub has_metal4_nax: bool,
+    /// `true` when `MTLResidencySet` is active (macOS 15+).
+    pub has_residency_set: bool,
+    /// `true` when the persistent OS-build-keyed `MTLBinaryArchive` is active.
+    pub binary_archive_active: bool,
+    /// Selected execution tier.
+    pub tier: GpuTier,
+}
+
+/// Zero-copy raw Metal buffer handle + byte offset (guaranteed pinned by caller until completion).
+#[derive(Debug, Clone, Copy)]
+pub struct RawBuf {
+    /// Opaque `(__bridge void*)id<MTLBuffer>` pointer as `u64`.
+    pub mtl_buf: u64,
+    /// Byte offset inside `mtl_buf`.
+    pub offset: u64,
+}
+
+/// Result of a pure-Metal QGEMM bandwidth micro-benchmark.
+#[derive(Debug, Clone, Copy)]
+pub struct QgemmBenchResult {
+    /// Median kernel duration in microseconds.
+    pub median_us: f64,
+    /// Achieved effective memory bandwidth in `GB/s`.
+    pub achieved_gb_s: f64,
+    /// Whether the Metal 4 command queue path was exercised.
+    pub used_metal4: bool,
+}
+
+/// Probes host Apple Silicon Metal 3.1/3.2/4.0 capabilities.
+#[must_use]
+pub fn probe_caps() -> MetalCaps {
+    let r = ffi::raw::oxil_metal_probe_caps();
+    let tier = match r.tier {
+        2 => GpuTier::Apple10Metal4,
+        1 => GpuTier::Apple9Metal32,
+        _ => GpuTier::Apple78Metal31,
+    };
+    MetalCaps {
+        device_name: r.device_name,
+        apple_family: r.apple_family,
+        gpu_cores: r.gpu_cores,
+        os_major: r.os_major,
+        os_minor: r.os_minor,
+        os_patch: r.os_patch,
+        recommended_working_set_bytes: r.recommended_working_set_bytes,
+        has_metal32_bfloat: r.has_metal32_bfloat,
+        has_metal4_queue: r.has_metal4_queue,
+        has_metal4_nax: r.has_metal4_nax,
+        has_residency_set: r.has_residency_set,
+        binary_archive_active: r.binary_archive_active,
+        tier,
+    }
+}
+
+/// Compiles core pipelines and flushes the persistent `MTLBinaryArchive`.
+#[must_use]
+pub fn selftest() -> bool {
+    ffi::raw::oxil_metal_selftest()
+}
+
+/// Compiles every direct `Qwen4` Metal pipeline (`BF16` and `F16`) and flushes the binary archive.
+#[must_use]
+pub fn qwen4_selftest() -> bool {
+    ffi::raw::oxil_metal_qwen4_selftest()
+}
+
+/// Registers an externally pinned `MTLBuffer` (or its parent `MTLHeap`) in the weight residency set.
+pub fn pin_weight_buffer(mtl_buf: u64) {
+    ffi::raw::oxil_metal_pin_weight(mtl_buf);
+}
+
+/// Commits pending weight residency allocations and requests GPU residency.
+pub fn commit_weight_residency() {
+    ffi::raw::oxil_metal_commit_weights();
+}
+
+/// Clears all allocations from the weight residency set.
+pub fn clear_weight_residency() {
+    ffi::raw::oxil_metal_clear_weights();
+}
+
+/// Returns the number of unique allocations pinned in the weight residency set.
+#[must_use]
+pub fn resident_weight_count() -> u64 {
+    ffi::raw::oxil_metal_resident_count()
+}
+
+/// Executes a single zero-copy affine QGEMM over externally pinned `MTLBuffer`s (`1 <= M <= 8`).
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+pub fn qgemm_raw(
+    x: RawBuf,
+    w: RawBuf,
+    scales: RawBuf,
+    biases: RawBuf,
+    y: RawBuf,
+    m: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    group_size: u32,
+    prefix_rows: u32,
+    tail_start: u32,
+    prefer_metal4: bool,
+) -> Result<(), MetalError> {
+    ffi::raw::oxil_metal_qgemm_raw(
+        x.mtl_buf,
+        x.offset,
+        w.mtl_buf,
+        w.offset,
+        scales.mtl_buf,
+        scales.offset,
+        biases.mtl_buf,
+        biases.offset,
+        y.mtl_buf,
+        y.offset,
+        m,
+        n,
+        k,
+        bits,
+        group_size,
+        prefix_rows,
+        tail_start,
+        prefer_metal4,
+    )?;
+    Ok(())
+}
+
+/// Executes 2-stage fused `lm_head + tile-argmax` returning `m` greedy token IDs (`0` 8 MB DRAM write).
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+pub fn lm_head_argmax_raw(
+    x: RawBuf,
+    w: RawBuf,
+    scales: RawBuf,
+    biases: RawBuf,
+    m: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    group_size: u32,
+    prefer_metal4: bool,
+) -> Result<Vec<u32>, MetalError> {
+    Ok(ffi::raw::oxil_metal_lm_head_argmax_raw(
+        x.mtl_buf,
+        x.offset,
+        w.mtl_buf,
+        w.offset,
+        scales.mtl_buf,
+        scales.offset,
+        biases.mtl_buf,
+        biases.offset,
+        m,
+        n,
+        k,
+        bits,
+        group_size,
+        prefer_metal4,
+    )?)
+}
+
+/// Executes an entire `DFlash2` step (optional context KV scatter + 5 decoder layers +
+/// single-pass narrow-vocab `lm_head` + GPU Top-16 + bilinear selector) in ONE Metal 3/4 CB.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn dflash_step(
+    plan: &DFlashPlanDesc,
+    ctx_hidden: Option<RawBuf>,
+    ctx_is_f16: bool,
+    n_ctx: u32,
+    write_head: u32,
+    start_pos: i32,
+    ring_k_bufs: &[u64],
+    ring_k_offs: &[u64],
+    ring_v_bufs: &[u64],
+    ring_v_offs: &[u64],
+    ring_is_f16: bool,
+    max_ctx: u32,
+    new_ctx_len: u32,
+    anchor_id: u32,
+    pos_offset: i32,
+    vocab_prefix: u32,
+    vocab_tail_start: u32,
+    vocab_sub_n: u32,
+    prefer_metal4: bool,
+) -> Result<DFlashStepOut, MetalError> {
+    let (cb, co) = ctx_hidden.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_dflash_step(
+        plan,
+        cb,
+        co,
+        ctx_is_f16,
+        n_ctx,
+        write_head,
+        start_pos,
+        ring_k_bufs,
+        ring_k_offs,
+        ring_v_bufs,
+        ring_v_offs,
+        ring_is_f16,
+        max_ctx,
+        new_ctx_len,
+        anchor_id,
+        pos_offset,
+        vocab_prefix,
+        vocab_tail_start,
+        vocab_sub_n,
+        prefer_metal4,
+    )?)
+}
+
+/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 8`, linear or
+/// 2-branch speculative tree) using 2-CB Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` =
+/// Layers `4..39` + Final HC + fused `lm_head + tile-argmax`).
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn qwen4_forward_step(
+    plan: &Qwen4PlanDesc,
+    caches: &[Qwen4LayerCacheDesc],
+    tok_ids: &[u32],
+    trunk_len: u32,
+    fork_idx: u32,
+    ple_emb: Option<(RawBuf, bool)>,
+    tap_layers: &[u32],
+    tap_mode: u32,
+    logits_out: Option<RawBuf>,
+    oracle_out: Option<RawBuf>,
+    hidden_out: Option<RawBuf>,
+    in_place_commit: bool,
+    prefer_metal4: bool,
+) -> Result<Qwen4StepOut, MetalError> {
+    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    let (or_b, or_o) = oracle_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    let (hd_b, hd_o) = hidden_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_qwen4_forward_step(
+        plan,
+        caches,
+        tok_ids,
+        trunk_len,
+        fork_idx,
+        pe_b,
+        pe_o,
+        pe_f16,
+        tap_layers,
+        tap_mode,
+        lg_b,
+        lg_o,
+        or_b,
+        or_o,
+        hd_b,
+        hd_o,
+        in_place_commit,
+        prefer_metal4,
+    )?)
+}
+
+/// Commits the winning speculative path `commit_indices` across all 30 GDN + 1 PLE + 10 QSA
+/// layers (plus optional owned tap gather) in ONE Metal 3/4 Command Buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_commit_step(
+    plan: &Qwen4PlanDesc,
+    caches: &[Qwen4LayerCacheDesc],
+    commit_indices: &[u32],
+    trunk_len: u32,
+    fork_idx: u32,
+    expected_snap_gen: u64,
+    taps_out: Option<RawBuf>,
+    prefer_metal4: bool,
+    sync_wait: bool,
+) -> Result<Qwen4CommitOut, MetalError> {
+    let (tp_b, tp_o) = taps_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_qwen4_commit_step(
+        plan,
+        caches,
+        commit_indices,
+        trunk_len,
+        fork_idx,
+        expected_snap_gen,
+        tp_b,
+        tp_o,
+        prefer_metal4,
+        sync_wait,
+    )?)
+}
+
+/// Drains any pending asynchronous Metal 3 commit CB before MLX reads target caches or taps.
+pub fn qwen4_sync() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_qwen4_sync()?)
+}
+
+/// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).
+/// `variant`: `0` = `sram_f32`/`qmv_l12`, `1` = `mma_wk4`, `2` = fused `lm_head + tile_argmax`.
+#[allow(clippy::too_many_arguments)]
+pub fn bench_qgemm(
+    m: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    group_size: u32,
+    iters: u32,
+    prefer_metal4: bool,
+    variant: u32,
+) -> Result<QgemmBenchResult, MetalError> {
+    let r =
+        ffi::raw::oxil_metal_bench_qgemm(m, n, k, bits, group_size, iters, prefer_metal4, variant)?;
+    Ok(QgemmBenchResult {
+        median_us: r.median_us,
+        achieved_gb_s: r.achieved_gb_s,
+        used_metal4: r.used_metal4,
+    })
+}
+
+/// Verifies exact numerical parity (`rel_l2` vs CPU FP32 reference, including 500x SwiGLU outliers).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_qgemm_parity(
+    m: u32,
+    n: u32,
+    k: u32,
+    bits: u32,
+    group_size: u32,
+    prefer_metal4: bool,
+    variant: u32,
+) -> Result<f64, MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_parity(
+        m,
+        n,
+        k,
+        bits,
+        group_size,
+        prefer_metal4,
+        variant,
+    )?)
+}
+
+/// Verifies Apple9/10 shader compilation and GPU-vs-CPU parity across v0.1.8 Direct Metal kernels.
+pub fn verify_v018_kernels() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_v018_kernels()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_caps_parity_and_qgemm_shootout() -> Result<(), MetalError> {
+        let caps = probe_caps();
+        eprintln!(
+            "oxil-metal caps: {} (Apple{}, {} cores, macOS {}.{}.{}, tier={}, m4_q={}, m4_nax={}, res={}, arch={})",
+            caps.device_name,
+            caps.apple_family,
+            caps.gpu_cores,
+            caps.os_major,
+            caps.os_minor,
+            caps.os_patch,
+            caps.tier.as_str(),
+            caps.has_metal4_queue,
+            caps.has_metal4_nax,
+            caps.has_residency_set,
+            caps.binary_archive_active,
+        );
+        assert!(selftest(), "oxil-metal core pipeline selftest failed");
+        assert!(
+            qwen4_selftest(),
+            "oxil-metal qwen4 pipeline selftest failed"
+        );
+
+        // 1. Strict numerical parity vs CPU FP32 reference (with 500x outliers!) across M3 & M4.
+        for &use_m4 in if caps.has_metal4_queue {
+            &[false, true][..]
+        } else {
+            &[false][..]
+        } {
+            for &bits in &[2u32, 3, 4, 5, 6, 8] {
+                for &(rows, var, tag, tol) in &[
+                    (1u32, 0u32, "qmv_l1", 5e-3),
+                    (1, 2, "argmax_l1", 5e-3),
+                    (2, 0, "qmv_l2", 5e-3),
+                    (8, 0, "mma_m8", 8e-3),
+                    (8, 1, "mma_wn4", 8e-3),
+                    (8, 2, "argmax_m8", 8e-3),
+                    (12, 0, "mma_m12", 8e-3),
+                    (12, 1, "mma_wn12", 8e-3),
+                    (12, 2, "argmax_m12", 8e-3),
+                    (16, 0, "mma_m16", 8e-3),
+                    (16, 1, "mma_wn16", 8e-3),
+                    (16, 2, "argmax_m16", 8e-3),
+                ] {
+                    let rel_err = verify_qgemm_parity(rows, 128, 512, bits, 64, use_m4, var)?;
+                    assert!(rel_err < tol, "{tag} Q{bits} parity failed: {rel_err}");
+                }
+            }
+        }
+
+        // 2. Microbenchmark across key Qwen4 Q3/Q4/Q8 shapes (`L = 1, 8, 12, 16`).
+        let shapes = [
+            (
+                "GDN in_proj_all Q4 L=8",
+                8u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q4 L=12",
+                12u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q4 L=16",
+                16u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q3 L=8",
+                8u32,
+                12352u32,
+                2048u32,
+                3u32,
+                64u32,
+            ),
+            (
+                "QSA qkv_idx     Q4 L=8",
+                8u32,
+                9856u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN out_proj    Q4 L=8",
+                8u32,
+                2048u32,
+                4096u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head argmax  Q4 L=8",
+                8u32,
+                151_936_u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head argmax  Q4 L=12",
+                12u32,
+                151_936_u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head argmax  Q4 L=16",
+                16u32,
+                151_936_u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head argmax  Q3 L=8",
+                8u32,
+                151_936_u32,
+                2048u32,
+                3u32,
+                64u32,
+            ),
+            (
+                "lm_head         Q4 L=1",
+                1u32,
+                151_936_u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head         Q3 L=1",
+                1u32,
+                151_936_u32,
+                2048u32,
+                3u32,
+                64u32,
+            ),
+        ];
+        for (label, m, n, k, bits, gs) in shapes {
+            let var = if label.contains("argmax") { 2u32 } else { 0u32 };
+            let r = bench_qgemm(m, n, k, bits, gs, 6, false, var)?;
+            eprintln!(
+                "  {label:<24} | {:6.1}us ({:5.1} GB/s)",
+                r.median_us, r.achieved_gb_s
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skinny_and_mma_exact_parity_all_shapes() -> Result<(), MetalError> {
+        for &(m, n, k, gs) in &[
+            (1u32, 128u32, 256u32, 64u32),
+            (3, 128, 256, 64),
+            (4, 128, 256, 64),
+            (5, 128, 256, 64),
+            (8, 128, 256, 64),
+            (4, 1024, 512, 64),
+            (8, 1024, 512, 64),
+            (8, 128, 256, 32),
+            (8, 128, 256, 128),
+        ] {
+            for &bits in &[3u32, 4, 5, 6, 8] {
+                let err_auto = verify_qgemm_parity(m, n, k, bits, gs, false, 0)?;
+                let err_wn4 = verify_qgemm_parity(m, n, k, bits, gs, false, 1)?;
+                let err_sk = if m >= 3 && bits != 6 {
+                    verify_qgemm_parity(m, n, k, bits, gs, false, 7)?
+                } else {
+                    0.0
+                };
+                if m == 8 && k == 256 && gs == 64 {
+                    eprintln!(
+                        "  Q{bits} m={m} n={n} k={k}: auto={err_auto:.6} wn4={err_wn4:.6} skinny={err_sk:.6}"
+                    );
+                }
+                assert!(
+                    err_auto < 6e-3,
+                    "auto Q{bits} m={m} n={n} k={k} gs={gs}: {err_auto}"
+                );
+                assert!(
+                    err_wn4 < 6e-3,
+                    "wn4 Q{bits} m={m} n={n} k={k} gs={gs}: {err_wn4}"
+                );
+                if m >= 3 && bits != 6 {
+                    assert!(
+                        err_sk < 6e-3,
+                        "skinny Q{bits} m={m} n={n} k={k} gs={gs}: {err_sk}"
+                    );
+                }
+            }
+        }
+        // Also verify L=1 FP32 argmax (`var=2`), L=8 MMA argmax (`var=2`), & L=8 skinny argmax (`var=8`).
+        for &bits in &[3u32, 4, 5, 6, 8] {
+            let _ = verify_qgemm_parity(1, 256, 256, bits, 64, false, 2)?;
+            let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 2)?;
+            if bits != 6 {
+                let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 8)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
+        verify_v018_kernels()
+    }
+}

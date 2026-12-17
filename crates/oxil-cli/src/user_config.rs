@@ -5,11 +5,12 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkpoint_info::{inspect_checkpoint_dir, parse_bits_label};
 use crate::discover::{
     expand_tilde, home_dir, normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir,
     unified_ram_bytes,
 };
-use crate::profiles::format_ple_resolution;
+use crate::profiles::format_ple_resolution_for_model;
 use crate::server::{ServerConfig, parse_env_bool};
 use crate::update;
 
@@ -143,11 +144,16 @@ fn build_server_rows(
     active: &ServerConfig,
     file_cfg: &UserConfig,
 ) -> Vec<(&'static str, String, &'static str)> {
-    let model_val = active
+    let active_model_path = active
         .model_dir
         .clone()
-        .or_else(|| resolve_model_dir(active).ok())
-        .map_or_else(|| "(not found)".to_owned(), |p| p.display().to_string());
+        .or_else(|| resolve_model_dir(active).ok());
+    let active_model_bits = active_model_path
+        .as_deref()
+        .and_then(|p| inspect_checkpoint_dir(p).bits_label)
+        .and_then(|l| parse_bits_label(&l));
+    let model_val =
+        active_model_path.map_or_else(|| "(not found)".to_owned(), |p| p.display().to_string());
     let dflash_val = if active.no_dflash {
         "(disabled)".to_owned()
     } else {
@@ -198,9 +204,10 @@ fn build_server_rows(
         ),
         (
             "ple_offload",
-            format_ple_resolution(
+            format_ple_resolution_for_model(
                 &active.ple_offload,
                 unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024)),
+                active_model_bits,
             ),
             src("OXIL_PLE_OFFLOAD", file_cfg.ple_offload.is_some()),
         ),

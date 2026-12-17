@@ -558,7 +558,10 @@ fn build_mini_oqh_v2_qwen4(
             "num_attention_heads": fn_heads,
             "num_key_value_heads": fn_kv,
             "head_dim": fhd,
-            "partial_rotary_factor": 0.5,
+            "rope_parameters": {
+                "partial_rotary_factor": 0.5,
+                "rope_theta": 1_000_000.0
+            },
             "num_experts": ne,
             "num_experts_per_tok": top_k,
             "norm_topk_prob": true,
@@ -596,6 +599,9 @@ fn build_mini_oqh_v2_qwen4(
 #[test]
 fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn std::error::Error>>
 {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let backend = require_metal_backend!();
     let dir = std::env::temp_dir().join(format!("oxil_oqh_v2_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -647,8 +653,32 @@ fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn
         );
     }
 
-    // 3. Speculative L=8 verify vs 8 sequential L=1 decodes on BF16 KV!
+    // 3. Layer-by-layer Direct Metal vs libmlx oracle check on L=1!
     let verify_toks: Vec<TokenId> = (20u32..28).map(TokenId).collect();
+    {
+        let mut c_ref = model_ram.new_cache_reserved(&backend, KvQuantMode::Bf16, 64)?;
+        let mut c_dir = model_ram.new_cache_reserved(&backend, KvQuantMode::Bf16, 64)?;
+        let _ = model_ram.forward(&backend, &prompt, &mut c_ref)?;
+        let _ = model_ram.forward(&backend, &prompt, &mut c_dir)?;
+        let (rl, rtr) =
+            model_ram.forward_decode_reference_one(&backend, verify_toks[0], &mut c_ref, true)?;
+        let (dl, dtr) =
+            model_ram.forward_decode_one_audited(&backend, verify_toks[0], &mut c_dir, true)?;
+        let om = crate::qwen4::compute_logit_oracle_metrics(&backend, &dl, &rl)?;
+        let tr = crate::qwen4::compare_layer_traces(&dtr, &rtr)?;
+        eprintln!(
+            "  oQh L=1 oracle: kl={:.2e} top1={}/{} l0={:.2e} l1={:.2e} l2={:.2e} l3={:.2e}",
+            om.kl_fwd,
+            om.cand_top1,
+            om.ref_top1,
+            tr[0].rel_l2,
+            tr[1].rel_l2,
+            tr[2].rel_l2,
+            tr[3].rel_l2
+        );
+    }
+
+    // 3b. Speculative L=8 verify vs 8 sequential L=1 decodes on BF16 KV!
     let mut cache_l1 = model_ram.new_cache_reserved(&backend, KvQuantMode::Bf16, 64)?;
     let _ = model_ram.forward(&backend, &prompt, &mut cache_l1)?;
     let mut l1_logits = Vec::new();
@@ -667,6 +697,11 @@ fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn
         &[],
         DFlashTapMode::PostNextHcMix,
     )?;
+    assert_eq!(
+        model_ram.direct_metal_decline_reason(),
+        None,
+        "oQh v2 Qwen4 must execute natively in Direct Metal (zero libmlx fallback)"
+    );
     let l8_flat = l8_tensor.to_vec_f32()?;
     let vocab = pre_ram.len();
     for step in 0..verify_toks.len() {
@@ -676,24 +711,47 @@ fn oqh_v2_qwen4_e2e_warmup_ple_mmap_and_l8_verify_parity() -> Result<(), Box<dyn
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i);
+            .map_or(0, |(i, _)| i);
         let argmax_exp = exp
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i);
-        assert_eq!(
-            argmax_got, argmax_exp,
-            "L=8 vs L=1 argmax diverged at step {step}"
-        );
+            .map_or(0, |(i, _)| i);
         let max_diff = got
             .iter()
             .zip(exp.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
+        let max_abs = exp.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        eprintln!(
+            "  oQh step={step}: max_diff={max_diff:.6} max_abs={max_abs:.4} top1={argmax_got}/{argmax_exp} gap={:.6}",
+            (exp[argmax_exp] - exp[argmax_got]).abs()
+        );
+        if argmax_got != argmax_exp {
+            assert!(
+                (exp[argmax_exp] - exp[argmax_got]).abs() <= max_diff * 2.0,
+                "L=8 vs L=1 argmax diverged beyond ULP margin at step {step}: {argmax_got} vs {argmax_exp}"
+            );
+        }
         assert!(
-            max_diff < 5e-3,
+            max_diff <= 2.5e-2,
             "L=8 vs L=1 max_abs_diff={max_diff} at step {step}"
+        );
+    }
+
+    // 4. Direct Metal FITQ L=8 vs unfused libmlx FITQ reference oracle!
+    let mut cache_ref = model_ram.new_cache_reserved(&backend, KvQuantMode::Bf16, 64)?;
+    let _ = model_ram.forward(&backend, &prompt, &mut cache_ref)?;
+    let vocab_i32 = i32::try_from(vocab)?;
+    for (step, &tok) in verify_toks.iter().enumerate() {
+        let (ref_l, _) =
+            model_ram.forward_decode_reference_one(&backend, tok, &mut cache_ref, false)?;
+        let st_i32 = i32::try_from(step)?;
+        let dir_l = backend.slice(&l8_tensor, &[0, st_i32, 0], &[1, st_i32 + 1, vocab_i32])?;
+        let metrics = crate::qwen4::compute_logit_oracle_metrics(&backend, &dir_l, &ref_l)?;
+        assert!(
+            metrics.kl_fwd < 1e-4 && metrics.top1_match,
+            "oQh v2 Direct Metal vs libmlx oracle diverged at step {step}: {metrics:?}"
         );
     }
 

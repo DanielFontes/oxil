@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cache;
-use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir};
+use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir, parse_bits_label};
 use crate::client;
 use crate::discover::{
     find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
-    macos_version, normalize_checkpoint_path, same_path, sysctl_string, unified_ram_bytes,
+    macos_version, normalize_checkpoint_path, same_path, sysctl_string, system_cmd,
+    unified_ram_bytes,
 };
 use crate::profiles::{
-    HardwareTier, PLE_AUTO_MMAP_THRESHOLD_GIB, render_memory_advisor, render_trellis_opt_in_hint,
+    HardwareTier, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB,
+    render_memory_advisor, render_trellis_opt_in_hint,
 };
 use crate::server::{self, ServerConfig};
 use crate::update;
@@ -374,7 +376,7 @@ fn check_libmlx() -> CheckRow {
 
     if lib_label.is_none()
         && let Some(bin) = &server_bin
-        && let Ok(out) = Command::new("otool")
+        && let Ok(out) = system_cmd("/usr/bin/otool", "otool")
             .args(["-L", &bin.display().to_string()])
             .output()
         && out.status.success()
@@ -524,12 +526,17 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
     let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
     let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
     let ple_mode = cfg.ple_offload.trim();
-    let effective_mmap = ple_mode.eq_ignore_ascii_case("mmap")
-        || (ple_mode.eq_ignore_ascii_case("auto")
-            && ram_gib.is_some_and(|g| g <= PLE_AUTO_MMAP_THRESHOLD_GIB));
 
     if let Some(dir) = active_dir {
         let probe = inspect_checkpoint_dir(dir);
+        let model_bits = probe.bits_label.as_deref().and_then(parse_bits_label);
+        let effective_mmap = ple_mode.eq_ignore_ascii_case("mmap")
+            || (ple_mode.eq_ignore_ascii_case("auto")
+                && ram_gib.is_some_and(|g| {
+                    g <= PLE_AUTO_MMAP_THRESHOLD_GIB
+                        || (g <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
+                            && matches!(model_bits, Some(b) if b >= 6))
+                }));
         let base_detail = format!(
             "{total} Qwen4 model(s) (active: {active_name} [{}]) | {spec_note}",
             probe.format.badge()
@@ -618,8 +625,12 @@ fn check_server_port(cfg: &ServerConfig) -> CheckRow {
         let ple = h.ple_offload.as_deref().unwrap_or("-");
         let ram = format_bytes(h.phys_footprint_bytes);
         let pres = h.memory_pressure.as_deref().unwrap_or("Normal");
+        let backend = h
+            .decode_backend
+            .as_deref()
+            .map_or_else(String::new, |b| format!(" | backend={b}"));
         let detail = format!(
-            "running at {} | model={model} | kv={kv} | ple={ple} | ram={ram} ({pres})",
+            "running at {} | model={model}{backend} | kv={kv} | ple={ple} | ram={ram} ({pres})",
             cfg.base_url()
         );
         if let Some(msg) =
@@ -706,7 +717,7 @@ fn check_disk_and_cache(cfg: &ServerConfig) -> CheckRow {
 }
 
 fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let out = Command::new("df")
+    let out = system_cmd("/bin/df", "df")
         .args(["-k", &path.display().to_string()])
         .output()
         .ok()?;

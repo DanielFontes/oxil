@@ -559,6 +559,9 @@ impl Drop for TempDirGuard {
 #[test]
 fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let backend = require_metal_backend!();
     let guard = TempDirGuard::new("e2e")?;
     let dir = guard.path();
@@ -613,10 +616,10 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
     let p_ram = model_ram
         .forward(&backend, &prompt, &mut c_ram)?
         .to_vec_f32()?;
-    let (_, p_max) = rel_l2_and_max(&p_mmap, &p_ram);
     assert_eq!(
-        p_max, 0.0,
-        "FITQ int8row PLE mmap vs ram prefill must be bit-exact"
+        rel_l2_and_max(&p_mmap, &p_ram).1,
+        0.0,
+        "FITQ PLE prefill mmap != ram"
     );
 
     let (v_mmap, _, _, taps_mmap) = model_mmap.forward_verify_batch_tapped(
@@ -633,22 +636,19 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
         &[1, 3],
         DFlashTapMode::PostNextHcMix,
     )?;
+    assert_eq!(
+        model_ram.direct_metal_decline_reason(),
+        None,
+        "native .fitq must run Direct Metal"
+    );
     let (_, v_max) = rel_l2_and_max(&v_mmap.to_vec_f32()?, &v_ram.to_vec_f32()?);
-    let taps_mmap_vec = taps_mmap.ok_or("missing mmap taps")?.to_vec_f32()?;
-    let taps_ram_vec = taps_ram.ok_or("missing ram taps")?.to_vec_f32()?;
-    let (_, t_max) = rel_l2_and_max(&taps_mmap_vec, &taps_ram_vec);
-    assert_eq!(
-        v_max, 0.0,
-        "FITQ int8row PLE mmap vs ram verify logits must be bit-exact"
+    let (_, t_max) = rel_l2_and_max(
+        &taps_mmap.ok_or("missing mmap taps")?.to_vec_f32()?,
+        &taps_ram.ok_or("missing ram taps")?.to_vec_f32()?,
     );
-    assert_eq!(
-        t_max, 0.0,
-        "FITQ int8row PLE mmap vs ram verify taps must be bit-exact"
-    );
-    assert!(
-        model_mmap.ple_cache_stats().is_some_and(|s| s.entries > 0),
-        "expected populated FITQ PLE LRU cache"
-    );
+    assert_eq!(v_max, 0.0, "FITQ PLE verify logits mmap != ram");
+    assert_eq!(t_max, 0.0, "FITQ PLE verify taps mmap != ram");
+    assert!(model_mmap.ple_cache_stats().is_some_and(|s| s.entries > 0));
 
     // 5. Verify batch (L=8) vs 8x sequential decode (L=1) parity across mixed-code MoE + plain8.
     let mut c_l1 = model_ram.new_cache_with_kv_mode(KvQuantMode::Bf16);
@@ -682,6 +682,22 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
         "expected >= 7/8 exact argmax matches, got {exact_argmax_hits}"
     );
 
+    // 5b. Direct Metal FITQ L=8 vs unfused libmlx FITQ reference oracle!
+    let mut c_ref = model_ram.new_cache_with_kv_mode(KvQuantMode::Bf16);
+    let _ = model_ram.forward(&backend, &prompt, &mut c_ref)?;
+    let vocab_i32 = i32::try_from(vocab)?;
+    for (step, &tok) in draft.iter().enumerate() {
+        let (ref_l, _) =
+            model_ram.forward_decode_reference_one(&backend, tok, &mut c_ref, false)?;
+        let st_i32 = i32::try_from(step)?;
+        let dir_l = backend.slice(&v_ram, &[0, st_i32, 0], &[1, st_i32 + 1, vocab_i32])?;
+        let metrics = crate::qwen4::compute_logit_oracle_metrics(&backend, &dir_l, &ref_l)?;
+        assert!(
+            metrics.kl_fwd < 1e-4 && metrics.top1_match,
+            "native .fitq Direct Metal vs libmlx oracle diverged at step {step}: {metrics:?}"
+        );
+    }
+
     // 6. Bundled MTP draft model executes prefill + 1 draft step cleanly on native `.fitq`.
     let mut t_cache = model_mmap.new_cache_with_kv_mode(KvQuantMode::Bf16);
     let mut mtp_cache = mtp.new_cache(KvQuantMode::Bf16);
@@ -709,38 +725,39 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
 #[test]
 fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dyn std::error::Error>>
 {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let backend = require_metal_backend!();
 
     // A. `packedrow` PLE mmap == ram bit-exact + `packedrow` embed_tokens forward_small_batch parity.
+    let load_opts = |ple_backing, ple_row_cache_bytes| Qwen4LoadOptions {
+        ple_backing,
+        ple_row_cache_bytes,
+        vision_mode: ResolvedVisionMode::Off,
+    };
     let guard_pr = TempDirGuard::new("packedrow")?;
     let dir_pr = guard_pr.path();
     build_native_fitq_qwen4(dir_pr, true, false)?;
     let _ = FitqFile::open(dir_pr, true)?;
-    let m_mmap = Qwen4MoeModel::load_with_options(
-        dir_pr,
-        Qwen4LoadOptions {
-            ple_backing: ResolvedPleBacking::Mmap,
-            ple_row_cache_bytes: 512 * 1024,
-            vision_mode: ResolvedVisionMode::Off,
-        },
-    )?;
-    let m_ram = Qwen4MoeModel::load_with_options(
-        dir_pr,
-        Qwen4LoadOptions {
-            ple_backing: ResolvedPleBacking::Ram,
-            ple_row_cache_bytes: 0,
-            vision_mode: ResolvedVisionMode::Off,
-        },
-    )?;
+    let m_mmap =
+        Qwen4MoeModel::load_with_options(dir_pr, load_opts(ResolvedPleBacking::Mmap, 512 * 1024))?;
+    let m_ram = Qwen4MoeModel::load_with_options(dir_pr, load_opts(ResolvedPleBacking::Ram, 0))?;
     let ids = [TokenId(3), TokenId(7), TokenId(11), TokenId(19)];
     let mut c1 = m_mmap.new_cache_with_kv_mode(KvQuantMode::Bf16);
     let mut c2 = m_ram.new_cache_with_kv_mode(KvQuantMode::Bf16);
     let o1 = m_mmap.forward(&backend, &ids, &mut c1)?.to_vec_f32()?;
     let o2 = m_ram.forward(&backend, &ids, &mut c2)?.to_vec_f32()?;
-    let (_, max_d) = rel_l2_and_max(&o1, &o2);
     assert_eq!(
-        max_d, 0.0,
-        "FITQ packedrow PLE mmap vs ram must be bit-exact"
+        rel_l2_and_max(&o1, &o2).1,
+        0.0,
+        "packedrow PLE mmap vs ram mismatch"
+    );
+    let _ = m_ram.forward(&backend, &[TokenId(19)], &mut c2)?;
+    assert_eq!(
+        m_ram.direct_metal_decline_reason(),
+        None,
+        "packedrow must run Direct Metal"
     );
 
     let idx_i32 = [0i32, 5, 17, 127];
@@ -753,7 +770,7 @@ fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dy
     assert_eq!(
         rel_l2_and_max(&emb_full, &emb_sb).1,
         0.0,
-        "packedrow small_batch must match full forward"
+        "packedrow small_batch mismatch"
     );
 
     // B. Hybrid directory containing both `.fitq` and `model.safetensors` is rejected cleanly.
@@ -767,16 +784,10 @@ fn fitq_packedrow_ple_mmap_and_anti_oom_and_hybrid_guards() -> Result<(), Box<dy
     let guard_ex = TempDirGuard::new("exact_ple")?;
     let dir_ex = guard_ex.path();
     build_native_fitq_qwen4(dir_ex, false, true)?;
-    let oom_err = Qwen4MoeModel::load_with_options(
-        dir_ex,
-        Qwen4LoadOptions {
-            ple_backing: ResolvedPleBacking::Mmap,
-            ple_row_cache_bytes: 512 * 1024,
-            vision_mode: ResolvedVisionMode::Off,
-        },
-    )
-    .err()
-    .ok_or("expected anti-OOM refusal on exact PLE shards")?;
+    let oom_err =
+        Qwen4MoeModel::load_with_options(dir_ex, load_opts(ResolvedPleBacking::Mmap, 512 * 1024))
+            .err()
+            .ok_or("expected anti-OOM refusal on exact PLE shards")?;
     assert!(matches!(oom_err, ModelError::UnsupportedFormat(_)));
     Ok(())
 }

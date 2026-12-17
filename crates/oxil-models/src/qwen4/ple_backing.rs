@@ -8,7 +8,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, Tensor, TensorShape};
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::{MmapFitqTable, TrellisCode, gather_sharded_fitq_rows};
-use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
+use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows_shaped};
 use crate::qwen4::hypic_probe::concat_axis;
 use crate::qwen4::ple_config::ResolvedPleBacking;
 use crate::row_cache::{QuantizedRowCache, RowCacheStats};
@@ -223,11 +223,15 @@ impl PleBacking {
                         resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
                     lookups.push((tid, local_id));
                 }
-                let flat = {
-                    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    gather_sharded_rows(backend, tables, &lookups, Some(&mut guard))?
-                };
-                Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?])?)
+                let shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                gather_sharded_rows_shaped(
+                    backend,
+                    tables,
+                    &lookups,
+                    Some(&mut guard),
+                    Some(&shape),
+                )
             }
             Self::MmapFitq {
                 shard_offsets,
@@ -394,19 +398,35 @@ fn lookup_ram_small_batch(
             ple_embed_dim,
         );
     }
-    let mut w_rows = Vec::with_capacity(flat_ids.len());
-    let mut s_rows = Vec::with_capacity(flat_ids.len());
-    let mut b_rows = Vec::with_capacity(flat_ids.len());
-    let mut spec: Option<(i32, i32, &str, bool)> = None;
-    for &global_id in flat_ids {
+    let mut per_shard: BTreeMap<usize, (Vec<usize>, Vec<i32>)> = BTreeMap::new();
+    for (flat_pos, &global_id) in flat_ids.iter().enumerate() {
         let (shard_idx, local_usize) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
+        let entry = per_shard.entry(shard_idx).or_default();
+        entry.0.push(flat_pos);
+        entry.1.push(to_i32(local_usize)?);
+    }
+    let mut w_rows = Vec::with_capacity(per_shard.len());
+    let mut s_rows = Vec::with_capacity(per_shard.len());
+    let mut b_rows = Vec::with_capacity(per_shard.len());
+    let mut inv_perm = vec![0_i32; flat_ids.len()];
+    let mut packed_idx = 0usize;
+    let mut spec: Option<(i32, i32, &str, bool)> = None;
+    for (shard_idx, (positions, local_ids)) in per_shard {
         let shard = shards.get(shard_idx).ok_or_else(|| {
             ModelError::InvalidShape(format!("PLE shard index {shard_idx} out of bounds"))
         })?;
-        let local_id = to_i32(local_usize)?;
-        let Some((wr, sr, br, gs, bits, mode)) = shard.slice_quantized_row(backend, local_id)?
-        else {
-            return Ok(None);
+        let (wr, sr, br, gs, bits, mode) = if local_ids.len() == 1 {
+            let Some(parts) = shard.slice_quantized_row(backend, local_ids[0])? else {
+                return Ok(None);
+            };
+            parts
+        } else {
+            let idx_t =
+                backend.tensor_from_i32(&local_ids, &TensorShape::new(vec![local_ids.len()]))?;
+            let Some(parts) = shard.take_quantized_rows(backend, &idx_t)? else {
+                return Ok(None);
+            };
+            parts
         };
         let has_bias = br.is_some();
         if let Some(prev) = spec {
@@ -421,6 +441,10 @@ fn lookup_ram_small_batch(
         if let Some(b) = br {
             b_rows.push(b);
         }
+        for flat_pos in positions {
+            inv_perm[flat_pos] = to_i32(packed_idx)?;
+            packed_idx += 1;
+        }
     }
     let Some((group_size, bits, mode, has_bias)) = spec else {
         return Ok(None);
@@ -432,7 +456,7 @@ fn lookup_ram_small_batch(
     } else {
         None
     };
-    let flat = backend.dequantize_affine(
+    let deq = backend.dequantize_affine(
         &w_cat,
         &s_cat,
         b_cat.as_ref(),
@@ -442,6 +466,16 @@ fn lookup_ram_small_batch(
             mode,
         },
     )?;
+    let needs_perm = inv_perm
+        .iter()
+        .enumerate()
+        .any(|(i, &p)| p != i32::try_from(i).unwrap_or(-1));
+    let flat = if needs_perm {
+        let inv_t = backend.tensor_from_i32(&inv_perm, &TensorShape::new(vec![inv_perm.len()]))?;
+        backend.take_axis(&deq, &inv_t, 0)?
+    } else {
+        deq
+    };
     Ok(Some(backend.reshape(
         &flat,
         &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?],

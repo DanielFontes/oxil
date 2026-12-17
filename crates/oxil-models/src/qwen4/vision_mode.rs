@@ -8,13 +8,13 @@ use crate::qwen4::ple_config::PLE_AUTO_MMAP_THRESHOLD_BYTES;
 /// used to guard against OOM before lazy on-demand loading.
 pub const VISION_TOWER_EST_BYTES: u64 = 940 * 1024 * 1024;
 
-/// Default consecutive text-only turns before idle-evicting a lazily loaded `VisionTower` on `<= 40 GiB` Macs.
+/// Default consecutive text-only turns before idle-evicting a lazily loaded `VisionTower` on `<= 52 GiB` Macs.
 pub const COMPACT_VISION_IDLE_TURNS: usize = 4;
 
 /// Policy controlling when `Qwen4VisionTower` weights (`~893 MB` BF16) reside in GPU memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VisionMode {
-    /// Load on first image/video request on all Macs; idle-evict after 4 text turns on `<= 40 GiB`
+    /// Load on first image/video request on all Macs; idle-evict after 4 text turns on `<= 52 GiB`
     /// and evict on memory pressure on all Macs.
     #[default]
     Auto,
@@ -50,8 +50,8 @@ impl VisionMode {
 
     /// Number of consecutive text-only turns after which a resident lazy `VisionTower` is evicted.
     ///
-    /// Returns `Some(4)` on `<= 40 GiB` Macs (reclaims `893 MB` quickly after an image turn) and
-    /// `None` (pressure-only eviction) on `> 40 GiB` Macs or when `Eager`/`Off`.
+    /// Returns `Some(4)` on `<= 52 GiB` Macs (reclaims `893 MB` quickly after an image turn) and
+    /// `None` (pressure-only eviction) on `> 52 GiB` Macs or when `Eager`/`Off`.
     #[must_use]
     pub const fn idle_evict_text_turns(self, total_ram_bytes: u64) -> Option<usize> {
         match self {
@@ -128,7 +128,10 @@ mod tests {
             VisionMode::Auto.idle_evict_text_turns(36 * GIB),
             Some(COMPACT_VISION_IDLE_TURNS)
         );
-        assert_eq!(VisionMode::Auto.idle_evict_text_turns(48 * GIB), None);
+        assert_eq!(
+            VisionMode::Auto.idle_evict_text_turns(48 * GIB),
+            Some(COMPACT_VISION_IDLE_TURNS)
+        );
         assert_eq!(VisionMode::Auto.idle_evict_text_turns(64 * GIB), None);
         assert_eq!(VisionMode::Eager.idle_evict_text_turns(24 * GIB), None);
         assert_eq!(VisionMode::Off.idle_evict_text_turns(24 * GIB), None);

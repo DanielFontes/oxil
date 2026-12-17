@@ -2,7 +2,10 @@
 //! `<tool_call>` parsing, stop-sequence hold-back filtering, and cooperative cancellation.
 
 use oxil_backend::TokenId;
-use oxil_models::{Qwen4Tokenizer, ReasoningEffort, Utf8StreamDecoder, parse_qwen4_tool_call_body};
+use oxil_models::{
+    Qwen4Tokenizer, ReasoningEffort, Utf8StreamDecoder, parse_qwen4_tool_call_body_with_tools,
+};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -12,6 +15,7 @@ use crate::types::{FinishReason, GenerationEvent, RequestId};
 pub(crate) struct StreamEmitter<'a> {
     req_id: RequestId,
     tokenizer: &'a Qwen4Tokenizer,
+    tools: &'a [Value],
     utf8: Utf8StreamDecoder,
     think: ThinkStreamSplitter,
     stops: StopSequenceFilter,
@@ -32,6 +36,7 @@ impl<'a> StreamEmitter<'a> {
     pub(crate) fn new(
         req_id: RequestId,
         tokenizer: &'a Qwen4Tokenizer,
+        tools: &'a [Value],
         effort: ReasoningEffort,
         stop_sequences: &[String],
         cancel: &'a CancellationToken,
@@ -40,6 +45,7 @@ impl<'a> StreamEmitter<'a> {
         Self {
             req_id,
             tokenizer,
+            tools,
             utf8: Utf8StreamDecoder::new(),
             think: ThinkStreamSplitter::for_effort(effort),
             stops: StopSequenceFilter::new(stop_sequences),
@@ -82,7 +88,7 @@ impl<'a> StreamEmitter<'a> {
             self.in_tool_call = false;
             let raw = std::mem::take(&mut self.tool_buf);
             let call_id = format!("call_oxil_{}_{}", self.req_id.0, self.emitted_tool_calls);
-            if let Some(parsed) = parse_qwen4_tool_call_body(&raw, call_id) {
+            if let Some(parsed) = parse_qwen4_tool_call_body_with_tools(&raw, call_id, self.tools) {
                 self.emitted_tool_calls += 1;
                 self.tool_names.push(parsed.name.clone());
                 let _ = self.tx.send(GenerationEvent::ToolCall(parsed));

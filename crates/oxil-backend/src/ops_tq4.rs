@@ -100,4 +100,40 @@ impl MlxBackend {
             scale,
         )?))
     }
+
+    /// 2-branch speculative tree variant of [`Self::qsa_tq4_attention`] (`trunk = 0..trunk_len`,
+    /// `alt = trunk_len..L` forked from `fork_idx`), masking out non-ancestor trunk positions in
+    /// both short-context scalar (`< 256`) and MMA split-K (`>= 256` / sparse `1M`) paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_tq4_attention_tree(
+        &self,
+        queries: &Tensor,
+        k_buf: &Tq4Tensor,
+        v_buf: &Tq4Tensor,
+        top_blocks: Option<&Tensor>,
+        past_len: i32,
+        compress_ratio: i32,
+        scale: f32,
+        trunk_len: i32,
+        fork_idx: i32,
+    ) -> Result<Tensor, BackendError> {
+        let (tb_ref, has_sparse) = match top_blocks {
+            Some(tb) => (tb, true),
+            None => (queries, false),
+        };
+        Ok(Tensor::from_raw(raw_extra::op_qsa_tq4_attention_tree(
+            &queries.inner,
+            &k_buf.codes.inner,
+            &k_buf.scales.inner,
+            &v_buf.codes.inner,
+            &v_buf.scales.inner,
+            &tb_ref.inner,
+            has_sparse,
+            past_len,
+            compress_ratio,
+            scale,
+            trunk_len,
+            fork_idx,
+        )?))
+    }
 }

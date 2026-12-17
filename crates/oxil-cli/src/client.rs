@@ -37,6 +37,9 @@ pub struct HealthInfo {
     /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
     #[serde(default)]
     pub ple_offload: Option<String>,
+    /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
+    #[serde(default)]
+    pub decode_backend: Option<String>,
     /// Native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.

@@ -65,6 +65,33 @@ impl SwitchLinearWeights {
         }
     }
 
+    /// Registers stacked expert weight buffers into OXIL's detached `MTLResidencySet` heartbeat.
+    pub(crate) fn register_resident(&self, backend: &MlxBackend) {
+        match self {
+            Self::Dense(w) => backend.register_resident_weight(w),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                ..
+            } => {
+                backend.register_resident_weight(weight);
+                backend.register_resident_weight(scales);
+                if let Some(b) = biases.as_ref() {
+                    backend.register_resident_weight(b);
+                }
+            }
+            Self::Trellis(t) => {
+                backend.register_resident_weight(&t.words);
+                backend.register_resident_weight(&t.rscale);
+            }
+            Self::TrellisMixed(tm) => {
+                backend.register_resident_weight(&tm.words);
+                backend.register_resident_weight(&tm.rscale);
+            }
+        }
+    }
+
     /// Collects distinct stacked `Switch` trellis signatures for boot shader warmup.
     pub(crate) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
         match self {

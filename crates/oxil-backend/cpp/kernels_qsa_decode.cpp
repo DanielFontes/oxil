@@ -27,8 +27,11 @@ std::string make_qsa_prep_src(bool emit_pre_rope) {
   const int offset_in = params[0];
   const uint l_seq = uint(params[1]);
   const size_t fused_w = size_t(params[2]);
+  const uint trunk_len = uint(params[3]);
+  const int fork_idx = params[4];
   const device T* f_tok = fused + size_t(tok) * fused_w;
-  const float pos = float(offset_in + int(tok));
+  const int tok_depth = (tok < trunk_len) ? int(tok) : (fork_idx + 1 + int(tok - trunk_len));
+  const float pos = float(offset_in + tok_depth);
   const float inv_freq = metal::precise::exp2(float(lane) * neg_log2_step);
   const float angle = pos * inv_freq;
   const float c = metal::precise::cos(angle);
@@ -167,7 +170,7 @@ std::unique_ptr<MlxArray> op_dequantize_affine(
       scales.inner.dtype()));
 }
 
-std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
+std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep_tree(
     const MlxArray& fused,
     const MlxArray& q_norm,
     const MlxArray& k_norm,
@@ -180,7 +183,9 @@ std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
     std::int32_t offset,
     float rope_theta,
     float eps,
-    bool emit_pre_rope) {
+    bool emit_pre_rope,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx) {
   static const auto k_plain = mx::fast::metal_kernel(
       "oxil_qsa_decode_prep",
       {"fused", "q_norm", "k_norm", "q_idx_norm", "params", "neg_log2_step", "eps"},
@@ -195,6 +200,11 @@ std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
   mx::Dtype dt = fused.inner.dtype();
   int l_seq = (fused.inner.ndim() >= 2) ? fused.inner.shape(1) : 1;
   int fused_w = fused.inner.shape(-1);
+  int tl = static_cast<int>(trunk_len);
+  int fi = static_cast<int>(fork_idx);
+  if (tl < 1 || tl > l_seq || fi < 0 || fi >= tl) {
+    throw std::invalid_argument("op_qsa_decode_prep_tree invalid trunk_len / fork_idx");
+  }
   int nq = static_cast<int>(num_heads);
   int nkv = static_cast<int>(num_kv_heads);
   int d = static_cast<int>(head_dim);
@@ -202,8 +212,8 @@ std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
   int di = static_cast<int>(idx_dim);
   int n_tgs = nq + 2 * nkv + ni + 1;
 
-  std::int32_t p_vals[3] = {static_cast<std::int32_t>(offset), l_seq, fused_w};
-  mx::array p_arr(p_vals, mx::Shape{3}, mx::int32);
+  std::int32_t p_vals[5] = {static_cast<std::int32_t>(offset), l_seq, fused_w, trunk_len, fork_idx};
+  mx::array p_arr(p_vals, mx::Shape{5}, mx::int32);
   float neg_log2_step = static_cast<float>(-std::log2(static_cast<double>(rope_theta)) / 32.0);
   mx::array step_arr(neg_log2_step, mx::float32);
   mx::array eps_arr(eps, mx::float32);
@@ -233,6 +243,26 @@ std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
       ? std::make_unique<MlxArray>(std::move(outs.at(5)))
       : std::make_unique<MlxArray>(mx::zeros(mx::Shape{1}, dt));
   return out;
+}
+
+std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
+    const MlxArray& fused,
+    const MlxArray& q_norm,
+    const MlxArray& k_norm,
+    const MlxArray& q_idx_norm,
+    std::int32_t num_heads,
+    std::int32_t num_kv_heads,
+    std::int32_t head_dim,
+    std::int32_t idx_heads,
+    std::int32_t idx_dim,
+    std::int32_t offset,
+    float rope_theta,
+    float eps,
+    bool emit_pre_rope) {
+  int l_seq = (fused.inner.ndim() >= 2) ? fused.inner.shape(1) : 1;
+  return op_qsa_decode_prep_tree(
+      fused, q_norm, k_norm, q_idx_norm, num_heads, num_kv_heads, head_dim, idx_heads, idx_dim,
+      offset, rope_theta, eps, emit_pre_rope, static_cast<std::int32_t>(l_seq), 0);
 }
 
 std::unique_ptr<MlxArray> op_qsa_decode_gate(

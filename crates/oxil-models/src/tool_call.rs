@@ -252,6 +252,18 @@ pub(crate) fn reorder_tool_results(messages: &[ChatMessage]) -> Vec<ChatMessage>
 /// `encoding_qwen4.py::_TOOLCALL_RE` and `_parse_parameters`.
 #[must_use]
 pub fn parse_qwen4_tool_call_body(inner: &str, call_id: String) -> Option<ParsedToolCall> {
+    parse_qwen4_tool_call_body_with_tools(inner, call_id, &[])
+}
+
+/// Schema-aware variant of [`parse_qwen4_tool_call_body`]: consults `tools` so parameters
+/// declared as `"type": "string"` preserve literal `"True"`/`"False"` text verbatim while
+/// `"boolean"` or untyped parameters coerce Python `True`/`False` literals to JSON booleans.
+#[must_use]
+pub fn parse_qwen4_tool_call_body_with_tools(
+    inner: &str,
+    call_id: String,
+    tools: &[Value],
+) -> Option<ParsedToolCall> {
     let trimmed = inner.trim_matches(['\r', '\n']);
     let after_open = trimmed.strip_prefix("<function=")?;
     let name_end = after_open.find('>')?;
@@ -264,7 +276,8 @@ pub fn parse_qwen4_tool_call_body(inner: &str, call_id: String) -> Option<Parsed
     let fn_close = body_raw.rfind("</function>")?;
     let params_body = &body_raw[..fn_close];
 
-    let args_map = parse_parameters(params_body);
+    let param_props = find_tool_properties(tools, &name);
+    let args_map = parse_parameters(params_body, param_props);
     let arguments = Value::Object(args_map);
     let arguments_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
     Some(ParsedToolCall {
@@ -275,7 +288,35 @@ pub fn parse_qwen4_tool_call_body(inner: &str, call_id: String) -> Option<Parsed
     })
 }
 
-fn parse_parameters(body: &str) -> Map<String, Value> {
+fn find_tool_properties<'a>(tools: &'a [Value], fn_name: &str) -> Option<&'a Map<String, Value>> {
+    for tool in tools {
+        let obj = tool.as_object()?;
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        if func.get("name").and_then(Value::as_str) != Some(fn_name) {
+            continue;
+        }
+        let schema = func
+            .get("parameters")
+            .or_else(|| func.get("input_schema"))
+            .and_then(Value::as_object)?;
+        return schema.get("properties").and_then(Value::as_object);
+    }
+    None
+}
+
+fn param_is_strict_string(props: Option<&Map<String, Value>>, key: &str) -> bool {
+    props
+        .and_then(|p| p.get(key))
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        == Some("string")
+}
+
+fn parse_parameters(body: &str, props: Option<&Map<String, Value>>) -> Map<String, Value> {
     let mut args = Map::new();
     let mut cursor = body;
     while let Some(p_start) = cursor.find("<parameter=") {
@@ -300,12 +341,25 @@ fn parse_parameters(body: &str) -> Map<String, Value> {
         } else if let Some(stripped) = raw_val.strip_suffix('\n') {
             raw_val = stripped;
         }
-        let parsed = serde_json::from_str::<Value>(raw_val)
-            .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+        let parsed = parse_parameter_value(raw_val, param_is_strict_string(props, &key));
         args.insert(key, parsed);
         cursor = &val_start[close_idx + "</parameter>".len()..];
     }
     args
+}
+
+fn parse_parameter_value(raw_val: &str, force_string: bool) -> Value {
+    if force_string {
+        return Value::String(raw_val.to_owned());
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(raw_val) {
+        return v;
+    }
+    match raw_val.trim() {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        _ => Value::String(raw_val.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +461,61 @@ mod tests {
                  <parameter=edits>\n[{\"old\": \"x\", \"new\": \"y\"}]\n</parameter>\n\
                  </function>\n</tool_call>"
             );
+        }
+    }
+
+    #[test]
+    fn parses_python_capitalized_booleans_without_corrupting_quoted_strings() {
+        let body = "\n<function=set_flag>\n\
+                    <parameter=enabled>\nTrue\n</parameter>\n\
+                    <parameter=disabled>\nFalse\n</parameter>\n\
+                    <parameter=literal_str>\n\"True\"\n</parameter>\n\
+                    <parameter=retries>\n3\n</parameter>\n\
+                    </function>\n";
+        let tc = parse_qwen4_tool_call_body(body, "call_bool".to_owned());
+        assert!(tc.is_some());
+        if let Some(tc) = tc {
+            assert_eq!(tc.arguments["enabled"], Value::Bool(true));
+            assert_eq!(tc.arguments["disabled"], Value::Bool(false));
+            assert_eq!(
+                tc.arguments["literal_str"],
+                Value::String("True".to_owned())
+            );
+            assert_eq!(tc.arguments["retries"], serde_json::json!(3));
+            assert_eq!(
+                tc.arguments_json,
+                r#"{"enabled":true,"disabled":false,"literal_str":"True","retries":3}"#
+            );
+        }
+    }
+
+    #[test]
+    fn schema_aware_parser_preserves_string_true_and_coerces_bool_true() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "edit_flag",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "count": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let body = "\n<function=edit_flag>\n\
+                    <parameter=old_string>\nTrue\n</parameter>\n\
+                    <parameter=enabled>\nTrue\n</parameter>\n\
+                    <parameter=count>\n5\n</parameter>\n\
+                    </function>\n";
+        let tc = parse_qwen4_tool_call_body_with_tools(body, "call_schema".to_owned(), &tools);
+        assert!(tc.is_some());
+        if let Some(tc) = tc {
+            assert_eq!(tc.arguments["old_string"], Value::String("True".to_owned()));
+            assert_eq!(tc.arguments["enabled"], Value::Bool(true));
+            assert_eq!(tc.arguments["count"], serde_json::json!(5));
         }
     }
 }

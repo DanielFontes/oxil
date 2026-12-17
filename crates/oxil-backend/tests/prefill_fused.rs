@@ -1,4 +1,13 @@
 //! Exact numerical parity tests for low-level fused cold-prefill Metal kernels.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
 
 use oxil_backend::{BackendError, ComputeBackend, TensorShape};
 
@@ -273,6 +282,69 @@ fn gdn_zero_v_transition_matches_gated_delta_and_composes() -> Result<(), Backen
     assert!(
         diff_all < 1e-4,
         "gdn_zero_v_transition chained step diff {diff_all}"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn moe_route_and_sort_small_matches_unfused_reference() -> Result<(), BackendError> {
+    let backend = oxil_backend::require_metal_backend!();
+    let (seq_l, ne, top_k, hidden) = (8usize, 256usize, 8usize, 128usize);
+    let x_vals: Vec<f32> = (0..seq_l * hidden)
+        .map(|i| ((i * 19 + 5) % 41) as f32 * 0.05 - 1.0)
+        .collect();
+    // Distinct logits per expert so top-8 order is unambiguous across MLX argpartition & fused topk.
+    let logit_vals: Vec<f32> = (0..seq_l * ne)
+        .map(|i| {
+            let tok = i / ne;
+            let e = i % ne;
+            (((e * 37 + tok * 53) % ne) as f32 - 128.0) * 0.03
+        })
+        .collect();
+
+    let x = backend
+        .cast_bf16(&backend.tensor_from_f32(&x_vals, &TensorShape::new(vec![1, seq_l, hidden]))?)?;
+    let logits = backend
+        .cast_bf16(&backend.tensor_from_f32(&logit_vals, &TensorShape::new(vec![1, seq_l, ne]))?)?;
+
+    let (sx_f, si_f, inv_f, sc_f) = backend.moe_route_and_sort_small(&x, &logits, top_k as i32)?;
+
+    let gates = backend.softmax(&logits, -1, true)?;
+    let idx_ref = backend.topk_indices(&gates, top_k as i32)?;
+    let raw_sc = backend.take_along_axis(&gates, &idx_ref, -1)?;
+    let denom = backend.sum_axis(&raw_sc, -1, true)?;
+    let sc_ref = backend.div(&raw_sc, &denom)?;
+    let (sx_ref, si_ref, inv_ref) = backend.moe_sort_tokens_with_inv(&x, &idx_ref)?;
+
+    // Sorted expert IDs must match identically; BF16 combine differs only by 8-term summation order
+    // (~0.5 BF16 ULP), while FP32 combine proves exact mathematical identity (< 1e-6).
+    assert_eq!(si_f.to_vec_i64()?, si_ref.to_vec_i64()?);
+    let zeros_sh = backend.cast_bf16(&backend.zeros_f32(&[1, seq_l as i32, hidden as i32])?)?;
+    let zeros_sg = backend.cast_bf16(&backend.zeros_f32(&[1, seq_l as i32, 1])?)?;
+    let comb_f = backend.moe_unsort_combine_prefill(&sx_f, &inv_f, &sc_f, &zeros_sh, &zeros_sg)?;
+    let comb_r =
+        backend.moe_unsort_combine_prefill(&sx_ref, &inv_ref, &sc_ref, &zeros_sh, &zeros_sg)?;
+    let diff = backend.rel_l2_diff(&comb_f, &comb_r)?;
+    assert!(diff < 6e-3, "moe_route_and_sort_small bf16 diff {diff}");
+
+    let xf = backend.tensor_from_f32(&x_vals, &TensorShape::new(vec![1, seq_l, hidden]))?;
+    let lf = backend.tensor_from_f32(&logit_vals, &TensorShape::new(vec![1, seq_l, ne]))?;
+    let (sxf, sif, invf, scf) = backend.moe_route_and_sort_small(&xf, &lf, top_k as i32)?;
+    let gf = backend.softmax(&lf, -1, true)?;
+    let idf = backend.topk_indices(&gf, top_k as i32)?;
+    let rsf = backend.take_along_axis(&gf, &idf, -1)?;
+    let scf_r = backend.div(&rsf, &backend.sum_axis(&rsf, -1, true)?)?;
+    let (sxf_r, sif_r, invf_r) = backend.moe_sort_tokens_with_inv(&xf, &idf)?;
+    assert_eq!(sif.to_vec_i64()?, sif_r.to_vec_i64()?);
+    let z_shf = backend.zeros_f32(&[1, seq_l as i32, hidden as i32])?;
+    let z_sgf = backend.zeros_f32(&[1, seq_l as i32, 1])?;
+    let cf = backend.moe_unsort_combine_prefill(&sxf, &invf, &scf, &z_shf, &z_sgf)?;
+    let cr = backend.moe_unsort_combine_prefill(&sxf_r, &invf_r, &scf_r, &z_shf, &z_sgf)?;
+    let diff_f32 = backend.rel_l2_diff(&cf, &cr)?;
+    assert!(
+        diff_f32 < 1e-6,
+        "moe_route_and_sort_small fp32 diff {diff_f32}"
     );
     Ok(())
 }

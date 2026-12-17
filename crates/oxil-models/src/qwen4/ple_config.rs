@@ -10,8 +10,13 @@ use crate::weights::WeightStore;
 /// Default RAM budget for the compact quantized PLE row LRU cache (32 MiB slab = ~465K 4-bit rows).
 pub const DEFAULT_PLE_ROW_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Unified RAM threshold at or below which [`PleOffloadMode::Auto`] offloads PLE to `mmap` (40 GiB).
-pub const PLE_AUTO_MMAP_THRESHOLD_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+/// Unified RAM threshold at or below which [`PleOffloadMode::Auto`] offloads PLE to `mmap` (52 GiB,
+/// covering 24 / 32 / 36 / 48 GiB Macs so an IDE + browser never push 48 GiB machines into swap).
+pub const PLE_AUTO_MMAP_THRESHOLD_BYTES: u64 = 52 * 1024 * 1024 * 1024;
+
+/// Unified RAM threshold at or below which [`PleOffloadMode::Auto`] also offloads PLE to `mmap`
+/// for heavy 6-bit / 8-bit checkpoints (covering 64 GiB Macs where full-RAM 6/8-bit exceeds 45-58 GiB).
+pub const PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES: u64 = 80 * 1024 * 1024 * 1024;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -22,10 +27,11 @@ const PLE_LAYER_PRIME: u64 = 10_007;
 /// or streams on demand from NVMe via zero-copy `mmap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PleOffloadMode {
-    /// Keep PLE in GPU RAM on Macs with `> 40 GiB` unified memory; stream via `mmap` on `<= 40 GiB`.
+    /// Keep PLE in GPU RAM on Macs with `> 52 GiB` unified memory (4-bit) and `> 80 GiB` (6/8-bit);
+    /// stream via `mmap` below those thresholds (`KL = 0`, `-10.8..21 GiB` RAM).
     #[default]
     Auto,
-    /// Keep all PLE n-gram shards resident in unified GPU memory (fastest on 48 GB+ Macs).
+    /// Keep all PLE n-gram shards resident in unified GPU memory (recommended on 64 GB+ Macs for 4-bit, or 96 GB+ for 6/8-bit).
     Ram,
     /// Stream PLE n-gram rows on demand via read-only `mmap` + bounded RAM LRU cache (`-11.5..12.8 GB` RAM).
     Mmap,
@@ -65,11 +71,28 @@ impl PleOffloadMode {
     /// Resolves `Auto` against total physical unified memory (`0` = unknown, defaults to `Ram`).
     #[must_use]
     pub const fn resolve(self, total_ram_bytes: u64) -> ResolvedPleBacking {
+        self.resolve_for_model(total_ram_bytes, None)
+    }
+
+    /// Resolves `Auto` against both host unified RAM and optional model quantization bit-width.
+    ///
+    /// - `<= 52 GiB` Macs (24 / 32 / 36 / 48 GB): always `Mmap`.
+    /// - `<= 80 GiB` Macs (64 GB) loading 6-bit or 8-bit checkpoints: `Mmap` (avoids 45-58 GB swap).
+    /// - `> 52 GiB` (4-bit) or `> 80 GiB` (any precision): `Ram`.
+    #[must_use]
+    pub const fn resolve_for_model(
+        self,
+        total_ram_bytes: u64,
+        default_bits: Option<u8>,
+    ) -> ResolvedPleBacking {
         match self {
             Self::Ram => ResolvedPleBacking::Ram,
             Self::Mmap => ResolvedPleBacking::Mmap,
             Self::Auto => {
-                if total_ram_bytes > 0 && total_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES {
+                let low_ram = total_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES;
+                let high_prec_tight = total_ram_bytes <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES
+                    && matches!(default_bits, Some(b) if b >= 6);
+                if total_ram_bytes > 0 && (low_ram || high_prec_tight) {
                     ResolvedPleBacking::Mmap
                 } else {
                     ResolvedPleBacking::Ram
@@ -229,7 +252,7 @@ mod tests {
     use crate::config::{ModelArchitecture, ModelConfig};
 
     #[test]
-    fn ple_offload_auto_policy_uses_40_gib_threshold() {
+    fn ple_offload_auto_policy_uses_52_gib_and_high_precision_thresholds() {
         let gib = 1024u64 * 1024 * 1024;
         assert_eq!(
             PleOffloadMode::Auto.resolve(24 * gib),
@@ -245,10 +268,26 @@ mod tests {
         );
         assert_eq!(
             PleOffloadMode::Auto.resolve(48 * gib),
-            ResolvedPleBacking::Ram
+            ResolvedPleBacking::Mmap
         );
         assert_eq!(
             PleOffloadMode::Auto.resolve(64 * gib),
+            ResolvedPleBacking::Ram
+        );
+        assert_eq!(
+            PleOffloadMode::Auto.resolve_for_model(64 * gib, Some(4)),
+            ResolvedPleBacking::Ram
+        );
+        assert_eq!(
+            PleOffloadMode::Auto.resolve_for_model(64 * gib, Some(6)),
+            ResolvedPleBacking::Mmap
+        );
+        assert_eq!(
+            PleOffloadMode::Auto.resolve_for_model(64 * gib, Some(8)),
+            ResolvedPleBacking::Mmap
+        );
+        assert_eq!(
+            PleOffloadMode::Auto.resolve_for_model(96 * gib, Some(8)),
             ResolvedPleBacking::Ram
         );
         assert_eq!(PleOffloadMode::Auto.resolve(0), ResolvedPleBacking::Ram);

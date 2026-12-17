@@ -68,6 +68,20 @@ impl QuantizationMap {
         self.default.as_ref()
     }
 
+    /// Estimates the effective quantization bit-width of the model's bulk memory tables
+    /// (`ngram_embedding` PLE shards and MoE `switch_mlp` experts), ignoring high-precision
+    /// overrides on small attention/GDN projections (like `oQ4e-mtp`'s 8-bit attention weights).
+    #[must_use]
+    pub fn effective_bulk_bits(&self) -> Option<u8> {
+        let mut bulk_max: Option<u8> = None;
+        for (key, spec) in &self.overrides {
+            if key.contains("ngram_embedding") || key.contains("switch_mlp") {
+                bulk_max = Some(bulk_max.map_or(spec.bits, |m| m.max(spec.bits)));
+            }
+        }
+        bulk_max.or_else(|| self.default.as_ref().map(|q| q.bits))
+    }
+
     fn from_value(root: &Value) -> Self {
         let Some(obj) = root
             .get("quantization")
@@ -408,5 +422,21 @@ impl ModelConfig {
             &self.architecture,
             ModelArchitecture::Qwen4Moe(cfg) if cfg.linear_layer_count() > 0
         )
+    }
+
+    /// Estimates the effective bit-width of the checkpoint's bulk memory tables (`PLE` + `MoE`).
+    ///
+    /// Returns `Some(16)` for unquantized BF16/F16 checkpoints (`quantization` absent and neither
+    /// `oQh` nor `.fitq`), `None` for compact trellis/FITQ packs, and `Some(bits)` for MLX affine.
+    #[must_use]
+    pub fn effective_bulk_bits(&self, is_fitq: bool) -> Option<u8> {
+        if let Some(bits) = self.quantization.effective_bulk_bits() {
+            return Some(bits);
+        }
+        if self.oqh.is_some() || is_fitq {
+            None
+        } else {
+            Some(16)
+        }
     }
 }

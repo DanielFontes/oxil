@@ -13,50 +13,66 @@ namespace mx = mlx::core;
 namespace {
 
 constexpr int kMaxLogitCands = 4096;
+constexpr int kLogitSplits = 8;
 
-// Single-launch 3-pass Metal logit pruner with 64-bin adaptive threshold tightening.
-// Pass 1 computes row max (`rmax`); Pass 2 builds a 64-bin histogram over `[rmax - cutoff, rmax]`
-// so `top_k > 0` tightens the cutoff to the exact bin enclosing the top-K tokens (typically 20-80
-// candidates even at `temp = 1.0` on a 248K vocab), and `top_k == 0` picks the widest bin `<= MAX_CANDS`.
-const std::string kLogitsTailPrunedSrc = R"(
+// Multi-TG 3-stage parallel Metal logit pruner (SPLITS = 8 TGs/row -> 8x wider GPU utilization
+// for L=1/2 MTP and 64 TGs saturating M1-M5 GPUs for L=8 DFlash2!).
+// Stage 1: Each split computes partial row max over V / SPLITS elements.
+const std::string kLogitsMaxSplitSrc = R"(
+  const uint sp = threadgroup_position_in_grid.x;
   const uint row = threadgroup_position_in_grid.y;
   const uint t = thread_index_in_threadgroup;
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint V = uint(ip[0]);
-  const uint top_k = uint(ip[1]);
-  const float cutoff = fp[0];
+  const uint j_start = (sp * V) / uint(SPLITS);
+  const uint j_end = ((sp + 1u) * V) / uint(SPLITS);
   const size_t x_base = size_t(row) * size_t(V);
-  const size_t o_base = size_t(row) * size_t(MAX_CANDS);
 
-  threadgroup float sg_max[32];
-  threadgroup atomic_uint hist[64];
-  threadgroup atomic_uint row_cnt;
-  threadgroup float eff_thresh;
-  if (t == 0) atomic_store_explicit(&row_cnt, 0u, memory_order_relaxed);
-  if (t < 64u) atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
+  threadgroup float sg_max[8];
   float loc = -INFINITY;
-  for (uint j = t; j < V; j += 1024u) {
+  for (uint j = j_start + t; j < j_end; j += 256u) {
     float v = float(x[x_base + j]);
     if (isfinite(v) && v > loc) loc = v;
   }
   loc = simd_max(loc);
-  if (lane == 0) sg_max[sg] = loc;
+  if (lane == 0u) sg_max[sg] = loc;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0) {
-    float m = simd_max(sg_max[lane]);
-    if (lane == 0) sg_max[0] = m;
+  if (sg == 0u && lane < 8u) {
+    float m = sg_max[lane];
+    m = max(m, simd_shuffle_down(m, 4));
+    m = max(m, simd_shuffle_down(m, 2));
+    m = max(m, simd_shuffle_down(m, 1));
+    if (lane == 0u) part_max[row * uint(SPLITS) + sp] = m;
   }
+)";
+
+// Stage 2: Each split loads the 8 partial maxes -> exact rmax, builds a local 64-bin histogram
+// over its chunk, and stores into `part_hist[row, sp, 64]`.
+const std::string kLogitsHistSplitSrc = R"(
+  const uint sp = threadgroup_position_in_grid.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint t = thread_index_in_threadgroup;
+  const uint V = uint(ip[0]);
+  const float cutoff = fp[0];
+  const uint j_start = (sp * V) / uint(SPLITS);
+  const uint j_end = ((sp + 1u) * V) / uint(SPLITS);
+  const size_t x_base = size_t(row) * size_t(V);
+
+  threadgroup atomic_uint hist[64];
+  if (t < 64u) atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const float rmax = sg_max[0];
+  float rmax = -INFINITY;
+  for (uint s = 0u; s < uint(SPLITS); ++s) {
+    float mv = part_max[row * uint(SPLITS) + s];
+    if (mv > rmax) rmax = mv;
+  }
   if (isfinite(rmax)) {
     const float bw = max(cutoff * (1.0f / 64.0f), 1e-6f);
     const float inv_bw = 1.0f / bw;
     const float coarse_thresh = rmax - cutoff;
-    for (uint j = t; j < V; j += 1024u) {
+    for (uint j = j_start + t; j < j_end; j += 256u) {
       float v = float(x[x_base + j]);
       if (isfinite(v) && v >= coarse_thresh) {
         float d = max(0.0f, rmax - v);
@@ -64,48 +80,91 @@ const std::string kLogitsTailPrunedSrc = R"(
         atomic_fetch_add_explicit(&hist[b], 1u, memory_order_relaxed);
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 64u) {
+    part_hist[(row * uint(SPLITS) + sp) * 64u + t] =
+        atomic_load_explicit(&hist[t], memory_order_relaxed);
+  }
+)";
 
-    if (t == 0) {
-      uint cum = 0u;
-      float chosen = coarse_thresh;
-      if (top_k > 0u) {
-        for (uint b = 0u; b < 64u; ++b) {
-          cum += atomic_load_explicit(&hist[b], memory_order_relaxed);
-          if (cum >= top_k) {
-            chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - 1e-4f);
-            break;
-          }
-        }
-      } else {
-        uint prev_cum = 0u;
-        for (uint b = 0u; b < 64u; ++b) {
-          uint next_cum = prev_cum + atomic_load_explicit(&hist[b], memory_order_relaxed);
-          if (next_cum > uint(MAX_CANDS)) {
-            chosen = (b == 0u) ? (rmax - bw - 1e-4f) : (rmax - float(b) * bw - 1e-4f);
-            break;
-          }
-          prev_cum = next_cum;
+// Stage 3: Reduces `part_hist` across the 8 splits into exact `eff_thresh` and gathers all
+// surviving candidates in parallel across `SPLITS` TGs per row using global atomic `out_counts`.
+const std::string kLogitsGatherSplitSrc = R"(
+  const uint sp = threadgroup_position_in_grid.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint t = thread_index_in_threadgroup;
+  const uint V = uint(ip[0]);
+  const uint top_k = uint(ip[1]);
+  const float cutoff = fp[0];
+  const uint j_start = (sp * V) / uint(SPLITS);
+  const uint j_end = ((sp + 1u) * V) / uint(SPLITS);
+  const size_t x_base = size_t(row) * size_t(V);
+  const size_t o_base = size_t(row) * size_t(MAX_CANDS);
+
+  threadgroup uint hsum[64];
+  threadgroup float eff_thresh;
+  threadgroup float row_rmax;
+  if (t < 64u) {
+    uint s = 0u;
+    for (uint k = 0u; k < uint(SPLITS); ++k) {
+      s += part_hist[(row * uint(SPLITS) + k) * 64u + t];
+    }
+    hsum[t] = s;
+  }
+  if (t == 0u) {
+    float rm = -INFINITY;
+    for (uint k = 0u; k < uint(SPLITS); ++k) {
+      float mv = part_max[row * uint(SPLITS) + k];
+      if (mv > rm) rm = mv;
+    }
+    row_rmax = rm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float rmax = row_rmax;
+  if (!isfinite(rmax)) return;
+
+  if (t == 0u) {
+    const float bw = max(cutoff * (1.0f / 64.0f), 1e-6f);
+    const float coarse_thresh = rmax - cutoff;
+    uint cum = 0u;
+    float chosen = coarse_thresh;
+    if (top_k > 0u) {
+      for (uint b = 0u; b < 64u; ++b) {
+        cum += hsum[b];
+        if (cum >= top_k) {
+          chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - 1e-4f);
+          break;
         }
       }
-      eff_thresh = chosen;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float thresh = eff_thresh;
-    for (uint j = t; j < V; j += 1024u) {
-      float v = float(x[x_base + j]);
-      if (isfinite(v) && v >= thresh) {
-        uint pos = atomic_fetch_add_explicit(&row_cnt, 1u, memory_order_relaxed);
-        if (pos < uint(MAX_CANDS)) {
-          out_ids[o_base + pos] = j;
-          out_vals[o_base + pos] = v;
+    } else {
+      uint prev_cum = 0u;
+      for (uint b = 0u; b < 64u; ++b) {
+        uint next_cum = prev_cum + hsum[b];
+        if (next_cum > uint(MAX_CANDS)) {
+          chosen = (b == 0u) ? (rmax - bw - 1e-4f) : (rmax - float(b) * bw - 1e-4f);
+          break;
         }
+        prev_cum = next_cum;
+      }
+    }
+    eff_thresh = chosen;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float thresh = eff_thresh;
+  device atomic_uint* row_cnt = (device atomic_uint*)(out_counts + row);
+  for (uint j = j_start + t; j < j_end; j += 256u) {
+    float v = float(x[x_base + j]);
+    if (isfinite(v) && v >= thresh) {
+      uint pos = atomic_fetch_add_explicit(row_cnt, 1u, memory_order_relaxed);
+      if (pos < uint(MAX_CANDS)) {
+        out_ids[o_base + pos] = j;
+        out_vals[o_base + pos] = v;
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t == 0) out_counts[row] = atomic_load_explicit(&row_cnt, memory_order_relaxed);
 )";
 
 inline std::uint64_t pack_logit_cand(std::uint32_t id, float val) {
@@ -140,11 +199,16 @@ rust::Vec<std::uint64_t> op_logits_topk_gpu(const mx::array& flat, int rows, int
 
 rust::Vec<std::uint64_t> op_logits_tail_pruned(
     const MlxArray& logits, float cutoff_delta, std::int32_t top_k) {
-  static const auto kernel = mx::fast::metal_kernel(
-      "oxil_logits_tail_pruned_v2",
-      {"x", "ip", "fp"},
+  static const auto k_max = mx::fast::metal_kernel(
+      "oxil_logits_max_split", {"x", "ip"}, {"part_max"}, kLogitsMaxSplitSrc);
+  static const auto k_hist = mx::fast::metal_kernel(
+      "oxil_logits_hist_split", {"x", "part_max", "ip", "fp"}, {"part_hist"}, kLogitsHistSplitSrc);
+  static const auto k_gather = mx::fast::metal_kernel(
+      "oxil_logits_gather_split",
+      {"x", "part_max", "part_hist", "ip", "fp"},
       {"out_ids", "out_vals", "out_counts"},
-      kLogitsTailPrunedSrc);
+      kLogitsGatherSplitSrc);
+
   mx::array arr = logits.inner;
   if (arr.ndim() < 1) return {};
   int vocab = arr.shape().back();
@@ -152,21 +216,36 @@ rust::Vec<std::uint64_t> op_logits_tail_pruned(
   int rows = static_cast<int>(arr.size() / static_cast<std::size_t>(vocab));
   if (rows <= 0) return {};
 
-  mx::array flat = mx::reshape(arr, {rows, vocab});
+  mx::array flat = mx::contiguous(mx::reshape(arr, {rows, vocab}));
   int safe_top_k = top_k > 0 ? std::min(static_cast<int>(top_k), vocab) : 0;
   std::int32_t ip_vals[2] = {static_cast<std::int32_t>(vocab), static_cast<std::int32_t>(safe_top_k)};
   mx::array ip = mx::array(ip_vals, mx::Shape{2}, mx::int32);
   mx::array fp = mx::array(&cutoff_delta, mx::Shape{1}, mx::float32);
-  auto outs = kernel(
-      {flat, ip, fp},
+
+  auto pmax = k_max(
+      {flat, ip},
+      {mx::Shape{rows, kLogitSplits}},
+      {mx::float32},
+      {256 * kLogitSplits, rows, 1},
+      {256, 1, 1},
+      {{"T", flat.dtype()}, {"SPLITS", kLogitSplits}},
+      std::nullopt, false, {});
+  auto phist = k_hist(
+      {flat, pmax.at(0), ip, fp},
+      {mx::Shape{rows, kLogitSplits, 64}},
+      {mx::uint32},
+      {256 * kLogitSplits, rows, 1},
+      {256, 1, 1},
+      {{"T", flat.dtype()}, {"SPLITS", kLogitSplits}},
+      std::nullopt, false, {});
+  auto outs = k_gather(
+      {flat, pmax.at(0), phist.at(0), ip, fp},
       {mx::Shape{rows, kMaxLogitCands}, mx::Shape{rows, kMaxLogitCands}, mx::Shape{rows}},
       {mx::uint32, mx::float32, mx::uint32},
-      {1024, rows, 1},
-      {1024, 1, 1},
-      {{"T", flat.dtype()}, {"MAX_CANDS", kMaxLogitCands}},
-      std::nullopt,
-      false,
-      {});
+      {256 * kLogitSplits, rows, 1},
+      {256, 1, 1},
+      {{"T", flat.dtype()}, {"SPLITS", kLogitSplits}, {"MAX_CANDS", kMaxLogitCands}},
+      std::optional<double>(0.0), false, {});
   mx::eval(outs);
 
   const auto* ids_ptr = outs.at(0).data<std::uint32_t>();

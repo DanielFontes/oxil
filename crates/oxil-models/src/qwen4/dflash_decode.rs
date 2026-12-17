@@ -11,8 +11,16 @@ use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::direct_spec_ops::{
+    DirectCommitSyncGuard, PendingTaps, commit_block_direct_or_mlx, flush_pending_taps,
+    propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
+    verify_single_direct_or_mlx,
+};
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
+use crate::qwen4::spec_tree::{
+    SpecTreePlan, additive_spec_tree_enabled, truncating_spec_tree_enabled,
+};
 
 impl DFlash2DraftModel {
     /// Runs 100% lossless greedy `DFlash2` (`block_size = 8`) speculative decoding and returns
@@ -69,15 +77,22 @@ impl DFlash2DraftModel {
     where
         F: FnMut(TokenId) -> bool,
     {
+        let _commit_sync_guard = DirectCommitSyncGuard;
         let num_props = self.config().num_proposals();
         let tap_layers = &self.config().target_layer_ids;
-        let tap_width = to_i32(tap_layers.len() * self.config().hidden_size)?;
+        let tap_width_usize = tap_layers.len() * self.config().hidden_size;
+        let tap_width = to_i32(tap_width_usize)?;
         let temp = sample_cfg.map_or(0.0, |c| c.temperature);
         let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
         let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
             .filter(|c| c.has_presence_penalty())
             .map(|_| HashSet::from([first_token.0]));
 
+        let tail_start = committed_tokens.len().saturating_sub(64);
+        ring.observe_token_ids(&committed_tokens[tail_start..]);
+        ring.observe_token_ids(&[first_token]);
+
+        let direct_l16 = model.supports_direct_l16(backend, target_cache);
         let mut cur_tok = first_token;
         let mut verify_steps = 0usize;
         let mut proposed_drafts = 0usize;
@@ -87,32 +102,39 @@ impl DFlash2DraftModel {
         let mut verify_secs = 0.0_f64;
         let mut commit_secs = 0.0_f64;
         let mut uniforms = vec![0.0_f32; num_props];
+        let mut pending_taps: Option<PendingTaps> = None;
 
         let t_start = Instant::now();
         while produced < max_new_tokens {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
-                let tv = Instant::now();
-                let (logits, _, _, maybe_taps) = model.forward_verify_batch_tapped(
+                flush_pending_taps(
+                    self,
+                    model,
                     backend,
-                    &[cur_tok],
-                    target_cache,
-                    tap_layers,
-                    self.tap_mode(),
+                    ring,
+                    pending_taps.take(),
+                    tap_width,
+                    true,
                 )?;
-                let next_tok = select_single_token(
+                let tv = Instant::now();
+                let (next_tok, _, kept_tap) = verify_single_direct_or_mlx(
+                    model,
+                    self,
                     backend,
-                    &logits,
+                    cur_tok,
+                    target_cache,
                     sample_cfg,
                     prng.as_mut(),
                     seen_tokens.as_ref(),
+                    tap_width_usize,
+                    false,
                 )?;
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 committed_tokens.push(cur_tok);
-                if let Some(taps) = maybe_taps {
-                    self.append_context_hidden(backend, &taps, ring)?;
-                }
+                ring.observe_token_ids(&[cur_tok]);
+                flush_pending_taps(self, model, backend, ring, kept_tap, tap_width, false)?;
                 commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
@@ -129,50 +151,75 @@ impl DFlash2DraftModel {
                     }
                 }
             }
-            let path = self.propose_block(model, backend, cur_tok, ring, temp, &uniforms)?;
+            let path = propose_block_with_pending(
+                self,
+                model,
+                backend,
+                cur_tok,
+                ring,
+                pending_taps.take(),
+                tap_width,
+                temp,
+                &uniforms,
+            )?;
             draft_secs += td.elapsed().as_secs_f64();
 
-            let active_props = num_props.min(remaining - 1);
-            let mut verify_toks = Vec::with_capacity(1 + active_props);
-            verify_toks.push(cur_tok);
-            verify_toks.extend_from_slice(&path.tokens[..active_props]);
+            let max_props = num_props.min(remaining - 1);
+            let (tree_plan, active_props) = if sample_cfg.is_none()
+                && max_props == num_props
+                && direct_l16
+                && additive_spec_tree_enabled()
+                && model.can_verify_tree(target_cache)
+                && let Some(tree) = path
+                    .additive_tree
+                    .as_ref()
+                    .filter(|t| t.has_fork() && t.tokens.len() <= 16)
+            {
+                (tree.clone(), max_props)
+            } else if sample_cfg.is_none()
+                && max_props == num_props
+                && truncating_spec_tree_enabled()
+                && model.can_verify_tree(target_cache)
+                && let Some(tree) = path
+                    .greedy_tree
+                    .as_ref()
+                    .filter(|t| t.has_fork() && t.tokens.len() == 1 + max_props)
+            {
+                (tree.clone(), max_props)
+            } else {
+                let dyn_k = path
+                    .dynamic_k
+                    .min(num_props)
+                    .max(2.min(num_props))
+                    .min(max_props);
+                let mut verify_toks = Vec::with_capacity(1 + dyn_k);
+                verify_toks.push(cur_tok);
+                verify_toks.extend_from_slice(&path.tokens[..dyn_k]);
+                (SpecTreePlan::linear(verify_toks), dyn_k)
+            };
 
             let tv = Instant::now();
-            let (logits, _, verify_state, maybe_taps) = model.forward_verify_batch_tapped(
+            let verified = verify_block_direct_or_mlx(
+                model,
+                self,
                 backend,
-                &verify_toks,
+                &tree_plan,
+                &path.tokens[..active_props],
+                Some(&path),
                 target_cache,
-                tap_layers,
-                self.tap_mode(),
+                sample_cfg,
+                prng.as_mut(),
+                seen_tokens.as_ref(),
+                false,
             )?;
-            let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng.as_mut())
-            {
-                let target_dists = SparseDist::from_tensor_rows_penalized(
-                    backend,
-                    &logits,
-                    verify_toks.len(),
-                    cfg,
-                    seen_tokens.as_ref(),
-                    &path.tokens[..active_props],
-                )?;
-                verify_stochastic_chain(
-                    &path.tokens[..active_props],
-                    &path.candidate_ids[..active_props],
-                    &path.q_rows[..active_props],
-                    &target_dists,
-                    r,
-                )
-            } else {
-                let raw_ids = backend.argmax_tokens(&logits)?;
-                verify_greedy_chain(&path.tokens[..active_props], &raw_ids)?
-            };
+            let accepted = verified.accepted_toks.len();
             verify_secs += tv.elapsed().as_secs_f64();
 
             // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any
             // post-EOS draft tokens and keeps `HotSession` 100% aligned for Turn 2 `hot_live`!
             let mut stop = false;
             let mut emitted_drafts = 0usize;
-            for &d in &path.tokens[..accepted] {
+            for &d in &verified.accepted_toks {
                 produced += 1;
                 if !on_token(d) {
                     stop = true;
@@ -182,26 +229,38 @@ impl DFlash2DraftModel {
             }
             if !stop {
                 produced += 1;
-                if !on_token(bonus_or_fix) {
+                if !on_token(verified.bonus_or_fix) {
                     stop = true;
                 }
             }
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
-            model.commit_verify_state(backend, target_cache, verify_state, keep)?;
-            committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            let commit_indices = &verified.node_indices[..keep];
+            pending_taps = commit_block_direct_or_mlx(
+                model,
+                backend,
+                target_cache,
+                &tree_plan,
+                verified.v_state,
+                commit_indices,
+                tap_width_usize,
+                tap_width,
+                true,
+            )?;
+            let committed_step: Vec<TokenId> = commit_indices
+                .iter()
+                .map(|&idx| tree_plan.tokens[idx])
+                .collect();
+            committed_tokens.extend_from_slice(&committed_step);
+            ring.observe_token_ids(&committed_step);
             if let Some(seen) = seen_tokens.as_mut() {
-                for &d in &path.tokens[..emitted_drafts] {
+                for &d in &verified.accepted_toks[..emitted_drafts] {
                     seen.insert(d.0);
                 }
                 if !stop {
-                    seen.insert(bonus_or_fix.0);
+                    seen.insert(verified.bonus_or_fix.0);
                 }
-            }
-            if let Some(taps) = maybe_taps {
-                let kept_taps = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
-                self.append_context_hidden_lazy(backend, &kept_taps, ring)?;
             }
             commit_secs += tc.elapsed().as_secs_f64();
 
@@ -209,13 +268,24 @@ impl DFlash2DraftModel {
             proposed_drafts += active_props;
             accepted_drafts += accepted;
             if verify_steps.is_multiple_of(32) {
+                sync_direct_qwen4()?;
                 target_cache.materialize_quest(backend)?;
             }
-            cur_tok = bonus_or_fix;
+            cur_tok = verified.bonus_or_fix;
             if stop {
                 break;
             }
         }
+        sync_direct_qwen4()?;
+        flush_pending_taps(
+            self,
+            model,
+            backend,
+            ring,
+            pending_taps.take(),
+            tap_width,
+            false,
+        )?;
         ring.materialize(backend)?;
         backend.synchronize()?;
         Ok(build_mtp_stats(
@@ -254,6 +324,13 @@ pub(super) fn verify_greedy_chain(
     drafts: &[TokenId],
     target_argmax: &[i32],
 ) -> Result<(usize, TokenId), ModelError> {
+    if target_argmax.len() < drafts.len() + 1 {
+        return Err(ModelError::InvalidShape(format!(
+            "verify_greedy_chain: expected at least {} target argmax ids, got {}",
+            drafts.len() + 1,
+            target_argmax.len()
+        )));
+    }
     let mut accepted = 0usize;
     let first = u32::try_from(target_argmax[0])
         .map_err(|_| ModelError::InvalidShape("negative target argmax id".into()))?;
@@ -287,10 +364,38 @@ pub(super) fn verify_stochastic_chain(
         let q_dist = SparseDist::from_pairs(&candidate_ids[s], &q_rows[s]);
         let q_d = q_dist.prob(d);
         let p_d = target_dists[s].prob(d);
-        if q_d > 0.0 && rng.next_unit() * q_d <= p_d {
+        if q_d > 0.0 && p_d > 0.0 && (p_d >= q_d || rng.next_unit() * q_d < p_d) {
             accepted += 1;
         } else {
             let fix = target_dists[s].sample_residual(&q_dist, rng);
+            return (accepted, TokenId(fix));
+        }
+    }
+    let bonus = target_dists[drafts.len()].sample(rng);
+    (accepted, TokenId(bonus))
+}
+
+/// Exact Leviathan et al. (2023) speculative verification for a deterministic point-mass draft
+/// chain (`q_s(d_s) = 1.0`, `q_s(v) = 0.0` for `v != d_s`), e.g. `SuffixLookup` (`SAM`) under
+/// stochastic sampling (`temperature > 0.0`).
+///
+/// Exact marginal proof at every step `s`:
+/// - Accept `d_s` with probability `min(1, p_s(d_s) / 1) = p_s(d_s)`.
+/// - Otherwise (probability `1 - p_s(d_s)`), draw from `p_s(v) / (1 - p_s(d_s))` over `v != d_s`.
+/// - Marginals: `P(d_s) = p_s(d_s)` and `P(v) = (1 - p_s(d_s)) * p_s(v) / (1 - p_s(d_s)) = p_s(v)`.
+pub(super) fn verify_stochastic_deterministic_chain(
+    drafts: &[TokenId],
+    target_dists: &[SparseDist],
+    rng: &mut SplitMixRng,
+) -> (usize, TokenId) {
+    let mut accepted = 0usize;
+    for (s, &draft) in drafts.iter().enumerate() {
+        let d = draft.0;
+        let p_d = target_dists[s].prob(d);
+        if p_d >= 1.0 || (p_d > 0.0 && rng.next_unit() < p_d) {
+            accepted += 1;
+        } else {
+            let fix = target_dists[s].sample_excluding(d, rng);
             return (accepted, TokenId(fix));
         }
     }
@@ -331,6 +436,100 @@ mod tests {
                 "token {i}: empirical {emp} vs target {}",
                 target_p[i]
             );
+        }
+    }
+
+    #[test]
+    fn sam_deterministic_stochastic_verification_preserves_exact_joint_distribution() {
+        // 1. Single-step exact marginal across in-support (d=0, d=1) AND out-of-support (d=99) drafts.
+        let target_p = [0.20_f32, 0.45, 0.25, 0.10];
+        let target_dists = vec![
+            SparseDist::from_pairs(&[0, 1, 2, 3], &target_p),
+            SparseDist::from_pairs(&[0], &[1.0]),
+        ];
+        let trials = 200_000u64;
+        for &draft_id in &[0u32, 1u32, 99u32] {
+            let mut rng = SplitMixRng::from_seed(Some(77 + u64::from(draft_id)));
+            let mut counts = [0u64; 4];
+            let mut acc_count = 0u64;
+            for _ in 0..trials {
+                let (acc, tok) = verify_stochastic_deterministic_chain(
+                    &[TokenId(draft_id)],
+                    &target_dists,
+                    &mut rng,
+                );
+                let emitted = if acc == 1 {
+                    acc_count += 1;
+                    draft_id
+                } else {
+                    tok.0
+                };
+                assert!(emitted < 4, "out-of-support token {emitted} was emitted!");
+                counts[emitted as usize] += 1;
+            }
+            if draft_id == 99 {
+                assert_eq!(
+                    acc_count, 0,
+                    "zero-probability draft must NEVER be accepted"
+                );
+            }
+            #[allow(clippy::cast_precision_loss)]
+            for i in 0..4 {
+                let emp = (counts[i] as f64) / (trials as f64);
+                let err = (emp - f64::from(target_p[i])).abs();
+                assert!(
+                    err < 0.005,
+                    "draft={draft_id} token={i}: empirical {emp} vs target {}",
+                    target_p[i]
+                );
+            }
+        }
+
+        // 2. Multi-step chain (2 drafts + bonus): verify exact 2-token joint distribution P(t0, t1).
+        let p0 = [0.60_f32, 0.40];
+        let p1_given_0 = [0.75_f32, 0.25];
+        let p1_given_1 = [0.30_f32, 0.70];
+        let d0 = SparseDist::from_pairs(&[0, 1], &p0);
+        let d1_0 = SparseDist::from_pairs(&[0, 1], &p1_given_0);
+        let d1_1 = SparseDist::from_pairs(&[0, 1], &p1_given_1);
+        let chain_dists = vec![d0, d1_0, SparseDist::from_pairs(&[0], &[1.0])];
+        let mut rng = SplitMixRng::from_seed(Some(1337));
+        let mut joint = [[0u64; 2]; 2];
+        for _ in 0..trials {
+            // Draft proposes [0, 0]; if t0 rejects (emits 1), draw t1 from true p1(. | t0=1).
+            let (acc, fix_or_bonus) = verify_stochastic_deterministic_chain(
+                &[TokenId(0), TokenId(0)],
+                &chain_dists,
+                &mut rng,
+            );
+            let (t0, t1) = match acc {
+                0 => (fix_or_bonus.0, d1_1.sample(&mut rng)),
+                1 => (0, fix_or_bonus.0),
+                _ => (0, 0),
+            };
+            joint[t0 as usize][t1 as usize] += 1;
+        }
+        let expected = [
+            [
+                f64::from(p0[0]) * f64::from(p1_given_0[0]),
+                f64::from(p0[0]) * f64::from(p1_given_0[1]),
+            ],
+            [
+                f64::from(p0[1]) * f64::from(p1_given_1[0]),
+                f64::from(p0[1]) * f64::from(p1_given_1[1]),
+            ],
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        for a in 0..2 {
+            for b in 0..2 {
+                let emp = (joint[a][b] as f64) / (trials as f64);
+                let err = (emp - expected[a][b]).abs();
+                assert!(
+                    err < 0.005,
+                    "joint ({a},{b}): empirical {emp} vs expected {}",
+                    expected[a][b]
+                );
+            }
         }
     }
 }

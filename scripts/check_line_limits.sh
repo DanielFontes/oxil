@@ -17,7 +17,7 @@ while IFS= read -r -d '' file; do
     fi
 done < <(
     find crates -type f \
-        \( -name '*.rs' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.metal' \) \
+        \( -name '*.rs' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.mm' -o -name '*.metal' \) \
         ! -path '*/tests/*' \
         -print0
 )

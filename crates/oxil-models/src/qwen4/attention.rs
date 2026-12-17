@@ -1,6 +1,8 @@
 //! Qwen4 full-attention layer (fused 4-in-1 QKV+indexer QMV, preallocated KV, Metal `RMSNorm`).
 
-use oxil_backend::{MlxBackend, QsaDecodePrepParams, Tensor, Tq4Tensor};
+use oxil_backend::{
+    ComputeBackend, MlxBackend, QsaDecodePrepParams, Tensor, TensorShape, Tq4Tensor,
+};
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
@@ -14,19 +16,19 @@ use crate::weights_fuse::fuse_linears_along_rows;
 
 /// Softmax full-attention layer with fused QKV+indexer projection, QSA indexer, and partial `RoPE`.
 pub struct FullAttentionLayer {
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rotary_dim: usize,
-    rope_theta: f32,
+    pub(super) num_heads: usize,
+    pub(super) num_kv_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) rotary_dim: usize,
+    pub(super) rope_theta: f32,
     eps: f32,
-    scale: f32,
+    pub(super) scale: f32,
     /// Fused `[q_proj ; k_proj ; v_proj ; indexer.index_qk_proj]` (`[9856, 2048]` Q8).
-    qkv_idx_proj: LinearWeights,
-    o_proj: LinearWeights,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    indexer: QsaIndexer,
+    pub(super) qkv_idx_proj: LinearWeights,
+    pub(super) o_proj: LinearWeights,
+    pub(super) q_norm: Tensor,
+    pub(super) k_norm: Tensor,
+    pub(super) indexer: QsaIndexer,
 }
 
 impl FullAttentionLayer {
@@ -124,6 +126,192 @@ impl FullAttentionLayer {
         }
         let (out, cap) = self.forward_capturing(backend, input, cache)?;
         Ok((out, cap.raw_index_keys))
+    }
+
+    /// Returns `true` when this layer supports lossless 2-branch speculative tree verify.
+    /// Gated strictly below the sparse-attention threshold so no tree node crosses into QSA
+    /// block-selection or Quest page boundaries, guaranteeing bit-exact `L = 1` losslessness.
+    #[must_use]
+    pub(super) fn can_verify_tree(&self, cache: &AttentionLayerCache) -> bool {
+        let sparse_start = (self.indexer.block_topk() + 1) * self.indexer.compress_ratio();
+        self.can_use_fused(1)
+            && self.num_heads == self.num_kv_heads * 8
+            && cache.raw_index_len + 8 < sparse_start
+    }
+
+    /// Runs 2-branch speculative tree verification (`trunk = 0..trunk_len`, `alt = trunk_len..L`
+    /// forked after `fork_idx`), deferring QSA key pooling until commit so branches never mix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_verify_fused_tree(
+        &self,
+        backend: &MlxBackend,
+        input: &Tensor,
+        cache: &mut AttentionLayerCache,
+        trunk_len: usize,
+        fork_idx: usize,
+    ) -> Result<(Tensor, Tensor), ModelError> {
+        let shape = input.shape();
+        let l_usize = shape.get(1).copied().unwrap_or(1);
+        if trunk_len >= l_usize || !self.can_use_fused(1) {
+            return self.forward_verify_fused(backend, input, cache);
+        }
+        let tl = to_i32(trunk_len)?;
+        let fi = to_i32(fork_idx)?;
+        let n_q = to_i32(self.num_heads)?;
+        let d = to_i32(self.head_dim)?;
+        let fused = self.qkv_idx_proj.forward(backend, input)?;
+        let offset = to_i32(cache.offset)?;
+        let rope_offset = (offset + cache.mrope_position_delta).max(0);
+        let params = QsaDecodePrepParams {
+            num_heads: n_q,
+            num_kv_heads: to_i32(self.num_kv_heads)?,
+            head_dim: d,
+            idx_heads: to_i32(self.indexer.n_heads())?,
+            idx_dim: to_i32(self.indexer.head_dim())?,
+            offset: rope_offset,
+            rope_theta: self.rope_theta,
+            eps: self.eps,
+        };
+        let prep = backend.qsa_decode_prep_tree(
+            &fused,
+            &self.q_norm,
+            &self.k_norm,
+            self.indexer.q_layernorm(),
+            params,
+            tl,
+            fi,
+        )?;
+        let qsa_selection =
+            self.indexer
+                .select_sparse_blocks_only(backend, &prep.q_idx_rot, cache)?;
+        let attn = if cache.kv_mode == KvQuantMode::TurboQuant4 {
+            let k_tq = backend.tq4_pack(&prep.keys, 0)?;
+            let v_tq = backend.tq4_pack(&prep.values, 0)?;
+            cache.append_kv_tq4(backend, &k_tq, &v_tq)?;
+            let k_buf = req_ref(cache.k_tq4.as_ref(), "preallocated TQ4 keys")?;
+            let v_buf = req_ref(cache.v_tq4.as_ref(), "preallocated TQ4 values")?;
+            let top_blocks = match qsa_selection.as_ref() {
+                Some(QsaSelection::TopBlocks(tb)) => Some(tb),
+                _ => None,
+            };
+            backend.qsa_tq4_attention_tree(
+                &prep.queries,
+                k_buf,
+                v_buf,
+                top_blocks,
+                offset,
+                to_i32(self.indexer.compress_ratio())?,
+                self.scale,
+                tl,
+                fi,
+            )?
+        } else {
+            let (full_k, full_v) = cache.append_kv(backend, &prep.keys, &prep.values)?;
+            let past = cache.offset - l_usize;
+            let total_k = cache.offset;
+            let mut mask_data = vec![0.0_f32; l_usize * total_k];
+            for q_i in 0..l_usize {
+                let row = &mut mask_data[q_i * total_k..(q_i + 1) * total_k];
+                for k_rel in 0..l_usize {
+                    let allowed = if q_i < trunk_len {
+                        k_rel <= q_i
+                    } else {
+                        k_rel <= fork_idx || (k_rel >= trunk_len && k_rel <= q_i)
+                    };
+                    if !allowed {
+                        row[past + k_rel] = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            let mask_f32 = backend
+                .tensor_from_f32(&mask_data, &TensorShape::new(vec![1, 1, l_usize, total_k]))?;
+            let mask = backend.cast_like(&mask_f32, &prep.queries)?;
+            backend.sdpa_masked(&prep.queries, &full_k, &full_v, self.scale, &mask)?
+        };
+        let gated = backend.qsa_decode_gate(&attn, &fused, n_q, d)?;
+        let out = self.o_proj.forward(backend, &gated)?;
+        Ok((out, prep.raw_k_idx))
+    }
+
+    /// Compacts accepted alt-branch KV slots `[past + trunk_len .. +alt_keep)` into
+    /// `[past + fork_idx + 1 .. +alt_keep)` inside `cache` (`0.05 ms` total when alt wins).
+    pub(super) fn compact_alt_kv_slots(
+        &self,
+        backend: &MlxBackend,
+        cache: &mut AttentionLayerCache,
+        past_len: usize,
+        trunk_len: usize,
+        fork_idx: usize,
+        alt_keep: usize,
+    ) -> Result<(), ModelError> {
+        let n_kv = to_i32(self.num_kv_heads)?;
+        let d = to_i32(self.head_dim)?;
+        let src0 = to_i32(past_len + trunk_len)?;
+        let src1 = to_i32(past_len + trunk_len + alt_keep)?;
+        let dst0 = to_i32(past_len + fork_idx + 1)?;
+        let dst1 = to_i32(past_len + fork_idx + 1 + alt_keep)?;
+
+        if cache.kv_mode == KvQuantMode::TurboQuant4 {
+            let (cd, sd) = (d / 2, d / 64);
+            if let Some(mut k) = cache.k_tq4.take() {
+                let k_codes_alt =
+                    backend.slice(&k.codes, &[0, 0, src0, 0], &[1, n_kv, src1, cd])?;
+                let k_scales_alt =
+                    backend.slice(&k.scales, &[0, 0, src0, 0], &[1, n_kv, src1, sd])?;
+                k.codes = backend.slice_update_inplace(
+                    k.codes,
+                    &k_codes_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, cd],
+                )?;
+                k.scales = backend.slice_update_inplace(
+                    k.scales,
+                    &k_scales_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, sd],
+                )?;
+                cache.k_tq4 = Some(k);
+            }
+            if let Some(mut v) = cache.v_tq4.take() {
+                let v_codes_alt =
+                    backend.slice(&v.codes, &[0, 0, src0, 0], &[1, n_kv, src1, cd])?;
+                let v_scales_alt =
+                    backend.slice(&v.scales, &[0, 0, src0, 0], &[1, n_kv, src1, sd])?;
+                v.codes = backend.slice_update_inplace(
+                    v.codes,
+                    &v_codes_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, cd],
+                )?;
+                v.scales = backend.slice_update_inplace(
+                    v.scales,
+                    &v_scales_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, sd],
+                )?;
+                cache.v_tq4 = Some(v);
+            }
+        } else {
+            if let Some(keys) = cache.keys.take() {
+                let k_alt = backend.slice(&keys, &[0, 0, src0, 0], &[1, n_kv, src1, d])?;
+                cache.keys = Some(backend.slice_update_inplace(
+                    keys,
+                    &k_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, d],
+                )?);
+            }
+            if let Some(vals) = cache.values.take() {
+                let v_alt = backend.slice(&vals, &[0, 0, src0, 0], &[1, n_kv, src1, d])?;
+                cache.values = Some(backend.slice_update_inplace(
+                    vals,
+                    &v_alt,
+                    &[0, 0, dst0, 0],
+                    &[1, n_kv, dst1, d],
+                )?);
+            }
+        }
+        Ok(())
     }
 
     const fn can_use_fused(&self, b: i32) -> bool {
@@ -328,10 +516,11 @@ impl FullAttentionLayer {
                 Some(QsaSelection::TopBlocks(tb)) => Some(tb),
                 _ => None,
             };
-            if l > 1 && top_blocks.is_none() {
-                // Always attend over unpacked TQ4 `[0..cache.offset)` so dense prefill (< 2,052 tok)
-                // matches TQ4 decode (`l == 1`) and sparse prefill (`>= 2,052 tok`) consistently
-                // regardless of chunk boundaries or hot_rewind checkpoints.
+            if l > 8 && top_blocks.is_none() {
+                // For large prefill chunks (`l > 8`, `< 2,052` tok), dense Flash `sdpa` over
+                // unpacked TQ4 matches TQ4 decode (`l <= 8`) while saturating tensor cores.
+                // Speculative decode (`l = 2..=8`) runs directly on packed TQ4 (`HAS_SPARSE = 0`)
+                // avoiding up to 84 MB/step of full-cache FWHT-64 unpacking.
                 let end = cache.offset;
                 let fk = backend.tq4_unpack(&slice_tq4_prefix(backend, k_buf, end)?, 0, true)?;
                 let fv = backend.tq4_unpack(&slice_tq4_prefix(backend, v_buf, end)?, 0, true)?;
@@ -374,6 +563,11 @@ impl FullAttentionLayer {
             _ => backend.sdpa(queries, &full_k, &full_v, self.scale, l > 1)?,
         };
         Ok((out, None))
+    }
+
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.qkv_idx_proj.register_resident(backend);
+        self.o_proj.register_resident(backend);
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

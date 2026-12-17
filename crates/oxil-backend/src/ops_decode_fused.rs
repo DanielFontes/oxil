@@ -357,8 +357,39 @@ impl MlxBackend {
         ))
     }
 
+    /// 1-launch packed `DFlash2` grouped causal conv reading native `proj[1, L, 2*TAPS*G]` directly
+    /// with optional fused residual add (`side in {0, 1}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_grouped_conv_packed(
+        &self,
+        x: &Tensor,
+        proj: &Tensor,
+        base_f32: &Tensor,
+        residual: Option<&Tensor>,
+        side: i32,
+        taps: i32,
+        num_groups: i32,
+        group_size: i32,
+    ) -> Result<Tensor, BackendError> {
+        let res_ref = residual.unwrap_or(x);
+        Ok(Tensor::from_raw(
+            crate::ffi_extra::raw_extra::op_dflash_grouped_conv_packed(
+                &x.inner,
+                &proj.inner,
+                &base_f32.inner,
+                &res_ref.inner,
+                residual.is_some(),
+                side,
+                taps,
+                num_groups,
+                group_size,
+            )?,
+        ))
+    }
+
     /// 3-launch zero-flush GPU `DFlash2` exact Top-16 + bilinear `CandidateSelector` scorer.
-    /// Returns `(cand_ids [S, 16], unary_logits [S, 16], pair_scores [S, 16, 16])` in ONE sync.
+    /// When `vocab_prefix > 0`, remaps compressed logit row indices `>= vocab_prefix` to
+    /// `vocab_tail_start + (idx - vocab_prefix)` directly on GPU before codebook pair scoring.
     #[allow(clippy::too_many_arguments)]
     pub fn dflash_select_gpu(
         &self,
@@ -369,6 +400,8 @@ impl MlxBackend {
         anchor_id: i32,
         out_mult: f32,
         softcap: f32,
+        vocab_prefix: i32,
+        vocab_tail_start: i32,
     ) -> Result<(Tensor, Tensor, Tensor), BackendError> {
         let mut raw = crate::ffi_extra::raw_extra::op_dflash_select_gpu(
             &logits.inner,
@@ -378,6 +411,8 @@ impl MlxBackend {
             anchor_id,
             out_mult,
             softcap,
+            vocab_prefix,
+            vocab_tail_start,
         )?;
         let mut pin = raw
             .as_mut()
@@ -390,5 +425,148 @@ impl MlxBackend {
         ));
         let pair = Tensor::from_raw(crate::ffi_extra::raw_extra::dflash_sel_take_pair(pin));
         Ok((ids, unary, pair))
+    }
+
+    /// Zero-copy narrow-vocabulary affine QMV for `DFlash2` draft `lm_head`, projecting only
+    /// `[0..prefix_rows) U [tail_start..tail_start+tail_rows)` with zero weight copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_small_batch_narrow_vocab(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        group_size: i32,
+        bits: i32,
+        prefix_rows: i32,
+        tail_start: i32,
+        tail_rows: i32,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi_extra::raw_extra::op_qmv_small_batch_narrow_vocab(
+                &x.inner,
+                &w.inner,
+                &scales.inner,
+                &biases.inner,
+                group_size,
+                bits,
+                prefix_rows,
+                tail_start,
+                tail_rows,
+            )?,
+        ))
+    }
+
+    /// 4-launch hybrid grouped-slab MoE kernel (`L = 2..=8`, `L * top_k <= 64`) combining
+    /// zero-SRAM QMV for 1- and 2-token experts with `BM = 8` `simdgroup_half8x8`/`bfloat8x8`
+    /// MMA for `3..=8`-token and folded shared experts, fusing `gate_up + SwiGLU` in registers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_l8(
+        &self,
+        x: &Tensor,
+        router_logits: &Tensor,
+        shared_gate_logit: &Tensor,
+        rgu_w: &Tensor,
+        rgu_s: &Tensor,
+        rgu_b: &Tensor,
+        rdn_w: &Tensor,
+        rdn_s: &Tensor,
+        rdn_b: &Tensor,
+        sgu_w: &Tensor,
+        sgu_s: &Tensor,
+        sgu_b: &Tensor,
+        sdn_w: &Tensor,
+        sdn_s: &Tensor,
+        sdn_b: &Tensor,
+        top_k: i32,
+        qspec: &[i32; 8],
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi_extra::raw_extra::op_moe_grouped_l8(
+                &x.inner,
+                &router_logits.inner,
+                &shared_gate_logit.inner,
+                &rgu_w.inner,
+                &rgu_s.inner,
+                &rgu_b.inner,
+                &rdn_w.inner,
+                &rdn_s.inner,
+                &rdn_b.inner,
+                &sgu_w.inner,
+                &sgu_s.inner,
+                &sgu_b.inner,
+                &sdn_w.inner,
+                &sdn_s.inner,
+                &sdn_b.inner,
+                top_k,
+                qspec,
+            )?,
+        ))
+    }
+
+    /// Zero-copy circular-ring GQA=8 attention for `DFlash2` (`D = 128`, `B <= 16`), attending
+    /// directly over preallocated `ring_k/v[0..ctx_len]` plus causal `blk_k/v[0..B]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_ring_attn(
+        &self,
+        q: &Tensor,
+        ring_k: &Tensor,
+        ring_v: &Tensor,
+        blk_k: &Tensor,
+        blk_v: &Tensor,
+        ctx_len: i32,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi_extra::raw_extra::op_dflash_ring_attn(
+                &q.inner,
+                &ring_k.inner,
+                &ring_v.inner,
+                &blk_k.inner,
+                &blk_v.inner,
+                ctx_len,
+                scale,
+                is_causal,
+            )?,
+        ))
+    }
+
+    /// 1-launch fused `DFlash2` QKV split + RMSNorm + NeoX RoPE + transpose (`D = 128`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_qkv_prep(
+        &self,
+        qkv: &Tensor,
+        q_norm: &Tensor,
+        k_norm: &Tensor,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        offset: i32,
+        rope_theta: f32,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor, Tensor), BackendError> {
+        let mut raw = crate::ffi_extra::raw_extra::op_dflash_qkv_prep(
+            &qkv.inner,
+            &q_norm.inner,
+            &k_norm.inner,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            offset,
+            rope_theta,
+            eps,
+        )?;
+        let mut pin = raw
+            .as_mut()
+            .ok_or_else(|| BackendError::InvalidShape("null DFlashSelectOut".into()))?;
+        let q = Tensor::from_raw(crate::ffi_extra::raw_extra::dflash_sel_take_ids(
+            pin.as_mut(),
+        ));
+        let k = Tensor::from_raw(crate::ffi_extra::raw_extra::dflash_sel_take_unary(
+            pin.as_mut(),
+        ));
+        let v = Tensor::from_raw(crate::ffi_extra::raw_extra::dflash_sel_take_pair(pin));
+        Ok((q, k, v))
     }
 }

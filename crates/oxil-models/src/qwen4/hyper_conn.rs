@@ -10,16 +10,16 @@ use crate::weights_fuse::fuse_linears_along_rows;
 
 /// Multi-stream Hyper-Connection residual mixer and optional fused branch injector.
 pub struct GatedResidual {
-    hc_count: usize,
-    hidden_size: usize,
-    hc_lowrank: usize,
-    eps: f32,
-    hc_norm: Tensor,
+    pub(super) hc_count: usize,
+    pub(super) hidden_size: usize,
+    pub(super) hc_lowrank: usize,
+    pub(super) eps: f32,
+    pub(super) hc_norm: Tensor,
     /// Either standalone `input_mix_weight_down` (`use_combine = false`) or fused
     /// `[input_mix_weight_down ; block_inject_weight]` (`use_combine = true`).
-    down_proj: LinearWeights,
-    has_fused_inject: bool,
-    input_mix_weight_up: LinearWeights,
+    pub(super) down_proj: LinearWeights,
+    pub(super) has_fused_inject: bool,
+    pub(super) input_mix_weight_up: LinearWeights,
 }
 
 /// Prepared Hyper-Connection input tensors for one sub-block (attention or `MoE`).
@@ -270,6 +270,11 @@ impl GatedResidual {
             bits_up: bits_u,
             gs_up: gs_u,
         }))
+    }
+
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.down_proj.register_resident(backend);
+        self.input_mix_weight_up.register_resident(backend);
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

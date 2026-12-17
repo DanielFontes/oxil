@@ -1,4 +1,5 @@
 #include "kernels.hpp"
+#include "kernels_moe_common.hpp"
 #include "kernels_pillar_c.hpp"
 
 #include <cmath>
@@ -19,6 +20,100 @@ const std::string kInvertPermSrc = R"(
   const uint i = threadgroup_position_in_grid.x * 256u + thread_index_in_threadgroup;
   if (i < uint(n_elem)) {
     inv_order[order[i]] = int(i);
+  }
+)";
+
+// 1-launch MoE small-batch (n_elem <= 64) stable rank-sort + inverse perm + vectorized x gather!
+// Replaces 7 MLX ops (argsort, astype, inv, take, astype, floor_divide, take) -> -2.4 ms/step!
+const std::string kMoeSortGatherSmallSrc = R"(
+  const uint p = threadgroup_position_in_grid.y;
+  const uint tid = thread_index_in_threadgroup;
+  const uint n_elem = uint(params[0]);
+  const uint k_top = uint(params[1]);
+  const uint h = uint(params[2]);
+
+  threadgroup I vals[64];
+  threadgroup uint src_pos;
+  if (tid < n_elem) vals[tid] = flat_idx[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < n_elem) {
+    const I my_v = vals[tid];
+    uint rank = 0u;
+    for (uint j = 0u; j < n_elem; ++j) {
+      const I ov = vals[j];
+      if (ov < my_v || (ov == my_v && j < tid)) ++rank;
+    }
+    if (rank == p) src_pos = tid;
+    if (p == 0u) {
+      sorted_idx[rank] = my_v;
+      inv_order[tid] = int(rank);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint tok = src_pos / k_top;
+  const device T* x_src = x + size_t(tok) * size_t(h);
+  device T* x_dst = sorted_x + size_t(p) * size_t(h);
+  if ((h & 3u) == 0u) {
+    const uint h4 = h >> 2u;
+    for (uint i = tid; i < h4; i += 256u) {
+      ((device vec<T, 4>*)x_dst)[i] = ((const device vec<T, 4>*)x_src)[i];
+    }
+  } else {
+    for (uint i = tid; i < h; i += 256u) x_dst[i] = x_src[i];
+  }
+)";
+
+// 1-launch MoE small-batch (SEQ_L <= 8, SEQ_L * TOPK <= 64) fused router softmax + top-K +
+// norm + stable rank-sort + inverse perm + vectorized x gather!
+// Replaces 13 MLX ops/layer (-480 launches/step across 40 layers) with exact L=1 tie-breaking!
+const std::string kMoeRouteSortSmallSrc = R"(
+  const uint p = threadgroup_position_in_grid.y;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint tid = sg * 32u + lane;
+  const uint h = uint(h_in);
+  constexpr uint N_ELEM = uint(SEQ_L * TOPK);
+
+  threadgroup uint32_t vals[64];
+  threadgroup uint src_pos;
+
+  if (sg < uint(SEQ_L)) {
+    oxil_router_topk_tg<T, NE, TOPK>(
+        router_logits + size_t(sg) * size_t(NE),
+        lane,
+        vals + sg * uint(TOPK),
+        scores + size_t(sg) * size_t(TOPK),
+        p == 0u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < N_ELEM) {
+    const uint32_t my_v = vals[tid];
+    uint rank = 0u;
+    for (uint j = 0u; j < N_ELEM; ++j) {
+      const uint32_t ov = vals[j];
+      if (ov < my_v || (ov == my_v && j < tid)) ++rank;
+    }
+    if (rank == p) src_pos = tid;
+    if (p == 0u) {
+      sorted_idx[rank] = my_v;
+      inv_order[tid] = int(rank);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint tok = src_pos / uint(TOPK);
+  const device T* x_src = x + size_t(tok) * size_t(h);
+  device T* x_dst = sorted_x + size_t(p) * size_t(h);
+  if ((h & 3u) == 0u) {
+    const uint h4 = h >> 2u;
+    for (uint i = tid; i < h4; i += 256u) {
+      ((device vec<T, 4>*)x_dst)[i] = ((const device vec<T, 4>*)x_src)[i];
+    }
+  } else {
+    for (uint i = tid; i < h; i += 256u) x_dst[i] = x_src[i];
   }
 )";
 
@@ -102,9 +197,10 @@ const std::string kHcInjectNormSrc = R"(
   }
 )";
 
-// Parallel 1-launch GDN prefill prep (B=1, L >= 4, kernel_size=4, head_dim=128).
+// Parallel 1-launch GDN prefill/tree verify prep (B=1, L >= 1, kernel_size=4, head_dim=128).
 // Parallel across ALL tokens (grid.z = L) and ALL heads (grid.y = 2*HK + HV):
-// fuses concat2 + conv1d + silu + split + qk L2 norm + g/beta + new_conv_state in ONE pass!
+// supports both linear (trunk_len == l_seq) and 2-branch speculative trees (trunk_len < l_seq)
+// with zero sequential barriers and 0-ULP identical math on shared trunk tokens!
 const std::string kGdnPrefillPrepSrc = R"(
   const uint tg = threadgroup_position_in_grid.y;
   const uint tok = threadgroup_position_in_grid.z;
@@ -116,21 +212,48 @@ const std::string kGdnPrefillPrepSrc = R"(
   const uint c = tg * uint(D) + t;
   const size_t st_stride = size_t(CONV_DIM);
   const size_t f_stride = size_t(CONV_DIM + Z_DIM + 2 * HV);
-  const uint l_seq = uint(l_seq_in);
+  const uint trunk_len = uint(tree_params[1]);
+  const int fork_idx = tree_params[2];
 
-  const float x0 = (tok >= 3u)
-      ? float(fused[size_t(tok - 3u) * f_stride + size_t(c)])
-      : float(conv_state[size_t(tok) * st_stride + size_t(c)]);
-  const float x1 = (tok >= 2u)
-      ? float(fused[size_t(tok - 2u) * f_stride + size_t(c)])
-      : float(conv_state[size_t(tok + 1u) * st_stride + size_t(c)]);
-  const float x2 = (tok >= 1u)
-      ? float(fused[size_t(tok - 1u) * f_stride + size_t(c)])
-      : float(conv_state[size_t(tok + 2u) * st_stride + size_t(c)]);
+  float x0, x1, x2;
+  if (tok < trunk_len) {
+    x0 = (tok >= 3u)
+        ? float(fused[size_t(tok - 3u) * f_stride + size_t(c)])
+        : float(conv_state[size_t(tok) * st_stride + size_t(c)]);
+    x1 = (tok >= 2u)
+        ? float(fused[size_t(tok - 2u) * f_stride + size_t(c)])
+        : float(conv_state[size_t(tok + 1u) * st_stride + size_t(c)]);
+    x2 = (tok >= 1u)
+        ? float(fused[size_t(tok - 1u) * f_stride + size_t(c)])
+        : float(conv_state[size_t(tok + 2u) * st_stride + size_t(c)]);
+  } else {
+    const int alt_off = int(tok - trunk_len);
+    const int tp0 = fork_idx + 1 + alt_off - 3;
+    const int tp1 = fork_idx + 1 + alt_off - 2;
+    const int tp2 = fork_idx + 1 + alt_off - 1;
+    x0 = (alt_off >= 3)
+        ? float(fused[size_t(tok - 3u) * f_stride + size_t(c)])
+        : ((tp0 >= 0) ? float(fused[size_t(tp0) * f_stride + size_t(c)])
+                      : float(conv_state[size_t(3 + tp0) * st_stride + size_t(c)]));
+    x1 = (alt_off >= 2)
+        ? float(fused[size_t(tok - 2u) * f_stride + size_t(c)])
+        : ((tp1 >= 0) ? float(fused[size_t(tp1) * f_stride + size_t(c)])
+                      : float(conv_state[size_t(3 + tp1) * st_stride + size_t(c)]));
+    x2 = (alt_off >= 1)
+        ? float(fused[size_t(tok - 1u) * f_stride + size_t(c)])
+        : ((tp2 >= 0) ? float(fused[size_t(tp2) * f_stride + size_t(c)])
+                      : float(conv_state[size_t(3 + tp2) * st_stride + size_t(c)]));
+  }
   const float x3 = float(fused[size_t(tok) * f_stride + size_t(c)]);
 
-  if (tok + 3u >= l_seq) {
-    new_conv[size_t(tok + 3u - l_seq) * st_stride + size_t(c)] = T(x3);
+  if (tok == 0u && trunk_len < 3u) {
+    for (uint s = 0u; s + trunk_len < 3u; ++s) {
+      new_conv[size_t(s) * st_stride + size_t(c)] =
+          conv_state[size_t(s + trunk_len) * st_stride + size_t(c)];
+    }
+  }
+  if (tok < trunk_len && tok + 3u >= trunk_len) {
+    new_conv[size_t(tok + 3u - trunk_len) * st_stride + size_t(c)] = T(x3);
   }
 
   const size_t w_off = size_t(c) * 4u;
@@ -188,11 +311,37 @@ std::unique_ptr<MoeSortOut> op_moe_sort_tokens_with_inv(
     const MlxArray& indices) {
   static const auto k_inv = mx::fast::metal_kernel(
       "oxil_invert_perm", {"order", "n_elem"}, {"inv_order"}, kInvertPermSrc);
+  static const auto k_small = mx::fast::metal_kernel(
+      "oxil_moe_sort_gather_small", {"x", "flat_idx", "params"},
+      {"sorted_x", "sorted_idx", "inv_order"}, kMoeSortGatherSmallSrc);
 
   int k = indices.inner.shape(-1);
-  mx::array flat_idx = mx::reshape(indices.inner, {-1});
+  mx::array flat_idx = mx::contiguous(mx::reshape(indices.inner, {-1}));
+  int n_elem = static_cast<int>(flat_idx.size());
+  int h = x.inner.shape(-1);
+  if (n_elem > 0 && n_elem <= 64 && k > 0 && h > 0) {
+    mx::array x_c = mx::contiguous(x.inner);
+    std::int32_t p_vals[3] = {
+        static_cast<std::int32_t>(n_elem), static_cast<std::int32_t>(k), static_cast<std::int32_t>(h)};
+    mx::array params(p_vals, mx::Shape{3}, mx::int32);
+    auto outs = k_small(
+        {x_c, flat_idx, params},
+        {mx::Shape{n_elem, 1, h}, mx::Shape{n_elem}, mx::Shape{n_elem}},
+        {x_c.dtype(), flat_idx.dtype(), mx::int32},
+        {256, n_elem, 1},
+        {256, 1, 1},
+        {{"T", x_c.dtype()}, {"I", flat_idx.dtype()}},
+        std::nullopt,
+        false,
+        {});
+    auto out = std::make_unique<MoeSortOut>();
+    out->sorted_x = std::make_unique<MlxArray>(std::move(outs.at(0)));
+    out->sorted_idx = std::make_unique<MlxArray>(std::move(outs.at(1)));
+    out->inv_order = std::make_unique<MlxArray>(std::move(outs.at(2)));
+    return out;
+  }
+
   mx::array order = mx::astype(mx::argsort(flat_idx), mx::uint32);
-  int n_elem = static_cast<int>(order.size());
 
   mx::array n_arr(static_cast<std::int32_t>(n_elem), mx::int32);
   int grid_x = ((n_elem + 255) / 256) * 256;
@@ -220,9 +369,57 @@ std::unique_ptr<MoeSortOut> op_moe_sort_tokens_with_inv(
   return out;
 }
 
+std::unique_ptr<MoeSortOut> op_moe_route_and_sort_small(
+    const MlxArray& x,
+    const MlxArray& router_logits,
+    std::int32_t top_k) {
+  static const auto k_route_sort = mx::fast::metal_kernel(
+      "oxil_moe_route_sort_small",
+      {"x", "router_logits", "h_in"},
+      {"sorted_x", "sorted_idx", "inv_order", "scores"},
+      kMoeRouteSortSmallSrc,
+      kMoeHeader);
+
+  mx::Dtype dt = x.inner.dtype();
+  if (x.inner.ndim() != 3 || router_logits.inner.ndim() != 3 ||
+      x.inner.shape(0) != 1 || router_logits.inner.shape(0) != 1 ||
+      x.inner.shape(1) != router_logits.inner.shape(1) || router_logits.inner.dtype() != dt) {
+    throw std::invalid_argument("op_moe_route_and_sort_small expects [1, L, H] and [1, L, NE] of matching dtype");
+  }
+  int seq_l = x.inner.shape(1);
+  int h = x.inner.shape(2);
+  int ne = router_logits.inner.shape(2);
+  int tk = static_cast<int>(top_k);
+  int n_elem = seq_l * tk;
+  if (seq_l <= 0 || seq_l > 8 || tk <= 0 || tk > 16 || tk > ne || n_elem > 64 ||
+      ne <= 0 || ne > 4096 || ne % 128 != 0 || h <= 0) {
+    throw std::invalid_argument("op_moe_route_and_sort_small dimension constraints violated");
+  }
+  mx::array x_c = mx::contiguous(x.inner);
+  mx::array l_c = mx::contiguous(router_logits.inner);
+  mx::array h_arr(static_cast<std::int32_t>(h), mx::int32);
+  auto outs = k_route_sort(
+      {x_c, l_c, h_arr},
+      {mx::Shape{n_elem, 1, h}, mx::Shape{n_elem}, mx::Shape{n_elem}, mx::Shape{1, seq_l, tk}},
+      {dt, mx::uint32, mx::int32, dt},
+      {256, n_elem, 1},
+      {256, 1, 1},
+      {{"T", dt}, {"NE", ne}, {"TOPK", tk}, {"SEQ_L", seq_l}},
+      std::nullopt,
+      false,
+      {});
+  auto out = std::make_unique<MoeSortOut>();
+  out->sorted_x = std::make_unique<MlxArray>(std::move(outs.at(0)));
+  out->sorted_idx = std::make_unique<MlxArray>(std::move(outs.at(1)));
+  out->inv_order = std::make_unique<MlxArray>(std::move(outs.at(2)));
+  out->scores = std::make_unique<MlxArray>(std::move(outs.at(3)));
+  return out;
+}
+
 std::unique_ptr<MlxArray> moe_sort_take_x(MoeSortOut& out) { return std::move(out.sorted_x); }
 std::unique_ptr<MlxArray> moe_sort_take_idx(MoeSortOut& out) { return std::move(out.sorted_idx); }
 std::unique_ptr<MlxArray> moe_sort_take_inv(MoeSortOut& out) { return std::move(out.inv_order); }
+std::unique_ptr<MlxArray> moe_sort_take_scores(MoeSortOut& out) { return std::move(out.scores); }
 
 std::unique_ptr<MlxArray> op_moe_unsort_combine_prefill(
     const MlxArray& sorted_y,
@@ -303,7 +500,7 @@ std::unique_ptr<MlxArrayPair> op_hc_inject_and_norm(
   return pair;
 }
 
-std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
+std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep_tree(
     const MlxArray& conv_state,
     const MlxArray& fused_qkvzba,
     const MlxArray& conv_weight,
@@ -312,10 +509,12 @@ std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
     std::int32_t num_k_heads,
     std::int32_t num_v_heads,
     std::int32_t head_dim,
-    std::int32_t z_dim) {
+    std::int32_t z_dim,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx) {
   static const auto k_prep = mx::fast::metal_kernel(
       "oxil_gdn_prefill_prep",
-      {"conv_state", "fused", "conv_w", "a_log", "dt_bias", "l_seq_in"},
+      {"conv_state", "fused", "conv_w", "a_log", "dt_bias", "tree_params"},
       {"new_conv", "q_out", "k_out", "v_out", "g_out", "beta_out"},
       kGdnPrefillPrepSrc);
 
@@ -326,12 +525,18 @@ std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
   int conv_dim = (2 * hk + hv) * d;
   int n_tgs = 2 * hk + hv;
   int l_seq = fused_qkvzba.inner.shape(1);
+  int tl = static_cast<int>(trunk_len);
+  int fi = static_cast<int>(fork_idx);
+  if (tl < 1 || tl > l_seq || fi < 0 || fi >= tl) {
+    throw std::invalid_argument("op_gdn_prefill_prep_tree invalid trunk_len / fork_idx");
+  }
   mx::Dtype dt = fused_qkvzba.inner.dtype();
-  mx::array l_arr(static_cast<std::int32_t>(l_seq), mx::int32);
+  std::int32_t tp_vals[3] = {static_cast<std::int32_t>(l_seq), trunk_len, fork_idx};
+  mx::array tp_arr(tp_vals, mx::Shape{3}, mx::int32);
   auto outs = k_prep(
       {mx::contiguous(conv_state.inner), mx::contiguous(fused_qkvzba.inner),
        mx::contiguous(conv_weight.inner), mx::contiguous(a_log.inner),
-       mx::contiguous(dt_bias.inner), l_arr},
+       mx::contiguous(dt_bias.inner), tp_arr},
       {mx::Shape{1, 3, conv_dim}, mx::Shape{1, l_seq, hk, d}, mx::Shape{1, l_seq, hk, d},
        mx::Shape{1, l_seq, hv, d}, mx::Shape{1, l_seq, hv}, mx::Shape{1, l_seq, hv}},
       {dt, dt, dt, dt, mx::float32, dt},
@@ -351,6 +556,22 @@ std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
   out->decay = std::make_unique<MlxArray>(std::move(outs.at(4)));
   out->beta = std::make_unique<MlxArray>(std::move(outs.at(5)));
   return out;
+}
+
+std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
+    const MlxArray& conv_state,
+    const MlxArray& fused_qkvzba,
+    const MlxArray& conv_weight,
+    const MlxArray& a_log,
+    const MlxArray& dt_bias,
+    std::int32_t num_k_heads,
+    std::int32_t num_v_heads,
+    std::int32_t head_dim,
+    std::int32_t z_dim) {
+  int l_seq = fused_qkvzba.inner.shape(1);
+  return op_gdn_prefill_prep_tree(
+      conv_state, fused_qkvzba, conv_weight, a_log, dt_bias, num_k_heads, num_v_heads, head_dim,
+      z_dim, static_cast<std::int32_t>(l_seq), 0);
 }
 
 }  // namespace oxil::bridge

@@ -125,9 +125,13 @@ fn push_health_section(out: &mut String, cfg: &ServerConfig, total_ram: u64, tot
     }
     push_row(out, &format!("Model    : {model} ({ctx_k}K)"));
     let vis = server::format_vision_status(&h);
+    let backend = h
+        .decode_backend
+        .as_deref()
+        .map_or_else(String::new, |b| format!("{b} | "));
     push_row(
         out,
-        &format!("Engine   : kv={kv} | ple={ple} | {drafter} | vision={vis}"),
+        &format!("Engine   : {backend}kv={kv} | ple={ple} | {drafter} | vis={vis}"),
     );
     push_row(
         out,

@@ -9,8 +9,8 @@ use crate::memory::{MemoryPressureLevel, current_phys_footprint};
 use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
 
-/// Compact ceiling threshold (`<= 34 GiB`, matching `<= 40 GiB` Macs) enabling 4-turn idle ViT eviction.
-pub(crate) const COMPACT_CEILING_IDLE_THRESHOLD_BYTES: u64 = 34 * 1024 * 1024 * 1024;
+/// Compact ceiling threshold (`<= 44 GiB`, ~85% of `52 GiB`, matching `<= 48 GiB` Macs) enabling 4-turn idle ViT eviction.
+pub(crate) const COMPACT_CEILING_IDLE_THRESHOLD_BYTES: u64 = 44 * 1024 * 1024 * 1024;
 
 /// Summary of resources released by a single [`reclaim_memory`] pass.
 #[derive(Debug, Clone, Copy, Default)]

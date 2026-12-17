@@ -34,6 +34,7 @@ pub struct WeightStore {
     fitq: Option<FitqWeightSource>,
     backend: MlxBackend,
     norms_are_pre_folded: bool,
+    native_f16: bool,
     oqh: Option<OqhConfig>,
 }
 
@@ -72,7 +73,7 @@ impl WeightStore {
             let index: SafetensorsIndex = serde_json::from_str(&raw)?;
             validate_no_oqh_v1_keys(index.weight_map.keys().map(String::as_str))?;
             let norms_are_pre_folded = detect_pre_folded_norms(&index.weight_map);
-            return Ok(Self {
+            let mut store = Self {
                 model_dir: model_dir.to_path_buf(),
                 weight_map: index.weight_map,
                 shards: HashMap::new(),
@@ -80,8 +81,11 @@ impl WeightStore {
                 fitq: None,
                 backend,
                 norms_are_pre_folded,
+                native_f16: false,
                 oqh,
-            });
+            };
+            store.native_f16 = store.detect_native_f16();
+            return Ok(store);
         }
 
         let shard = SafetensorsShard::load(&single_path)?;
@@ -93,7 +97,7 @@ impl WeightStore {
         let norms_are_pre_folded = detect_pre_folded_norms(&weight_map);
         let mut shards = HashMap::new();
         shards.insert(single_name, shard);
-        Ok(Self {
+        let mut store = Self {
             model_dir: model_dir.to_path_buf(),
             weight_map,
             shards,
@@ -101,8 +105,11 @@ impl WeightStore {
             fitq: None,
             backend,
             norms_are_pre_folded,
+            native_f16: false,
             oqh,
-        })
+        };
+        store.native_f16 = store.detect_native_f16();
+        Ok(store)
     }
 
     fn open_fitq_inner(
@@ -120,8 +127,29 @@ impl WeightStore {
             fitq: Some(fitq),
             backend,
             norms_are_pre_folded: false,
+            native_f16: false,
             oqh: None,
         })
+    }
+
+    fn detect_native_f16(&mut self) -> bool {
+        let probe_key = self
+            .weight_map
+            .keys()
+            .find(|k| {
+                k.ends_with(".hc_norm.weight")
+                    || k.as_str() == "model.norm.weight"
+                    || k.as_str() == "norm.weight"
+                    || k.as_str() == "hidden_norm.weight"
+            })
+            .cloned();
+        let Some(key) = probe_key else {
+            return false;
+        };
+        self.open_mmap_shard_for_key(&key)
+            .ok()
+            .and_then(|s| s.meta(&key))
+            .is_some_and(|m| m.dtype_name == "F16")
     }
 
     /// Returns `true` when backed by a native single-file FITQ v1.0 container.
@@ -246,7 +274,7 @@ impl WeightStore {
         }
         let spec = resolve_or_default(quant_map, prefix);
         let raw_scales = self.take_tensor(&scales_key)?;
-        let scales = if spec.mode == "affine" {
+        let scales = if spec.mode == "affine" && !self.native_f16 {
             self.backend.cast_bf16(&raw_scales)?
         } else {
             raw_scales
@@ -254,7 +282,7 @@ impl WeightStore {
         let biases_key = format!("{prefix}.biases");
         let biases = if self.contains(&biases_key) {
             let raw_b = self.take_tensor(&biases_key)?;
-            Some(if spec.mode == "affine" {
+            Some(if spec.mode == "affine" && !self.native_f16 {
                 self.backend.cast_bf16(&raw_b)?
             } else {
                 raw_b
@@ -467,7 +495,8 @@ impl WeightStore {
             None
         };
         let spec = resolve_or_default(quant_map, prefix);
-        MmapQuantizedTable::new(weight, scales, biases, &spec)
+        Ok(MmapQuantizedTable::new(weight, scales, biases, &spec)?
+            .with_preserve_f16(self.native_f16))
     }
 
     fn open_mmap_shard_for_key(&mut self, key: &str) -> Result<&SafetensorsMmap, ModelError> {
@@ -619,29 +648,13 @@ impl LinearWeights {
                     && mode == "affine"
                     && let [1, seq_len, k] = x.shape().as_slice()
                     && *k > 0
+                    && *seq_len == 2
+                    && k % 512 == 0
+                    && *group_size == 64
+                    && *bits == 6
+                    && self.out_rows().is_multiple_of(8)
                 {
-                    if *seq_len == 2
-                        && k % 512 == 0
-                        && *group_size == 64
-                        && *bits == 6
-                        && self.out_rows().is_multiple_of(8)
-                    {
-                        return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
-                    }
-                    if (3..=8).contains(seq_len)
-                        && k % 256 == 0
-                        && matches!(*bits, 2 | 3 | 4 | 5 | 6 | 8)
-                        && matches!(*group_size, 32 | 64 | 128)
-                    {
-                        return Ok(backend.qmv_small_batch(
-                            x,
-                            weight,
-                            scales,
-                            b,
-                            *group_size,
-                            *bits,
-                        )?);
-                    }
+                    return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
                 }
                 let q = QuantArgs {
                     group_size: *group_size,
@@ -691,6 +704,38 @@ impl LinearWeights {
                     outs.push(part.forward_qmm(backend, x)?);
                 }
                 Ok(backend.concat_many(&outs, -1)?)
+            }
+        }
+    }
+
+    /// Registers backing GPU weight tensors into OXIL's detached `MTLResidencySet` heartbeat.
+    pub(crate) fn register_resident(&self, backend: &MlxBackend) {
+        match self {
+            Self::Dense(w) => backend.register_resident_weight(w),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                ..
+            } => {
+                backend.register_resident_weight(weight);
+                backend.register_resident_weight(scales);
+                if let Some(b) = biases.as_ref() {
+                    backend.register_resident_weight(b);
+                }
+            }
+            Self::Trellis(t) => {
+                backend.register_resident_weight(&t.words);
+                backend.register_resident_weight(&t.rscale);
+            }
+            Self::Plain8(p) => {
+                backend.register_resident_weight(&p.q);
+                backend.register_resident_weight(&p.rscale);
+            }
+            Self::ConcatRows(parts) => {
+                for part in parts {
+                    part.register_resident(backend);
+                }
             }
         }
     }

@@ -3,6 +3,7 @@
 mod dflash_compare;
 mod hypic_bench;
 mod metrics;
+mod oracle;
 mod qwen4_verify;
 
 use std::error::Error;
@@ -12,9 +13,13 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
+use oracle::{OracleOpts, run_oracle};
 use oxil_backend::{ComputeBackend, MlxBackend, TensorShape};
 use oxil_engine::current_phys_footprint;
-use oxil_models::{DFlashTapMode, KvQuantMode};
+use oxil_models::{
+    DEFAULT_PLE_ROW_CACHE_BYTES, DFlashTapMode, KvQuantMode, PleOffloadMode, Qwen4LoadOptions,
+    ResolvedVisionMode,
+};
 use qwen4_verify::{Qwen4VerifyOpts, run_qwen4_verify};
 
 #[derive(Debug, Parser)]
@@ -78,6 +83,45 @@ enum Command {
         /// Target HC tap mode for `DFlash2` (`mix` or `mean`).
         #[arg(long, default_value = "mix")]
         dflash_tap: String,
+        /// PLE n-gram table storage (`ram` or `mmap`).
+        #[arg(long, default_value = "ram")]
+        ple_offload: String,
+        /// Vision encoder loading mode (`off`, `lazy`, or `eager`).
+        #[arg(long, default_value = "off")]
+        vision: String,
+    },
+    /// Runs layer-by-layer and FP32 KL numerical parity audit against unfused `libmlx`.
+    Oracle {
+        /// Path to the local `qwen4_moe` checkpoint directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Prompt context length in tokens (e.g. `256`, `4096`, `22300`, `64000`).
+        #[arg(long, default_value_t = 256)]
+        ctx_len: usize,
+        /// Prefill chunk size (`0` = single pass).
+        #[arg(long, default_value_t = 2048)]
+        prefill_chunk: usize,
+        /// Number of `L=1` decode steps to audit against unfused `libmlx`.
+        #[arg(long, default_value_t = 8)]
+        steps: usize,
+        /// Live KV cache quantization mode (`bf16` or `tq4`).
+        #[arg(long, default_value = "tq4")]
+        kv_quant: String,
+        /// PLE n-gram table storage (`mmap` default for swap safety, or `ram`).
+        #[arg(long, default_value = "mmap")]
+        ple_offload: String,
+        /// Vision encoder loading mode (`off` default, `lazy`, or `eager`).
+        #[arg(long, default_value = "off")]
+        vision: String,
+        /// Capture per-layer hidden error traces on step 0.
+        #[arg(long, default_value_t = false)]
+        layer_trace: bool,
+        /// Also audit `L=8` batched verify logits vs 8 sequential `L=1` reference steps.
+        #[arg(long, default_value_t = false)]
+        compare_l8: bool,
+        /// Also compare `TQ4` vs `BF16` prefill last-token KL on the same prompt.
+        #[arg(long, default_value_t = false)]
+        compare_bf16: bool,
     },
     /// Benchmarks `HYPIC-Qwen4` mid-context edit TTFT, KL divergence, and greedy parity.
     Hypic {
@@ -126,9 +170,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             dflash_dir,
             dflash_q8,
             dflash_tap,
+            ple_offload,
+            vision,
         }) => {
             let kv_mode = parse_kv_mode(&kv_quant)?;
             let dflash_tap_mode = parse_dflash_tap(&dflash_tap)?;
+            let load = parse_load_options(&ple_offload, &vision)?;
             let raw = match tokens_file {
                 Some(path) => std::fs::read_to_string(path)?,
                 None => tokens,
@@ -153,6 +200,36 @@ fn main() -> Result<(), Box<dyn Error>> {
                     dflash_dir,
                     dflash_q8,
                     dflash_tap: dflash_tap_mode,
+                    load,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Oracle {
+            model_dir,
+            ctx_len,
+            prefill_chunk,
+            steps,
+            kv_quant,
+            ple_offload,
+            vision,
+            layer_trace,
+            compare_l8,
+            compare_bf16,
+        }) => {
+            let kv_mode = parse_kv_mode(&kv_quant)?;
+            let load = parse_load_options(&ple_offload, &vision)?;
+            let report = run_oracle(
+                &model_dir,
+                &OracleOpts {
+                    load,
+                    ctx_len,
+                    prefill_chunk,
+                    decode_steps: steps,
+                    kv_mode,
+                    layer_trace,
+                    compare_l8,
+                    compare_bf16,
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -252,6 +329,28 @@ fn parse_dflash_tap(raw: &str) -> Result<DFlashTapMode, Box<dyn Error>> {
             Err(format!("unsupported --dflash-tap '{other}' (expected 'mean' or 'mix')").into())
         }
     }
+}
+
+fn parse_load_options(ple: &str, vision: &str) -> Result<Qwen4LoadOptions, Box<dyn Error>> {
+    let ple_mode = PleOffloadMode::from_label(ple).ok_or_else(|| {
+        format!("unsupported --ple-offload '{ple}' (expected 'auto', 'ram', or 'mmap')")
+    })?;
+    let vision_mode = match vision.trim().to_ascii_lowercase().as_str() {
+        "off" => ResolvedVisionMode::Off,
+        "lazy" => ResolvedVisionMode::Lazy,
+        "eager" => ResolvedVisionMode::Eager,
+        other => {
+            return Err(format!(
+                "unsupported --vision '{other}' (expected 'off', 'lazy', or 'eager')"
+            )
+            .into());
+        }
+    };
+    Ok(Qwen4LoadOptions {
+        ple_backing: ple_mode.resolve(0),
+        ple_row_cache_bytes: DEFAULT_PLE_ROW_CACHE_BYTES,
+        vision_mode,
+    })
 }
 
 #[cfg(test)]

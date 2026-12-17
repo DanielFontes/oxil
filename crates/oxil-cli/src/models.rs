@@ -10,7 +10,7 @@ use crate::configs;
 use crate::discover::{
     dir_size_bytes, expand_tilde, find_in_path, format_bytes, home_dir, is_dflash_dir,
     list_dflash_checkpoints, list_qwen4_checkpoints, normalize_checkpoint_path, resolve_dflash_dir,
-    resolve_model_dir, same_path,
+    resolve_model_dir, same_path, unified_ram_bytes,
 };
 use crate::server::{self, ServerConfig};
 use crate::user_config;
@@ -146,6 +146,32 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
+/// Returns `true` when `oxil models pull` should auto-bundle `DFlash2` (`~790 MB`) alongside
+/// a `Qwen4-35B` base model so users get full speculative decode out of the box.
+pub(crate) fn should_bundle_dflash(
+    repo: &str,
+    folder: &str,
+    no_dflash: bool,
+    ram_gib: Option<u64>,
+    has_local_dflash: bool,
+) -> bool {
+    if no_dflash || has_local_dflash {
+        return false;
+    }
+    if ram_gib.is_some_and(|g| g > 0 && g < 24) {
+        return false;
+    }
+    let rl = repo.to_ascii_lowercase();
+    let fl = folder.to_ascii_lowercase();
+    if rl.contains("dflash") || fl.contains("dflash") {
+        return false;
+    }
+    rl.contains("qwen4-35b")
+        || rl.contains("qwen4_35b")
+        || fl.contains("qwen4-35b")
+        || fl.contains("qwen4_35b")
+}
+
 /// Downloads a verified preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
 /// `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`,
 /// `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`,
@@ -155,12 +181,37 @@ pub fn cmd_pull(
     dir: Option<&Path>,
     dry_run: bool,
     no_use: bool,
+    no_dflash: bool,
 ) -> Result<(), String> {
     let (repo, folder) = resolve_pull_spec(target)?;
     let dest = dir.map_or_else(
         || home_dir().join("models").join(&folder),
         |d| expand_tilde(&d.display().to_string()),
     );
+    let dflash_dest = dir
+        .map_or_else(
+            || home_dir().join("models"),
+            |d| {
+                let expanded = expand_tilde(&d.display().to_string());
+                expanded
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+            },
+        )
+        .join("Qwen4-35B-A3B-Dflash2");
+    let saved_initial = user_config::load();
+    let has_configured_dflash = saved_initial
+        .dflash_dir
+        .as_deref()
+        .is_some_and(|p| is_dflash_dir(&expand_tilde(p)))
+        || std::env::var("OXIL_DFLASH_DIR")
+            .is_ok_and(|p| !p.trim().is_empty() && is_dflash_dir(&expand_tilde(p.trim())));
+    let has_local_dflash = !list_dflash_checkpoints().is_empty()
+        || is_dflash_dir(&dflash_dest)
+        || has_configured_dflash;
+    let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
+    let bundle_dflash = should_bundle_dflash(&repo, &folder, no_dflash, ram_gib, has_local_dflash);
     let (bin_label, bin_path, prefix_args) = match find_hf_cli() {
         Some((label, path, prefix)) => (label, Some(path), prefix),
         None => ("hf", None, &[][..]),
@@ -181,6 +232,12 @@ pub fn cmd_pull(
         println!("Repo : {repo}");
         println!("Dest : {}", dest.display());
         println!("Cmd  : {bin_label} {}", args.join(" "));
+        if bundle_dflash {
+            println!(
+                "Comp : RadixArk/Qwen4-35B-A3B-Dflash2 -> {} (auto-bundled ~790 MB for ~2x decode; pass --no-dflash to skip)",
+                dflash_dest.display()
+            );
+        }
         if disable_xet {
             println!("Env  : HF_HUB_DISABLE_XET=1 (HTTP(S)_PROXY detected)");
         }
@@ -200,7 +257,7 @@ pub fn cmd_pull(
         );
     };
 
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
@@ -222,30 +279,37 @@ pub fn cmd_pull(
     println!("\nDownloaded {repo} to {}.", dest.display());
     if no_use {
         println!("Activate it later with: `oxil models use {folder}`");
-        return Ok(());
-    }
-    let resolved = fs::canonicalize(&dest).unwrap_or(dest);
-    let is_draft = is_dflash_dir(&resolved);
-    let mut saved = user_config::load();
-    let display_path = resolved.display().to_string();
-    if is_draft {
-        saved.dflash_dir = Some(display_path.clone());
-        saved.no_dflash = Some(false);
     } else {
-        saved.model_dir = Some(display_path.clone());
-    }
-    user_config::save(&saved)?;
-    let role = if is_draft { "dflash_dir" } else { "model_dir" };
-    println!(
-        "Activated {role} = {display_path} (saved to {}).",
-        user_config::config_path().display()
-    );
-    if !is_draft && !saved.no_dflash.unwrap_or(false) && list_dflash_checkpoints().is_empty() {
+        let resolved = fs::canonicalize(&dest).unwrap_or(dest);
+        let is_draft = is_dflash_dir(&resolved);
+        let mut saved = user_config::load();
+        let display_path = resolved.display().to_string();
+        if is_draft {
+            saved.dflash_dir = Some(display_path.clone());
+            saved.no_dflash = Some(false);
+        } else {
+            saved.model_dir = Some(display_path.clone());
+        }
+        user_config::save(&saved)?;
+        let role = if is_draft { "dflash_dir" } else { "model_dir" };
         println!(
-            "Tip: pull optional DFlash2 (~790 MB) for ~2x lossless decode: `oxil models pull dflash2`"
+            "Activated {role} = {display_path} (saved to {}).",
+            user_config::config_path().display()
         );
     }
-    println!("Start or restart with: `oxil start` (or `oxil restart` if already running)");
+    if bundle_dflash {
+        println!(
+            "\nDownloading companion DFlash2 drafter (~790 MB) for ~2x lossless decode (pass --no-dflash to skip)..."
+        );
+        if let Err(err) = cmd_pull("dflash2", Some(&dflash_dest), false, no_use, true) {
+            eprintln!(
+                "Warning: base model downloaded, but companion DFlash2 pull failed ({err}). Retry with: `oxil models pull dflash2`"
+            );
+        }
+    }
+    if !repo.to_ascii_lowercase().contains("dflash") {
+        println!("Start or restart with: `oxil start` (or `oxil restart` if already running)");
+    }
     Ok(())
 }
 
@@ -486,6 +550,60 @@ mod tests {
         );
         assert!(match_checkpoint_query(&cands, "qwen4-35b").is_err());
         assert!(match_checkpoint_query(&cands, "llama").is_err());
+    }
+
+    #[test]
+    fn bundles_dflash_only_for_qwen4_35b_on_24gb_plus_when_missing() {
+        assert!(should_bundle_dflash(
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+            "Swift-Qwen4-35B-A3B-MLX-4bit",
+            false,
+            Some(64),
+            false
+        ));
+        assert!(should_bundle_dflash(
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
+            "Qwen4-35B-A3B-oQ2.5e-mtp",
+            false,
+            Some(24),
+            false
+        ));
+        // Opt-out via flag, already downloaded, <24 GB, non-35B Qwen4, or pulling dflash2 itself.
+        assert!(!should_bundle_dflash(
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+            "Swift-Qwen4-35B-A3B-MLX-4bit",
+            true,
+            Some(64),
+            false
+        ));
+        assert!(!should_bundle_dflash(
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+            "Swift-Qwen4-35B-A3B-MLX-4bit",
+            false,
+            Some(64),
+            true
+        ));
+        assert!(!should_bundle_dflash(
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+            "Swift-Qwen4-35B-A3B-MLX-4bit",
+            false,
+            Some(16),
+            false
+        ));
+        assert!(!should_bundle_dflash(
+            "mlx-community/Qwen4-8B-MLX-4bit",
+            "Qwen4-8B-MLX-4bit",
+            false,
+            Some(64),
+            false
+        ));
+        assert!(!should_bundle_dflash(
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "Qwen4-35B-A3B-Dflash2",
+            false,
+            Some(64),
+            false
+        ));
     }
 
     #[test]

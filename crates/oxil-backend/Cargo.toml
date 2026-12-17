@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 cxx.workspace = true
+oxil-metal.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

@@ -72,9 +72,9 @@ METAL_FUNC void oxil_router_select_one(
   }
   float gbest = simd_max(best);
   uint gbest_i = simd_max((best == gbest) ? best_i : 0u);
-  if (best == gbest && best_i == gbest_i) taken[best_k] = true;
-  p = gbest;
-  idx = gbest_i;
+  if (best == gbest && best_i == gbest_i && best_i < uint(NE)) taken[best_k] = true;
+  p = (gbest_i < uint(NE)) ? gbest : 0.0f;
+  idx = (gbest_i < uint(NE)) ? gbest_i : 0u;
 }
 
 template <typename T, int NE, int TOPK>
@@ -93,10 +93,35 @@ METAL_FUNC void oxil_router_topk_write(
     total += sel_p[j];
   }
   if (lane == 0) {
+    const float inv_tot = (total > 0.0f) ? (1.0f / total) : 0.0f;
     for (int j = 0; j < TOPK; ++j) {
       indices[j] = sel_i[j];
-      scores[j] = static_cast<T>(sel_p[j] / total);
+      scores[j] = static_cast<T>(sel_p[j] * inv_tot);
       tg_idx[j] = sel_i[j];
+    }
+  }
+}
+
+template <typename T, int NE, int TOPK>
+METAL_FUNC void oxil_router_topk_tg(
+    const device T* logits, uint lane, threadgroup uint32_t* tg_idx,
+    device T* scores_out, bool write_scores) {
+  constexpr uint PER = uint(NE) / 32;
+  float vals[PER];
+  oxil_router_softmax_row<T, NE>(logits, lane, vals);
+  bool taken[PER];
+  for (uint k = 0; k < PER; ++k) taken[k] = false;
+  float sel_p[TOPK], total = 0.0f;
+  uint sel_i[TOPK];
+  for (int j = 0; j < TOPK; ++j) {
+    oxil_router_select_one<T, NE>(vals, taken, lane, sel_p[j], sel_i[j]);
+    total += sel_p[j];
+  }
+  if (lane == 0) {
+    const float inv_tot = (total > 0.0f) ? (1.0f / total) : 0.0f;
+    for (int j = 0; j < TOPK; ++j) {
+      tg_idx[j] = sel_i[j];
+      if (write_scores) scores_out[j] = static_cast<T>(sel_p[j] * inv_tot);
     }
   }
 }

@@ -85,12 +85,15 @@ pub(crate) fn init_runtime(
     let backend = MlxBackend::new()?;
     let mlx_version = backend.version();
     let model_cfg = ModelConfig::from_dir(&cfg.model_dir)?;
+    let is_fitq = oxil_models::split_fitq_file_path(&cfg.model_dir).1
+        || has_fitq_file(oxil_models::split_fitq_file_path(&cfg.model_dir).0);
+    let default_bits = model_cfg.effective_bulk_bits(is_fitq);
     let model_id = model_cfg.model_id;
     let weight_digest = checkpoint_weight_digest(&cfg.model_dir);
     let cache_namespace = format!("{model_id}@w:{weight_digest}");
 
     let phys_ram = physical_memory_bytes();
-    let ple_backing = cfg.ple_offload.resolve(phys_ram);
+    let ple_backing = cfg.ple_offload.resolve_for_model(phys_ram, default_bits);
     let requested_vision = cfg.vision_mode.resolve();
     let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
         &cfg.model_dir,
@@ -107,18 +110,40 @@ pub(crate) fn init_runtime(
     let vision_cfg = model.vision_config().cloned();
     let vision_mode = model.vision_mode();
     let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
-    let dflash = cfg
-        .dflash_dir
-        .as_deref()
-        .map(|d| DFlash2DraftModel::load(d, cfg.dflash_q8, DFlashTapMode::PostNextHcMix))
-        .transpose()?;
+    let dflash = match cfg.dflash_dir.as_deref() {
+        Some(d) => match DFlash2DraftModel::load(d, cfg.dflash_q8, DFlashTapMode::PostNextHcMix) {
+            Ok(df) => Some(df),
+            Err(err) if cfg.dflash_auto_discovered => {
+                tracing::warn!(
+                    path = %d.display(),
+                    error = %err,
+                    "auto-discovered DFlash2 checkpoint failed to load; continuing without DFlash2"
+                );
+                None
+            }
+            Err(err) => return Err(err.into()),
+        },
+        None => None,
+    };
 
     let warmup_secs =
         model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
+    let direct_qwen4_ready = model.direct_metal_ready();
+    let direct_qwen4_decline = model.direct_metal_decline_reason();
+    let direct_dflash_ready = dflash
+        .as_ref()
+        .is_some_and(DFlash2DraftModel::direct_metal_ready);
+    let direct_dflash_decline = dflash
+        .as_ref()
+        .and_then(DFlash2DraftModel::direct_metal_decline_reason);
     tracing::info!(
         model_id = %model_id,
         warmup_ms = format_args!("{:.1}", warmup_secs * 1_000.0),
         gpu_working_set_gib = backend.recommended_working_set_bytes().as_bytes() / (1024 * 1024 * 1024),
+        direct_qwen4 = direct_qwen4_ready,
+        direct_qwen4_fallback = direct_qwen4_decline.unwrap_or("none"),
+        direct_dflash = direct_dflash_ready,
+        direct_dflash_fallback = direct_dflash_decline.unwrap_or("none"),
         "boot Metal shader warmup complete"
     );
 
@@ -148,6 +173,14 @@ pub(crate) fn init_runtime(
         None
     };
 
+    let direct_tag = oxil_models::active_direct_metal_tag();
+    let decode_backend = match (direct_qwen4_ready, dflash.is_some(), direct_dflash_ready) {
+        (true, true, true) | (true, false, _) => direct_tag.to_owned(),
+        (true, true, false) => format!("{direct_tag} (dflash:libmlx)"),
+        (false, true, true) => format!("libmlx (dflash:{direct_tag})"),
+        (false, _, _) => "libmlx".to_owned(),
+    };
+
     let info = LoadedModelInfo {
         model_id: model_id.clone(),
         architecture: "qwen4_moe".to_owned(),
@@ -163,6 +196,7 @@ pub(crate) fn init_runtime(
         } else {
             ResolvedPleBacking::Ram
         },
+        decode_backend,
         load_secs: t0.elapsed().as_secs_f64(),
     };
     let runtime = WorkerRuntime {
@@ -321,6 +355,19 @@ fn hash_fitq_header(hasher: &mut blake3::Hasher, path: &Path) {
         .unwrap_or(0)
         .min(32 * 1024 * 1024);
     hash_up_to(&mut file, hasher, hdr_len);
+}
+
+fn has_fitq_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let p = entry.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    })
 }
 
 #[cfg(test)]

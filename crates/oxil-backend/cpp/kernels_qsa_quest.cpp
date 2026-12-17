@@ -97,10 +97,11 @@ const std::string kQsaScoreCandBlocksSrc = R"(
   const uint past_len = uint(params[3]);
   const uint compress = uint(params[4]);
   const uint n_cand = uint(params[5]);
+  const uint valid_blks = uint(params[6]);
   if (cand >= n_cand) return;
 
   const int pid = page_ids[size_t(q_idx) * size_t(k_pages) + size_t(cand / page_blk)];
-  const uint complete = (past_len + q_idx + 1u) / compress;
+  const uint complete = metal::min((past_len + q_idx + 1u) / compress, valid_blks);
   if (pid < 0) {
     if (lane == 0) cand_scores[size_t(q_idx) * size_t(n_cand) + size_t(cand)] = -1.0f;
     return;
@@ -146,7 +147,8 @@ std::string make_radix_topk_src(bool mapped) {
   const uint past_len = uint(params[3]);
   const uint compress = uint(params[4]);
   const uint k_sel = uint(params[5]);
-  const uint complete = (past_len + q_idx + 1u) / compress;
+  const uint valid_blks = uint(params[6]);
+  const uint complete = metal::min((past_len + q_idx + 1u) / compress, valid_blks);
   device int* out_row = top_out + size_t(q_idx) * size_t(k_sel);
   if (complete <= k_sel) {
     for (uint i = tid; i < k_sel; i += TG) out_row[i] = (i < complete) ? int(i) : -1;
@@ -167,7 +169,7 @@ std::string make_radix_topk_src(bool mapped) {
   const uint page_blk = uint(params[3]);
   const uint k_sel = uint(params[4]);
   const uint complete = (past_len + q_idx + 1u) / compress;
-  const uint limit = (complete + page_blk - 1u) / page_blk;
+  const uint limit = metal::min((complete + page_blk - 1u) / page_blk, n_cols);
   device int* out_row = top_out + size_t(q_idx) * size_t(k_sel);
   if (limit <= k_sel) {
     for (uint i = tid; i < k_sel; i += TG) out_row[i] = (i < limit) ? int(i) : -1;
@@ -375,16 +377,18 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_quest(
       {page_scores.at(0), p2_arr}, {mx::Shape{l_q, page_topk}}, {mx::int32}, {1024, l_q, 1},
       {1024, 1, 1}, {}, std::nullopt, false, {});
 
-  std::int32_t p3[6] = {l_q, page_topk, page_blocks, past_len, compress_ratio, n_cand};
-  mx::array p3_arr(p3, mx::Shape{6}, mx::int32);
+  std::int32_t p3[7] = {
+      l_q, page_topk, page_blocks, past_len, compress_ratio, n_cand, valid_blocks};
+  mx::array p3_arr(p3, mx::Shape{7}, mx::int32);
   int cand_tgs = (n_cand + 3) / 4;
   auto cand_scores = k_score_cands(
       {q_c, k_c, page_ids.at(0), p3_arr, inv_arr}, {mx::Shape{l_q, n_cand}}, {mx::float32},
       {32 * cand_tgs, 4 * l_q, 1}, {32, 4, 1}, {{"T", dt}, {"H_IDX", h_idx}, {"D_IDX", d_idx}},
       std::nullopt, false, {});
 
-  std::int32_t p4[6] = {n_cand, page_topk, page_blocks, past_len, compress_ratio, block_topk};
-  mx::array p4_arr(p4, mx::Shape{6}, mx::int32);
+  std::int32_t p4[7] = {
+      n_cand, page_topk, page_blocks, past_len, compress_ratio, block_topk, valid_blocks};
+  mx::array p4_arr(p4, mx::Shape{7}, mx::int32);
   auto top_blocks = k_sel_mapped(
       {cand_scores.at(0), page_ids.at(0), p4_arr}, {mx::Shape{l_q, block_topk}}, {mx::int32},
       {1024, l_q, 1}, {1024, 1, 1}, {}, std::nullopt, false, {});

@@ -17,19 +17,22 @@ pub(super) struct PleVerifySnap {
     prev_token_history: Vec<i64>,
     tokens_fed: Vec<TokenId>,
     conv_input: Tensor,
+    alt_conv_input: Option<Tensor>,
+    trunk_len: usize,
+    fork_idx: usize,
     short_conv_state_len: usize,
     hc_hidden_dim: usize,
 }
 
 /// Sharded n-gram Per-Layer Embedding block attached to `ple_layer_ids`.
 pub struct PleLayer {
-    hidden_size: usize,
-    hc_count: usize,
-    ple_embed_dim: usize,
-    ngram_size: usize,
+    pub(super) hidden_size: usize,
+    pub(super) hc_count: usize,
+    pub(super) ple_embed_dim: usize,
+    pub(super) ngram_size: usize,
     heads_per_ngram: usize,
-    conv_dilation: usize,
-    short_conv_state_len: usize,
+    pub(super) conv_dilation: usize,
+    pub(super) short_conv_state_len: usize,
     eos_token_id: i64,
     eps: f32,
     layer_multipliers: Vec<i64>,
@@ -37,11 +40,11 @@ pub struct PleLayer {
     head_offsets: Vec<i64>,
     backing: PleBacking,
     /// Fused `[key_proj (hc*H) ; value_proj (H)]` Q8 projection.
-    kv_proj: LinearWeights,
-    norm_key: Tensor,
-    norm_query: Tensor,
-    norm_conv: Tensor,
-    conv1d_weight: Tensor,
+    pub(super) kv_proj: LinearWeights,
+    pub(super) norm_key: Tensor,
+    pub(super) norm_query: Tensor,
+    pub(super) norm_conv: Tensor,
+    pub(super) conv1d_weight: Tensor,
 }
 
 impl PleLayer {
@@ -154,14 +157,34 @@ impl PleLayer {
         tokens: &[TokenId],
         cache: &mut GdnLayerCache,
     ) -> Result<(Tensor, PleVerifySnap), ModelError> {
+        self.forward_with_snap_tree(backend, hidden_states, tokens, tokens.len(), 0, cache)
+    }
+
+    /// 2-branch speculative tree variant of [`Self::forward_with_snap`] (`trunk = 0..trunk_len`,
+    /// `alt = trunk_len..L` forked after `fork_idx`). Leaves `cache` at trunk-end state.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn forward_with_snap_tree(
+        &self,
+        backend: &MlxBackend,
+        hidden_states: &Tensor,
+        tokens: &[TokenId],
+        trunk_len: usize,
+        fork_idx: usize,
+        cache: &mut GdnLayerCache,
+    ) -> Result<(Tensor, PleVerifySnap), ModelError> {
         let seq_len = tokens.len();
+        let has_fork = trunk_len < seq_len;
         let l = to_i32(seq_len)?;
         let hc = to_i32(self.hc_count)?;
         let h = to_i32(self.hidden_size)?;
         let hc_h = to_i32(self.hc_count * self.hidden_size)?;
         let prev_token_history = cache.ple_token_history.clone();
 
-        let ngram_ids = self.compute_ngram_ids(tokens, cache);
+        let ngram_ids = if has_fork {
+            self.compute_ngram_ids_tree(tokens, trunk_len, fork_idx, cache)
+        } else {
+            self.compute_ngram_ids(tokens, cache)
+        };
         let embeddings = self
             .backing
             .lookup(backend, &ngram_ids, seq_len, self.ple_embed_dim)?;
@@ -192,27 +215,101 @@ impl PleLayer {
             Some(st) => st,
             None => backend.zeros_like_dtype(&[1, state_len, hc_h], &normed)?,
         };
-        let conv_input = backend.concat2(&prev_state, &normed, 1)?;
-        let total = state_len + l;
-        cache.ple_conv_state =
-            Some(backend.slice(&conv_input, &[0, total - state_len, 0], &[1, total, hc_h])?);
-
-        let conv_out = backend.silu(&backend.conv1d(
-            &conv_input,
-            &self.conv1d_weight,
-            1,
-            0,
-            to_i32(self.conv_dilation)?,
-            hc_h,
-        )?)?;
+        let dilation = to_i32(self.conv_dilation)?;
+        let (conv_input, alt_conv_input, conv_out) = if has_fork {
+            let tl = to_i32(trunk_len)?;
+            let fi1 = to_i32(fork_idx + 1)?;
+            let normed_trunk = backend.slice(&normed, &[0, 0, 0], &[1, tl, hc_h])?;
+            let trunk_in = backend.concat2(&prev_state, &normed_trunk, 1)?;
+            cache.ple_conv_state =
+                Some(backend.slice(&trunk_in, &[0, tl, 0], &[1, tl + state_len, hc_h])?);
+            let conv_trunk = backend.silu(&backend.conv1d(
+                &trunk_in,
+                &self.conv1d_weight,
+                1,
+                0,
+                dilation,
+                hc_h,
+            )?)?;
+            let alt_prev = backend.slice(&trunk_in, &[0, fi1, 0], &[1, fi1 + state_len, hc_h])?;
+            let normed_alt = backend.slice(&normed, &[0, tl, 0], &[1, l, hc_h])?;
+            let alt_in = backend.concat2(&alt_prev, &normed_alt, 1)?;
+            let conv_alt = backend.silu(&backend.conv1d(
+                &alt_in,
+                &self.conv1d_weight,
+                1,
+                0,
+                dilation,
+                hc_h,
+            )?)?;
+            let combined = backend.concat2(&conv_trunk, &conv_alt, 1)?;
+            (trunk_in, Some(alt_in), combined)
+        } else {
+            let conv_input = backend.concat2(&prev_state, &normed, 1)?;
+            let total = state_len + l;
+            cache.ple_conv_state =
+                Some(backend.slice(&conv_input, &[0, total - state_len, 0], &[1, total, hc_h])?);
+            let conv_out = backend.silu(&backend.conv1d(
+                &conv_input,
+                &self.conv1d_weight,
+                1,
+                0,
+                dilation,
+                hc_h,
+            )?)?;
+            (conv_input, None, conv_out)
+        };
         let snap = PleVerifySnap {
             prev_token_history,
             tokens_fed: tokens.to_vec(),
             conv_input,
+            alt_conv_input,
+            trunk_len,
+            fork_idx,
             short_conv_state_len: self.short_conv_state_len,
             hc_hidden_dim: self.hc_count * self.hidden_size,
         };
         Ok((backend.add(&gated_values, &conv_out)?, snap))
+    }
+
+    /// Commits a winning path of tree node indices into `cache` (`O(1)` slice, zero recompute).
+    pub(super) fn rollback_to_tree_indices(
+        &self,
+        backend: &MlxBackend,
+        cache: &mut GdnLayerCache,
+        snap: &PleVerifySnap,
+        node_indices: &[usize],
+    ) -> Result<(), ModelError> {
+        let keep = node_indices.len();
+        let used_alt = snap.alt_conv_input.is_some()
+            && keep > snap.fork_idx + 1
+            && node_indices[snap.fork_idx + 1] == snap.trunk_len;
+        if !used_alt {
+            if keep == snap.trunk_len {
+                return Ok(());
+            }
+            return self.rollback_to_keep(backend, cache, snap, keep);
+        }
+        let alt_in = snap
+            .alt_conv_input
+            .as_ref()
+            .ok_or_else(|| ModelError::InvalidShape("missing alt PLE conv_input".into()))?;
+        let alt_keep = keep - (snap.fork_idx + 1);
+        let s = to_i32(alt_keep)?;
+        let e = to_i32(alt_keep + snap.short_conv_state_len)?;
+        cache.ple_conv_state =
+            Some(backend.slice(alt_in, &[0, s, 0], &[1, e, to_i32(snap.hc_hidden_dim)?])?);
+        let ctx = self.ngram_size - 1;
+        let mut history = if snap.prev_token_history.len() == ctx {
+            snap.prev_token_history.clone()
+        } else {
+            vec![self.eos_token_id; ctx]
+        };
+        for &idx in node_indices {
+            history.push(i64::from(snap.tokens_fed[idx].0));
+        }
+        cache.ple_token_history = history[history.len().saturating_sub(ctx)..].to_vec();
+        Ok(())
     }
 
     /// Rewinds `cache` PLE conv and n-gram history to exact state after `keep` tokens (`1..=L`).
@@ -239,6 +336,30 @@ impl PleLayer {
         history.extend(snap.tokens_fed.iter().take(keep).map(|t| i64::from(t.0)));
         cache.ple_token_history = history[history.len().saturating_sub(ctx)..].to_vec();
         Ok(())
+    }
+
+    fn compute_ngram_ids_tree(
+        &self,
+        tokens: &[TokenId],
+        trunk_len: usize,
+        fork_idx: usize,
+        cache: &mut GdnLayerCache,
+    ) -> Vec<usize> {
+        let saved_history = cache.ple_token_history.clone();
+        let mut out = self.compute_ngram_ids(&tokens[..trunk_len], cache);
+        let trunk_end_history = cache.ple_token_history.clone();
+
+        // Build alt branch history `[saved_history, tokens[0..=fork_idx], tokens[trunk_len..]]`
+        // and extract only the alt positions `[trunk_len..]`.
+        let mut alt_seq = Vec::with_capacity(fork_idx + 1 + (tokens.len() - trunk_len));
+        alt_seq.extend_from_slice(&tokens[..=fork_idx]);
+        alt_seq.extend_from_slice(&tokens[trunk_len..]);
+        cache.ple_token_history = saved_history;
+        let alt_all = self.compute_ngram_ids(&alt_seq, cache);
+        let total_heads = (self.ngram_size - 1) * self.heads_per_ngram;
+        out.extend_from_slice(&alt_all[(fork_idx + 1) * total_heads..]);
+        cache.ple_token_history = trunk_end_history;
+        out
     }
 
     fn compute_ngram_ids(&self, tokens: &[TokenId], cache: &mut GdnLayerCache) -> Vec<usize> {
@@ -296,6 +417,50 @@ impl PleLayer {
             }
         }
         out
+    }
+
+    /// Looks up PLE n-gram embeddings for direct Metal execution WITHOUT mutating
+    /// `cache.ple_token_history` (compatible with both `--ple-offload mmap` and `ram`).
+    pub(super) fn lookup_embeddings_for_direct(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        trunk_len: usize,
+        fork_idx: usize,
+        cache: &GdnLayerCache,
+    ) -> Result<Tensor, ModelError> {
+        let mut tmp_cache = GdnLayerCache {
+            conv_state: None,
+            recurrent_state: None,
+            ple_conv_state: None,
+            ple_token_history: cache.ple_token_history.clone(),
+        };
+        let ngram_ids = if trunk_len < tokens.len() {
+            self.compute_ngram_ids_tree(tokens, trunk_len, fork_idx, &mut tmp_cache)
+        } else {
+            self.compute_ngram_ids(tokens, &mut tmp_cache)
+        };
+        self.backing
+            .lookup(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
+    }
+
+    /// Commits `commit_indices` into `cache.ple_token_history` after direct Metal execution.
+    pub(super) fn advance_history_on_commit(
+        &self,
+        cache: &mut GdnLayerCache,
+        tokens: &[TokenId],
+        commit_indices: &[usize],
+    ) {
+        let ctx = self.ngram_size - 1;
+        let mut history = if cache.ple_token_history.len() == ctx {
+            cache.ple_token_history.clone()
+        } else {
+            vec![self.eos_token_id; ctx]
+        };
+        for &idx in commit_indices {
+            history.push(i64::from(tokens[idx].0));
+        }
+        cache.ple_token_history = history[history.len().saturating_sub(ctx)..].to_vec();
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

@@ -34,6 +34,7 @@ rust::String mlx_compiled_version();
 bool gpu_is_available();
 std::uint64_t active_memory_bytes();
 std::uint64_t peak_memory_bytes();
+void reset_peak_memory();
 std::uint64_t recommended_working_set_bytes();
 void clear_gpu_cache();
 void eval_array(const MlxArray& arr);

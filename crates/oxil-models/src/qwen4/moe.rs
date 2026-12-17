@@ -10,16 +10,18 @@ use crate::weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_row
 
 /// Sparse `MoE` block combining top-k routed experts with a sigmoid-gated shared expert.
 pub struct SparseMoeLayer {
-    top_k: usize,
-    norm_topk_prob: bool,
-    router: LinearWeights,
+    pub(super) top_k: usize,
+    pub(super) norm_topk_prob: bool,
+    pub(super) router: LinearWeights,
+    /// Optional fused `[router ; shared_expert_gate]` (`[NE + 1, H]`) for 1-launch L=3..=8 routing.
+    pub(super) router_with_shgate: Option<LinearWeights>,
     /// Fused `[switch_mlp.gate_proj ; switch_mlp.up_proj]` (`[256, 1024, 256]` Q4 gs=64).
-    switch_gate_up: SwitchLinearWeights,
-    switch_down: SwitchLinearWeights,
+    pub(super) switch_gate_up: SwitchLinearWeights,
+    pub(super) switch_down: SwitchLinearWeights,
     /// Fused `[shared_expert.gate_proj ; shared_expert.up_proj]` (`Q8 gs=128`).
-    shared_gate_up: LinearWeights,
-    shared_down_proj: LinearWeights,
-    shared_expert_gate: LinearWeights,
+    pub(super) shared_gate_up: LinearWeights,
+    pub(super) shared_down_proj: LinearWeights,
+    pub(super) shared_expert_gate: LinearWeights,
 }
 
 impl SparseMoeLayer {
@@ -80,6 +82,27 @@ impl SparseMoeLayer {
             store.take_linear(&format!("{prefix}.shared_expert.down_proj"), quant)?;
         let shared_expert_gate =
             store.take_linear(&format!("{prefix}.shared_expert_gate"), quant)?;
+        let router_with_shgate = match (
+            router.as_quantized_affine(),
+            shared_expert_gate.as_quantized_affine(),
+        ) {
+            (Some((rw, rs, rb, rbits, rgs)), Some((gw, gs, gb, gbits, ggs)))
+                if rbits == gbits && rgs == ggs =>
+            {
+                let fw = backend.concat2(rw, gw, 0)?;
+                let fs = backend.concat2(rs, gs, 0)?;
+                let fb = backend.concat2(rb, gb, 0)?;
+                Some(LinearWeights::Quantized {
+                    weight: fw,
+                    scales: fs,
+                    biases: Some(fb),
+                    bits: rbits,
+                    group_size: rgs,
+                    mode: "affine".to_owned(),
+                })
+            }
+            _ => None,
+        };
         let mut ev = backend.eval_batch();
         if eval_switch_gate_up {
             switch_gate_up.push_eval(&mut ev);
@@ -88,6 +111,9 @@ impl SparseMoeLayer {
             shared_gate_up.push_eval(&mut ev);
         }
         router.push_eval(&mut ev);
+        if let Some(ref rsg) = router_with_shgate {
+            rsg.push_eval(&mut ev);
+        }
         switch_down.push_eval(&mut ev);
         shared_down_proj.push_eval(&mut ev);
         shared_expert_gate.push_eval(&mut ev);
@@ -97,6 +123,7 @@ impl SparseMoeLayer {
             top_k: config.num_experts_per_tok,
             norm_topk_prob: config.norm_topk_prob,
             router,
+            router_with_shgate,
             switch_gate_up,
             switch_down,
             shared_gate_up,
@@ -114,20 +141,68 @@ impl SparseMoeLayer {
         let shape = x.shape();
         let batch_usize = shape.first().copied().unwrap_or(1);
         let seq_usize = shape.get(1).copied().unwrap_or(1);
-        if shape.len() == 3 && batch_usize == 1 && (1..=8).contains(&seq_usize) {
-            if self.norm_topk_prob
-                && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
-            {
-                return Ok(fused_out);
-            }
-            if let Some(trellis_out) = self.try_forward_trellis_decode(backend, x)? {
-                return Ok(trellis_out);
-            }
+        if shape.len() == 3
+            && batch_usize == 1
+            && (1..=2).contains(&seq_usize)
+            && self.norm_topk_prob
+            && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
+        {
+            return Ok(fused_out);
+        }
+        if shape.len() == 3
+            && batch_usize == 1
+            && (1..=8).contains(&seq_usize)
+            && let Some(trellis_out) = self.try_forward_trellis_decode(backend, x)?
+        {
+            return Ok(trellis_out);
         }
 
         let top_k = i32::try_from(self.top_k)
             .map_err(|_| ModelError::InvalidShape("top_k overflows i32".into()))?;
-        let gates = backend.softmax(&self.router.forward(backend, x)?, -1, true)?;
+        let total_routes = batch_usize * seq_usize * self.top_k;
+        if batch_usize == 1
+            && (3..=8).contains(&seq_usize)
+            && self.norm_topk_prob
+            && (16..=64).contains(&total_routes)
+            && self.top_k <= 16
+            && let Some(slab_out) = self.try_forward_grouped_l8(backend, x, top_k)?
+        {
+            return Ok(slab_out);
+        }
+        let router_logits = self.router.forward(backend, x)?;
+        let num_experts = router_logits.shape().last().copied().unwrap_or(0);
+        if batch_usize == 1
+            && (3..=8).contains(&seq_usize)
+            && self.norm_topk_prob
+            && (24..=64).contains(&total_routes)
+            && self.top_k <= 16
+            && num_experts > 0
+            && num_experts <= 4096
+            && num_experts.is_multiple_of(128)
+        {
+            let (sorted_x, sorted_idx, inv_order, scores) =
+                backend.moe_route_and_sort_small(x, &router_logits, top_k)?;
+            let shared_gu = self.shared_gate_up.forward(backend, x)?;
+            let shared_act = backend.swiglu_split(&shared_gu)?;
+            let shared_out = self.shared_down_proj.forward(backend, &shared_act)?;
+            let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
+            let gate_up = self
+                .switch_gate_up
+                .forward(backend, &sorted_x, &sorted_idx, true)?;
+            let routed_act = backend.swiglu_split(&gate_up)?;
+            let sorted_y = self
+                .switch_down
+                .forward(backend, &routed_act, &sorted_idx, true)?;
+            return Ok(backend.moe_unsort_combine_prefill(
+                &sorted_y,
+                &inv_order,
+                &scores,
+                &shared_out,
+                &shared_gate_logit,
+            )?);
+        }
+
+        let gates = backend.softmax(&router_logits, -1, true)?;
         let indices = backend.topk_indices(&gates, top_k)?;
         let raw_scores = backend.take_along_axis(&gates, &indices, -1)?;
         let scores = if self.norm_topk_prob {
@@ -142,8 +217,7 @@ impl SparseMoeLayer {
         let shared_out = self.shared_down_proj.forward(backend, &shared_act)?;
         let shared_gate_logit = self.shared_expert_gate.forward(backend, x)?;
 
-        let total_routes = batch_usize * seq_usize * self.top_k;
-        if total_routes >= 64 || self.switch_gate_up.is_trellis() || self.switch_down.is_trellis() {
+        if total_routes >= 24 || self.switch_gate_up.is_trellis() || self.switch_down.is_trellis() {
             let (sorted_x, sorted_idx, inv_order) =
                 backend.moe_sort_tokens_with_inv(x, &indices)?;
             let gate_up = self
@@ -180,6 +254,91 @@ impl SparseMoeLayer {
         let shared = backend.mul(&shared_scale, &shared_out)?;
 
         Ok(backend.add(&routed, &shared)?)
+    }
+
+    fn try_forward_grouped_l8(
+        &self,
+        backend: &MlxBackend,
+        x: &Tensor,
+        top_k: i32,
+    ) -> Result<Option<Tensor>, ModelError> {
+        let valid_q = |bits: i32, gs: i32| {
+            matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) && matches!(gs, 32 | 64 | 128)
+        };
+        let (
+            Some((rgu_w, rgu_s, rgu_b, bits_r, gs_r)),
+            Some((rdn_w, rdn_s, rdn_b, bits_rd, gs_rd)),
+            Some((sgu_w, sgu_s, sgu_b, bits_s, gs_s)),
+            Some((sdn_w, sdn_s, sdn_b, sh_dn_bits, sh_dn_gs)),
+        ) = (
+            self.switch_gate_up.as_quantized_affine(),
+            self.switch_down.as_quantized_affine(),
+            self.shared_gate_up.as_quantized_affine(),
+            self.shared_down_proj.as_quantized_affine(),
+        )
+        else {
+            return Ok(None);
+        };
+        if !valid_q(bits_r, gs_r)
+            || !valid_q(bits_rd, gs_rd)
+            || !valid_q(bits_s, gs_s)
+            || !valid_q(sh_dn_bits, sh_dn_gs)
+        {
+            return Ok(None);
+        }
+        let h = x.shape().last().copied().unwrap_or(0);
+        let ne = rgu_w.shape().first().copied().unwrap_or(0);
+        let rgu_rows = rgu_w.shape().get(1).copied().unwrap_or(0);
+        let sgu_rows = sgu_w.shape().first().copied().unwrap_or(0);
+        let ni = rgu_rows / 2;
+        let ns = sgu_rows / 2;
+        let elems: usize = x.shape().iter().product();
+        if h == 0
+            || !h.is_multiple_of(512)
+            || ne == 0
+            || ne > 4096
+            || !ne.is_multiple_of(128)
+            || rgu_rows % 2 != 0
+            || sgu_rows % 2 != 0
+            || ni == 0
+            || ni != ns
+            || !ni.is_multiple_of(512)
+            || u64::try_from(elems)
+                .ok()
+                .is_none_or(|n| x.nbytes().0 != n.saturating_mul(2))
+        {
+            return Ok(None);
+        }
+        let (router_logits, shared_gate_logit) = if let Some(ref rsg) = self.router_with_shgate {
+            let packed = rsg.forward(backend, x)?;
+            (packed.clone(), packed)
+        } else {
+            let rl = self.router.forward(backend, x)?;
+            let sg = self.shared_expert_gate.forward(backend, x)?;
+            (rl, sg)
+        };
+        let qspec = [
+            bits_r, gs_r, bits_rd, gs_rd, bits_s, gs_s, sh_dn_bits, sh_dn_gs,
+        ];
+        Ok(Some(backend.moe_grouped_l8(
+            x,
+            &router_logits,
+            &shared_gate_logit,
+            rgu_w,
+            rgu_s,
+            rgu_b,
+            rdn_w,
+            rdn_s,
+            rdn_b,
+            sgu_w,
+            sgu_s,
+            sgu_b,
+            sdn_w,
+            sdn_s,
+            sdn_b,
+            top_k,
+            &qspec,
+        )?))
     }
 
     fn try_forward_decode_fused(
@@ -333,6 +492,18 @@ impl SparseMoeLayer {
             },
         )?;
         Ok(Some(out))
+    }
+
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.router.register_resident(backend);
+        if let Some(packed) = &self.router_with_shgate {
+            packed.register_resident(backend);
+        }
+        self.switch_gate_up.register_resident(backend);
+        self.switch_down.register_resident(backend);
+        self.shared_gate_up.register_resident(backend);
+        self.shared_down_proj.register_resident(backend);
+        self.shared_expert_gate.register_resident(backend);
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

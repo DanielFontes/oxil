@@ -56,6 +56,27 @@ impl MlxBackend {
         )?))
     }
 
+    /// Zero-copy strided-gate Metal `RMSNorm` reading `out_gate` directly from contiguous
+    /// `fused [1, L, stride]` at `z_offset`, avoiding non-contiguous slice copies on `L > 1`.
+    pub fn rms_norm_gated_fused_metal(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        fused: &Tensor,
+        z_offset: i32,
+        eps: f32,
+        use_sigmoid: bool,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(raw::op_rms_norm_gated_fused_metal(
+            &input.inner,
+            &weight.inner,
+            &fused.inner,
+            z_offset,
+            eps,
+            use_sigmoid,
+        )?))
+    }
+
     /// Fused Metal Hyper-Connection stream mixer: `mean(sigmoid(up) * normed, axis=-2)`.
     pub fn hc_mix_streams(
         &self,
@@ -149,30 +170,53 @@ impl MlxBackend {
             head_dim,
             z_dim,
         )?;
-        let conv_state =
-            Tensor::from_raw(raw::gdn_prep_take_conv(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
-        let q_norm =
-            Tensor::from_raw(raw::gdn_prep_take_q(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
-        let k_norm =
-            Tensor::from_raw(raw::gdn_prep_take_k(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
-        let values =
-            Tensor::from_raw(raw::gdn_prep_take_v(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
-        let decay =
-            Tensor::from_raw(raw::gdn_prep_take_g(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
-        let beta =
-            Tensor::from_raw(raw::gdn_prep_take_beta(raw_out.as_mut().ok_or_else(
-                || BackendError::InvalidShape("null GdnDecodePrepOut".into()),
-            )?)?);
+        Self::unpack_gdn_prep(raw_out.as_mut())
+    }
+
+    /// 2-branch speculative tree variant of [`Self::gdn_decode_prep`] (`trunk = 0..trunk_len`,
+    /// `alt = trunk_len..L` forked from `fork_idx`), reusing the same 1-launch Metal kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_prep_tree(
+        &self,
+        conv_state: &Tensor,
+        fused_qkvzba: &Tensor,
+        conv_weight: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        key_heads: i32,
+        value_heads: i32,
+        head_dim: i32,
+        z_dim: i32,
+        trunk_len: i32,
+        fork_idx: i32,
+    ) -> Result<GdnDecodePrep, BackendError> {
+        let mut raw_out = raw::op_gdn_decode_prep_tree(
+            &conv_state.inner,
+            &fused_qkvzba.inner,
+            &conv_weight.inner,
+            &a_log.inner,
+            &dt_bias.inner,
+            key_heads,
+            value_heads,
+            head_dim,
+            z_dim,
+            trunk_len,
+            fork_idx,
+        )?;
+        Self::unpack_gdn_prep(raw_out.as_mut())
+    }
+
+    fn unpack_gdn_prep(
+        raw_out: Option<std::pin::Pin<&mut raw::GdnDecodePrepOut>>,
+    ) -> Result<GdnDecodePrep, BackendError> {
+        let mut pin =
+            raw_out.ok_or_else(|| BackendError::InvalidShape("null GdnDecodePrepOut".into()))?;
+        let conv_state = Tensor::from_raw(raw::gdn_prep_take_conv(pin.as_mut())?);
+        let q_norm = Tensor::from_raw(raw::gdn_prep_take_q(pin.as_mut())?);
+        let k_norm = Tensor::from_raw(raw::gdn_prep_take_k(pin.as_mut())?);
+        let values = Tensor::from_raw(raw::gdn_prep_take_v(pin.as_mut())?);
+        let decay = Tensor::from_raw(raw::gdn_prep_take_g(pin.as_mut())?);
+        let beta = Tensor::from_raw(raw::gdn_prep_take_beta(pin.as_mut())?);
         Ok(GdnDecodePrep {
             conv_state,
             q_norm,

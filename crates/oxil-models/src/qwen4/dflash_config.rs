@@ -200,13 +200,19 @@ pub(super) struct LayerKvSlot {
     pub(super) values: Option<Tensor>,
 }
 
-/// Constant-size (`<= 10.5 MB` BF16) sliding-window context KV ring for `DFlash2DraftModel`.
+/// Constant-size (`<= 10.5 MB` BF16) preallocated circular sliding-window KV ring for `DFlash2`.
 #[derive(Clone)]
 pub struct DFlashKvRing {
     pub(super) layers: Vec<LayerKvSlot>,
     pub(super) max_ctx_tokens: usize,
     pub(super) seq_pos: usize,
     pub(super) ctx_len: usize,
+    pub(super) write_head: usize,
+    /// Circular bitmasks tracking whether each of the last 64 committed tokens fell outside
+    /// Qwen4's narrow Latin/code (`[0..95744) U [248000..248320)`) or CJK (`[0..148288) U ...`)
+    /// vocabulary subsets, enabling zero-copy 38.7%/59.8% draft `lm_head` slicing (100% lossless).
+    pub(super) non_narrow_mask: u64,
+    pub(super) non_cjk_mask: u64,
 }
 
 /// Exact `O(1)` rewind snapshot of [`DFlashKvRing`] for `HotCheckpoint` cancel/edit recovery.
@@ -239,7 +245,45 @@ impl DFlashKvRing {
             max_ctx_tokens,
             seq_pos: 0,
             ctx_len: 0,
+            write_head: 0,
+            non_narrow_mask: 0,
+            non_cjk_mask: 0,
         }
+    }
+
+    /// Records committed tokens in the 64-token vocabulary-subset window used to narrow `DFlash2`
+    /// draft `lm_head` projections cleanly without ever dropping accuracy on CJK or rare scripts.
+    pub fn observe_token_ids(&mut self, tokens: &[oxil_backend::TokenId]) {
+        for &tok in tokens {
+            let id = tok.0;
+            let in_special = (248_000..248_320).contains(&id);
+            let in_narrow = id < 95_744 || in_special;
+            let in_cjk = id < 148_288 || in_special;
+            self.non_narrow_mask = (self.non_narrow_mask << 1) | u64::from(!in_narrow);
+            self.non_cjk_mask = (self.non_cjk_mask << 1) | u64::from(!in_cjk);
+        }
+    }
+
+    /// Selects `(prefix_rows, tail_start, tail_rows)` for Qwen4's 248,320 vocabulary, or `None`
+    /// when full vocabulary projection is needed.
+    #[must_use]
+    pub const fn draft_vocab_subset(
+        &self,
+        vocab_size: usize,
+        anchor: oxil_backend::TokenId,
+    ) -> Option<(i32, i32, i32)> {
+        if vocab_size != 248_320 {
+            return None;
+        }
+        let id = anchor.0;
+        let in_special = id >= 248_000 && id < 248_320;
+        if self.non_narrow_mask == 0 && (id < 95_744 || in_special) {
+            return Some((95_744, 248_000, 320));
+        }
+        if self.non_cjk_mask == 0 && (id < 148_288 || in_special) {
+            return Some((148_288, 248_000, 320));
+        }
+        None
     }
 
     /// Global target sequence position corresponding to the next unverified anchor token.
@@ -272,6 +316,7 @@ impl DFlashKvRing {
             slot.values = None;
         }
         self.ctx_len = 0;
+        self.write_head = 0;
         self.seq_pos = self.seq_pos.saturating_add(skipped_tokens);
     }
 

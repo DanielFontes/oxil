@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::client;
-use crate::discover::{macos_version, sysctl_string, unified_ram_bytes};
+use crate::discover::{list_dflash_checkpoints, macos_version, sysctl_string, unified_ram_bytes};
+use crate::profiles::{PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB};
 use crate::server::{self, ServerConfig};
 use crate::sse::{self, StreamResult};
 
@@ -20,7 +21,9 @@ struct BenchReport {
     ram_gb: u64,
     macos: String,
     loaded_model: String,
+    decode_backend: String,
     kv_mode: String,
+    ple_offload: String,
     dflash_loaded: bool,
     mtp_loaded: bool,
     quick_mode: bool,
@@ -33,6 +36,8 @@ struct BenchReport {
     hot_live_ttft_ms: f64,
     hypic_edit_tokens: Option<usize>,
     hypic_edit_ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swap_delta_mb: Option<f64>,
 }
 
 /// Runs the standardized Apple Silicon benchmark against `oxil-server` and prints a shareable card.
@@ -49,14 +54,38 @@ pub fn cmd_bench(
     let model_hw = sysctl_string("hw.model").unwrap_or_else(|| "Mac".to_owned());
     let ram_gb = unified_ram_bytes().unwrap_or(0) / (1024 * 1024 * 1024);
     let macos = macos_version().unwrap_or_else(|| "unknown".to_owned());
-    let kv_mode = health.kv_mode.unwrap_or_else(|| "unknown".to_owned());
+    let kv_mode = health
+        .kv_mode
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let ple_offload = health
+        .ple_offload
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let decode_backend = health
+        .decode_backend
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
 
     eprintln!("Target: {chip} {ram_gb} GB ({model_hw}, macOS {macos})");
     eprintln!(
-        "Server: model={} kv={kv_mode} dflash={} mtp={}\n",
+        "Server: model={} backend={decode_backend} kv={kv_mode} ple={ple_offload} dflash={} mtp={}",
         ep.model_id, health.dflash_loaded, health.mtp_loaded
     );
+    let dflash_local = !list_dflash_checkpoints().is_empty() || cfg.dflash_dir.is_some();
+    let warnings = collect_bench_warnings(&health, ram_gb, dflash_local);
+    if !warnings.is_empty() {
+        eprintln!(
+            "\nPreflight optimization check ({} notice(s)):",
+            warnings.len()
+        );
+        for w in &warnings {
+            eprintln!("  [!] {w}");
+        }
+    }
+    eprintln!();
 
+    let swap_before_mb = read_swap_used_mb();
     let total_steps = if quick { 4 } else { 6 };
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -70,6 +99,11 @@ pub fn cmd_bench(
         let r_edit = run_hypic_gate(cfg, &ep.model_id, total_steps, nonce)?;
         (Some(r_edit.prompt_tokens), Some(round1(r_edit.ttft_ms)))
     };
+    let swap_after_mb = read_swap_used_mb();
+    let swap_delta_mb = match (swap_before_mb, swap_after_mb) {
+        (Some(b), Some(a)) => Some(round1((a - b).max(0.0))),
+        _ => None,
+    };
 
     let report = BenchReport {
         chip,
@@ -77,7 +111,9 @@ pub fn cmd_bench(
         ram_gb,
         macos,
         loaded_model: ep.model_id,
+        decode_backend,
         kv_mode,
+        ple_offload,
         dflash_loaded: health.dflash_loaded,
         mtp_loaded: health.mtp_loaded,
         quick_mode: quick,
@@ -90,10 +126,18 @@ pub fn cmd_bench(
         hot_live_ttft_ms,
         hypic_edit_tokens,
         hypic_edit_ttft_ms,
+        swap_delta_mb,
     };
 
     println!();
     print!("{}", format_tui_card(&report));
+    if let Some(delta) = swap_delta_mb
+        && delta > 128.0
+    {
+        eprintln!(
+            "\n[!] macOS swapped +{delta:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
+        );
+    }
     if markdown {
         println!("\n{}", format_markdown_card(&report));
     }
@@ -285,22 +329,119 @@ fn make_code_blocks(n_funcs: usize, prefix: &str, tag: &str) -> String {
     out
 }
 
+/// Parses `used = <N>M` (or `G` / `K`) from macOS `sysctl -n vm.swapusage` output into MiB.
+fn parse_swap_used_mb(raw: &str) -> Option<f64> {
+    let after = raw.split("used =").nth(1)?;
+    let token = after.split_whitespace().next()?;
+    if let Some(num) = token.strip_suffix('M') {
+        num.parse::<f64>().ok()
+    } else if let Some(num) = token.strip_suffix('G') {
+        num.parse::<f64>().ok().map(|g| g * 1024.0)
+    } else if let Some(num) = token.strip_suffix('K') {
+        num.parse::<f64>().ok().map(|k| k / 1024.0)
+    } else {
+        token.parse::<f64>().ok()
+    }
+}
+
+fn read_swap_used_mb() -> Option<f64> {
+    sysctl_string("vm.swapusage").and_then(|s| parse_swap_used_mb(&s))
+}
+
+fn model_looks_high_precision(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["6bit", "6-bit", "oq6e", "8bit", "8-bit", "oq8e"]
+        .into_iter()
+        .any(|needle| {
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(needle) {
+                let idx = pos + rel;
+                let prev_digit = lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit());
+                if !prev_digit {
+                    return true;
+                }
+                pos = idx + needle.len();
+            }
+            false
+        })
+}
+
+/// Inspects live server health before running `oxil bench` and flags sub-optimal settings
+/// (missing `DFlash2`, swap-prone PLE RAM on `<= 52 GB` Macs or 6/8-bit on `<= 80 GB`,
+/// disabled Direct Metal, or memory pressure) so users never unknowingly publish a degraded card.
+fn collect_bench_warnings(h: &client::HealthInfo, ram_gb: u64, dflash_local: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !h.dflash_loaded {
+        let fix = if dflash_local {
+            "oxil config unset no_dflash && oxil restart"
+        } else {
+            "oxil models pull dflash2 && oxil restart"
+        };
+        warnings.push(format!(
+            "DFlash2 is NOT loaded (~1.7-2x slower decode). Fix: `{fix}`"
+        ));
+    }
+    let ple_ram = h.ple_offload.as_deref() == Some("ram");
+    let high_prec_tight = ram_gb > 0
+        && ram_gb <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
+        && h.loaded_model
+            .as_deref()
+            .is_some_and(model_looks_high_precision);
+    if ple_ram && ((ram_gb > 0 && ram_gb <= PLE_AUTO_MMAP_THRESHOLD_GIB) || high_prec_tight) {
+        warnings.push(format!(
+            "PLE table is in RAM on a {ram_gb} GB Mac (swap risk). Fix: `oxil config set ple_offload mmap && oxil restart`"
+        ));
+    }
+    if let Some(ref b) = h.decode_backend
+        && b.contains("libmlx")
+    {
+        warnings.push(format!(
+            "Direct Metal decode is not fully active (`{b}`). Unset `OXIL_NO_DIRECT_QWEN4` / `OXIL_NO_DIRECT_DFLASH` for peak v0.1.8 speed."
+        ));
+    }
+    if let Some(ref p) = h.memory_pressure
+        && !p.eq_ignore_ascii_case("ok")
+        && !p.eq_ignore_ascii_case("normal")
+    {
+        warnings.push(format!(
+            "Memory pressure is `{p}`; close heavy apps or run `oxil config set ple_offload mmap && oxil restart`."
+        ));
+    }
+    if h.kv_mode.as_deref() == Some("bf16") && ram_gb > 0 && ram_gb <= 64 {
+        warnings.push(
+            "KV cache is `bf16` (6x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
 fn format_tui_card(r: &BenchReport) -> String {
     let chip_short: String = r.chip.chars().take(16).collect();
-    let macos_short: String = r.macos.chars().take(7).collect();
+    let ram_hdr = format!("{} GB · macOS {}", r.ram_gb, r.macos);
+    let ram_hdr_short: String = ram_hdr.chars().take(24).collect();
+    let cfg_raw = format!(
+        "backend={} · ple={} · kv={} · dflash={}",
+        r.decode_backend, r.ple_offload, r.kv_mode, r.dflash_loaded
+    );
+    let cfg_short: String = cfg_raw.chars().take(64).collect();
     let greedy_tok = if r.quick_mode { 200 } else { 450 };
     let mut s = format!(
-        "┌───────────────────────────────────────┬────────────────────────┐\n\
-         │ oxil Mac Benchmark · {chip_short:<16} │ {:3} GB · macOS {macos_short:<7} │\n\
-         ├───────────────────────────────────────┼────────────────────────┤\n",
-        r.ram_gb
+        "┌───────────────────────────────────────┬──────────────────────────┐\n\
+         │ oxil Mac Benchmark · {chip_short:<16} │ {ram_hdr_short:>24} │\n\
+         ├───────────────────────────────────────┴──────────────────────────┤\n\
+         │ {cfg_short:<64} │\n\
+         ├───────────────────────────────────────┬──────────────────────────┤\n",
     );
     let mut row = |k: &str, v: String| {
-        let _ = writeln!(s, "│ {k:<37} │ {v:>21}  │");
+        let _ = writeln!(s, "│ {k:<37} │ {v:>23}  │");
     };
     row(
         "Cold Short Request TTFT",
@@ -330,14 +471,14 @@ fn format_tui_card(r: &BenchReport) -> String {
             format!("{ms:.1} ms"),
         );
     }
-    s.push_str("└───────────────────────────────────────┴────────────────────────┘\n");
+    s.push_str("└───────────────────────────────────────┴──────────────────────────┘\n");
     s
 }
 
 fn format_markdown_card(r: &BenchReport) -> String {
     let mut s = format!(
         "### OXIL Hardware Benchmark (`{c}` · {ram} GB · macOS {os})\n\n\
-         - **Model**: `{m}` (`kv={kv}`, `dflash={df}`, `mtp={mtp}`)\n\n\
+         - **Model**: `{m}` (`backend={be}`, `kv={kv}`, `ple={ple}`, `dflash={df}`, `mtp={mtp}`)\n\n\
          | Gate | Result |\n| :--- | :---: |\n\
          | Cold Short Request TTFT | `{c1:.1} ms` |\n\
          | Coding Greedy | `{g:.1} tok/s` |\n",
@@ -345,7 +486,9 @@ fn format_markdown_card(r: &BenchReport) -> String {
         ram = r.ram_gb,
         os = r.macos,
         m = r.loaded_model,
+        be = r.decode_backend,
         kv = r.kv_mode,
+        ple = r.ple_offload,
         df = r.dflash_loaded,
         mtp = r.mtp_loaded,
         c1 = r.cold_short_ttft_ms,
@@ -381,7 +524,9 @@ mod tests {
             ram_gb: 64,
             macos: "15.3.1".to_owned(),
             loaded_model: "Qwen4-35B-A3B-MLX-4bit".to_owned(),
+            decode_backend: "direct-metal3".to_owned(),
             kv_mode: "tq4".to_owned(),
+            ple_offload: "mmap".to_owned(),
             dflash_loaded: true,
             cold_short_ttft_ms: 199.0,
             coding_greedy_tok_s: 103.9,
@@ -393,8 +538,95 @@ mod tests {
             hypic_edit_ttft_ms: Some(1820.0),
             ..BenchReport::default()
         };
-        assert!(format_tui_card(&r).contains("103.9 tok/s"));
-        let md = format_markdown_card(&r);
+        let card = format_tui_card(&r);
+        assert!(card.contains("103.9 tok/s"));
+        assert!(card.contains("backend=direct-metal3 · ple=mmap"));
+        let expected_w = card.lines().next().map_or(0, |l| l.chars().count());
+        for line in card.lines() {
+            assert_eq!(line.chars().count(), expected_w, "misaligned row: {line}");
+        }
+        // Extreme width inputs (1024 GB RAM + long fallback backend tag) must preserve exact width.
+        let wide = BenchReport {
+            ram_gb: 1024,
+            macos: "27.0.1-beta".to_owned(),
+            decode_backend: "direct-metal4-nax (dflash:libmlx)".to_owned(),
+            ..r
+        };
+        let wide_card = format_tui_card(&wide);
+        for line in wide_card.lines() {
+            assert_eq!(
+                line.chars().count(),
+                expected_w,
+                "misaligned wide row: {line}"
+            );
+        }
+        let md = format_markdown_card(&wide);
         assert!(md.contains("`103.9 tok/s`") && md.contains("`HYPIC` Mid-Edit"));
+        assert!(
+            md.contains("`backend=direct-metal4-nax (dflash:libmlx)`") && md.contains("`ple=mmap`")
+        );
+    }
+
+    #[test]
+    fn bench_preflight_flags_missing_dflash_ple_ram_swap_and_libmlx_fallback() {
+        let optimal = client::HealthInfo {
+            version: Some("0.1.8".to_owned()),
+            mlx_version: Some("0.32.5".to_owned()),
+            loaded_model: Some("Swift-Qwen4-35B-A3B-MLX-4bit".to_owned()),
+            mtp_loaded: true,
+            dflash_loaded: true,
+            vision_loaded: true,
+            vision_mode: Some("lazy".to_owned()),
+            vision_resident: Some(false),
+            kv_mode: Some("tq4".to_owned()),
+            ple_offload: Some("mmap".to_owned()),
+            decode_backend: Some("direct-metal3".to_owned()),
+            max_context_tokens: Some(1_048_576),
+            phys_footprint_bytes: 22_000_000_000,
+            gpu_active_bytes: 21_500_000_000,
+            memory_pressure: Some("ok".to_owned()),
+        };
+        assert_eq!(
+            collect_bench_warnings(&optimal, 64, true),
+            Vec::<String>::new()
+        );
+
+        let degraded = client::HealthInfo {
+            dflash_loaded: false,
+            ple_offload: Some("ram".to_owned()),
+            decode_backend: Some("libmlx".to_owned()),
+            kv_mode: Some("bf16".to_owned()),
+            memory_pressure: Some("soft".to_owned()),
+            ..optimal.clone()
+        };
+        let warns = collect_bench_warnings(&degraded, 48, false);
+        assert_eq!(warns.len(), 5);
+        assert!(warns.iter().any(|w| w.contains("oxil models pull dflash2")));
+        assert!(warns.iter().any(|w| w.contains("48 GB Mac")));
+        assert!(warns.iter().any(|w| w.contains("Direct Metal")));
+        assert!(warns.iter().any(|w| w.contains("Memory pressure")));
+        assert!(warns.iter().any(|w| w.contains("kv_quant tq4")));
+
+        // When DFlash2 is already local but disabled, hint suggests unsetting `no_dflash`.
+        let local_disabled = collect_bench_warnings(&degraded, 64, true);
+        assert!(local_disabled.iter().any(|w| w.contains("unset no_dflash")));
+
+        // 64 GB Mac running a 6-bit model with PLE in RAM also gets flagged.
+        let six_bit_ram = client::HealthInfo {
+            loaded_model: Some("Swift-Qwen4-35B-A3B-MLX-6bit".to_owned()),
+            ple_offload: Some("ram".to_owned()),
+            ..optimal
+        };
+        assert_eq!(collect_bench_warnings(&six_bit_ram, 64, true).len(), 1);
+
+        // Swap parser handles M, G, and K suffixes from macOS `sysctl -n vm.swapusage`.
+        assert_eq!(
+            parse_swap_used_mb("total = 10240.00M  used = 8833.06M  free = 1406.94M  (encrypted)"),
+            Some(8833.06)
+        );
+        assert_eq!(
+            parse_swap_used_mb("total = 4.00G  used = 1.50G  free = 2.50G"),
+            Some(1536.0)
+        );
     }
 }

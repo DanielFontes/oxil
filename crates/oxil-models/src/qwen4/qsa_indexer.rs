@@ -23,16 +23,16 @@ pub struct QsaStepCapture {
 }
 
 /// Pooled blocks grouped into one `Quest` super-page (`16 * 4 = 64` tokens/page).
-const QUEST_PAGE_BLOCKS: usize = 16;
+pub(super) const QUEST_PAGE_BLOCKS: usize = 16;
 /// Mid-context (`40K..131K` tokens) `Quest` Stage-1 top pages (`512 * 16 = 8,192` blocks,
 /// `80%..25%` admissible page retention).
-const QUEST_MID_PAGE_TOPK: usize = 512;
+pub(super) const QUEST_MID_PAGE_TOPK: usize = 512;
 /// Ultra-long-context (`131K..1M` tokens) `Quest` Stage-1 top pages (`1,024 * 16 = 16,384` blocks).
-const QUEST_LARGE_PAGE_TOPK: usize = 1_024;
+pub(super) const QUEST_LARGE_PAGE_TOPK: usize = 1_024;
 /// Exact 1-stage streaming radix ceiling (`10,240` blocks = `40,960` tokens -> `KL = 0.0`).
-const QUEST_EXACT_DIRECT_LIMIT: usize = 10_240;
+pub(super) const QUEST_EXACT_DIRECT_LIMIT: usize = 10_240;
 /// Boundary where `Quest` widens from `K512` to `K1024` (`32,768` blocks = `131,072` tokens).
-const QUEST_MID_BLOCKS_LIMIT: usize = 32_768;
+pub(super) const QUEST_MID_BLOCKS_LIMIT: usize = 32_768;
 /// Maximum blocks supported by 2-level `Quest` (`262,144` blocks = `1,048,576` tokens).
 const MAX_QUEST_BLOCKS: usize = 262_144;
 
@@ -46,15 +46,15 @@ pub(crate) enum QsaSelection {
 
 /// Block-compressed QSA sparse attention indexer (`compress_ratio = 4`, `budget = 2048`).
 pub struct QsaIndexer {
-    n_heads: usize,
-    head_dim: usize,
-    compress_ratio: usize,
-    block_topk: usize,
-    rotary_dim: usize,
-    rope_theta: f32,
+    pub(super) n_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) compress_ratio: usize,
+    pub(super) block_topk: usize,
+    pub(super) rotary_dim: usize,
+    pub(super) rope_theta: f32,
     eps: f32,
-    q_layernorm: Tensor,
-    k_layernorm: Tensor,
+    pub(super) q_layernorm: Tensor,
+    pub(super) k_layernorm: Tensor,
 }
 
 impl QsaIndexer {
@@ -113,8 +113,16 @@ impl QsaIndexer {
         self.compress_ratio
     }
 
+    /// Maximum dense block count before QSA sparse top-K engages (`512`).
+    #[must_use]
+    pub const fn block_topk(&self) -> usize {
+        self.block_topk
+    }
+
     /// Incrementally pools `raw_new_keys` (`[B, L, D]`) through the O(1) ring buffer
-    /// into preallocated `pooled_index_keys` and updates incremental `Quest` super-page bounds.
+    /// into preallocated `pooled_index_keys`, deferring `Quest` super-page builds until
+    /// context actually crosses `QUEST_EXACT_DIRECT_LIMIT` (40,960 tokens) so lazy
+    /// `quest_bounds` never pins `pooled_index_keys` against in-place MLX buffer donation.
     pub(crate) fn pool_raw_keys(
         &self,
         backend: &MlxBackend,
@@ -122,7 +130,12 @@ impl QsaIndexer {
         cache: &mut AttentionLayerCache,
     ) -> Result<(), ModelError> {
         self.pool_raw_keys_only(backend, raw_new_keys, cache)?;
-        update_quest_pages(backend, cache)
+        if cache.pooled_blocks > QUEST_EXACT_DIRECT_LIMIT
+            || cache.qsa_quest_pages_override.is_some_and(|k| k > 0)
+        {
+            update_quest_pages(backend, cache)?;
+        }
+        Ok(())
     }
 
     /// Pools aligned blocks into `pooled_index_keys` without rebuilding `Quest` bounds yet
@@ -168,6 +181,21 @@ impl QsaIndexer {
         cache: &mut AttentionLayerCache,
     ) -> Result<Option<QsaSelection>, ModelError> {
         self.pool_raw_keys(backend, raw_new_keys, cache)?;
+        if cache.pooled_blocks <= self.block_topk {
+            return Ok(None);
+        }
+        self.select_sparse_blocks(backend, q_rot, cache, 1)
+            .map(Some)
+    }
+
+    /// Sparse block selection strictly over already-committed past blocks (no pooling yet),
+    /// used during 2-branch speculative tree verification so trunk and alt keys never mix.
+    pub(crate) fn select_sparse_blocks_only(
+        &self,
+        backend: &MlxBackend,
+        q_rot: &Tensor,
+        cache: &mut AttentionLayerCache,
+    ) -> Result<Option<QsaSelection>, ModelError> {
         if cache.pooled_blocks <= self.block_topk {
             return Ok(None);
         }
@@ -251,6 +279,11 @@ impl QsaIndexer {
                 )?;
                 return Ok(QsaSelection::TopBlocks(top_blocks));
             }
+            update_quest_pages(backend, cache)?;
+            let pooled_buf = cache
+                .pooled_index_keys
+                .as_ref()
+                .ok_or_else(|| ModelError::InvalidShape("missing pooled QSA buffer".into()))?;
             let bounds = cache
                 .quest_bounds
                 .as_ref()

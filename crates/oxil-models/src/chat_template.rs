@@ -411,6 +411,13 @@ pub(crate) fn push_turn_chunks(
     while offset < turn_ids.len() {
         let rem = turn_ids.len() - offset;
         if rem <= eff_cap + eff_cap / 4 {
+            // Keep trailing chunk granularity at `chunk_cap` so tail edits inside large turns
+            // never force recomputing an oversized 6K-10K final chunk.
+            if eff_cap > chunk_cap && rem > chunk_cap + chunk_cap / 4 {
+                chunks.push(turn_ids[offset..offset + chunk_cap].to_vec());
+                offset += chunk_cap;
+                continue;
+            }
             chunks.push(turn_ids[offset..].to_vec());
             break;
         }

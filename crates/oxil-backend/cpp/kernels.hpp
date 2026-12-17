@@ -19,6 +19,13 @@ std::unique_ptr<MlxArray> op_rms_norm_gated_metal(
     const MlxArray& gate,
     float eps,
     bool use_sigmoid);
+std::unique_ptr<MlxArray> op_rms_norm_gated_fused_metal(
+    const MlxArray& input,
+    const MlxArray& weight,
+    const MlxArray& fused,
+    std::int32_t z_offset,
+    float eps,
+    bool use_sigmoid);
 std::unique_ptr<MlxArray> op_hc_mix_streams(
     const MlxArray& up,
     const MlxArray& normed,
@@ -60,6 +67,18 @@ std::unique_ptr<GdnDecodePrepOut> op_gdn_decode_prep(
     std::int32_t num_v_heads,
     std::int32_t head_dim,
     std::int32_t z_dim);
+std::unique_ptr<GdnDecodePrepOut> op_gdn_decode_prep_tree(
+    const MlxArray& conv_state,
+    const MlxArray& fused_qkvzba,
+    const MlxArray& conv_weight,
+    const MlxArray& a_log,
+    const MlxArray& dt_bias,
+    std::int32_t num_k_heads,
+    std::int32_t num_v_heads,
+    std::int32_t head_dim,
+    std::int32_t z_dim,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
 std::unique_ptr<MlxArray> gdn_prep_take_conv(GdnDecodePrepOut& out);
 std::unique_ptr<MlxArray> gdn_prep_take_q(GdnDecodePrepOut& out);
 std::unique_ptr<MlxArray> gdn_prep_take_k(GdnDecodePrepOut& out);

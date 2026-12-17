@@ -11,9 +11,14 @@ mod dflash_adaptive_l1;
 mod dflash_config;
 mod dflash_conv;
 mod dflash_decode;
+mod dflash_direct;
 mod dflash_layer;
 mod dflash_selector;
 mod dflash_taps;
+mod direct_inspect;
+mod direct_plan;
+mod direct_spec_ops;
+mod direct_target;
 mod gdn;
 mod hot_mtp;
 mod hot_session;
@@ -30,11 +35,14 @@ mod mtp;
 mod mtp_decode;
 mod mtp_sampled;
 mod multimodal;
+mod oracle;
 mod ple;
 mod ple_backing;
 mod ple_config;
+mod prompt_lookup;
 mod qsa_indexer;
 mod serving;
+mod spec_tree;
 mod spec_verify;
 mod vision;
 mod vision_mode;
@@ -62,6 +70,7 @@ pub use cache_tq4::KvQuantMode;
 pub use dflash::DFlash2DraftModel;
 pub use dflash_adaptive_l1::decode_adaptive_dflash_l1_streaming;
 pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
+pub use dflash_direct::active_direct_metal_tag;
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
@@ -72,9 +81,12 @@ pub use mtp::MtpDraftModel;
 pub use mtp_decode::MtpDecodeStats;
 pub use mtp_sampled::MtpSampleConfig;
 pub use multimodal::VisualSpan;
+pub use oracle::{
+    LayerTrace, LogitOracleMetrics, compare_layer_traces, compute_logit_oracle_metrics,
+};
 pub use ple_config::{
-    DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions,
-    ResolvedPleBacking,
+    DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES,
+    PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions, ResolvedPleBacking,
 };
 pub use serving::ServingPrefillOutput;
 pub use vision::Qwen4VisionTower;
@@ -137,8 +149,11 @@ impl Qwen4DecoderLayer {
     }
 }
 
+static NEXT_MODEL_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Complete text backbone for `Qwen4-35B-A3B` (`qwen4_moe`) loaded from MLX safetensors.
 pub struct Qwen4MoeModel {
+    pub(super) model_uid: u64,
     pub(super) config: Qwen4MoeTextConfig,
     pub(super) embed_tokens: EmbeddingWeights,
     pub(super) layers: Vec<Qwen4DecoderLayer>,
@@ -148,6 +163,7 @@ pub struct Qwen4MoeModel {
     pub(super) vision_config: Option<VisionConfig>,
     pub(super) vision_mode: Option<ResolvedVisionMode>,
     pub(super) vision_tokens: VisionSpecialTokens,
+    pub(crate) direct_plan: std::sync::Mutex<Option<direct_target::DirectQwen4Cache>>,
 }
 
 impl Qwen4MoeModel {
@@ -297,6 +313,7 @@ impl Qwen4MoeModel {
         backend.clear_cache();
 
         let model = Self {
+            model_uid: NEXT_MODEL_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config: *text_cfg,
             embed_tokens,
             layers,
@@ -306,9 +323,26 @@ impl Qwen4MoeModel {
             vision_config,
             vision_mode,
             vision_tokens: model_cfg.vision_tokens,
+            direct_plan: std::sync::Mutex::new(None),
         };
+        model.register_resident_weights(&backend);
         model.warmup_quest_shaders(&backend)?;
         Ok((model, mtp))
+    }
+
+    fn register_resident_weights(&self, backend: &MlxBackend) {
+        for layer in &self.layers {
+            layer.attn_hc.register_resident(backend);
+            match &layer.attn_branch {
+                AttentionBranch::Gdn(gdn) => gdn.register_resident(backend),
+                AttentionBranch::Full(fa) => fa.register_resident(backend),
+            }
+            layer.mlp_hc.register_resident(backend);
+            layer.mlp.register_resident(backend);
+        }
+        self.hyper_connection_mixer.register_resident(backend);
+        self.lm_head.register_resident(backend);
+        backend.touch_residency();
     }
 
     /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.
@@ -341,6 +375,13 @@ impl Qwen4MoeModel {
         Qwen4Cache::new_with_kv_mode(&self.config, kv_mode)
     }
 
+    /// Returns whether this model's activation tensors use `F16` (`true`) instead of `BF16`.
+    pub(crate) fn act_is_f16(&self, backend: &MlxBackend) -> bool {
+        backend
+            .inspect_metal_buf(&self.hyper_connection_mixer.hc_norm)
+            .is_ok_and(|info| info.dtype == 1)
+    }
+
     /// Allocates and pre-reserves exact KV, QSA, and `Quest` buffers for `total_tokens` (`+256` headroom).
     pub fn new_cache_reserved(
         &self,
@@ -349,7 +390,12 @@ impl Qwen4MoeModel {
         total_tokens: usize,
     ) -> Result<Qwen4Cache, ModelError> {
         let mut cache = Qwen4Cache::new_with_kv_mode(&self.config, kv_mode);
-        cache.reserve_tokens(backend, &self.config, total_tokens)?;
+        cache.reserve_tokens_typed(
+            backend,
+            &self.config,
+            total_tokens,
+            self.act_is_f16(backend),
+        )?;
         Ok(cache)
     }
 
@@ -424,6 +470,18 @@ impl Qwen4MoeModel {
     ) -> Result<Tensor, ModelError> {
         Ok(self.forward_with_probes(backend, tokens, cache, 0)?.0)
     }
+
+    /// Runs a 1-token direct Metal greedy decode step returning the exact FP32 argmax token ID
+    /// (matching speculative `DFlash2`/`MTP` greedy parity and skipping `[1, V]` logits writes).
+    /// Returns `Ok(None)` when Direct Metal is unavailable and the caller should fall back to `forward`.
+    pub fn forward_greedy_token(
+        &self,
+        backend: &MlxBackend,
+        token: TokenId,
+        cache: &mut Qwen4Cache,
+    ) -> Result<Option<TokenId>, ModelError> {
+        self.try_forward_decode_greedy_direct(backend, token, cache)
+    }
 }
 
 struct Qwen4TensorLayout {
@@ -496,6 +554,15 @@ fn join_prefix(root: &str, suffix: &str) -> String {
     }
 }
 
+impl Drop for Qwen4MoeModel {
+    fn drop(&mut self) {
+        oxil_backend::oxil_metal::clear_weight_residency();
+        if let Ok(backend) = MlxBackend::new() {
+            backend.clear_residency();
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "fitq_test_builder.rs"]
 mod fitq_test_builder;
@@ -507,3 +574,11 @@ mod fitq_native_e2e_tests;
 #[cfg(test)]
 #[path = "oqh_e2e_tests.rs"]
 mod oqh_e2e_tests;
+
+#[cfg(test)]
+#[path = "oracle_tests.rs"]
+mod oracle_tests;
+
+#[cfg(test)]
+#[path = "direct_verify_tests.rs"]
+mod direct_verify_tests;

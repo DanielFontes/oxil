@@ -192,7 +192,16 @@ pub(crate) fn run_adaptive_prefill(
         cache_mode,
         hot_miss_reason,
         diverged_at,
-        prior_checkpoints: Vec::new(),
+        prior_checkpoints: prefill
+            .mid_checkpoints
+            .into_iter()
+            .map(|c| HotCheckpoint {
+                token_len: c.token_len,
+                snap: c.snap,
+                mtp_snap: c.mtp_snap,
+                dflash_snap: c.dflash_snap,
+            })
+            .collect(),
     })
 }
 

@@ -87,12 +87,19 @@ impl ServerConfig {
             .map(|p| expand_tilde(&p.display().to_string()))
             .or_else(|| env_str("OXIL_MODEL_DIR").map(|s| expand_tilde(&s)))
             .or_else(|| saved.model_dir.map(|s| expand_tilde(&s)));
+        let cli_has_dflash_dir = dflash_dir.is_some();
         let dflash_dir = dflash_dir
             .map(|p| expand_tilde(&p.display().to_string()))
             .or_else(|| env_str("OXIL_DFLASH_DIR").map(|s| expand_tilde(&s)))
             .or_else(|| saved.dflash_dir.map(|s| expand_tilde(&s)));
-        let no_dflash = no_dflash
-            || parse_env_bool("OXIL_NO_DFLASH").unwrap_or_else(|| saved.no_dflash.unwrap_or(false));
+        let no_dflash = if no_dflash {
+            true
+        } else if cli_has_dflash_dir {
+            // Explicit CLI `--dflash-dir <path>` overrides saved `no_dflash: true` in config.json.
+            false
+        } else {
+            parse_env_bool("OXIL_NO_DFLASH").unwrap_or_else(|| saved.no_dflash.unwrap_or(false))
+        };
         let no_mtp = no_mtp
             || parse_env_bool("OXIL_NO_MTP").unwrap_or_else(|| saved.no_mtp.unwrap_or(false));
         let kv_quant = env_str("OXIL_KV_QUANT")
@@ -351,8 +358,12 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
             .max_context_tokens
             .map_or_else(|| "n/a".to_owned(), |n| format!("{}K", n / 1024));
         let vis = format_vision_status(&h);
+        let backend = h
+            .decode_backend
+            .as_deref()
+            .map_or_else(String::new, |b| format!(" | backend={b}"));
         println!(
-            "oxil: running (PID {pid}) | model={model} | ctx={ctx} | kv={kv} | ple={ple} | \
+            "oxil: running (PID {pid}) | model={model}{backend} | ctx={ctx} | kv={kv} | ple={ple} | \
              vision={vis} | dflash={} | mtp={} | ram={gb:.2} GB",
             h.dflash_loaded, h.mtp_loaded
         );
@@ -374,7 +385,7 @@ pub fn cmd_logs(cfg: &ServerConfig) -> Result<(), String> {
         .create(true)
         .append(true)
         .open(cfg.log_file());
-    let err = Command::new("tail")
+    let err = crate::discover::system_cmd("/usr/bin/tail", "tail")
         .args(["-n", "40", "-f"])
         .arg(cfg.log_file())
         .exec();
@@ -422,13 +433,17 @@ pub(crate) fn build_server_args(
         cfg.port.to_string(),
         "--kv-quant".to_owned(),
         cfg.kv_quant.clone(),
-        "--ssd-cache-dir".to_owned(),
-        cfg.cache_dir.to_string_lossy().into_owned(),
         "--ssd-max-gb".to_owned(),
         cfg.ssd_max_gb.to_string(),
         "--chunk-tokens".to_owned(),
         cfg.chunk_tokens.to_string(),
     ];
+    if !has_cli_flag(extra_args, "--ssd-cache-dir") && !has_cli_flag(extra_args, "--no-ssd-cache") {
+        args.extend([
+            "--ssd-cache-dir".to_owned(),
+            cfg.cache_dir.to_string_lossy().into_owned(),
+        ]);
+    }
     if !has_cli_flag(extra_args, "--ple-offload") {
         args.extend(["--ple-offload".to_owned(), cfg.ple_offload.clone()]);
     }
@@ -438,7 +453,13 @@ pub(crate) fn build_server_args(
     if !has_cli_flag(extra_args, "--vision") {
         args.extend(["--vision".to_owned(), cfg.vision.clone()]);
     }
-    if !cfg.no_dflash
+    if cfg.no_dflash
+        && !has_cli_flag(extra_args, "--no-dflash")
+        && !has_cli_flag(extra_args, "--dflash-dir")
+    {
+        args.push("--no-dflash".to_owned());
+    } else if !cfg.no_dflash
+        && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
         && let Some(df) = resolve_dflash_dir(cfg)
     {
@@ -468,4 +489,71 @@ pub(crate) fn build_server_args(
     }
     args.extend(extra_args.iter().cloned());
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_server_args_forwards_no_dflash_and_avoids_extra_arg_conflicts() {
+        let _env_lock = crate::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("oxil_cli_nodflash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let model_dir = root.join("Swift-Qwen4-35B-A3B-MLX-4bit");
+        let df_dir = root.join("Qwen4-35B-A3B-Dflash2");
+        assert!(std::fs::create_dir_all(&model_dir).is_ok());
+        assert!(std::fs::create_dir_all(&df_dir).is_ok());
+        assert!(std::fs::write(model_dir.join("config.json"), "{}").is_ok());
+        assert!(
+            std::fs::write(
+                df_dir.join("config.json"),
+                r#"{"dflash_config":{"block_size":8}}"#
+            )
+            .is_ok()
+        );
+
+        let mut cfg =
+            ServerConfig::from_env(None, None, Some(model_dir), Some(df_dir), true, false);
+        cfg.no_dflash = true;
+        let args = build_server_args(&cfg, &[]).unwrap_or_default();
+        assert!(args.iter().any(|a| a == "--no-dflash"));
+        assert!(!args.iter().any(|a| a == "--dflash-dir"));
+
+        // Explicit `--dflash-dir` in extra args suppresses `--no-dflash`.
+        let extra = vec!["--dflash-dir".to_owned(), "/tmp/df".to_owned()];
+        let args_override = build_server_args(&cfg, &extra).unwrap_or_default();
+        assert!(!args_override.iter().any(|a| a == "--no-dflash"));
+        assert!(args_override.iter().any(|a| a == "--dflash-dir"));
+
+        // Explicit `--no-dflash` in extra args suppresses auto-emitted `--dflash-dir`.
+        cfg.no_dflash = false;
+        let args_extra_nodf =
+            build_server_args(&cfg, &["--no-dflash".to_owned()]).unwrap_or_default();
+        assert!(args_extra_nodf.iter().any(|a| a == "--no-dflash"));
+        assert!(!args_extra_nodf.iter().any(|a| a == "--dflash-dir"));
+
+        // Explicit `--no-ssd-cache` or `--ssd-cache-dir` suppresses duplicate default `--ssd-cache-dir`.
+        let args_nossd =
+            build_server_args(&cfg, &["--no-ssd-cache".to_owned()]).unwrap_or_default();
+        assert!(args_nossd.iter().any(|a| a == "--no-ssd-cache"));
+        assert!(!args_nossd.iter().any(|a| a == "--ssd-cache-dir"));
+        let args_custom_ssd = build_server_args(
+            &cfg,
+            &["--ssd-cache-dir".to_owned(), "/tmp/custom-ssd".to_owned()],
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            args_custom_ssd
+                .iter()
+                .filter(|a| a.as_str() == "--ssd-cache-dir")
+                .count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

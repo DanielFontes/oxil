@@ -5,6 +5,10 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 use crate::ModelError;
 use crate::qwen4::dflash_config::DFlashConfig;
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::spec_tree::{
+    DEPTH_DISCOUNT, SpecTreePlan, additive_spec_tree_enabled, build_additive_greedy_tree,
+    build_best_greedy_tree, choose_dynamic_k,
+};
 use crate::weights::{LinearWeights, WeightStore};
 
 /// Selected draft path and per-slot proposal distribution (for lossless stochastic verification).
@@ -16,17 +20,23 @@ pub(super) struct SelectedDraftPath {
     pub(super) candidate_ids: Vec<Vec<u32>>,
     /// Proposal probability distribution over `candidate_ids[slot]` (`one-hot` in greedy mode).
     pub(super) q_rows: Vec<Vec<f32>>,
+    /// Optional 100% lossless adaptive 2-branch greedy verification tree (`L <= 8`).
+    pub(super) greedy_tree: Option<SpecTreePlan>,
+    /// Optional non-truncating additive 2-branch greedy tree (`L = 9..=12`, full 7-token trunk).
+    pub(super) additive_tree: Option<SpecTreePlan>,
+    /// MoE-aware lossless dynamic draft depth `k* in 2..=num_proposals`.
+    pub(super) dynamic_k: usize,
 }
 
 /// Low-rank bilinear `CandidateSelector` walking a coherent continuation path across block slots.
 pub(super) struct CandidateSelector {
-    rank: usize,
-    top_k: usize,
-    output_multiplier: f32,
-    softcap: Option<f32>,
-    hidden_projection: LinearWeights,
-    predecessor_codebook: Tensor,
-    successor_codebook: Tensor,
+    pub(super) rank: usize,
+    pub(super) top_k: usize,
+    pub(super) output_multiplier: f32,
+    pub(super) softcap: Option<f32>,
+    pub(super) hidden_projection: LinearWeights,
+    pub(super) predecessor_codebook: Tensor,
+    pub(super) successor_codebook: Tensor,
 }
 
 impl CandidateSelector {
@@ -65,6 +75,8 @@ impl CandidateSelector {
         anchor: TokenId,
         temperature: f32,
         uniforms: &[f32],
+        vocab_prefix: i32,
+        vocab_tail_start: i32,
     ) -> Result<SelectedDraftPath, ModelError> {
         let slots = hs.shape().get(1).copied().unwrap_or(0);
         let vocab = logits.shape().get(2).copied().unwrap_or(0);
@@ -89,6 +101,8 @@ impl CandidateSelector {
                 anchor_i32,
                 self.output_multiplier,
                 self.softcap.unwrap_or(0.0),
+                vocab_prefix,
+                vocab_tail_start,
             )?;
             let mut ev = backend.eval_batch();
             ev.push(&ids_t);
@@ -116,6 +130,7 @@ impl CandidateSelector {
                 unary_logits.push(row_u);
             }
             return Ok(walk_lattice(
+                anchor,
                 &cand_ids,
                 &unary_logits,
                 &pair_scores,
@@ -134,9 +149,11 @@ impl CandidateSelector {
         ev.eval()?;
         let flat_ids = raw_idx.to_vec_i64()?;
         let flat_vals = raw_vals.to_vec_f32()?;
-        let (cand_ids, unary_logits) = self.sort_unary_topk(slots, &flat_ids, &flat_vals)?;
+        let (cand_ids, unary_logits) =
+            self.sort_unary_topk(slots, &flat_ids, &flat_vals, vocab_prefix, vocab_tail_start)?;
         let pair_scores = self.compute_pair_scores_fallback(backend, hs, anchor, &cand_ids)?;
         Ok(walk_lattice(
+            anchor,
             &cand_ids,
             &unary_logits,
             &pair_scores,
@@ -151,16 +168,25 @@ impl CandidateSelector {
         slots: usize,
         flat_ids: &[i64],
         flat_vals: &[f32],
+        vocab_prefix: i32,
+        vocab_tail_start: i32,
     ) -> Result<(Vec<Vec<u32>>, Vec<Vec<f32>>), ModelError> {
         let k = self.top_k;
+        let pre_u32 = u32::try_from(vocab_prefix.max(0)).unwrap_or(0);
+        let tail_u32 = u32::try_from(vocab_tail_start.max(0)).unwrap_or(0);
         let mut cand_ids = Vec::with_capacity(slots);
         let mut unary_logits = Vec::with_capacity(slots);
         for s in 0..slots {
             let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(k);
             for c in 0..k {
                 let idx = s * k + c;
-                let id = u32::try_from(flat_ids[idx])
+                let raw_id = u32::try_from(flat_ids[idx])
                     .map_err(|_| ModelError::InvalidShape("negative candidate token id".into()))?;
+                let id = if pre_u32 > 0 && raw_id >= pre_u32 {
+                    tail_u32.saturating_add(raw_id - pre_u32)
+                } else {
+                    raw_id
+                };
                 let mut v = flat_vals[idx] * self.output_multiplier;
                 if let Some(cap) = self.softcap {
                     v = (v / cap).tanh() * cap;
@@ -219,7 +245,8 @@ impl CandidateSelector {
     }
 }
 
-fn walk_lattice(
+pub(super) fn walk_lattice(
+    anchor: TokenId,
     cand_ids: &[Vec<u32>],
     unary_logits: &[Vec<f32>],
     pair_scores: &[f32],
@@ -237,6 +264,8 @@ fn walk_lattice(
 
     let mut tokens = Vec::with_capacity(slots);
     let mut q_rows = Vec::with_capacity(slots);
+    let mut trunk_cum = Vec::with_capacity(slots);
+    let mut cum = 1.0_f32;
     let mut prev_idx = 0usize;
 
     for s in 0..slots {
@@ -245,7 +274,19 @@ fn walk_lattice(
         for c in 0..k {
             row_scores[c] = unary_logits[s][c] + pair_scores[row_base + c];
         }
-        let (chosen, q_row) = if greedy {
+        let max_v = row_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs = vec![0.0_f32; k];
+        let mut sum = 0.0_f32;
+        for c in 0..k {
+            let p = ((row_scores[c] - max_v) * inv_t).exp();
+            probs[c] = p;
+            sum += p;
+        }
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+        let (chosen, q_row, chosen_prob) = if greedy {
             let mut best = 0usize;
             for c in 1..k {
                 if row_scores[c] > row_scores[best] {
@@ -254,20 +295,8 @@ fn walk_lattice(
             }
             let mut one_hot = vec![0.0_f32; k];
             one_hot[best] = 1.0;
-            (best, one_hot)
+            (best, one_hot, probs[best])
         } else {
-            let max_v = row_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut probs = vec![0.0_f32; k];
-            let mut sum = 0.0_f32;
-            for c in 0..k {
-                let p = ((row_scores[c] - max_v) * inv_t).exp();
-                probs[c] = p;
-                sum += p;
-            }
-            let inv_sum = if sum > 0.0 { 1.0 / sum } else { 1.0 };
-            for p in &mut probs {
-                *p *= inv_sum;
-            }
             let u = uniforms
                 .get(s)
                 .copied()
@@ -282,17 +311,39 @@ fn walk_lattice(
                     break;
                 }
             }
-            (chosen, probs)
+            let cp = probs[chosen];
+            (chosen, probs, cp)
         };
+        cum *= DEPTH_DISCOUNT * chosen_prob;
+        trunk_cum.push(cum);
         tokens.push(TokenId(cand_ids[s][chosen]));
         q_rows.push(q_row);
         prev_idx = chosen;
     }
 
+    let greedy_tree =
+        greedy.then(|| build_best_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots));
+    let additive_tree = if greedy && additive_spec_tree_enabled() {
+        build_additive_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots, 4)
+    } else {
+        None
+    };
+    // At `temperature > 0.0`, `probs[chosen]` is a single sampled token's probability under a
+    // flat distribution (e.g. 0.05..0.20 even when `p(x) == q(x)` and Leviathan acceptance is 100%).
+    // Never pass sampled probabilities into `choose_dynamic_k`, or high-temp decode throttles to k=2!
+    let dynamic_k = if greedy {
+        choose_dynamic_k(&trunk_cum, slots)
+    } else {
+        slots
+    };
+
     SelectedDraftPath {
         tokens,
         candidate_ids: cand_ids.to_vec(),
         q_rows,
+        greedy_tree,
+        additive_tree,
+        dynamic_k,
     }
 }
 
@@ -305,8 +356,25 @@ mod tests {
         let cand_ids = vec![vec![10, 20], vec![30, 40]];
         let unary = vec![vec![5.0, 4.0], vec![5.0, 4.5]];
         let pair = vec![0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0];
-        let path = walk_lattice(&cand_ids, &unary, &pair, 0.0, &[]);
+        let path = walk_lattice(TokenId(1), &cand_ids, &unary, &pair, 0.0, &[]);
         assert_eq!(path.tokens, vec![TokenId(20), TokenId(40)]);
         assert_eq!(path.q_rows, vec![vec![0.0, 1.0], vec![0.0, 1.0]]);
+    }
+
+    #[test]
+    fn walk_lattice_stochastic_temp1_never_throttles_dynamic_k() {
+        let k = 16;
+        let slots = 7;
+        #[allow(clippy::cast_possible_truncation)]
+        let cand_ids: Vec<Vec<u32>> = (0..slots)
+            .map(|s| (0..k).map(|c| (s * k + c + 10) as u32).collect())
+            .collect();
+        // Flat temp=1.0 logits -> every sampled token has p ≈ 1/16 = 0.0625.
+        let unary = vec![vec![0.0_f32; k]; slots];
+        let pair = vec![0.0_f32; slots * k * k];
+        let uniforms = vec![0.5_f32; slots];
+        let path = walk_lattice(TokenId(1), &cand_ids, &unary, &pair, 1.0, &uniforms);
+        assert_eq!(path.dynamic_k, slots);
+        assert!(path.greedy_tree.is_none());
     }
 }

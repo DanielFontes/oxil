@@ -12,7 +12,10 @@ use crate::update::{self, UpdateCheckState};
 use crate::user_config;
 
 /// Unified RAM threshold (GiB) at or below which `auto` offloads PLE to NVMe `mmap`.
-pub const PLE_AUTO_MMAP_THRESHOLD_GIB: u64 = 40;
+pub const PLE_AUTO_MMAP_THRESHOLD_GIB: u64 = 52;
+
+/// Unified RAM threshold (GiB) at or below which `auto` offloads PLE to `mmap` for 6-bit / 8-bit models.
+pub const PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB: u64 = 80;
 
 /// Coarse Apple Silicon unified-memory tier guiding model and PLE recommendations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,21 +314,40 @@ const LIMITED_OPTIONS: &[ProfileOption] = &[ProfileOption {
 }];
 
 /// Resolves the effective PLE backing string (`"mmap"` or `"ram"`) for display in `oxil config`.
+#[cfg(test)]
 #[must_use]
 pub fn format_ple_resolution(mode: &str, ram_gib: Option<u64>) -> String {
+    format_ple_resolution_for_model(mode, ram_gib, None)
+}
+
+/// Resolves the effective PLE backing string accounting for optional active checkpoint bit-width.
+#[must_use]
+pub fn format_ple_resolution_for_model(
+    mode: &str,
+    ram_gib: Option<u64>,
+    model_bits: Option<u8>,
+) -> String {
     match mode.trim().to_ascii_lowercase().as_str() {
         "ram" => "ram (pinned in GPU memory)".to_owned(),
         "mmap" => "mmap (NVMe parallel pread, -8..21 GiB RAM)".to_owned(),
         "auto" => match ram_gib {
             Some(g) if g > 0 => {
-                let (eff, cmp) = if g <= PLE_AUTO_MMAP_THRESHOLD_GIB {
-                    ("mmap", "<=")
+                if g <= PLE_AUTO_MMAP_THRESHOLD_GIB {
+                    format!("auto -> mmap ({g} GB RAM <= {PLE_AUTO_MMAP_THRESHOLD_GIB} GB)")
+                } else if g <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
+                    && matches!(model_bits, Some(b) if b >= 6)
+                {
+                    let bits = model_bits.unwrap_or(6);
+                    format!(
+                        "auto -> mmap ({g} GB RAM <= {PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB} GB, {bits}-bit model)"
+                    )
                 } else {
-                    ("ram", ">")
-                };
-                format!("auto -> {eff} ({g} GB RAM {cmp} {PLE_AUTO_MMAP_THRESHOLD_GIB} GB)")
+                    format!("auto -> ram ({g} GB RAM > {PLE_AUTO_MMAP_THRESHOLD_GIB} GB)")
+                }
             }
-            _ => "auto (mmap on <=40 GB, ram on >40 GB)".to_owned(),
+            _ => format!(
+                "auto (mmap on <={PLE_AUTO_MMAP_THRESHOLD_GIB} GB or 6/8-bit on <={PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB} GB)"
+            ),
         },
         other => format!("{other} (invalid; expected auto | ram | mmap)"),
     }
@@ -414,8 +436,11 @@ pub fn cmd_setup(
     };
     let opt = select_profile_option(options, picked_id)?;
 
-    let needs_dflash_pull =
-        opt.pull_dflash && cfg.dflash_dir.is_none() && list_dflash_checkpoints().is_empty();
+    let will_enable_dflash = opt.no_dflash == Some(false) || !cfg.no_dflash;
+    let needs_dflash_pull = opt.pull_dflash
+        && will_enable_dflash
+        && cfg.dflash_dir.is_none()
+        && list_dflash_checkpoints().is_empty();
     if dry_run {
         println!(
             "\n[dry-run] Would set ple_offload = {} (profile: {})",
@@ -477,10 +502,7 @@ pub fn cmd_setup(
 
     if let Some(preset) = opt.model_preset {
         if pull {
-            models::cmd_pull(preset, None, false, false)?;
-            if needs_dflash_pull {
-                models::cmd_pull("dflash2", None, false, false)?;
-            }
+            models::cmd_pull(preset, None, false, false, !needs_dflash_pull)?;
         } else {
             let (_, folder) = models::resolve_pull_spec(preset)?;
             let already_local = list_qwen4_checkpoints().iter().any(|p| {

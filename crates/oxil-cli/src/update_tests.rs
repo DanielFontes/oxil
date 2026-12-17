@@ -518,6 +518,7 @@ fn cli_parses_upgrade_and_enforces_notice_eligibility() {
             dir: None,
             dry_run: true,
             no_use: false,
+            no_dflash: false,
         }),
     }));
     assert!(!is_update_notice_eligible(&Commands::Status {

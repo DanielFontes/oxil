@@ -59,46 +59,69 @@ pub(super) fn restore_attn_cache_exact(cache: &mut AttentionLayerCache, snap: At
     cache.quest_pages = snap.quest_pages;
 }
 
-/// Zero-replay fast path for `keep == 1` QSA rollback (avoids re-running `qsa_pool_aligned`
+/// Zero-replay fast path for `keep >= 1` QSA rollback (avoids re-running `qsa_pool_aligned`
 /// and `slice_update_inplace` on `pooled_index_keys` / `quest_bounds`).
 ///
-/// Returns `Ok(true)` if the rollback was handled completely, or `Ok(false)` to fall back.
-pub(super) fn try_rollback_attn_keep_one(
+/// Every complete block in `[snap.raw_index_len .. snap.raw_index_len + keep)` was already
+/// pooled in exact chronological order during `forward_verify_fused`, so rollback only trims
+/// metadata counters and slices the trailing `< compress_ratio` unpooled keys.
+pub(super) fn try_rollback_attn_fast(
     backend: &MlxBackend,
     cache: &mut AttentionLayerCache,
     snap: &AttnRollbackSnap,
     new_raw_index_keys: &Tensor,
+    keep: usize,
     compress_ratio: usize,
 ) -> Result<bool, ModelError> {
-    if compress_ratio <= 1 {
+    if compress_ratio <= 1 || keep == 0 {
         return Ok(false);
     }
-    let next_tail = snap.raw_index_tail_len + 1;
-    if next_tail == compress_ratio && cache.pooled_blocks == snap.pooled_blocks + 1 {
-        // `[snap.raw_index_tail, tok0]` was already pooled into `pooled_index_keys` and
-        // `quest_bounds` during `forward_verify_fused(L = 2..4)`: zero GPU ops needed.
-        cache.offset = snap.offset + 1;
-        cache.raw_index_len = snap.raw_index_len + 1;
-        cache.raw_index_tail = None;
-        cache.raw_index_tail_len = 0;
-        return Ok(true);
+    let total_tail = snap.raw_index_tail_len + keep;
+    let kept_new_blocks = total_tail / compress_ratio;
+    let target_pooled = snap.pooled_blocks + kept_new_blocks;
+    if cache.pooled_blocks < target_pooled {
+        return Ok(false);
     }
-    if next_tail < compress_ratio {
-        let idx_dim = i32::try_from(new_raw_index_keys.shape().get(2).copied().unwrap_or(128))
-            .map_err(|_| ModelError::InvalidShape("idx_dim overflows i32".into()))?;
-        let kept = backend.slice(new_raw_index_keys, &[0, 0, 0], &[1, 1, idx_dim])?;
-        cache.offset = snap.offset + 1;
-        cache.raw_index_len = snap.raw_index_len + 1;
-        cache.pooled_blocks = snap.pooled_blocks;
-        cache.quest_pages = snap.quest_pages;
-        cache.raw_index_tail_len = next_tail;
-        cache.raw_index_tail = Some(match snap.raw_index_tail.as_ref() {
-            Some(tail) if snap.raw_index_tail_len > 0 => backend.concat2(tail, &kept, 1)?,
+    let rem = total_tail % compress_ratio;
+    let idx_dim = i32::try_from(new_raw_index_keys.shape().get(2).copied().unwrap_or(128))
+        .map_err(|_| ModelError::InvalidShape("idx_dim overflows i32".into()))?;
+    let next_tail = if rem == 0 {
+        None
+    } else if kept_new_blocks == 0 {
+        let kept = backend.slice(
+            new_raw_index_keys,
+            &[0, 0, 0],
+            &[1, to_i32_dec(keep)?, idx_dim],
+        )?;
+        Some(match snap.raw_index_tail.as_ref() {
+            Some(tail) if snap.raw_index_tail_len > 0 => {
+                let tail_cap = tail.shape().get(1).copied().unwrap_or(0);
+                let active_tail = if tail_cap > snap.raw_index_tail_len {
+                    backend.slice(
+                        tail,
+                        &[0, 0, 0],
+                        &[1, to_i32_dec(snap.raw_index_tail_len)?, idx_dim],
+                    )?
+                } else {
+                    tail.clone()
+                };
+                backend.concat2(&active_tail, &kept, 1)?
+            }
             _ => kept,
-        });
-        return Ok(true);
-    }
-    Ok(false)
+        })
+    } else {
+        let start = to_i32_dec(keep - rem)?;
+        let end = to_i32_dec(keep)?;
+        Some(backend.slice(new_raw_index_keys, &[0, start, 0], &[1, end, idx_dim])?)
+    };
+    cache.offset = snap.offset + keep;
+    cache.mrope_position_delta = snap.mrope_position_delta;
+    cache.raw_index_len = snap.raw_index_len + keep;
+    cache.pooled_blocks = target_pooled;
+    cache.quest_pages = cache.quest_pages.min(target_pooled / 16);
+    cache.raw_index_tail_len = rem;
+    cache.raw_index_tail = next_tail;
+    Ok(true)
 }
 
 pub(super) struct GdnReplayInputs {
@@ -135,8 +158,7 @@ pub(super) fn rollback_gdn_to_keep(
         cache.recurrent_state = Some(s1.clone());
     } else if let Some(r) = snap.replay.as_ref() {
         if (1..=8).contains(&keep) && gdn.head_k_dim == 128 && gdn.head_v_dim == 128 {
-            let (_, next_s) = backend.gdn_verify_multi(
-                &r.q_norm,
+            let next_s = backend.gdn_verify_rollback(
                 &r.k_norm,
                 &r.values,
                 &r.decay,
@@ -173,6 +195,129 @@ pub(super) fn rollback_gdn_to_keep(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rollback_gdn_to_tree_indices(
+    backend: &MlxBackend,
+    gdn: &GatedDeltaNetLayer,
+    cache: &mut GdnLayerCache,
+    snap: &GdnVerifySnap,
+    trunk_len: usize,
+    fork_idx: usize,
+    node_indices: &[usize],
+) -> Result<(), ModelError> {
+    let keep = node_indices.len();
+    let used_alt = keep > fork_idx + 1 && node_indices[fork_idx + 1] == trunk_len;
+    if !used_alt {
+        if keep == trunk_len {
+            return Ok(());
+        }
+        return rollback_gdn_to_keep(backend, gdn, cache, snap, keep);
+    }
+    let alt_keep = keep - (fork_idx + 1);
+    let fi1 = to_i32_dec(fork_idx + 1)?;
+    let tl = to_i32_dec(trunk_len)?;
+    let ae = to_i32_dec(trunk_len + alt_keep)?;
+    let k = to_i32_dec(keep)?;
+    let sl = to_i32_dec(gdn.conv_kernel_size - 1)?;
+    let cd = to_i32_dec((2 * gdn.num_k_heads + gdn.num_v_heads) * gdn.head_k_dim)?;
+
+    let gather_3d = |t: &Tensor, d2: i32| -> Result<Tensor, ModelError> {
+        let a = backend.slice(t, &[0, 0, 0], &[1, fi1, d2])?;
+        let b = backend.slice(t, &[0, tl, 0], &[1, ae, d2])?;
+        Ok(backend.concat2(&a, &b, 1)?)
+    };
+    let gather_4d = |t: &Tensor, d2: i32, d3: i32| -> Result<Tensor, ModelError> {
+        let a = backend.slice(t, &[0, 0, 0, 0], &[1, fi1, d2, d3])?;
+        let b = backend.slice(t, &[0, tl, 0, 0], &[1, ae, d2, d3])?;
+        Ok(backend.concat2(&a, &b, 1)?)
+    };
+
+    if let Some(r) = snap.replay.as_ref() {
+        let (hk, hv, d) = (
+            to_i32_dec(gdn.num_k_heads)?,
+            to_i32_dec(gdn.num_v_heads)?,
+            to_i32_dec(gdn.head_k_dim)?,
+        );
+        let k_sel = gather_4d(&r.k_norm, hk, d)?;
+        let v_sel = gather_4d(&r.values, hv, d)?;
+        let g_sel = gather_3d(&r.decay, hv)?;
+        let b_sel = gather_3d(&r.beta, hv)?;
+        if (1..=8).contains(&keep) && gdn.head_k_dim == 128 && gdn.head_v_dim == 128 {
+            let next_s = backend.gdn_verify_rollback(
+                &k_sel,
+                &v_sel,
+                &g_sel,
+                &b_sel,
+                r.prev_state.as_ref(),
+                k,
+            )?;
+            cache.recurrent_state = Some(next_s);
+        } else {
+            let q_sel = gather_4d(&r.q_norm, hk, d)?;
+            let step = backend.gated_delta_update(
+                &q_sel,
+                &k_sel,
+                &v_sel,
+                &g_sel,
+                &b_sel,
+                r.prev_state.as_ref(),
+            )?;
+            cache.recurrent_state = Some(step.next_state);
+        }
+    }
+
+    let kept_qkv = gather_3d(&snap.fused_qkv, cd)?;
+    cache.conv_state = Some(if k < sl {
+        let prev_tail = backend.slice(&snap.prev_conv, &[0, k, 0], &[1, sl, cd])?;
+        backend.concat2(&prev_tail, &kept_qkv, 1)?
+    } else {
+        let conv_cat = backend.concat2(&snap.prev_conv, &kept_qkv, 1)?;
+        backend.slice(&conv_cat, &[0, k, 0], &[1, k + sl, cd])?
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_attention_tree(
+    backend: &MlxBackend,
+    fa: &FullAttentionLayer,
+    cache: &mut AttentionLayerCache,
+    snap: AttnRollbackSnap,
+    new_raw_index_keys: &Tensor,
+    trunk_len: usize,
+    fork_idx: usize,
+    node_indices: &[usize],
+) -> Result<(), ModelError> {
+    let keep = node_indices.len();
+    let used_alt = keep > fork_idx + 1 && node_indices[fork_idx + 1] == trunk_len;
+    let idx_dim = to_i32_dec(new_raw_index_keys.shape().get(2).copied().unwrap_or(128))?;
+    let kept_raw = if used_alt {
+        let alt_keep = keep - (fork_idx + 1);
+        fa.compact_alt_kv_slots(backend, cache, snap.offset, trunk_len, fork_idx, alt_keep)?;
+        let a = backend.slice(
+            new_raw_index_keys,
+            &[0, 0, 0],
+            &[1, to_i32_dec(fork_idx + 1)?, idx_dim],
+        )?;
+        let b = backend.slice(
+            new_raw_index_keys,
+            &[0, to_i32_dec(trunk_len)?, 0],
+            &[1, to_i32_dec(trunk_len + alt_keep)?, idx_dim],
+        )?;
+        backend.concat2(&a, &b, 1)?
+    } else {
+        backend.slice(
+            new_raw_index_keys,
+            &[0, 0, 0],
+            &[1, to_i32_dec(keep)?, idx_dim],
+        )?
+    };
+    let target_offset = snap.offset + keep;
+    restore_attn_cache_exact(cache, snap);
+    cache.offset = target_offset;
+    fa.pool_raw_index_keys(backend, &kept_raw, cache)
+}
+
 pub(super) fn rollback_attention_to_keep(
     backend: &MlxBackend,
     fa: &FullAttentionLayer,
@@ -182,7 +327,7 @@ pub(super) fn rollback_attention_to_keep(
     keep: usize,
 ) -> Result<(), ModelError> {
     let cr = fa.indexer().compress_ratio();
-    if keep == 1 && try_rollback_attn_keep_one(backend, cache, &snap, new_raw_index_keys, cr)? {
+    if try_rollback_attn_fast(backend, cache, &snap, new_raw_index_keys, keep, cr)? {
         return Ok(());
     }
     let target_offset = snap.offset + keep;
@@ -338,6 +483,11 @@ impl Qwen4MoeModel {
         token: TokenId,
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        if let Some((logits, _)) =
+            self.try_forward_decode_one_direct(backend, token, cache, false)?
+        {
+            return Ok(logits);
+        }
         let id = i32::try_from(token.0)
             .map_err(|_| ModelError::InvalidShape("token id overflows i32".into()))?;
         let h = i32::try_from(self.config.hidden_size)

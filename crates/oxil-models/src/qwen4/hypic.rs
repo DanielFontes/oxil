@@ -10,11 +10,16 @@ use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::cache_tq4::KvQuantMode;
+use crate::qwen4::dflash::DFlash2DraftModel;
+use crate::qwen4::dflash_config::DFlashKvRing;
+use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
 pub use crate::qwen4::hypic_ops::{HypicPrefillReport, HypicRecordStats};
 use crate::qwen4::hypic_ops::{empty_report, record_drift};
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
+
+const MAX_HYPIC_LIVE_TAP_STEP: usize = 2048;
 
 enum SeamOutcome {
     Stitched { hidden: Tensor, next_idx: usize },
@@ -28,6 +33,8 @@ struct HypicExecCtx<'a> {
     store: &'a HypicStore,
     cache: &'a mut Qwen4Cache,
     report: &'a mut HypicPrefillReport,
+    dflash: Option<(&'a DFlash2DraftModel, &'a mut DFlashKvRing, usize)>,
+    global_pos: usize,
 }
 
 impl Qwen4MoeModel {
@@ -183,7 +190,7 @@ impl Qwen4MoeModel {
         kv_mode: KvQuantMode,
     ) -> Result<(Tensor, Qwen4Cache, HypicPrefillReport), ModelError> {
         let (final_hidden, cache, report) =
-            self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode)?;
+            self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode, None)?;
         let logits = self.logits_for_last_token(backend, &final_hidden)?;
         Ok((logits, cache, report))
     }
@@ -195,6 +202,7 @@ impl Qwen4MoeModel {
         chunks: &[&[TokenId]],
         store: &HypicStore,
         kv_mode: KvQuantMode,
+        dflash: Option<(&DFlash2DraftModel, &mut DFlashKvRing)>,
     ) -> Result<(Tensor, Qwen4Cache, HypicPrefillReport), ModelError> {
         if chunks.is_empty() {
             return Err(ModelError::InvalidShape("chunks must not be empty".into()));
@@ -212,6 +220,12 @@ impl Qwen4MoeModel {
         let prefix_end = self.restore_exact_prefix(backend, &plan, store, &mut cache)?;
         report.prefix_reused_tokens = plan[..prefix_end].iter().map(|p| p.token_len).sum();
 
+        let prefix_reused = report.prefix_reused_tokens;
+        let dflash_ctx = dflash.map(|(df, ring)| {
+            let tap_start = total_prompt_tokens.saturating_sub(ring.max_ctx_tokens());
+            ring.advance_skipped_prefix(prefix_reused);
+            (df, ring, tap_start)
+        });
         let mut ctx = HypicExecCtx {
             backend,
             plan: &plan,
@@ -219,6 +233,8 @@ impl Qwen4MoeModel {
             store,
             cache: &mut cache,
             report: &mut report,
+            dflash: dflash_ctx,
+            global_pos: prefix_reused,
         };
         let mut idx = prefix_end;
         let mut last_hidden: Option<Tensor> = None;
@@ -283,6 +299,10 @@ impl Qwen4MoeModel {
                     } else {
                         self.stitch_chunk_range(ctx.backend, ctx.cache, &batch)?;
                         ctx.report.stitched_tokens += added;
+                        ctx.global_pos += added;
+                        if let Some((_, ring, _)) = ctx.dflash.as_mut() {
+                            ring.advance_skipped_prefix(added);
+                        }
                         idx = next_idx;
                     }
                 }
@@ -303,7 +323,70 @@ impl Qwen4MoeModel {
         ctx: &mut HypicExecCtx<'_>,
         tokens: &[TokenId],
     ) -> Result<Tensor, ModelError> {
-        let hidden = self.run_live_chunked(ctx.backend, tokens, ctx.cache)?;
+        let end_pos = ctx.global_pos + tokens.len();
+        let hidden = if let Some((df, ring, tap_start)) = ctx.dflash.as_mut()
+            && end_pos > *tap_start
+        {
+            let tap_layers = &df.config().target_layer_ids;
+            let tap_mode = df.tap_mode();
+            let tap_w = to_i32(tap_layers.len() * df.config().hidden_size)?;
+            let mut offset = 0usize;
+            let mut last = None;
+            while offset < tokens.len() {
+                let end = (offset + MAX_HYPIC_LIVE_TAP_STEP).min(tokens.len());
+                let sub = &tokens[offset..end];
+                let sub_start = ctx.global_pos + offset;
+                let sub_end = ctx.global_pos + end;
+                if sub_end <= *tap_start {
+                    let (h, _) = self.forward_hidden(ctx.backend, sub, ctx.cache, 0)?;
+                    ring.advance_skipped_prefix(sub.len());
+                    if end < tokens.len() {
+                        ctx.backend.eval(&h)?;
+                    }
+                    last = Some(h);
+                } else {
+                    let (h, _, maybe_taps) = self.forward_hidden_tapped(
+                        ctx.backend,
+                        sub,
+                        ctx.cache,
+                        0,
+                        tap_layers,
+                        tap_mode,
+                    )?;
+                    if let Some(taps) = maybe_taps {
+                        let skip = tap_start.saturating_sub(sub_start);
+                        if skip > 0 {
+                            ring.advance_skipped_prefix(skip);
+                            let sliced = ctx.backend.slice(
+                                &taps,
+                                &[0, to_i32(skip)?, 0],
+                                &[1, to_i32(sub.len())?, tap_w],
+                            )?;
+                            df.append_context_hidden(ctx.backend, &sliced, ring)?;
+                            ring.observe_token_ids(&sub[skip..]);
+                        } else {
+                            df.append_context_hidden(ctx.backend, &taps, ring)?;
+                            ring.observe_token_ids(sub);
+                        }
+                    } else {
+                        ring.advance_skipped_prefix(sub.len());
+                    }
+                    if end < tokens.len() {
+                        ctx.backend.eval(&h)?;
+                    }
+                    last = Some(h);
+                }
+                offset = end;
+            }
+            last.ok_or_else(|| ModelError::InvalidShape("empty live chunk".into()))?
+        } else {
+            let h = self.run_live_chunked(ctx.backend, tokens, ctx.cache)?;
+            if let Some((_, ring, _)) = ctx.dflash.as_mut() {
+                ring.advance_skipped_prefix(tokens.len());
+            }
+            h
+        };
+        ctx.global_pos = end_pos;
         ctx.report.recomputed_tokens += tokens.len();
         Ok(hidden)
     }
@@ -320,6 +403,10 @@ impl Qwen4MoeModel {
             self.run_coalesced_seam(ctx.backend, live_tokens, seam_tokens, seam_entry, ctx.cache)?;
         ctx.report.recomputed_tokens += live_tokens.len();
         ctx.report.seam_tokens_executed += seam_tokens;
+        ctx.global_pos += live_tokens.len();
+        if let Some((_, ring, _)) = ctx.dflash.as_mut() {
+            ring.advance_skipped_prefix(live_tokens.len());
+        }
         record_drift(ctx.report, &obs);
 
         if matches!(ctx.store.drift_guard().evaluate(&obs), DriftVerdict::Accept) {
@@ -327,17 +414,25 @@ impl Qwen4MoeModel {
                 collect_affine_run(ctx.plan, seam_chunk_idx + 1, ctx.store);
             batch.insert(0, (seam_entry, Some(seam_tokens)));
             self.stitch_chunk_range(ctx.backend, ctx.cache, &batch)?;
-            ctx.report.stitched_tokens += (seam_entry.token_len - seam_tokens) + added;
+            let stitched = (seam_entry.token_len - seam_tokens) + added;
+            ctx.report.stitched_tokens += stitched;
+            ctx.global_pos += stitched;
+            if let Some((_, ring, _)) = ctx.dflash.as_mut() {
+                ring.advance_skipped_prefix(stitched);
+            }
             Ok(SeamOutcome::Stitched { hidden, next_idx })
         } else {
             ctx.report.fallback_triggered = true;
-            let hidden = self.run_exact_suffix(
-                ctx.backend,
-                &ctx.chunks[seam_chunk_idx][seam_tokens..],
-                &ctx.chunks[seam_chunk_idx + 1..],
-                ctx.cache,
-                &mut ctx.report.recomputed_tokens,
-            )?;
+            let mut last = None;
+            let rem_first = &ctx.chunks[seam_chunk_idx][seam_tokens..];
+            if !rem_first.is_empty() {
+                last = Some(self.run_live_and_count(ctx, rem_first)?);
+            }
+            for &chunk in &ctx.chunks[seam_chunk_idx + 1..] {
+                last = Some(self.run_live_and_count(ctx, chunk)?);
+            }
+            let hidden =
+                last.ok_or_else(|| ModelError::InvalidShape("empty exact suffix fallback".into()))?;
             Ok(SeamOutcome::ExactFallback { hidden })
         }
     }

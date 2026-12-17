@@ -146,26 +146,26 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
 }
 
 #[test]
-fn format_ple_resolution_matches_40gb_auto_threshold_and_flags_invalid() {
+fn format_ple_resolution_matches_52gb_auto_threshold_and_flags_invalid() {
     assert_eq!(
         format_ple_resolution("auto", Some(36)),
-        "auto -> mmap (36 GB RAM <= 40 GB)"
-    );
-    assert_eq!(
-        format_ple_resolution("auto", Some(40)),
-        "auto -> mmap (40 GB RAM <= 40 GB)"
-    );
-    assert_eq!(
-        format_ple_resolution("auto", Some(41)),
-        "auto -> ram (41 GB RAM > 40 GB)"
-    );
-    assert_eq!(
-        format_ple_resolution("auto", Some(44)),
-        "auto -> ram (44 GB RAM > 40 GB)"
+        "auto -> mmap (36 GB RAM <= 52 GB)"
     );
     assert_eq!(
         format_ple_resolution("auto", Some(48)),
-        "auto -> ram (48 GB RAM > 40 GB)"
+        "auto -> mmap (48 GB RAM <= 52 GB)"
+    );
+    assert_eq!(
+        format_ple_resolution("auto", Some(52)),
+        "auto -> mmap (52 GB RAM <= 52 GB)"
+    );
+    assert_eq!(
+        format_ple_resolution("auto", Some(53)),
+        "auto -> ram (53 GB RAM > 52 GB)"
+    );
+    assert_eq!(
+        format_ple_resolution("auto", Some(64)),
+        "auto -> ram (64 GB RAM > 52 GB)"
     );
     assert!(format_ple_resolution("MMAP", Some(64)).contains("-8..21 GiB"));
     assert!(format_ple_resolution("RAM", Some(36)).contains("GPU memory"));

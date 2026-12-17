@@ -133,6 +133,9 @@ pub struct HealthResponse {
     pub kv_mode: Option<&'static str>,
     /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
     pub ple_offload: Option<&'static str>,
+    /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_backend: Option<String>,
     /// Maximum native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.
@@ -272,6 +275,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         vision_resident,
         kv_mode,
         ple_offload,
+        decode_backend,
         max_context_tokens,
     ) = match state.engine.as_ref() {
         Some(eng) => {
@@ -290,10 +294,13 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
                 eng.vision_resident(),
                 Some(kv),
                 Some(ple),
+                Some(info.decode_backend.clone()),
                 Some(info.max_context_tokens),
             )
         }
-        None => (None, false, false, false, None, false, None, None, None),
+        None => (
+            None, false, false, false, None, false, None, None, None, None,
+        ),
     };
 
     Json(HealthResponse {
@@ -312,6 +319,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         vision_resident,
         kv_mode,
         ple_offload,
+        decode_backend,
         max_context_tokens,
         phys_footprint_bytes: phys.as_bytes(),
         gpu_active_bytes: gpu.as_bytes(),
@@ -411,6 +419,7 @@ mod tests {
                 vision_resident: false,
                 kv_mode: expected.map(|_| "tq4"),
                 ple_offload: expected,
+                decode_backend: expected.map(|_| "direct-metal3".to_owned()),
                 max_context_tokens: expected.map(|_| 262_144),
                 phys_footprint_bytes: 0,
                 gpu_active_bytes: 0,

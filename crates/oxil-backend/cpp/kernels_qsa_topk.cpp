@@ -39,7 +39,7 @@ const std::string kQsaScoreBlocksSrc = R"(
   for (int i = 0; i < EPT; ++i) kv[i] = float(kp[i]);
 
   for (uint q_idx = 0u; q_idx < l_q; ++q_idx) {
-    const uint complete = (past_len + q_idx + 1u) / compress;
+    const uint complete = metal::min((past_len + q_idx + 1u) / compress, n_blk);
     if (blk >= complete) {
       if (lane == 0u) scores[size_t(q_idx) * size_t(n_blk) + size_t(blk)] = -INFINITY;
       continue;
@@ -156,8 +156,99 @@ const std::string kQsaScoreBlocksMmaSrc = R"(
   }
 )";
 
-// Kernel 2: 3-pass shifted 8-bit radix (24-bit precision) with 8-bank histogram (8x less contention).
-// Runtime params = [n_blk, past_len, compress, k_sel]. Emits strictly ascending int32[L_q, k_sel].
+// Kernel 1c (Decode/Verify MMA, 4 <= L_q <= 15, D_IDX = 128): BQ=8 x BK=32 tiled MMA scoring.
+// All 4 simdgroups compute 8 columns each of [8, 32] (100% tensor-core utilization for DFlash2 L=8!).
+const std::string kQsaScoreBlocksMmaL8Src = R"(
+  const uint blk0 = threadgroup_position_in_grid.x * 32u;
+  const uint q0 = threadgroup_position_in_grid.y * 8u;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint tid = sg * 32u + lane;
+  const uint l_q = uint(params[0]);
+  const uint n_blk = uint(params[1]);
+  const uint past_len = uint(params[2]);
+  const uint compress = uint(params[3]);
+  if (q0 >= l_q || blk0 >= n_blk) return;
+
+  const uint q_max = metal::min(q0 + 7u, l_q - 1u);
+  const uint complete_max = (past_len + q_max + 1u) / compress;
+  if (blk0 >= complete_max) {
+    for (uint i = 0u; i < 2u; ++i) {
+      const uint idx = tid + i * 128u;
+      const uint qi = q0 + (idx >> 5u);
+      const uint bi = blk0 + (idx & 31u);
+      if (qi < l_q && bi < n_blk) scores[size_t(qi) * size_t(n_blk) + size_t(bi)] = -INFINITY;
+    }
+    return;
+  }
+
+  threadgroup half k_s[32 * 128];
+  threadgroup half q_s[8 * 128];
+  threadgroup float tmp[8 * 32];
+  threadgroup float tot[8 * 32];
+
+  {
+    const uint r = tid >> 2u;
+    const uint c0 = (tid & 3u) * 32u;
+    const uint bi = blk0 + r;
+    threadgroup half* dst = k_s + r * 128u + c0;
+    if (bi < n_blk) {
+      const device T* src = k_pool + size_t(bi) * 128u + c0;
+      for (uint i = 0u; i < 32u; ++i) dst[i] = half(src[i]);
+    } else {
+      for (uint i = 0u; i < 32u; ++i) dst[i] = half(0.0f);
+    }
+  }
+  for (uint i = 0u; i < 2u; ++i) tot[tid + i * 128u] = 0.0f;
+
+  const uint sg_c = sg * 8u;
+  for (int h = 0; h < H_IDX; ++h) {
+    {
+      const uint r = tid >> 4u;
+      const uint c0 = (tid & 15u) * 8u;
+      const uint qi = q0 + r;
+      threadgroup half* dst = q_s + r * 128u + c0;
+      if (qi < l_q) {
+        const device T* src = q_rot + (size_t(h) * size_t(l_q) + size_t(qi)) * 128u + c0;
+        for (uint i = 0u; i < 8u; ++i) dst[i] = half(src[i]);
+      } else {
+        for (uint i = 0u; i < 8u; ++i) dst[i] = half(0.0f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint c = 0u; c < 16u; ++c) {
+      simdgroup_half8x8 qm, km;
+      simdgroup_load(qm, q_s + c * 8u, 128u);
+      simdgroup_load(km, k_s + sg_c * 128u + c * 8u, 128u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(s0, qm, km, s0);
+    }
+    simdgroup_store(s0, tmp + sg_c, 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0u; i < 2u; ++i) {
+      const uint idx = tid + i * 128u;
+      const float v = tmp[idx];
+      if (v > 0.0f) tot[idx] += v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint i = 0u; i < 2u; ++i) {
+    const uint idx = tid + i * 128u;
+    const uint qi = q0 + (idx >> 5u);
+    const uint bi = blk0 + (idx & 31u);
+    if (qi < l_q && bi < n_blk) {
+      const uint complete = (past_len + qi + 1u) / compress;
+      scores[size_t(qi) * size_t(n_blk) + size_t(bi)] =
+          (bi < complete) ? (tot[idx] * inv_sqrt_d) : -INFINITY;
+    }
+  }
+)";
+
+// Kernel 2: 11-bit (2048-bin) 2-pass SRAM radix top-K (2x less DRAM than 4-pass!), with automatic
+// exact 3-pass fallback if >2048 scores fall into the threshold bin. Emits strictly ascending int32.
 const std::string kQsaSelectTopkSrc = R"(
   constexpr uint TG = 1024;
   const uint q_idx = threadgroup_position_in_grid.y;
@@ -168,7 +259,7 @@ const std::string kQsaSelectTopkSrc = R"(
   const uint past_len = uint(params[1]);
   const uint compress = uint(params[2]);
   const uint k_sel = uint(params[3]);
-  const uint complete = (past_len + q_idx + 1u) / compress;
+  const uint complete = metal::min((past_len + q_idx + 1u) / compress, n_blk);
   device int* out_row = top_blocks + size_t(q_idx) * size_t(k_sel);
 
   if (complete <= k_sel) {
@@ -178,13 +269,159 @@ const std::string kQsaSelectTopkSrc = R"(
     return;
   }
 
-  threadgroup atomic_uint hist[8][256];
-  threadgroup uint hist_sum[256];
-  threadgroup uint shared_state[3];
+  threadgroup atomic_uint hist2k[2048];
+  threadgroup uint shared_state[4];
   threadgroup uint sg_cnt[32];
+  threadgroup uint gt_idx[512];
+  threadgroup uint eq_idx[2048];
+  threadgroup uint eq_key[2048];
 
   const device float* row_s = scores + size_t(q_idx) * size_t(n_blk);
 
+  // Fast 11-bit Pass 1 (2048 bins -> resolves threshold within ~1 bin in ONE DRAM pass!).
+  if (k_sel <= 512u) {
+    for (uint i = tid; i < 2048u; i += TG) {
+      atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < complete; e += TG) {
+      float sc = row_s[e];
+      uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      if (k != 0u) {
+        atomic_fetch_add_explicit(&hist2k[k >> 21u], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      uint acc = 0u;
+      uint hi_bin = 0u;
+      uint eq_cnt = 0u;
+      uint found = 0u;
+      for (int b = 2047; b >= 0; --b) {
+        uint c = atomic_load_explicit(&hist2k[b], memory_order_relaxed);
+        if (acc + c >= k_sel) {
+          hi_bin = uint(b);
+          eq_cnt = c;
+          found = 1u;
+          break;
+        }
+        acc += c;
+      }
+      shared_state[0] = hi_bin;
+      shared_state[1] = acc;      // gt_cnt (< k_sel)
+      shared_state[2] = eq_cnt;
+      shared_state[3] = found;
+      atomic_store_explicit(&hist2k[0], 0u, memory_order_relaxed); // g_cnt
+      atomic_store_explicit(&hist2k[1], 0u, memory_order_relaxed); // e_cnt
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hi_bin = shared_state[0];
+    const uint eq_cnt = shared_state[2];
+    if (shared_state[3] == 1u && eq_cnt <= 2048u) {
+      // Pass 2 (2nd and FINAL DRAM pass!): collect all strictly-above and threshold-bin items.
+      for (uint e = tid; e < complete; e += TG) {
+        float sc = row_s[e];
+        uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+        if (k == 0u) continue;
+        const uint b = k >> 21u;
+        if (b > hi_bin) {
+          uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
+          if (pos < 512u) gt_idx[pos] = e;
+        } else if (b == hi_bin) {
+          uint pos = atomic_fetch_add_explicit(&hist2k[1], 1u, memory_order_relaxed);
+          if (pos < 2048u) {
+            eq_idx[pos] = e;
+            eq_key[pos] = k & 0xFFFFFF00u;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint real_gt = metal::min(atomic_load_explicit(&hist2k[0], memory_order_relaxed), k_sel);
+      const uint real_eq = metal::min(atomic_load_explicit(&hist2k[1], memory_order_relaxed), 2048u);
+      const uint need = k_sel - real_gt;
+
+      // Resolve remaining 13 bits (bits 20..8) purely in SRAM (2 passes: 7-bit + 6-bit, < 1 us!).
+      if (need > 0u) {
+        if (tid == 0u) {
+          shared_state[0] = hi_bin << 21u;
+          shared_state[1] = need;
+          shared_state[2] = real_eq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int p = 0; p < 2; ++p) {
+          const uint sh = (p == 0) ? 14u : 8u;
+          const uint nbins = (p == 0) ? 128u : 64u;
+          const uint bmask = nbins - 1u;
+          const uint pmask = ~0u << (sh + ((p == 0) ? 7u : 6u));
+          const uint pref = shared_state[0];
+          if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (uint i = tid; i < real_eq; i += TG) {
+            const uint kv = eq_key[i];
+            if ((kv & pmask) == pref) {
+              atomic_fetch_add_explicit(&hist2k[(kv >> sh) & bmask], 1u, memory_order_relaxed);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (tid == 0u) {
+            uint rem = shared_state[1], acc = 0u;
+            for (int b = int(nbins) - 1; b >= 0; --b) {
+              uint c = atomic_load_explicit(&hist2k[b], memory_order_relaxed);
+              if (acc + c >= rem) {
+                shared_state[0] = pref | (uint(b) << sh);
+                shared_state[1] = rem - acc;
+                shared_state[2] = c;
+                break;
+              }
+              acc += c;
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint thresh24 = shared_state[0];
+        const uint tie_keep = shared_state[1];
+        if (tid == 0u) atomic_store_explicit(&hist2k[0], real_gt, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < real_eq; i += TG) {
+          const uint kv = eq_key[i];
+          bool pick = (kv > thresh24);
+          if (kv == thresh24) {
+            // Exact match to original tie-break: keep the `tie_keep` largest block indices!
+            const uint my_e = eq_idx[i];
+            uint larger = 0u;
+            for (uint j = 0u; j < real_eq; ++j) {
+              if (eq_key[j] == thresh24 && eq_idx[j] > my_e) ++larger;
+            }
+            pick = (larger < tie_keep);
+          }
+          if (pick) {
+            uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
+            if (pos < k_sel) gt_idx[pos] = eq_idx[i];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      // Sort final `k_sel <= 512` indices strictly ascending in SRAM (< 2 us!) and write out.
+      if (tid < k_sel) {
+        const uint my_e = gt_idx[tid];
+        uint r = 0u;
+        for (uint j = 0u; j < k_sel; ++j) {
+          if (gt_idx[j] < my_e) ++r;
+        }
+        out_row[r] = int(my_e);
+      }
+      return;
+    }
+  }
+
+  // Exact 3-pass fallback (k_sel > 512 or pathological >2048 items in threshold 11-bit bin).
+  threadgroup uint hist_sum[256];
   if (tid == 0u) {
     shared_state[0] = 0u;
     shared_state[1] = k_sel;
@@ -198,7 +435,7 @@ const std::string kQsaSelectTopkSrc = R"(
     const uint mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
     const uint pref = shared_state[0];
     for (uint i = tid; i < 2048u; i += TG) {
-      atomic_store_explicit(&hist[i >> 8u][i & 255u], 0u, memory_order_relaxed);
+      atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -206,14 +443,14 @@ const std::string kQsaSelectTopkSrc = R"(
       float sc = row_s[e];
       uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
       if (k != 0u && (k & mask) == pref) {
-        atomic_fetch_add_explicit(&hist[bank][(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist2k[(bank << 8u) | ((k >> shift) & 0xFFu)], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 256u) {
       uint s = 0u;
-      for (uint b = 0u; b < 8u; ++b) s += atomic_load_explicit(&hist[b][tid], memory_order_relaxed);
+      for (uint b = 0u; b < 8u; ++b) s += atomic_load_explicit(&hist2k[(b << 8u) | tid], memory_order_relaxed);
       hist_sum[tid] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -296,6 +533,9 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_blocks(
   static const auto k_score_mma = mx::fast::metal_kernel(
       "oxil_qsa_score_blocks_mma", {"q_rot", "k_pool", "params", "inv_sqrt_d"}, {"scores"},
       kQsaScoreBlocksMmaSrc, "#include <metal_simdgroup_matrix>\n");
+  static const auto k_score_mma_l8 = mx::fast::metal_kernel(
+      "oxil_qsa_score_blocks_mma_l8", {"q_rot", "k_pool", "params", "inv_sqrt_d"}, {"scores"},
+      kQsaScoreBlocksMmaL8Src, "#include <metal_simdgroup_matrix>\n");
   static const auto k_select = mx::fast::metal_kernel(
       "oxil_qsa_select_topk", {"scores", "params"}, {"top_blocks"}, kQsaSelectTopkSrc);
 
@@ -310,7 +550,7 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_blocks(
   std::int32_t score_p[4] = {l_q, n_blk, past_len, compress_ratio};
   mx::array score_params(score_p, mx::Shape{4}, mx::int32);
   mx::array inv_arr(inv_sqrt_d, mx::float32);
-  mx::array scores_arr = (l_q >= 16 && d_idx == 128)
+  mx::array scores_arr = (l_q >= 16 && d_idx == 128 && dt != mx::float32)
       ? k_score_mma(
             {q_rot.inner, pooled_keys_buf.inner, score_params, inv_arr},
             {mx::Shape{l_q, n_blk}},
@@ -320,15 +560,25 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_blocks(
             {{"T", dt}, {"H_IDX", h_idx}},
             std::nullopt, false, {})
             .at(0)
-      : k_score(
-            {q_rot.inner, pooled_keys_buf.inner, score_params, inv_arr},
-            {mx::Shape{l_q, n_blk}},
-            {mx::float32},
-            {32 * ((n_blk + 3) / 4), 4, 1},
-            {32, 4, 1},
-            {{"T", dt}, {"H_IDX", h_idx}, {"D_IDX", d_idx}},
-            std::nullopt, false, {})
-            .at(0);
+      : (l_q >= 4 && d_idx == 128 && dt != mx::float32)
+          ? k_score_mma_l8(
+                {q_rot.inner, pooled_keys_buf.inner, score_params, inv_arr},
+                {mx::Shape{l_q, n_blk}},
+                {mx::float32},
+                {32 * ((n_blk + 31) / 32), 4 * ((l_q + 7) / 8), 1},
+                {32, 4, 1},
+                {{"T", dt}, {"H_IDX", h_idx}},
+                std::nullopt, false, {})
+                .at(0)
+          : k_score(
+                {q_rot.inner, pooled_keys_buf.inner, score_params, inv_arr},
+                {mx::Shape{l_q, n_blk}},
+                {mx::float32},
+                {32 * ((n_blk + 3) / 4), 4, 1},
+                {32, 4, 1},
+                {{"T", dt}, {"H_IDX", h_idx}, {"D_IDX", d_idx}},
+                std::nullopt, false, {})
+                .at(0);
 
   std::int32_t sel_p[4] = {n_blk, past_len, compress_ratio, k_sel};
   mx::array sel_params(sel_p, mx::Shape{4}, mx::int32);

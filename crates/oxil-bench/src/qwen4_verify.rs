@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 use oxil_engine::current_phys_footprint;
-use oxil_models::{DFlashTapMode, KvQuantMode, MtpDecodeStats, Qwen4MoeModel};
+use oxil_models::{DFlashTapMode, KvQuantMode, MtpDecodeStats, Qwen4LoadOptions, Qwen4MoeModel};
 use serde::Serialize;
 
 use crate::dflash_compare::{run_dflash_compare, run_mtp_compare};
@@ -102,6 +102,8 @@ pub struct Qwen4VerifyOpts {
     pub dflash_q8: bool,
     /// Target HC layer tap reduction mode (`layer_output_mean` or `post_next_hc_mix`).
     pub dflash_tap: DFlashTapMode,
+    /// Model loading options (`ple_backing`, `vision_mode`, row cache).
+    pub load: Qwen4LoadOptions,
 }
 
 /// Loads `Qwen4MoeModel`, executes optional warmup + prefill + `steps` greedy decode steps.
@@ -113,7 +115,7 @@ pub fn run_qwen4_verify(
 ) -> Result<Qwen4VerifyReport, Box<dyn Error>> {
     let backend = MlxBackend::new()?;
     let load_start = Instant::now();
-    let model = Qwen4MoeModel::load(model_dir)?;
+    let model = Qwen4MoeModel::load_with_options(model_dir, opts.load)?;
     let load_secs = load_start.elapsed().as_secs_f64();
     let prompt_ids: Vec<TokenId> = prompt_tokens.iter().map(|&id| TokenId(id)).collect();
 

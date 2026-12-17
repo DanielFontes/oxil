@@ -340,6 +340,7 @@ fn execute_chat_job(
         let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media, 0);
     }
 
+    rt.backend.reset_peak_memory();
     let (phys_before, gpu_before) = (
         current_phys_footprint().as_bytes(),
         rt.backend.memory_stats().active.as_bytes(),
@@ -429,6 +430,7 @@ fn execute_chat_job(
     let mut emitter = StreamEmitter::new(
         req.id,
         &rt.tokenizer,
+        &req.tools,
         req.reasoning_effort,
         &req.sampling.stop_sequences,
         &req.cancel,

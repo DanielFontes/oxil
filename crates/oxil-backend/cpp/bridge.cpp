@@ -1,10 +1,12 @@
 #include "bridge.hpp"
 #include "kernels_pillar_c.hpp"
+#include "mlx/config.h"
 #include "mlx/version.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -68,6 +70,18 @@ std::uint64_t recommended_working_set_bytes() {
 }
 
 bool gpu_is_available() {
+  static std::once_flag env_tune_once;
+  std::call_once(env_tune_once, []() {
+    // Prevent libmlx's default 50 MB per-CB cap from splitting MoE `switch_gate_up` (268 MB) and
+    // `switch_down` (134 MB) into 80 separate command buffers per decode step while preserving the
+    // default 50-ops cap for immediate GPU launch latency. User-provided env overrides always win.
+    if (std::getenv("MLX_MAX_MB_PER_BUFFER") == nullptr) {
+      mx::config::update("MLX_MAX_MB_PER_BUFFER", 4096);
+    }
+    if (std::getenv("MLX_METAL_FAST_SYNCH") == nullptr) {
+      mx::config::update("MLX_METAL_FAST_SYNCH", 1);
+    }
+  });
   bool ok = mx::is_available(mx::Device::gpu);
   if (ok) {
     static std::once_flag init_mem_once;
@@ -92,6 +106,7 @@ bool gpu_is_available() {
 }
 std::uint64_t active_memory_bytes() { return static_cast<std::uint64_t>(mx::get_active_memory()); }
 std::uint64_t peak_memory_bytes() { return static_cast<std::uint64_t>(mx::get_peak_memory()); }
+void reset_peak_memory() { mx::reset_peak_memory(); }
 
 void clear_gpu_cache() {
   mx::synchronize();
@@ -307,6 +322,26 @@ rust::Vec<float> array_to_f32(const MlxArray& arr) {
 }
 
 rust::Vec<std::int64_t> array_to_i64(const MlxArray& arr) {
+  if (arr.inner.is_available() && arr.inner.flags().row_contiguous) {
+    if (arr.inner.dtype() == mx::int32) {
+      const std::int32_t* ptr = arr.inner.data<std::int32_t>();
+      rust::Vec<std::int64_t> out;
+      out.reserve(arr.inner.size());
+      for (std::size_t i = 0; i < arr.inner.size(); ++i) {
+        out.push_back(static_cast<std::int64_t>(ptr[i]));
+      }
+      return out;
+    }
+    if (arr.inner.dtype() == mx::uint32) {
+      const std::uint32_t* ptr = arr.inner.data<std::uint32_t>();
+      rust::Vec<std::int64_t> out;
+      out.reserve(arr.inner.size());
+      for (std::size_t i = 0; i < arr.inner.size(); ++i) {
+        out.push_back(static_cast<std::int64_t>(ptr[i]));
+      }
+      return out;
+    }
+  }
   mx::array flat = (arr.inner.is_available() && arr.inner.dtype() == mx::int64 &&
                     arr.inner.flags().row_contiguous)
       ? arr.inner

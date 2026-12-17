@@ -29,6 +29,12 @@ pub struct MtpSampleConfig {
 }
 
 impl MtpSampleConfig {
+    /// Returns `true` when greedy (`temperature <= 0.0`) penalized argmax selection is requested.
+    #[must_use]
+    pub const fn is_greedy(self) -> bool {
+        self.temperature <= 0.0
+    }
+
     /// Returns `true` when a non-zero finite `presence_penalty` is active.
     #[must_use]
     pub const fn has_presence_penalty(self) -> bool {
@@ -81,6 +87,16 @@ impl SparseDist {
         if kept.is_empty() {
             return Self {
                 entries: vec![(0, 1.0)],
+            };
+        }
+        if cfg.is_greedy() {
+            let best = kept
+                .into_iter()
+                .filter(|(_, v)| v.is_finite())
+                .min_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
+                .map_or(0, |(id, _)| id);
+            return Self {
+                entries: vec![(best, 1.0)],
             };
         }
         let inv_temp = 1.0 / cfg.temperature.max(1e-5);
@@ -141,16 +157,21 @@ impl SparseDist {
                 .collect());
         }
 
-        if penalty > 0.0 && cfg.top_k > 0 {
+        let eff_top_k = if cfg.is_greedy() { 1 } else { cfg.top_k };
+        if penalty > 0.0 && eff_top_k > 0 {
             // Subtracting `penalty > 0` from seen tokens lowers `max_logit` by at most `penalty`,
             // so `v >= max_raw - (14*T + penalty)` retains every post-penalty candidate within
-            // `14*T` of `max_penalized`, and `top_k + max_seen_len` guarantees post-penalty top-K.
-            // Skip GPU pruning when `top_k == 0` or `padded > 4096`, because `logits_tail_pruned`
+            // `14*T` of `max_penalized`, and `eff_top_k + max_seen_len` guarantees post-penalty top-K.
+            // Skip GPU pruning when `eff_top_k == 0` or `padded > 4096`, because `logits_tail_pruned`
             // tightens its histogram threshold at 4096 when `gpu_top_k == 0`, which could drop
             // unseen tokens whose post-penalty logits beat penalized bin-0 tokens.
-            let padded = cfg.top_k.saturating_add(max_seen_len);
+            let padded = eff_top_k.saturating_add(max_seen_len);
             if padded <= 4096 {
-                let cutoff = 14.0 * cfg.temperature.max(1e-5) + penalty;
+                let cutoff = if cfg.is_greedy() {
+                    penalty + 1e-3
+                } else {
+                    14.0 * cfg.temperature.max(1e-5) + penalty
+                };
                 let pruned = backend.logits_tail_pruned(logits, cutoff, padded)?;
                 let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
                 if usable {
@@ -284,6 +305,33 @@ impl SparseDist {
         }
         residuals.first().map_or(0, |&(id, _)| id)
     }
+
+    /// Samples from `normalize(p(v) * 1_{v != excluded_id})` with zero heap allocation for exact
+    /// Leviathan rejection recovery against a deterministic point-mass draft (`q(excluded_id)=1`).
+    pub(super) fn sample_excluding(&self, excluded_id: u32, rng: &mut SplitMixRng) -> u32 {
+        let total: f64 = self
+            .entries
+            .iter()
+            .filter_map(|&(id, p)| (id != excluded_id && p > 0.0).then_some(p))
+            .sum();
+        if total <= 0.0 {
+            return self.sample(rng);
+        }
+        let draw = rng.next_unit() * total;
+        let mut acc = 0.0_f64;
+        let mut last_valid = excluded_id;
+        for &(id, p) in &self.entries {
+            if id == excluded_id || p <= 0.0 {
+                continue;
+            }
+            last_valid = id;
+            acc += p;
+            if draw <= acc {
+                return id;
+            }
+        }
+        last_valid
+    }
 }
 
 impl MtpDraftModel {
@@ -333,8 +381,8 @@ impl MtpDraftModel {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
                 let tv = Instant::now();
-                let logits = model.forward(backend, &[cur_tok], target_cache)?;
-                committed_tokens.push(cur_tok);
+                let (logits, h_out, _) =
+                    model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
                 let dists = SparseDist::from_tensor_rows_penalized(
                     backend,
                     &logits,
@@ -345,9 +393,21 @@ impl MtpDraftModel {
                 )?;
                 let next_tok = TokenId(dists[0].sample(&mut rng));
                 verify_secs += tv.elapsed().as_secs_f64();
+                let tc = Instant::now();
+                let mtp_out = self.forward_hidden_step(
+                    backend,
+                    &pending_h,
+                    &pending_toks,
+                    &model.embed_tokens,
+                    &mut mtp_state.cache,
+                )?;
+                backend.eval(&mtp_out)?;
+                backend.eval(&h_out)?;
+                mtp_state.tail_hidden = Some(h_out);
+                committed_tokens.push(cur_tok);
+                commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
-                mtp_state.tail_hidden = None;
                 let _ = on_token(next_tok);
                 break;
             }
@@ -388,27 +448,47 @@ impl MtpDraftModel {
             let (p0, p1) = (&p_rows[0], &p_rows[1]);
             verify_secs += tv.elapsed().as_secs_f64();
 
-            let tc = Instant::now();
             let q_d = q_dist.prob(draft_tok.0).max(1e-12);
             let p_d = p0.prob(draft_tok.0);
-            let accepted = rng.next_unit() * q_d <= p_d;
-            let (keep, bonus_or_fix) = if accepted {
-                (2usize, TokenId(p1.sample(&mut rng)))
+            let accepted = p_d > 0.0 && (p_d >= q_d || rng.next_unit() * q_d < p_d);
+            let bonus_or_fix = if accepted {
+                TokenId(p1.sample(&mut rng))
             } else {
-                (1usize, TokenId(p0.sample_residual(&q_dist, &mut rng)))
+                TokenId(p0.sample_residual(&q_dist, &mut rng))
             };
+
+            // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any post-EOS
+            // draft token and keeps `HotSession` + `HotMtpState` aligned for Turn 2 `hot_live`.
+            let mut keep_going = true;
+            let mut emitted_draft = false;
+            if accepted {
+                produced += 1;
+                if on_token(draft_tok) {
+                    emitted_draft = true;
+                } else {
+                    keep_going = false;
+                }
+            }
+            if keep_going {
+                produced += 1;
+                keep_going = on_token(bonus_or_fix);
+            }
+
+            let tc = Instant::now();
+            let keep = if emitted_draft { 2usize } else { 1usize };
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.push(cur_tok);
-            if accepted {
+            if emitted_draft {
                 committed_tokens.push(draft_tok);
             }
             if let Some(seen) = seen_tokens.as_mut() {
-                if accepted {
+                if emitted_draft {
                     seen.insert(draft_tok.0);
                 }
-                seen.insert(bonus_or_fix.0);
+                if keep_going {
+                    seen.insert(bonus_or_fix.0);
+                }
             }
-            commit_secs += tc.elapsed().as_secs_f64();
 
             verify_steps += 1;
             proposed_drafts += 1;
@@ -420,24 +500,17 @@ impl MtpDraftModel {
                 mtp_state.materialize_quest(backend)?;
             }
 
-            let mut keep_going = true;
-            if accepted {
-                produced += 1;
-                keep_going = on_token(draft_tok);
-            }
-            if keep_going {
-                produced += 1;
-                keep_going = on_token(bonus_or_fix);
-            }
             if !keep_going || produced >= max_new_tokens {
-                let acc = if accepted { &[draft_tok][..] } else { &[] };
+                let acc = if emitted_draft { &[draft_tok][..] } else { &[] };
                 mtp_state.finalize_after_verify(self, model, backend, &target_hiddens, acc)?;
+                commit_secs += tc.elapsed().as_secs_f64();
                 break;
             }
+            commit_secs += tc.elapsed().as_secs_f64();
 
             pending_h = backend.slice(&target_hiddens, &[0, 0, 0], &[1, to_i32(keep)?, width])?;
             pending_toks.clear();
-            if accepted {
+            if emitted_draft {
                 pending_toks.push(draft_tok);
             }
             pending_toks.push(bonus_or_fix);
@@ -526,5 +599,27 @@ mod tests {
         // Duplicate token in both base_seen and extra_seen is penalized only ONCE (presence, not frequency).
         let dup = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(0)]);
         assert!((dup.prob(0) - r0.prob(0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn greedy_presence_penalty_produces_exact_point_mass_penalized_argmax() {
+        let cfg = MtpSampleConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: Some(1),
+            presence_penalty: 1.5,
+        };
+        assert!(cfg.is_greedy());
+        let logits = [3.0_f32, 2.5, 2.5];
+        let seen = HashSet::from([0u32]);
+        // After subtracting 1.5 from token 0 -> [1.5, 2.5, 2.5]; lowest-id tie-break picks token 1!
+        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
+        assert!((r0.prob(1) - 1.0).abs() < 1e-12);
+        assert_eq!(r0.prob(0), 0.0);
+        assert_eq!(r0.prob(2), 0.0);
+        // After speculative draft token 1 is seen -> [1.5, 1.0, 2.5]; token 2 wins deterministically!
+        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
+        assert!((r1.prob(2) - 1.0).abs() < 1e-12);
     }
 }

@@ -99,6 +99,56 @@ inline void oxil_load_q16(
   oxil_unpack_q16<BITS>(base + idx16 * size_t(2 * BITS), q0, q1, q2, q3);
 }
 
+// Decodes 8 contiguous MLX affine quantized weights (`BITS` bytes, byte-aligned for all
+// `BITS in {2,3,4,5,6,8}`) directly into pre-scaled `float4` pairs `w0, w1 = fma(q, sc, bi)`.
+// Reused across multiple tokens in zero-barrier `qmv_wide` MoE & HC kernels (280-340 GB/s).
+template <int BITS>
+inline void oxil_dequant_q8_f4(
+    const device uint8_t* p, float sc, float bi, thread float4& w0, thread float4& w1) {
+  float4 q0, q1;
+  if constexpr (BITS == 4) {
+    const uint32_t w = ((const device uint32_t*)p)[0];
+    q0 = oxil_u4_lo_f4(w);
+    q1 = oxil_u4_hi_f4(w);
+  } else if constexpr (BITS == 8) {
+    const uint2 w = ((const device uint2*)p)[0];
+    q0 = oxil_u8_f4(w.x);
+    q1 = oxil_u8_f4(w.y);
+  } else if constexpr (BITS == 2) {
+    const uint16_t w = ((const device uint16_t*)p)[0];
+    q0 = float4(float(w & 3u), float((w >> 2) & 3u), float((w >> 4) & 3u), float((w >> 6) & 3u));
+    q1 = float4(float((w >> 8) & 3u), float((w >> 10) & 3u), float((w >> 12) & 3u), float((w >> 14) & 3u));
+  } else if constexpr (BITS == 3) {
+    const uint32_t w = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
+    q0 = float4(float(w & 7u), float((w >> 3) & 7u), float((w >> 6) & 7u), float((w >> 9) & 7u));
+    q1 = float4(float((w >> 12) & 7u), float((w >> 15) & 7u), float((w >> 18) & 7u), float((w >> 21) & 7u));
+  } else if constexpr (BITS == 5) {
+    const uint32_t w0 = uint32_t(p[0]) | (uint32_t(p[1]) << 8)
+                      | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    const uint32_t w1 = uint32_t(p[4]);
+    q0 = float4(float(w0 & 0x1fu), float((w0 >> 5) & 0x1fu),
+                float((w0 >> 10) & 0x1fu), float((w0 >> 15) & 0x1fu));
+    q1 = float4(float((w0 >> 20) & 0x1fu), float((w0 >> 25) & 0x1fu),
+                float((w0 >> 30) | ((w1 & 0x7u) << 2)), float((w1 >> 3) & 0x1fu));
+  } else if constexpr (BITS == 6) {
+    const uint16_t h0 = ((const device uint16_t*)p)[0];
+    const uint16_t h1 = ((const device uint16_t*)p)[1];
+    const uint16_t h2 = ((const device uint16_t*)p)[2];
+    const uint32_t lo = uint32_t(h0) | (uint32_t(h1) << 16);
+    const uint32_t hi = uint32_t(h2);
+    q0 = float4(float(lo & 0x3fu), float((lo >> 6) & 0x3fu),
+                float((lo >> 12) & 0x3fu), float((lo >> 18) & 0x3fu));
+    q1 = float4(float((lo >> 24) & 0x3fu), float((lo >> 30) | ((hi & 0xfu) << 2)),
+                float((hi >> 4) & 0x3fu), float((hi >> 10) & 0x3fu));
+  } else {
+    static_assert(
+        BITS == 2 || BITS == 3 || BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8,
+        "oxil_dequant_q8_f4 supports only affine bit-widths {2, 3, 4, 5, 6, 8}");
+  }
+  w0 = fma(q0, sc, bi);
+  w1 = fma(q1, sc, bi);
+}
+
 template <typename T, int VPT, int BITS>
 inline float oxil_load_vec(const device T* x, thread float* xt) {
   float sum = 0.0f;

@@ -1,0 +1,480 @@
+#import "oxil_context.hpp"
+#import "shaders/qgemm_m4_nax.hpp"
+
+#include <IOKit/IOKitLib.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace oxil::metal {
+
+namespace {
+
+std::string ns_to_std(NSString* s) {
+  if (!s) return {};
+  const char* p = s.UTF8String;
+  return p ? std::string(p) : std::string();
+}
+
+NSURL* file_url(const std::string& path) {
+  if (path.empty()) return nil;
+  NSString* ns = [NSFileManager.defaultManager
+      stringWithFileSystemRepresentation:path.c_str()
+                                  length:path.size()];
+  return ns ? [NSURL fileURLWithPath:ns] : nil;
+}
+
+std::string sanitize_tag(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+      out.push_back(static_cast<char>(c));
+    } else if (!out.empty() && out.back() != '_') {
+      out.push_back('_');
+    }
+  }
+  while (!out.empty() && out.back() == '_') out.pop_back();
+  return out.empty() ? std::string("apple") : out;
+}
+
+std::uint64_t fnv1a_str(const std::string& s) {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : s) {
+    h ^= static_cast<std::uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+std::uint32_t read_gpu_core_count(std::uint64_t reg_id) noexcept {
+  std::uint32_t cores = 0;
+  auto probe = [&](io_registry_entry_t entry) -> bool {
+    if (!entry) return false;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(
+        entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    if (prop) {
+      std::int64_t v = 0;
+      if (CFGetTypeID(prop) == CFNumberGetTypeID() &&
+          CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt64Type, &v) &&
+          v > 0 && v <= 4096) {
+        cores = static_cast<std::uint32_t>(v);
+      }
+      CFRelease(prop);
+    }
+    return cores != 0;
+  };
+  io_registry_entry_t entry = IOServiceGetMatchingService(
+      kIOMainPortDefault, IORegistryEntryIDMatching(reg_id));
+  for (int d = 0; entry && d < 4 && !probe(entry); ++d) {
+    io_registry_entry_t parent = MACH_PORT_NULL;
+    if (IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) != KERN_SUCCESS) {
+      parent = MACH_PORT_NULL;
+    }
+    IOObjectRelease(entry);
+    entry = parent;
+  }
+  if (entry) IOObjectRelease(entry);
+  if (cores == 0) {
+    io_registry_entry_t accel =
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (accel) {
+      probe(accel);
+      IOObjectRelease(accel);
+    }
+  }
+  return cores;
+}
+
+std::uint32_t detect_apple_family(id<MTLDevice> dev) noexcept {
+  if (!dev) return 0;
+  std::uint32_t fam = 0;
+  for (std::uint32_t f = 7; f <= 9; ++f) {
+    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1000 + f)]) {
+      fam = f;
+    } else {
+      return fam;
+    }
+  }
+  if (@available(macOS 26.0, *)) {
+    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
+      fam = 10;
+    } else {
+      return fam;
+    }
+  }
+  if (@available(macOS 27.0, *)) {
+    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1011)]) {
+      fam = 11;
+    }
+  }
+  return fam;
+}
+
+}  // namespace
+
+OxilContext& OxilContext::instance() {
+  static auto* ctx = new OxilContext();
+  return *ctx;
+}
+
+OxilContext::OxilContext() {
+  @autoreleasepool {
+    device_ = MTLCreateSystemDefaultDevice();
+    if (!device_) return;
+
+    queue_m3_ = [device_ newCommandQueue];
+    caps_.device_name = ns_to_std(device_.name);
+    caps_.apple_family = detect_apple_family(device_);
+    caps_.gpu_cores = read_gpu_core_count(device_.registryID);
+    caps_.recommended_working_set_bytes = device_.recommendedMaxWorkingSetSize;
+
+    const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    caps_.os_major = os.majorVersion > 0 ? static_cast<std::uint32_t>(os.majorVersion) : 0;
+    caps_.os_minor = os.minorVersion > 0 ? static_cast<std::uint32_t>(os.minorVersion) : 0;
+    caps_.os_patch = os.patchVersion > 0 ? static_cast<std::uint32_t>(os.patchVersion) : 0;
+
+    caps_.has_metal32_bfloat = (caps_.apple_family >= 9 && caps_.os_major >= 15);
+
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      queue_m4_ = [device_ newMTL4CommandQueue];
+      caps_.has_metal4_queue = (queue_m4_ != nil);
+      if (caps_.apple_family >= 10 && caps_.has_metal4_queue) {
+        if (@available(macOS 26.2, *)) {
+          // Probe-compile NAX Metal 4.0 shader cleanly before enabling hardware NAX dispatch.
+          MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];
+          probe_opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
+          NSError* perr = nil;
+          NSString* psrc = [NSString stringWithUTF8String:kQgemmM4NaxSource];
+          id<MTLLibrary> plib = [device_ newLibraryWithSource:psrc options:probe_opts error:&perr];
+          id<MTLFunction> pfn = plib ? [plib newFunctionWithName:@"oxil_qgemm_q4_nax_m4"] : nil;
+          caps_.has_metal4_nax = (pfn != nil);
+        }
+      }
+    }
+#endif
+
+    if (caps_.has_metal4_nax) {
+      caps_.tier = GpuTier::Apple10Metal4;
+    } else if (caps_.has_metal32_bfloat) {
+      caps_.tier = GpuTier::Apple9Metal32;
+    } else {
+      caps_.tier = GpuTier::Apple78Metal31;
+    }
+
+    init_binary_archive();
+    init_residency();
+  }
+}
+
+void OxilContext::init_binary_archive() {
+  const char* home = std::getenv("HOME");
+  if (!home || !home[0]) return;
+  std::filesystem::path dir = std::filesystem::path(home) / "Library/Caches/oxil";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) return;
+
+  std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
+  std::ostringstream oss;
+  oss << "oxil_metal_v018r7_" << sanitize_tag(caps_.device_name)
+      << "_a" << caps_.apple_family
+      << "_" << std::hex << std::setw(12) << std::setfill('0')
+      << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
+      << ".metallib";
+  const std::string cur_name = oss.str();
+  archive_path_ = (dir / cur_name).string();
+
+  // Best-effort cleanup of stale `oxil_metal_*.metallib` archives from earlier releases so user
+  // cache disks never accumulate tens of MB of unused shader binaries across upgrades.
+  std::error_code it_ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, it_ec)) {
+    if (!entry.is_regular_file(it_ec)) continue;
+    const std::string fname = entry.path().filename().string();
+    if (fname != cur_name && fname.starts_with("oxil_metal_") && fname.ends_with(".metallib")) {
+      std::error_code rm_ec;
+      std::filesystem::remove(entry.path(), rm_ec);
+    }
+  }
+
+  MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
+  if (std::filesystem::is_regular_file(archive_path_, ec)) {
+    desc.url = file_url(archive_path_);
+  }
+  NSError* err = nil;
+  archive_ = [device_ newBinaryArchiveWithDescriptor:desc error:&err];
+  if (!archive_ && desc.url != nil) {
+    std::filesystem::remove(archive_path_, ec);
+    desc.url = nil;
+    err = nil;
+    archive_ = [device_ newBinaryArchiveWithDescriptor:desc error:&err];
+  }
+  caps_.binary_archive_active = (archive_ != nil);
+}
+
+void OxilContext::init_residency() {
+#if OXIL_HAS_METAL32_SDK
+  if (@available(macOS 15.0, *)) {
+    MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+    desc.label = @"oxil.metal.weights";
+    desc.initialCapacity = 1024;
+    NSError* err = nil;
+    id<MTLResidencySet> set = [device_ newResidencySetWithDescriptor:desc error:&err];
+    if (set) {
+      weight_res_set_ = set;
+      max_residency_bytes_ = (caps_.recommended_working_set_bytes * 85ULL) / 100ULL;
+      caps_.has_residency_set = true;
+      if (queue_m3_) {
+        [queue_m3_ addResidencySet:set];
+      }
+#if OXIL_HAS_METAL4_SDK
+      if (@available(macOS 26.0, *)) {
+        if (queue_m4_) {
+          [queue_m4_ addResidencySet:set];
+        }
+      }
+#endif
+    } else {
+      weight_residency_capped_ = true;
+    }
+  }
+#endif
+}
+
+id<MTLComputePipelineState> OxilContext::find_pipeline(const std::string& cache_key) const {
+  std::lock_guard<std::mutex> lk(pso_mu_);
+  auto it = pso_cache_.find(cache_key);
+  return (it != pso_cache_.end()) ? it->second : nil;
+}
+
+id<MTLComputePipelineState> OxilContext::get_pipeline(
+    const std::string& cache_key,
+    const char* source_utf8,
+    const char* fn_name_utf8,
+    std::uint32_t lang_ver) {
+  {
+    std::lock_guard<std::mutex> lk(pso_mu_);
+    auto it = pso_cache_.find(cache_key);
+    if (it != pso_cache_.end()) return it->second;
+  }
+
+  id<MTLComputePipelineState> pso = nil;
+  @autoreleasepool {
+    if (!device_ || !source_utf8 || !fn_name_utf8) {
+      throw std::runtime_error("oxil-metal: missing device or shader source");
+    }
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (lang_ver >= 40) {
+#if OXIL_HAS_METAL4_SDK
+      if (@available(macOS 26.0, *)) {
+        opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
+      } else {
+        throw std::runtime_error("oxil-metal: Metal 4.0 requires macOS 26+");
+      }
+#else
+      throw std::runtime_error("oxil-metal: built without macOS 26 SDK for Metal 4.0");
+#endif
+    } else if (lang_ver >= 32) {
+      opts.languageVersion = static_cast<MTLLanguageVersion>((3 << 16) + 2);
+    } else {
+      opts.languageVersion = static_cast<MTLLanguageVersion>((3 << 16) + 1);
+    }
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) {
+      // All oxil-metal shaders use finite sentinels (-1e30f), enabling full Fast math FMA/BF16 throughput.
+      opts.mathMode = MTLMathModeFast;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+    }
+#else
+    opts.fastMathEnabled = YES;
+#endif
+
+    NSError* err = nil;
+    NSString* src = [NSString stringWithUTF8String:source_utf8];
+    id<MTLLibrary> lib = [device_ newLibraryWithSource:src options:opts error:&err];
+    if (!lib) {
+      throw std::runtime_error(
+          "oxil-metal shader compile failed (" + cache_key + "): " +
+          ns_to_std(err.localizedDescription));
+    }
+    NSString* fn_str = [NSString stringWithUTF8String:fn_name_utf8];
+    id<MTLFunction> fn = [lib newFunctionWithName:fn_str];
+    if (!fn) {
+      throw std::runtime_error("oxil-metal: kernel function not found: " + std::string(fn_name_utf8));
+    }
+
+    MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+    pdesc.computeFunction = fn;
+    pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    bool archive_hit = false;
+    {
+      std::lock_guard<std::mutex> alk(archive_mu_);
+      if (archive_) {
+        pdesc.binaryArchives = @[ archive_ ];
+        err = nil;
+        pso = [device_ newComputePipelineStateWithDescriptor:pdesc
+                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil
+                                                       error:&err];
+        archive_hit = (pso != nil);
+      }
+    }
+    if (!pso) {
+      pdesc.binaryArchives = nil;
+      err = nil;
+      pso = [device_ newComputePipelineStateWithDescriptor:pdesc
+                                                   options:MTLPipelineOptionNone
+                                                reflection:nil
+                                                     error:&err];
+    }
+    if (!pso) {
+      throw std::runtime_error(
+          "oxil-metal PSO creation failed (" + cache_key + "): " +
+          ns_to_std(err.localizedDescription));
+    }
+    if (!archive_hit) {
+      std::lock_guard<std::mutex> alk(archive_mu_);
+      if (archive_) {
+        NSError* add_err = nil;
+        if ([archive_ addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err]) {
+          archive_dirty_ = true;
+        }
+      }
+    }
+  }
+
+  std::lock_guard<std::mutex> lk(pso_mu_);
+  auto [it, _] = pso_cache_.emplace(cache_key, pso);
+  return it->second;
+}
+
+void OxilContext::flush_binary_archive() {
+  std::lock_guard<std::mutex> lk(archive_mu_);
+  if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
+  @autoreleasepool {
+    std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());
+    NSURL* tmp_url = file_url(tmp);
+    NSError* err = nil;
+    if (tmp_url && [archive_ serializeToURL:tmp_url error:&err]) {
+      std::error_code ec;
+      std::filesystem::rename(tmp, archive_path_, ec);
+      if (ec) std::filesystem::remove(tmp, ec);
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(tmp, ec);
+    }
+    archive_dirty_ = false;
+  }
+}
+
+void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
+#if OXIL_HAS_METAL32_SDK
+  if (!buf) return;
+  if (!weight_res_set_) {
+    weight_residency_capped_ = true;
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    // Sub-allocated MLX buffers (<= 256B) live on an MTLHeap; register the parent heap.
+    id<MTLAllocation> alloc = (buf.heap != nil) ? static_cast<id<MTLAllocation>>(buf.heap)
+                                                : static_cast<id<MTLAllocation>>(buf);
+    const std::uint64_t bytes =
+        (buf.heap != nil) ? static_cast<std::uint64_t>(buf.heap.size)
+                          : static_cast<std::uint64_t>(buf.allocatedSize);
+    const void* key = (__bridge const void*)alloc;
+    std::lock_guard<std::mutex> lk(res_mu_);
+    if (weight_allocs_.find(key) != weight_allocs_.end()) return;
+    if (max_residency_bytes_ > 0 && weight_bytes_ + bytes > max_residency_bytes_) {
+      weight_residency_capped_ = true;
+      return;
+    }
+    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
+    [set addAllocation:alloc];
+    weight_allocs_.emplace(key, bytes);
+    weight_bytes_ += bytes;
+    weight_res_dirty_ = true;
+  }
+#else
+  (void)buf;
+#endif
+}
+
+void OxilContext::commit_weight_residency() {
+#if OXIL_HAS_METAL32_SDK
+  if (!weight_res_set_) return;
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lk(res_mu_);
+    if (!weight_res_dirty_) return;
+    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
+    [set commit];
+    [set requestResidency];
+    weight_res_dirty_ = false;
+  }
+#endif
+}
+
+void OxilContext::clear_weight_residency() {
+#if OXIL_HAS_METAL32_SDK
+  if (!weight_res_set_) {
+    weight_residency_capped_ = true;
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lk(res_mu_);
+    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
+    [set endResidency];
+    [set removeAllAllocations];
+    [set commit];
+    weight_allocs_.clear();
+    weight_bytes_ = 0;
+    weight_res_dirty_ = false;
+    weight_residency_capped_ = false;
+    ++res_epoch_;
+  }
+#endif
+}
+
+std::uint64_t OxilContext::resident_weight_count() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return static_cast<std::uint64_t>(weight_allocs_.size());
+}
+
+std::uint64_t OxilContext::weight_residency_epoch() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return res_epoch_;
+}
+
+bool OxilContext::weight_residency_capped() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return weight_residency_capped_;
+}
+
+void OxilContext::attach_residency_m3(id<MTLCommandBuffer> cb) {
+#if OXIL_HAS_METAL32_SDK
+  if (!cb || !weight_res_set_) return;
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lk(res_mu_);
+    if (weight_res_dirty_) {
+      id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
+      [set commit];
+      [set requestResidency];
+      weight_res_dirty_ = false;
+    }
+    [cb useResidencySet:static_cast<id<MTLResidencySet>>(weight_res_set_)];
+  }
+#else
+  (void)cb;
+#endif
+}
+
+}  // namespace oxil::metal

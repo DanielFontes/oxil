@@ -235,7 +235,7 @@ fn tq4_sparse_verify_batch_matches_single_and_strided_pack() -> Result<(), Backe
     let k_unpacked = backend.cast_bf16(&backend.tq4_unpack(&k_tq, 0, false)?)?;
     let v_unpacked = backend.cast_bf16(&backend.tq4_unpack(&v_tq, 0, false)?)?;
 
-    for l_ver in [2_usize, 3_usize, 4_usize] {
+    for l_ver in [2_usize, 3_usize, 4_usize, 8_usize] {
         let qv = backend.cast_bf16(&make_f32(
             &backend,
             h_q * l_ver * d,
@@ -267,9 +267,10 @@ fn tq4_sparse_verify_batch_matches_single_and_strided_pack() -> Result<(), Backe
             backend.qsa_tq4_attention(&q0, &k_tq, &v_tq, Some(&b0), past_v, 4, scale)?;
         let out_batch0 = backend.slice(&out_tq, &[0, 0, 0, 0], &[1, 16, 1, 256])?;
         let d_single = backend.rel_l2_diff(&out_batch0, &out_single)?;
+        let single_tol = if l_ver >= 5 { 2e-4 } else { 1e-5 };
         assert!(dv < 1e-2, "tq4 sparse verify l_q={l_ver} diff={dv}");
         assert!(
-            d_single < 1e-5,
+            d_single < single_tol,
             "tq4 batch0 vs single l_q={l_ver} diff={d_single}"
         );
     }

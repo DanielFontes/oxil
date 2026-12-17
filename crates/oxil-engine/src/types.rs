@@ -47,6 +47,7 @@ pub struct GenerationRequest {
 
 /// Configuration for launching the dedicated [`crate::InferenceEngine`] worker thread.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EngineConfig {
     /// Directory containing the `Qwen4` MLX checkpoint and `tiktoken.model`.
     pub model_dir: PathBuf,
@@ -68,6 +69,8 @@ pub struct EngineConfig {
     pub enable_mtp: bool,
     /// Optional `DFlash2` companion draft checkpoint directory (replaces `MTP` when present).
     pub dflash_dir: Option<PathBuf>,
+    /// True when `dflash_dir` came from automatic discovery (soft-fallback on load failure instead of aborting boot).
+    pub dflash_auto_discovered: bool,
     /// Quantize `DFlash2` 2D linear projections to affine Q8 at load time (recommended).
     pub dflash_q8: bool,
     /// Allow local filesystem / `file://` media paths in multimodal requests.
@@ -105,6 +108,8 @@ pub struct LoadedModelInfo {
     pub kv_mode: KvQuantMode,
     /// Active PLE n-gram table backing (`Ram` or `Mmap`).
     pub ple_backing: ResolvedPleBacking,
+    /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
+    pub decode_backend: String,
     /// Startup load + `Quest` shader warmup duration in seconds.
     pub load_secs: f64,
 }

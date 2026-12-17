@@ -70,6 +70,20 @@ pub(crate) mod raw_extra {
             compress_ratio: i32,
             scale: f32,
         ) -> Result<UniquePtr<MlxArray>>;
+        fn op_qsa_tq4_attention_tree(
+            queries: &MlxArray,
+            k_codes_buf: &MlxArray,
+            k_scales_buf: &MlxArray,
+            v_codes_buf: &MlxArray,
+            v_scales_buf: &MlxArray,
+            top_blocks: &MlxArray,
+            has_sparse: bool,
+            past_len: i32,
+            compress_ratio: i32,
+            scale: f32,
+            trunk_len: i32,
+            fork_idx: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         fn op_quantized_embedding_single_row(
             row_idx: i32,
@@ -104,6 +118,23 @@ pub(crate) mod raw_extra {
             rope_theta: f32,
             eps: f32,
             emit_pre_rope: bool,
+        ) -> Result<UniquePtr<QsaDecodePrepOut>>;
+        fn op_qsa_decode_prep_tree(
+            fused: &MlxArray,
+            q_norm: &MlxArray,
+            k_norm: &MlxArray,
+            q_idx_norm: &MlxArray,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            idx_heads: i32,
+            idx_dim: i32,
+            offset: i32,
+            rope_theta: f32,
+            eps: f32,
+            emit_pre_rope: bool,
+            trunk_len: i32,
+            fork_idx: i32,
         ) -> Result<UniquePtr<QsaDecodePrepOut>>;
         fn op_qsa_decode_gate(
             attn: &MlxArray,
@@ -170,9 +201,15 @@ pub(crate) mod raw_extra {
             x: &MlxArray,
             indices: &MlxArray,
         ) -> Result<UniquePtr<MoeSortOut>>;
+        fn op_moe_route_and_sort_small(
+            x: &MlxArray,
+            router_logits: &MlxArray,
+            top_k: i32,
+        ) -> Result<UniquePtr<MoeSortOut>>;
         fn moe_sort_take_x(out: Pin<&mut MoeSortOut>) -> UniquePtr<MlxArray>;
         fn moe_sort_take_idx(out: Pin<&mut MoeSortOut>) -> UniquePtr<MlxArray>;
         fn moe_sort_take_inv(out: Pin<&mut MoeSortOut>) -> UniquePtr<MlxArray>;
+        fn moe_sort_take_scores(out: Pin<&mut MoeSortOut>) -> UniquePtr<MlxArray>;
         fn op_moe_unsort_combine_prefill(
             sorted_y: &MlxArray,
             inv_order: &MlxArray,
@@ -207,6 +244,27 @@ pub(crate) mod raw_extra {
             has_state: bool,
             steps: i32,
         ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_gdn_verify_multi_tree(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            g: &MlxArray,
+            beta: &MlxArray,
+            initial_state: &MlxArray,
+            has_state: bool,
+            steps: i32,
+            trunk_len: i32,
+            fork_idx: i32,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_gdn_verify_rollback(
+            k: &MlxArray,
+            v: &MlxArray,
+            g: &MlxArray,
+            beta: &MlxArray,
+            initial_state: &MlxArray,
+            has_state: bool,
+            steps: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
         fn gdn_l2_take_output(out: Pin<&mut GdnVerifyL2Out>) -> UniquePtr<MlxArray>;
         fn gdn_l2_take_s1(out: Pin<&mut GdnVerifyL2Out>) -> UniquePtr<MlxArray>;
         fn gdn_l2_take_s2(out: Pin<&mut GdnVerifyL2Out>) -> UniquePtr<MlxArray>;
@@ -226,11 +284,54 @@ pub(crate) mod raw_extra {
             group_size: i32,
             bits: i32,
         ) -> Result<UniquePtr<MlxArray>>;
+        fn op_qmv_small_batch_narrow_vocab(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
+            prefix_rows: i32,
+            tail_start: i32,
+            tail_rows: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        #[allow(clippy::too_many_arguments)]
+        fn op_moe_grouped_l8(
+            x: &MlxArray,
+            router_logits: &MlxArray,
+            shared_gate_logit: &MlxArray,
+            rgu_w: &MlxArray,
+            rgu_s: &MlxArray,
+            rgu_b: &MlxArray,
+            rdn_w: &MlxArray,
+            rdn_s: &MlxArray,
+            rdn_b: &MlxArray,
+            sgu_w: &MlxArray,
+            sgu_s: &MlxArray,
+            sgu_b: &MlxArray,
+            sdn_w: &MlxArray,
+            sdn_s: &MlxArray,
+            sdn_b: &MlxArray,
+            top_k: i32,
+            qspec: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
 
         fn op_dflash_grouped_conv(
             x: &MlxArray,
             delta_f32: &MlxArray,
             base_f32: &MlxArray,
+            taps: i32,
+            num_groups: i32,
+            group_size: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        #[allow(clippy::too_many_arguments)]
+        fn op_dflash_grouped_conv_packed(
+            x: &MlxArray,
+            proj: &MlxArray,
+            base_f32: &MlxArray,
+            residual: &MlxArray,
+            has_residual: bool,
+            side: i32,
             taps: i32,
             num_groups: i32,
             group_size: i32,
@@ -244,10 +345,34 @@ pub(crate) mod raw_extra {
             anchor_id: i32,
             out_mult: f32,
             softcap: f32,
+            vocab_prefix: i32,
+            vocab_tail_start: i32,
         ) -> Result<UniquePtr<DFlashSelectOut>>;
         fn dflash_sel_take_ids(out: Pin<&mut DFlashSelectOut>) -> UniquePtr<MlxArray>;
         fn dflash_sel_take_unary(out: Pin<&mut DFlashSelectOut>) -> UniquePtr<MlxArray>;
         fn dflash_sel_take_pair(out: Pin<&mut DFlashSelectOut>) -> UniquePtr<MlxArray>;
+        fn op_dflash_ring_attn(
+            q: &MlxArray,
+            ring_k: &MlxArray,
+            ring_v: &MlxArray,
+            blk_k: &MlxArray,
+            blk_v: &MlxArray,
+            ctx_len: i32,
+            scale: f32,
+            is_causal: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
+        #[allow(clippy::too_many_arguments)]
+        fn op_dflash_qkv_prep(
+            qkv: &MlxArray,
+            q_norm: &MlxArray,
+            k_norm: &MlxArray,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            offset: i32,
+            rope_theta: f32,
+            eps: f32,
+        ) -> Result<UniquePtr<DFlashSelectOut>>;
 
         fn op_layer_norm(
             x: &MlxArray,

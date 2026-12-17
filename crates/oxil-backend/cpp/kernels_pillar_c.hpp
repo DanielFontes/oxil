@@ -53,6 +53,19 @@ std::unique_ptr<MlxArray> op_qsa_tq4_attention(
     std::int32_t past_len,
     std::int32_t compress_ratio,
     float scale);
+std::unique_ptr<MlxArray> op_qsa_tq4_attention_tree(
+    const MlxArray& queries,
+    const MlxArray& k_codes_buf,
+    const MlxArray& k_scales_buf,
+    const MlxArray& v_codes_buf,
+    const MlxArray& v_scales_buf,
+    const MlxArray& top_blocks,
+    bool has_sparse,
+    std::int32_t past_len,
+    std::int32_t compress_ratio,
+    float scale,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
 
 // Phase 3.4B/3.4C: Single-row embedding slice/dequantize & 1-launch QSA decode/capture prep/gate.
 struct QsaDecodePrepOut {
@@ -95,6 +108,22 @@ std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep(
     float rope_theta,
     float eps,
     bool emit_pre_rope);
+std::unique_ptr<QsaDecodePrepOut> op_qsa_decode_prep_tree(
+    const MlxArray& fused,
+    const MlxArray& q_norm,
+    const MlxArray& k_norm,
+    const MlxArray& q_idx_norm,
+    std::int32_t num_heads,
+    std::int32_t num_kv_heads,
+    std::int32_t head_dim,
+    std::int32_t idx_heads,
+    std::int32_t idx_dim,
+    std::int32_t offset,
+    float rope_theta,
+    float eps,
+    bool emit_pre_rope,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
 std::unique_ptr<MlxArray> op_qsa_decode_gate(
     const MlxArray& attn,
     const MlxArray& fused,
@@ -157,6 +186,18 @@ std::unique_ptr<MlxArray> op_qsa_tq4_attention_mma(
     bool has_sparse,
     std::int32_t past_len,
     float scale);
+std::unique_ptr<MlxArray> op_qsa_tq4_attention_mma_tree(
+    const MlxArray& queries,
+    const MlxArray& k_codes_buf,
+    const MlxArray& k_scales_buf,
+    const MlxArray& v_codes_buf,
+    const MlxArray& v_scales_buf,
+    const MlxArray& top_blocks,
+    bool has_sparse,
+    std::int32_t past_len,
+    float scale,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
 
 // Milestone 4B: Zero-copy libmlx safetensors writer & streaming single-pass export for NVMe SSD.
 struct SafetensorsExport {
@@ -183,6 +224,7 @@ struct MoeSortOut {
   std::unique_ptr<MlxArray> sorted_x;
   std::unique_ptr<MlxArray> sorted_idx;
   std::unique_ptr<MlxArray> inv_order;
+  std::unique_ptr<MlxArray> scores;
 };
 
 struct GdnDecodePrepOut;
@@ -190,9 +232,14 @@ struct GdnDecodePrepOut;
 std::unique_ptr<MoeSortOut> op_moe_sort_tokens_with_inv(
     const MlxArray& x,
     const MlxArray& indices);
+std::unique_ptr<MoeSortOut> op_moe_route_and_sort_small(
+    const MlxArray& x,
+    const MlxArray& router_logits,
+    std::int32_t top_k);
 std::unique_ptr<MlxArray> moe_sort_take_x(MoeSortOut& out);
 std::unique_ptr<MlxArray> moe_sort_take_idx(MoeSortOut& out);
 std::unique_ptr<MlxArray> moe_sort_take_inv(MoeSortOut& out);
+std::unique_ptr<MlxArray> moe_sort_take_scores(MoeSortOut& out);
 std::unique_ptr<MlxArray> op_moe_unsort_combine_prefill(
     const MlxArray& sorted_y,
     const MlxArray& inv_order,
@@ -205,6 +252,18 @@ std::unique_ptr<MlxArrayPair> op_hc_inject_and_norm(
     const MlxArray& inj,
     const MlxArray& hc_norm,
     float eps);
+std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep_tree(
+    const MlxArray& conv_state,
+    const MlxArray& fused_qkvzba,
+    const MlxArray& conv_weight,
+    const MlxArray& a_log,
+    const MlxArray& dt_bias,
+    std::int32_t num_k_heads,
+    std::int32_t num_v_heads,
+    std::int32_t head_dim,
+    std::int32_t z_dim,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
 std::unique_ptr<GdnDecodePrepOut> op_gdn_prefill_prep(
     const MlxArray& conv_state,
     const MlxArray& fused_qkvzba,
@@ -254,6 +313,25 @@ std::unique_ptr<MlxArrayPair> op_gdn_verify_multi(
     const MlxArray& initial_state,
     bool has_state,
     std::int32_t steps);
+std::unique_ptr<MlxArrayPair> op_gdn_verify_multi_tree(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& g,
+    const MlxArray& beta,
+    const MlxArray& initial_state,
+    bool has_state,
+    std::int32_t steps,
+    std::int32_t trunk_len,
+    std::int32_t fork_idx);
+std::unique_ptr<MlxArray> op_gdn_verify_rollback(
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& g,
+    const MlxArray& beta,
+    const MlxArray& initial_state,
+    bool has_state,
+    std::int32_t steps);
 std::unique_ptr<MlxArray> gdn_l2_take_output(GdnVerifyL2Out& out);
 std::unique_ptr<MlxArray> gdn_l2_take_s1(GdnVerifyL2Out& out);
 std::unique_ptr<MlxArray> gdn_l2_take_s2(GdnVerifyL2Out& out);
@@ -272,6 +350,26 @@ std::unique_ptr<MlxArray> op_qmv_small_batch(
     const MlxArray& biases,
     std::int32_t group_size,
     std::int32_t bits);
+std::unique_ptr<MlxArray> op_qmv_small_batch_narrow_vocab(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    std::int32_t group_size,
+    std::int32_t bits,
+    std::int32_t prefix_rows,
+    std::int32_t tail_start,
+    std::int32_t tail_rows);
+std::unique_ptr<MlxArray> op_moe_grouped_l8(
+    const MlxArray& x,
+    const MlxArray& router_logits,
+    const MlxArray& shared_gate_logit,
+    const MlxArray& rgu_w, const MlxArray& rgu_s, const MlxArray& rgu_b,
+    const MlxArray& rdn_w, const MlxArray& rdn_s, const MlxArray& rdn_b,
+    const MlxArray& sgu_w, const MlxArray& sgu_s, const MlxArray& sgu_b,
+    const MlxArray& sdn_w, const MlxArray& sdn_s, const MlxArray& sdn_b,
+    std::int32_t top_k,
+    rust::Slice<const std::int32_t> qspec);
 struct HcDecodeOut;
 std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
     const MlxArray& hyper_in, const MlxArray& prev_branch, const MlxArray& prev_inj,
@@ -286,6 +384,16 @@ std::unique_ptr<MlxArray> op_dflash_grouped_conv(
     const MlxArray& x,
     const MlxArray& delta_f32,
     const MlxArray& base_f32,
+    std::int32_t taps,
+    std::int32_t num_groups,
+    std::int32_t group_size);
+std::unique_ptr<MlxArray> op_dflash_grouped_conv_packed(
+    const MlxArray& x,
+    const MlxArray& proj,
+    const MlxArray& base_f32,
+    const MlxArray& residual,
+    bool has_residual,
+    std::int32_t side,
     std::int32_t taps,
     std::int32_t num_groups,
     std::int32_t group_size);
@@ -304,10 +412,31 @@ std::unique_ptr<DFlashSelectOut> op_dflash_select_gpu(
     const MlxArray& succ_cb,
     std::int32_t anchor_id,
     float out_mult,
-    float softcap);
+    float softcap,
+    std::int32_t vocab_prefix,
+    std::int32_t vocab_tail_start);
 std::unique_ptr<MlxArray> dflash_sel_take_ids(DFlashSelectOut& out);
 std::unique_ptr<MlxArray> dflash_sel_take_unary(DFlashSelectOut& out);
 std::unique_ptr<MlxArray> dflash_sel_take_pair(DFlashSelectOut& out);
+std::unique_ptr<MlxArray> op_dflash_ring_attn(
+    const MlxArray& q,
+    const MlxArray& ring_k,
+    const MlxArray& ring_v,
+    const MlxArray& blk_k,
+    const MlxArray& blk_v,
+    std::int32_t ctx_len,
+    float scale,
+    bool is_causal);
+std::unique_ptr<DFlashSelectOut> op_dflash_qkv_prep(
+    const MlxArray& qkv,
+    const MlxArray& q_norm,
+    const MlxArray& k_norm,
+    std::int32_t num_heads,
+    std::int32_t num_kv_heads,
+    std::int32_t head_dim,
+    std::int32_t offset,
+    float rope_theta,
+    float eps);
 
 // Milestone 8: Multimodal vision primitives (LayerNorm, GELU/tanh-GELU, cos/sin M-RoPE & 2D RoPE).
 std::unique_ptr<MlxArray> op_layer_norm(

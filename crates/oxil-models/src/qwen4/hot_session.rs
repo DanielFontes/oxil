@@ -41,7 +41,12 @@ impl Qwen4MoeModel {
                 "hot delta_tokens must not be empty".into(),
             ));
         }
-        cache.reserve_tokens(backend, &self.config, reserve_total_tokens)?;
+        cache.reserve_tokens_typed(
+            backend,
+            &self.config,
+            reserve_total_tokens,
+            self.act_is_f16(backend),
+        )?;
         let h = self.forward_delta_slice(backend, delta_tokens, 0, cache, None, None)?;
         self.finalize_hot_hidden(backend, &h, cache, None, None)
     }
@@ -69,7 +74,12 @@ impl Qwen4MoeModel {
                 "hot delta_tokens must not be empty".into(),
             ));
         }
-        cache.reserve_tokens(backend, &self.config, reserve_total_tokens)?;
+        cache.reserve_tokens_typed(
+            backend,
+            &self.config,
+            reserve_total_tokens,
+            self.act_is_f16(backend),
+        )?;
         if let Some((_, ms)) = mtp_ctx.as_mut() {
             ms.reserve(backend, self, reserve_total_tokens)?;
         }

@@ -115,4 +115,58 @@ impl MlxBackend {
             steps,
         )?)
     }
+
+    /// 2-branch speculative tree variant of [`Self::gdn_verify_multi`] (`trunk = 0..trunk_len`,
+    /// `alt = trunk_len..steps` forked from `fork_idx`) in ONE zero-overhead register-resident pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_multi_tree(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        initial_state: Option<&Tensor>,
+        steps: i32,
+        trunk_len: i32,
+        fork_idx: i32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let state_ref = initial_state.unwrap_or(q);
+        unpack_pair(raw_extra::op_gdn_verify_multi_tree(
+            &q.inner,
+            &k.inner,
+            &v.inner,
+            &g.inner,
+            &beta.inner,
+            &state_ref.inner,
+            initial_state.is_some(),
+            steps,
+            trunk_len,
+            fork_idx,
+        )?)
+    }
+
+    /// State-only partial-acceptance GDN rollback replay (`1 <= steps <= min(8, L)`): skips
+    /// loading `q` and computing/writing discarded output rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_rollback(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        initial_state: Option<&Tensor>,
+        steps: i32,
+    ) -> Result<Tensor, BackendError> {
+        let state_ref = initial_state.unwrap_or(k);
+        Ok(Tensor::from_raw(raw_extra::op_gdn_verify_rollback(
+            &k.inner,
+            &v.inner,
+            &g.inner,
+            &beta.inner,
+            &state_ref.inner,
+            initial_state.is_some(),
+            steps,
+        )?))
+    }
 }

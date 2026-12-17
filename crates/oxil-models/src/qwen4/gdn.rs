@@ -31,14 +31,14 @@ pub struct GatedDeltaNetLayer {
     pub(super) head_v_dim: usize,
     pub(super) conv_kernel_size: usize,
     eps: f32,
-    use_sigmoid_gate: bool,
+    pub(super) use_sigmoid_gate: bool,
     /// Fused `[in_proj_qkv ; in_proj_z ; in_proj_b ; in_proj_a]` (`[12352, 2048]` Q8).
     pub(super) in_proj_all: LinearWeights,
     pub(super) conv1d_weight: Tensor,
     pub(super) a_log: Tensor,
     pub(super) dt_bias: Tensor,
-    norm_weight: Tensor,
-    out_proj: LinearWeights,
+    pub(super) norm_weight: Tensor,
+    pub(super) out_proj: LinearWeights,
 }
 
 impl GatedDeltaNetLayer {
@@ -386,6 +386,33 @@ impl GatedDeltaNetLayer {
         )?;
         let flat = backend.reshape(&normed, &[batch, seq_len, value_dim])?;
         self.out_proj.forward(backend, &flat)
+    }
+
+    pub(super) fn finalize_output_fused(
+        &self,
+        backend: &MlxBackend,
+        recurrence_out: &Tensor,
+        fused: &Tensor,
+        z_offset: i32,
+        batch: i32,
+        seq_len: i32,
+    ) -> Result<Tensor, ModelError> {
+        let value_dim = to_i32(self.num_v_heads * self.head_v_dim)?;
+        let normed = backend.rms_norm_gated_fused_metal(
+            recurrence_out,
+            &self.norm_weight,
+            fused,
+            z_offset,
+            self.eps,
+            self.use_sigmoid_gate,
+        )?;
+        let flat = backend.reshape(&normed, &[batch, seq_len, value_dim])?;
+        self.out_proj.forward(backend, &flat)
+    }
+
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.in_proj_all.register_resident(backend);
+        self.out_proj.register_resident(backend);
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

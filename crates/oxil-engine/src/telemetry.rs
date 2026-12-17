@@ -353,6 +353,33 @@ impl TelemetrySink {
             comp = rec.completion_tokens,
             dec_ts = format_args!("{:.2}", rec.decode_tok_s),
             step_ms = format_args!("{:.2}", rec.step_ms),
+            d_ms = format_args!(
+                "{:.2}",
+                if rec.mtp_verify_steps > 0 {
+                    rec.mtp_draft_ms
+                        / f64::from(u32::try_from(rec.mtp_verify_steps).unwrap_or(u32::MAX))
+                } else {
+                    0.0
+                }
+            ),
+            v_ms = format_args!(
+                "{:.2}",
+                if rec.mtp_verify_steps > 0 {
+                    rec.mtp_verify_ms
+                        / f64::from(u32::try_from(rec.mtp_verify_steps).unwrap_or(u32::MAX))
+                } else {
+                    0.0
+                }
+            ),
+            c_ms = format_args!(
+                "{:.2}",
+                if rec.mtp_verify_steps > 0 {
+                    rec.mtp_commit_ms
+                        / f64::from(u32::try_from(rec.mtp_verify_steps).unwrap_or(u32::MAX))
+                } else {
+                    0.0
+                }
+            ),
             mtp_acc = format_args!("{:.3}", rec.mtp_acceptance_rate),
             al = format_args!("{:.2}", rec.spec_al),
             rollbacks = rec.mtp_rollbacks,

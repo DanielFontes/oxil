@@ -114,6 +114,19 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
     }
 }
 
+/// Coarse bit-width parsed from [`CheckpointProbe::bits_label`] (e.g. `"6-bit"` -> `Some(6)`).
+#[must_use]
+pub fn parse_bits_label(label: &str) -> Option<u8> {
+    let trimmed = label.trim().to_ascii_lowercase();
+    let prefix = trimmed
+        .strip_suffix("-bit")
+        .or_else(|| trimmed.strip_suffix("bit"))
+        .or_else(|| trimmed.strip_suffix("bpw"))?
+        .trim();
+    let int_part = prefix.split('.').next()?;
+    int_part.parse::<u8>().ok()
+}
+
 /// Returns `true` when `dir` contains `.safetensors` weights (`index.json` or single file).
 #[must_use]
 pub fn has_safetensors_weights(dir: &Path) -> bool {

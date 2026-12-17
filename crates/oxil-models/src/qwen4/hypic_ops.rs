@@ -377,24 +377,4 @@ impl Qwen4MoeModel {
         }
         last.ok_or_else(|| ModelError::InvalidShape("empty live chunk".into()))
     }
-
-    pub(super) fn run_exact_suffix(
-        &self,
-        backend: &MlxBackend,
-        remainder_first: &[TokenId],
-        remaining_chunks: &[&[TokenId]],
-        cache: &mut Qwen4Cache,
-        recomputed_tokens: &mut usize,
-    ) -> Result<Tensor, ModelError> {
-        let mut last = None;
-        if !remainder_first.is_empty() {
-            last = Some(self.run_live_chunked(backend, remainder_first, cache)?);
-            *recomputed_tokens += remainder_first.len();
-        }
-        for &chunk in remaining_chunks {
-            last = Some(self.run_live_chunked(backend, chunk, cache)?);
-            *recomputed_tokens += chunk.len();
-        }
-        last.ok_or_else(|| ModelError::InvalidShape("empty exact suffix fallback".into()))
-    }
 }

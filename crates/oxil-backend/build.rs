@@ -53,9 +53,14 @@ fn locate_mlx_root() -> Result<PathBuf, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=MLX_DIR");
     println!("cargo:rerun-if-changed=src/ffi.rs");
+    println!("cargo:rerun-if-changed=src/ffi_direct.rs");
     println!("cargo:rerun-if-changed=src/ffi_extra.rs");
     println!("cargo:rerun-if-changed=src/ffi_fitq.rs");
     println!("cargo:rerun-if-changed=cpp/bridge.hpp");
+    println!("cargo:rerun-if-changed=cpp/metal_direct.hpp");
+    println!("cargo:rerun-if-changed=cpp/metal_residency.hpp");
+    println!("cargo:rerun-if-changed=cpp/metal_direct_shaders.hpp");
+    println!("cargo:rerun-if-changed=cpp/metal_direct.mm");
     println!("cargo:rerun-if-changed=cpp/kernels.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels_fitq.hpp");
     println!("cargo:rerun-if-changed=cpp/kernels_fitq_common.hpp");
@@ -84,6 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=cpp/kernels_sampling.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_gdn_verify.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_qmv_fast.cpp");
+    println!("cargo:rerun-if-changed=cpp/kernels_moe_slab.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_dflash.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_fitq_rot_repack.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_fitq_qmv.cpp");
@@ -126,6 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file("cpp/kernels_sampling.cpp")
         .file("cpp/kernels_gdn_verify.cpp")
         .file("cpp/kernels_qmv_fast.cpp")
+        .file("cpp/kernels_moe_slab.cpp")
         .file("cpp/kernels_fitq_rot_repack.cpp")
         .file("cpp/kernels_fitq_qmv.cpp")
         .file("cpp/kernels_fitq_gemm.cpp")
@@ -138,8 +145,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         .flag_if_supported("-Wno-unused-parameter")
         .compile("oxil_mlx_bridge");
 
+    cxx_build::bridge("src/ffi_direct.rs")
+        .file("cpp/metal_direct.mm")
+        .include("cpp")
+        .flag("-isystem")
+        .flag(include_dir.to_string_lossy().as_ref())
+        .flag("-fobjc-arc")
+        .flag_if_supported("-std=c++20")
+        .flag_if_supported("-Wno-unused-parameter")
+        .compile("oxil_metal_direct");
+
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=mlx");
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=framework=IOKit");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     println!("cargo:lib_dir={}", lib_dir.display());
 

@@ -6,7 +6,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, Tq4Tensor};
 use crate::ModelError;
 use crate::config::{LayerKind, Qwen4MoeTextConfig};
 use crate::qwen4::cache_tq4::{
-    KvQuantMode, append_axis2_4d, append_tq4_4d, reserve_attention_cache, to_i32,
+    KvQuantMode, append_axis2_4d, append_tq4_4d, reserve_attention_cache_typed, to_i32,
 };
 
 const KV_ALLOC_STEP: usize = 256;
@@ -138,7 +138,19 @@ impl AttentionLayerCache {
         }
 
         let combined = match self.raw_index_tail.take() {
-            Some(tail) if self.raw_index_tail_len > 0 => backend.concat2(&tail, new_raw, 1)?,
+            Some(tail) if self.raw_index_tail_len > 0 => {
+                let tail_cap = tail.shape().get(1).copied().unwrap_or(0);
+                let active_tail = if tail_cap > self.raw_index_tail_len {
+                    backend.slice(
+                        &tail,
+                        &[0, 0, 0],
+                        &[to_i32(b)?, to_i32(self.raw_index_tail_len)?, to_i32(dim)?],
+                    )?
+                } else {
+                    tail
+                };
+                backend.concat2(&active_tail, new_raw, 1)?
+            }
             _ => new_raw.clone(),
         };
         let combined_len = self.raw_index_tail_len + add_len;
@@ -374,11 +386,24 @@ impl Qwen4Cache {
         config: &Qwen4MoeTextConfig,
         total_tokens: usize,
     ) -> Result<(), ModelError> {
+        self.reserve_tokens_typed(backend, config, total_tokens, false)
+    }
+
+    /// Same as [`Self::reserve_tokens`], specifying whether empty buffers should use `F16` (`true`)
+    /// or `BF16` (`false`) to match FP16 checkpoints cleanly.
+    pub(crate) fn reserve_tokens_typed(
+        &mut self,
+        backend: &MlxBackend,
+        config: &Qwen4MoeTextConfig,
+        total_tokens: usize,
+        act_is_f16: bool,
+    ) -> Result<(), ModelError> {
         let was_populated = self.offset() > 0;
         let mut grew = false;
         for slot in &mut self.layers {
             if let LayerCache::Attention(attn) = slot {
-                grew |= reserve_attention_cache(backend, attn, config, total_tokens)?;
+                grew |=
+                    reserve_attention_cache_typed(backend, attn, config, total_tokens, act_is_f16)?;
             }
         }
         if was_populated && grew {

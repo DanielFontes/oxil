@@ -339,7 +339,7 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused(
                     prev_inj.inner.dtype() != dt)) {
     throw std::invalid_argument("op_hc_decode_fused prev_branch/prev_inj dtype or shape mismatch");
   }
-  if (seq_len >= 3 && seq_len <= 8) {
+  if (dt != mx::float32 && seq_len >= 3 && seq_len <= 8) {
     return op_hc_decode_fused_l8(
         hyper_in, prev_branch, prev_inj, has_write, emit_updated_hyper, hc_norm,
         down_w, down_s, down_b, up_w, up_s, up_b,

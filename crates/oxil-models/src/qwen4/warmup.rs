@@ -14,6 +14,7 @@ use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::{AttentionLayerCache, GdnLayerCache, LayerCache};
 use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
 use crate::qwen4::dflash::DFlash2DraftModel;
+use crate::qwen4::dflash_config::DFlashTapMode;
 use crate::qwen4::hyper_conn::GatedResidual;
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4DecoderLayer, Qwen4MoeModel};
@@ -137,7 +138,11 @@ impl Qwen4MoeModel {
             backend.eval(&logits4)?;
         }
 
-        // 5. Optional Vision Tower (1x2x2 patches = 1 merged token -> compiles all 27 ViT blocks).
+        // 5. Optional Direct Metal 3/4 PSO warmup (`Qwen4` L=1/L=8 + `DFlash2` 1-CB) so Request #1
+        // never stalls on shader JIT inside `AdaptivePolicy` window #1.
+        self.warmup_direct_metal_path(backend, kv_mode, mtp, dflash)?;
+
+        // 6. Optional Vision Tower (1x2x2 patches = 1 merged token -> compiles all 27 ViT blocks).
         if let Some(vt) = self.vision_tower.as_ref() {
             let merge = vt.config().spatial_merge_size;
             let n_floats = merge * merge * vt.config().patch_elements();
@@ -150,6 +155,82 @@ impl Qwen4MoeModel {
         backend.synchronize()?;
         backend.clear_cache();
         Ok(t0.elapsed().as_secs_f64())
+    }
+
+    fn warmup_direct_metal_path(
+        &self,
+        backend: &MlxBackend,
+        kv_mode: KvQuantMode,
+        mtp: Option<&MtpDraftModel>,
+        dflash: Option<&DFlash2DraftModel>,
+    ) -> Result<(), ModelError> {
+        if self.resolve_direct_plan(backend)?.is_none() {
+            // Still resolve DFlash2's plan so `/health` and boot logs accurately report whether
+            // DFlash2 itself is direct-metal-ready or declined (e.g. `OXIL_NO_DIRECT_DFLASH=1`).
+            if let Some(df) = dflash {
+                let _ = df.resolve_direct_plan(self, backend)?;
+            }
+            return Ok(());
+        }
+        let mut dc = self.new_cache_with_kv_mode(kv_mode);
+        let (tap_layers, tap_mode, tap_w) = match dflash {
+            Some(df) => (
+                df.config().target_layer_ids.as_slice(),
+                df.tap_mode(),
+                df.config().target_layer_ids.len() * self.config.hidden_size,
+            ),
+            None => (&[][..], DFlashTapMode::PostNextHcMix, 0usize),
+        };
+        let toks8 = [TokenId(1); 8];
+        let mut direct_taps = None;
+        if let Some(out) = self.try_forward_verify_direct(
+            backend,
+            &toks8,
+            8,
+            0,
+            &mut dc,
+            tap_layers,
+            tap_mode,
+            true,
+            mtp.is_some(),
+        )? {
+            direct_taps = self.commit_verify_direct(
+                backend,
+                &mut dc,
+                &out.state,
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                tap_w,
+                false,
+            )?;
+        }
+        // Second L=8 call exercises greedy tile-argmax + `pooled_blocks > 0` QSA path.
+        if let Some(out) = self.try_forward_verify_direct(
+            backend, &toks8, 8, 0, &mut dc, tap_layers, tap_mode, false, false,
+        )? {
+            let _ =
+                self.commit_verify_direct(backend, &mut dc, &out.state, &[0, 1], tap_w, false)?;
+        }
+        // Single-token L=1 direct path warmup.
+        let _ = self.try_forward_decode_one_direct(backend, TokenId(1), &mut dc, false)?;
+        if let Some(df) = dflash
+            && df.resolve_direct_plan(self, backend)?.is_some()
+        {
+            let mut ring = df.new_ring();
+            let raw_arg = direct_taps
+                .as_ref()
+                .map(|(_, raw, f16, n)| (*raw, *f16, *n));
+            let _ = df.try_propose_block_direct_raw(
+                self,
+                backend,
+                TokenId(1),
+                &mut ring,
+                raw_arg,
+                0.0,
+                &[],
+            )?;
+            drop(direct_taps);
+        }
+        Ok(())
     }
 
     pub(super) fn representative_layer_indices(&self) -> Vec<usize> {

@@ -155,6 +155,18 @@ pub(crate) fn reserve_attention_cache(
     config: &Qwen4MoeTextConfig,
     total_tokens: usize,
 ) -> Result<bool, ModelError> {
+    reserve_attention_cache_typed(backend, attn, config, total_tokens, false)
+}
+
+/// Same as [`reserve_attention_cache`], selecting `F16` (`act_is_f16 = true`) or `BF16` (`false`)
+/// for newly allocated non-TQ4 KV, pooled QSA, and `Quest` buffers at `offset == 0`.
+pub(crate) fn reserve_attention_cache_typed(
+    backend: &MlxBackend,
+    attn: &mut AttentionLayerCache,
+    config: &Qwen4MoeTextConfig,
+    total_tokens: usize,
+    act_is_f16: bool,
+) -> Result<bool, ModelError> {
     if total_tokens == 0 {
         return Ok(false);
     }
@@ -204,6 +216,13 @@ pub(crate) fn reserve_attention_cache(
         return Ok(grew);
     }
 
+    let alloc_act = |shape: &[i32]| -> Result<Tensor, ModelError> {
+        if act_is_f16 {
+            Ok(backend.zeros_f16(shape)?)
+        } else {
+            Ok(backend.zeros_bf16(shape)?)
+        }
+    };
     let n_kv = to_i32(config.num_key_value_heads)?;
     let d = to_i32(config.head_dim)?;
     let cap_kv_i = to_i32(cap_kv)?;
@@ -221,17 +240,17 @@ pub(crate) fn reserve_attention_cache(
             });
         }
         _ => {
-            attn.keys = Some(backend.zeros_bf16(&[1, n_kv, cap_kv_i, d])?);
-            attn.values = Some(backend.zeros_bf16(&[1, n_kv, cap_kv_i, d])?);
+            attn.keys = Some(alloc_act(&[1, n_kv, cap_kv_i, d])?);
+            attn.values = Some(alloc_act(&[1, n_kv, cap_kv_i, d])?);
         }
     }
     let idx_dim = to_i32(config.indexer_head_dim)?;
     if cap_blk > 0 {
-        attn.pooled_index_keys = Some(backend.zeros_bf16(&[1, 1, to_i32(cap_blk)?, idx_dim])?);
+        attn.pooled_index_keys = Some(alloc_act(&[1, 1, to_i32(cap_blk)?, idx_dim])?);
     }
     if cap_pages > 0 {
         let bound_dim = idx_dim * 2 + 32;
-        attn.quest_bounds = Some(backend.zeros_bf16(&[1, 1, to_i32(cap_pages)?, bound_dim])?);
+        attn.quest_bounds = Some(alloc_act(&[1, 1, to_i32(cap_pages)?, bound_dim])?);
     }
     Ok(true)
 }

@@ -410,3 +410,28 @@ fn agent_kind_parse_rejects_unknown_tokens() {
     assert_eq!(AgentKind::parse("unknown-tool"), None);
     assert_eq!(AgentKind::parse("opencodex"), None);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_macos_host_probes_succeed_without_path_dependency() {
+    let ram = crate::discover::unified_ram_bytes();
+    assert!(
+        ram.is_some_and(|b| b >= 4 * 1024 * 1024 * 1024),
+        "expected unified_ram_bytes >= 4 GiB, got {ram:?}"
+    );
+    let chip = crate::discover::sysctl_string("machdep.cpu.brand_string");
+    assert!(
+        chip.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty CPU brand string, got {chip:?}"
+    );
+    let model = crate::discover::sysctl_string("hw.model");
+    assert!(
+        model.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty hw.model, got {model:?}"
+    );
+    let os = crate::discover::macos_version();
+    assert!(
+        os.as_deref().is_some_and(|s| s.contains('.')),
+        "expected dotted macOS version, got {os:?}"
+    );
+}

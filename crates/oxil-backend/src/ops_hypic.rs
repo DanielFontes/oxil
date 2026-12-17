@@ -148,6 +148,40 @@ impl MlxBackend {
         Ok((sorted_x, sorted_idx, inv_order))
     }
 
+    /// 1-launch small-batch (`B = 1, L <= 8, L * top_k <= 64`) fused `MoE` router softmax,
+    /// normalized top-K selection (bit-exact with `L = 1` decode tie-breaking), stable expert
+    /// rank-sort, inverse permutation, and vectorized `x` gather.
+    pub fn moe_route_and_sort_small(
+        &self,
+        x: &Tensor,
+        router_logits: &Tensor,
+        top_k: i32,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), BackendError> {
+        let mut raw_out =
+            raw_extra::op_moe_route_and_sort_small(&x.inner, &router_logits.inner, top_k)?;
+        let sorted_x = Tensor::from_raw(raw_extra::moe_sort_take_x(
+            raw_out
+                .as_mut()
+                .ok_or_else(|| BackendError::InvalidShape("null MoeSortOut".into()))?,
+        ));
+        let sorted_idx = Tensor::from_raw(raw_extra::moe_sort_take_idx(
+            raw_out
+                .as_mut()
+                .ok_or_else(|| BackendError::InvalidShape("null MoeSortOut".into()))?,
+        ));
+        let inv_order = Tensor::from_raw(raw_extra::moe_sort_take_inv(
+            raw_out
+                .as_mut()
+                .ok_or_else(|| BackendError::InvalidShape("null MoeSortOut".into()))?,
+        ));
+        let scores = Tensor::from_raw(raw_extra::moe_sort_take_scores(
+            raw_out
+                .as_mut()
+                .ok_or_else(|| BackendError::InvalidShape("null MoeSortOut".into()))?,
+        ));
+        Ok((sorted_x, sorted_idx, inv_order, scores))
+    }
+
     /// Fused prefill `MoE` unsort + top-k weighted sum + sigmoid-gated shared expert addition.
     pub fn moe_unsort_combine_prefill(
         &self,
