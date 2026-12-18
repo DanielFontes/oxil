@@ -31,7 +31,7 @@ const char* kProfNames[kProfCount] = {
 };
 
 struct Q4EmbedParams {
-  std::uint32_t tok_ids[16];
+  std::uint32_t tok_ids[32];
   std::uint32_t L;
   std::uint32_t H;
   std::uint32_t HC;
@@ -97,73 +97,180 @@ void oxil_stage_prof_mark(OxilCommandStream& s, OxilProfStage st, int min_mode) 
   s.begin();
 }
 
-bool oxil_metal_qwen4_selftest() {
-  try {
-    @autoreleasepool {
-      @try {
-        if (!OxilContext::instance().device()) return false;
-        for (bool f16 : {false, true}) {
-          if (!get_q4_hc_pso("oxil_q4_embed_tile", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_hc_inject_norm", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_hc_inject_only", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_hc_down_silu_inject", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_hc_mix_streams", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_ple_gate_norm", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_ple_conv_add", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_ple_commit_state", f16)) return false;
-          if (!get_q4_hc_pso("oxil_q4_copy_col_slice", f16)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_l12", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_prep", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_prep_d128", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_verify", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_l8", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate_d128", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_commit_state", f16)) return false;
-          if (!get_q4_gdn_pso("oxil_q4_gdn_commit_conv", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_prep_scatter", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_gate", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_pool_step", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_compact_alt", f16)) return false;
-          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", f16)) return false;
-          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", f16)) return false;
-          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", f16)) return false;
-          if (!get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16)) return false;
-          if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", f16)) return false;
-          if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", f16)) return false;
-          if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", f16)) return false;
-          if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_p2", f16)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_route_pack", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_route_pack_256", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_gu_small", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_gu_big", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_down_small", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_down_big", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_moe_pso("oxil_q4_moe_combine", f16, 4u, 64u, 4u, 64u)) return false;
+int oxil_stage_prof_mode() noexcept {
+  return oxil_profile_stages_mode();
+}
+
+void oxil_stage_prof_set(OxilStageProf* prof) noexcept {
+  g_stage_prof = prof;
+}
+
+void oxil_stage_prof_dump(const OxilStageProf& prof, std::uint32_t L, int mode) {
+  double sum_ms = 0.0;
+  for (std::uint32_t i = 0; i < kProfCount; ++i) sum_ms += prof.ms[i];
+  std::fprintf(stderr, "[oxil-prof] L=%u SPLIT(m=%d) sum=%.2fms |", L, mode, sum_ms);
+  for (std::uint32_t i = 0; i < kProfCount; ++i) {
+    if (prof.calls[i] > 0u) {
+      std::fprintf(stderr, " %s=%.2f(%.1f%%)", kProfNames[i], prof.ms[i],
+                   sum_ms > 0.0 ? (100.0 * prof.ms[i] / sum_ms) : 0.0);
+    }
+  }
+  std::fprintf(stderr, "\n");
+}
+
+void encode_q4_embed_tokens(
+    OxilCommandStream& stream,
+    const Qwen4PlanDesc& plan,
+    const std::uint32_t* tok_ids,
+    std::uint32_t L,
+    const BufRef& hyper_out) {
+  const std::uint32_t H = plan.hidden_size;
+  const std::uint32_t HC = plan.hc_count;
+  const bool f16 = plan.act_is_f16;
+  if (plan.embed_tokens.kind >= 4u) {
+    encode_q4_fitq_embed(stream, plan.embed_tokens, tok_ids, L, H, HC, hyper_out, f16);
+    stream.barrier();
+    return;
+  }
+  Q4EmbedParams ep{};
+  for (std::uint32_t i = 0; i < L; ++i) {
+    if (tok_ids[i] >= plan.vocab_size) {
+      throw std::invalid_argument("oxil-metal: embed token id out of vocab_size bounds");
+    }
+    ep.tok_ids[i] = tok_ids[i];
+  }
+  ep.L = L; ep.H = H; ep.HC = HC;
+  ep.bits = plan.embed_tokens.bits;
+  ep.gs = plan.embed_tokens.group_size;
+  ep.is_f16 = plan.embed_tokens.is_f16 ? 1u : 0u;
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_embed_tile", f16));
+  stream.set_buffer(BufRef{plan.embed_tokens.w_buf, plan.embed_tokens.w_off, 0}, 0);
+  stream.set_buffer(BufRef{plan.embed_tokens.s_buf, plan.embed_tokens.s_off, 0}, 1);
+  stream.set_buffer(BufRef{plan.embed_tokens.b_buf, plan.embed_tokens.b_off, 0}, 2);
+  stream.set_buffer(hyper_out, 3);
+  stream.set_bytes(&ep, sizeof(ep), 4);
+  stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+}
+
+void encode_q4_lm_head_and_argmax(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L,
+    std::uint64_t logits_out_buf,
+    std::uint64_t logits_out_off,
+    const BufRef& argmax_shared,
+    bool compute_argmax) {
+  const std::uint32_t H = plan.hidden_size;
+  const std::uint32_t V = plan.vocab_size;
+  const bool f16 = plan.act_is_f16;
+  const std::uint32_t lm_flags = (f16 ? 1u : 0u) | (plan.lm_head.is_f16 ? 2u : 0u) | (f16 ? 4u : 0u);
+  if (logits_out_buf == 0ULL && plan.lm_head.kind == 1u && plan.lm_head.bits > 0u) {
+    encode_lm_head_argmax(
+        stream, arena, sc.mixed_in,
+        BufRef{plan.lm_head.w_buf, plan.lm_head.w_off, 0},
+        BufRef{plan.lm_head.s_buf, plan.lm_head.s_off, 0},
+        BufRef{plan.lm_head.b_buf, plan.lm_head.b_off, 0},
+        L, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags);
+    return;
+  }
+  const BufRef lg_dst = (logits_out_buf != 0ULL)
+      ? BufRef{logits_out_buf, logits_out_off, 0}
+      : arena.alloc_scratch(static_cast<std::uint64_t>(L) * V * 2ULL);
+  encode_q4_linear(stream, arena, plan.lm_head, sc.mixed_in, lg_dst, L, sc, f16, f16);
+  if (compute_argmax) {
+    stream.barrier();
+    struct { std::uint32_t V; std::uint32_t is_f16; } ap{V, f16 ? 1u : 0u};
+    id<MTLComputePipelineState> apso = OxilContext::instance().get_pipeline(
+        "oxil_q4_argmax_rows_v2", kQ4ArgmaxRowsSrc, "oxil_q4_argmax_rows", 31u);
+    stream.set_pipeline(apso);
+    stream.set_buffer(lg_dst, 0);
+    stream.set_buffer(argmax_shared, 1);
+    stream.set_bytes(&ap, sizeof(ap), 2);
+    stream.dispatch(MTLSizeMake(L, 1, 1), MTLSizeMake(256, 1, 1));
+  }
+}
+
+Qwen4TreeMeta build_qwen4_tree_meta(rust::Slice<const std::int8_t> parents) {
+  const std::uint32_t L = static_cast<std::uint32_t>(parents.size());
+  if (L == 0u || L > 16u || parents[0] != -1) {
+    throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid tree parent root");
+  }
+  Qwen4TreeMeta m{};
+  m.L = L;
+  std::uint8_t depth[16] = {};
+  std::uint16_t mask[16] = {};
+  std::uint8_t load_s[16], save_s[16], rem_ch[16] = {};
+  std::int8_t slot_of[16];
+  bool slot_busy[4] = {};
+  std::fill(std::begin(load_s), std::end(load_s), std::uint8_t{0xFFu});
+  std::fill(std::begin(save_s), std::end(save_s), std::uint8_t{0xFFu});
+  std::fill(std::begin(slot_of), std::end(slot_of), std::int8_t{-1});
+
+  mask[0] = 1u;
+  for (std::uint32_t i = 1u; i < L; ++i) {
+    const std::int8_t p = parents[i];
+    if (p < 0 || static_cast<std::uint32_t>(p) >= i) {
+      throw std::invalid_argument("oxil_metal_qwen4_forward_step parent must satisfy 0 <= p < i");
+    }
+    const std::uint32_t pu = static_cast<std::uint32_t>(p);
+    if (pu != i - 1u) m.is_tree = true;
+    depth[i] = static_cast<std::uint8_t>(depth[pu] + 1u);
+    mask[i] = static_cast<std::uint16_t>(mask[pu] | (1u << i));
+    ++rem_ch[pu];
+  }
+  for (std::uint32_t i = 0u; i < L; ++i) {
+    if (i > 0u) {
+      const std::uint32_t pu = static_cast<std::uint32_t>(parents[i]);
+      if (pu != i - 1u) {
+        if (slot_of[pu] < 0) {
+          throw std::invalid_argument("oxil_metal_qwen4_forward_step missing fork slot for parent");
         }
-        if (!oxil_metal_fitq_selftest()) return false;
-        OxilContext::instance().flush_binary_archive();
-        return true;
-      } @catch (...) {
-        return false;
+        load_s[i] = static_cast<std::uint8_t>(slot_of[pu]);
+      }
+      --rem_ch[pu];
+      if (rem_ch[pu] == 0u && slot_of[pu] >= 0) {
+        slot_busy[slot_of[pu]] = false;
+        slot_of[pu] = -1;
       }
     }
-  } catch (...) {
-    return false;
+    const bool need_save = (rem_ch[i] >= 2u) ||
+        (rem_ch[i] == 1u && (i + 1u >= L || static_cast<std::uint32_t>(parents[i + 1u]) != i));
+    if (need_save) {
+      int chosen = -1;
+      for (int s = 0; s < 4; ++s) {
+        if (!slot_busy[s]) { chosen = s; break; }
+      }
+      if (chosen < 0) {
+        throw std::invalid_argument("oxil_metal_qwen4_forward_step tree exceeds 4 live fork slots");
+      }
+      slot_busy[chosen] = true;
+      slot_of[i] = static_cast<std::int8_t>(chosen);
+      save_s[i] = static_cast<std::uint8_t>(chosen);
+      if (static_cast<std::uint32_t>(chosen + 1) > m.max_fork_slots) {
+        m.max_fork_slots = static_cast<std::uint32_t>(chosen + 1);
+      }
+    }
   }
+  for (std::uint32_t i = 0u; i < 16u; ++i) {
+    const std::uint32_t pv = (i < L) ? static_cast<std::uint8_t>(parents[i]) : 0xFFu;
+    const std::uint32_t sh = (i & 3u) * 8u;
+    m.parent_packed[i >> 2u] |= pv << sh;
+    m.depth_packed[i >> 2u] |= static_cast<std::uint32_t>(depth[i]) << sh;
+    m.load_packed[i >> 2u] |= static_cast<std::uint32_t>(load_s[i]) << sh;
+    m.save_packed[i >> 2u] |= static_cast<std::uint32_t>(save_s[i]) << sh;
+    m.mask_packed[i >> 1u] |= static_cast<std::uint32_t>(mask[i]) << ((i & 1u) * 16u);
+  }
+  return m;
 }
 
 Qwen4StepOut oxil_metal_qwen4_forward_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> tok_ids,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    rust::Slice<const std::int8_t> parents,
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
@@ -180,11 +287,14 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   const std::uint32_t L = static_cast<std::uint32_t>(tok_ids.size());
   if (n_layers == 0 || caches.size() != n_layers || L == 0 || L > 16u ||
-      trunk_len == 0 || trunk_len > L || (trunk_len < L && fork_idx >= trunk_len) ||
-      (in_place_commit && trunk_len < L) ||
+      parents.size() != L ||
       plan.hc_count == 0 || plan.hc_count > 8u ||
       plan.final_hc.hc_lowrank + plan.hc_count > 1024u) {
     throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid layer/batch/tree dimensions");
+  }
+  const Qwen4TreeMeta tree = build_qwen4_tree_meta(parents);
+  if (in_place_commit && tree.is_tree) {
+    throw std::invalid_argument("oxil_metal_qwen4_forward_step in_place_commit requires linear chain");
   }
 
   @autoreleasepool {
@@ -209,7 +319,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     std::uint32_t max_ni = 512u, max_sh_ni = 512u, max_topk = 8u;
     std::uint32_t max_nq = 16u, max_hd = 256u, max_k = HC * H;
     std::uint32_t n_gdn = 0u;
-    bool has_fitq = false, has_fitq_moe = false;
+    bool has_fitq = false, has_fitq_moe = false, has_sep_shared = false;
     std::uint64_t max_fitq_partial = 0ULL;
     auto scan_lin = [&](const DFlashLinearDesc& l) {
       max_k = std::max(max_k, l.in_features);
@@ -245,8 +355,11 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         throw std::invalid_argument("oxil_metal_qwen4_forward_step HC lowrank exceeds 1024");
       }
       if (ly.ple.present) {
-        if (ly.ple.state_len > 16u) {
-          throw std::invalid_argument("oxil_metal_qwen4_forward_step PLE state_len > 16");
+        if (ly.ple.state_len > 16u ||
+            (ly.ple.kernel_size > 0u &&
+             static_cast<std::uint64_t>(ly.ple.kernel_size - 1u) * ly.ple.dilation !=
+                 ly.ple.state_len)) {
+          throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid PLE conv geometry");
         }
         scan_parts(ly.ple.kv_proj);
         if (!ly.ple.kv_proj.empty()) {
@@ -254,8 +367,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
           max_k = std::max(max_k, parts_out(ly.ple.kv_proj));
         }
       }
+      const std::uint32_t sh_ni = ly.moe.sh_gate_up.out_features / 2u;
       max_ni = std::max(max_ni, ly.moe.intermediate_size);
-      max_sh_ni = std::max(max_sh_ni, ly.moe.sh_gate_up.out_features / 2u);
+      max_sh_ni = std::max(max_sh_ni, sh_ni);
       max_topk = std::max(max_topk, ly.moe.top_k);
       scan_lin(ly.moe.router);
       if (!ly.moe.has_packed_sg) scan_lin(ly.moe.sh_gate);
@@ -264,12 +378,20 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       if (ly.moe.rt_gate_up.kind == 2u || ly.moe.rt_down.kind == 2u) {
         has_fitq = true;
         has_fitq_moe = true;
+      } else if (ly.moe.rt_gate_up.kind != 1u || ly.moe.rt_down.kind != 1u ||
+                 ly.moe.sh_gate_up.kind != 1u || ly.moe.sh_down.kind != 1u ||
+                 ly.moe.sh_gate_up.bits == 0u || ly.moe.sh_down.bits == 0u ||
+                 sh_ni != ly.moe.intermediate_size) {
+        has_sep_shared = true;
       }
       if (ly.is_full_attn) {
         if (ly.qsa.idx_heads > 8u || ly.qsa.idx_dim != 128u || ly.qsa.compress_ratio != 4u ||
             ly.qsa.head_dim == 0u || ly.qsa.head_dim > 256u || ly.qsa.block_topk == 0u ||
             ly.qsa.block_topk > 512u || lc.quest_page_topk > 1024u || lc.raw_tail_len >= 4u ||
             lc.kv_offset + L > lc.kv_cap ||
+            (lc.quest_page_topk > 0u && lc.quest_buf != 0ULL && lc.quest_page_blocks == 0u) ||
+            static_cast<std::uint64_t>(lc.pooled_blocks) * ly.qsa.compress_ratio + lc.raw_tail_len !=
+                lc.kv_offset ||
             (lc.kv_is_tq4 && (ly.qsa.head_dim != 256u || ly.qsa.num_heads != ly.qsa.num_kv_heads * 8u))) {
           throw std::invalid_argument("oxil_metal_qwen4_forward_step QSA/Quest bounds exceeded");
         }
@@ -312,7 +434,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     const std::uint64_t fitq_moe_bytes = has_fitq_moe
         ? (max_p * max_ni * 2ULL + max_p * H * 4ULL
            + static_cast<std::uint64_t>(L) * (3ULL * max_sh_ni + H) * 2ULL + 65536ULL)
-        : 0ULL;
+        : (has_sep_shared
+               ? (static_cast<std::uint64_t>(L) * 3ULL * max_sh_ni * 2ULL + 4096ULL)
+               : 0ULL);
     const std::uint64_t lm_tile_bytes =
         static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>((V + 15u) / 16u) * 8ULL;
     const std::uint64_t priv_need =
@@ -335,7 +459,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.hc_raw_down = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 1024ULL * 2ULL);
     sc.hc_mix = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 1024ULL * 2ULL);
     sc.hc_up = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * H * 2ULL);
-    sc.hc_parts = arena.alloc_scratch(16ULL * 8ULL * 260ULL * 4ULL);
+    sc.hc_parts = arena.alloc_scratch(16ULL * 32ULL * 260ULL * 4ULL);
     sc.inj_a = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * 2ULL);
     sc.inj_b = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * 2ULL);
     sc.mixed_in = arena.alloc_scratch(static_cast<std::uint64_t>(L) * H * 2ULL);
@@ -363,15 +487,16 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.moe_rlogits = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 520ULL * 2ULL);
     sc.moe_sh_in = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 16ULL * 2ULL);
     sc.moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 16ULL * 2ULL);
-    sc.moe_slot_info = arena.alloc_scratch(512ULL * 4ULL);
-    sc.moe_slot_w = arena.alloc_scratch(128ULL * 4ULL);
-    sc.moe_meta_s = arena.alloc_scratch(129ULL * 3ULL * 4ULL);
-    sc.moe_meta_b = arena.alloc_scratch(48ULL * 3ULL * 4ULL);
-    sc.moe_indirect = arena.alloc_scratch(12ULL * 4ULL);
-    sc.moe_act = arena.alloc_scratch(144ULL * max_ni * 2ULL);
-    sc.moe_slots = arena.alloc_scratch(144ULL * H * 2ULL);
-    sc.x_mma = arena.alloc_scratch(16ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
-    sc.x_unscale = arena.alloc_scratch(64ULL);
+    sc.moe_slot_info = arena.alloc_scratch(1024ULL * 4ULL);
+    sc.moe_slot_w = arena.alloc_scratch(256ULL * 4ULL);
+    sc.moe_meta_s = arena.alloc_scratch(258ULL * 3ULL * 4ULL);
+    sc.moe_meta_b = arena.alloc_scratch(96ULL * 3ULL * 4ULL);
+    sc.moe_meta_b16 = arena.alloc_scratch(36ULL * 3ULL * 4ULL);
+    sc.moe_indirect = arena.alloc_scratch(18ULL * 4ULL);
+    sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
+    sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
+    sc.x_mma = arena.alloc_scratch(32ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
+    sc.x_unscale = arena.alloc_scratch(128ULL);
     sc.concat_tmp = arena.alloc_scratch(static_cast<std::uint64_t>(L) * std::max<std::uint64_t>(max_gdn_fs, max_k) * 2ULL + 4096ULL);
     sc.taps_out = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
     const BufRef taps_kept = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
@@ -392,10 +517,16 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       sc.fitq_moe_sh_act = arena.alloc_scratch(static_cast<std::uint64_t>(L) * max_sh_ni * 2ULL);
       sc.fitq_moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(L) * H * 2ULL);
       sc.fitq_moe_sh_gate = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 4ULL);
+    } else if (has_sep_shared) {
+      sc.fitq_moe_sh_gu = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 2ULL * max_sh_ni * 2ULL);
+      sc.fitq_moe_sh_act = arena.alloc_scratch(static_cast<std::uint64_t>(L) * max_sh_ni * 2ULL);
     }
 
     rt.snap.gen = 0ULL;
     rt.snap.L = L;
+    for (std::uint32_t i = 0; i < 16u; ++i) {
+      rt.snap.parents[i] = (i < L) ? parents[i] : std::int8_t{-1};
+    }
     rt.snap.total_taps = total_taps;
     rt.snap.H = H;
     rt.snap.act_is_f16 = f16;
@@ -451,6 +582,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     if (kick_end > 0u) {
       kick_stream.begin();
       body_stream.begin();
+      if (both_m4) {
+        // Pure GPU-side cross-CB barrier on the shared MTL4CommandQueue (zero MTLSharedEvent round-trip!).
+        body_stream.barrier_queue_dispatch();
+      }
       rt.attach_transient_residency(
           kick_stream, &body_stream, caches, ple_emb_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
     } else {
@@ -461,25 +596,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     OxilCommandStream* cur_s = (kick_end > 0u) ? &kick_stream : &body_stream;
 
     // 1. Embed `tok_ids[0..L)` and tile across `HC` streams -> `hyper_a`.
-    if (plan.embed_tokens.kind >= 4u) {
-      encode_q4_fitq_embed(*cur_s, plan.embed_tokens, tok_ids.data(), L, H, HC, hyper_a, f16);
-      cur_s->barrier();
-    } else {
-      Q4EmbedParams ep{};
-      for (std::uint32_t i = 0; i < L; ++i) ep.tok_ids[i] = tok_ids[i];
-      ep.L = L; ep.H = H; ep.HC = HC;
-      ep.bits = plan.embed_tokens.bits;
-      ep.gs = plan.embed_tokens.group_size;
-      ep.is_f16 = plan.embed_tokens.is_f16 ? 1u : 0u;
-      cur_s->set_pipeline(get_q4_hc_pso("oxil_q4_embed_tile", f16));
-      cur_s->set_buffer(BufRef{plan.embed_tokens.w_buf, plan.embed_tokens.w_off, 0}, 0);
-      cur_s->set_buffer(BufRef{plan.embed_tokens.s_buf, plan.embed_tokens.s_off, 0}, 1);
-      cur_s->set_buffer(BufRef{plan.embed_tokens.b_buf, plan.embed_tokens.b_off, 0}, 2);
-      cur_s->set_buffer(hyper_a, 3);
-      cur_s->set_bytes(&ep, sizeof(ep), 4);
-      cur_s->dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(256, 1, 1));
-      cur_s->barrier();
-    }
+    encode_q4_embed_tokens(*cur_s, plan, tok_ids.data(), L, hyper_a);
     oxil_stage_prof_mark(*cur_s, kProfEmbed);
 
     auto find_tap_slot = [&](std::uint32_t target_layer) -> std::int32_t {
@@ -508,7 +625,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         if (has_pending) cap_done = true;
         encode_q4_ple_block(
             *cur_s, arena, plan, ly, lc, sc, cur_hyper, alt_hyper, has_pending,
-            L, trunk_len, fork_idx, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
+            tree, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
             prev_cap, in_place_commit);
         oxil_stage_prof_mark(*cur_s, kProfPle);
       }
@@ -524,10 +641,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
 
       if (!ly.is_full_attn) {
         encode_q4_gdn_branch(
-            *cur_s, arena, plan, ly, lc, rt.snap.gdn[li], sc, L, trunk_len, fork_idx, in_place_commit);
+            *cur_s, arena, plan, ly, lc, rt.snap.gdn[li], sc, tree, in_place_commit);
       } else {
         encode_q4_qsa_branch(
-            *cur_s, arena, plan, ly, lc, rt.snap.qsa_raw_k_idx[li], sc, L, trunk_len, fork_idx, in_place_commit);
+            *cur_s, arena, plan, ly, lc, rt.snap.qsa_raw_k_idx[li], sc, tree, in_place_commit);
       }
 
       encode_q4_hc_block(
@@ -555,34 +672,11 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     oxil_stage_prof_mark(*cur_s, kProfFinalHc);
 
     // 4. Fused lm_head + tile-argmax (32 B shared!) OR full logits when requested.
-    const std::uint32_t lm_flags = (f16 ? 1u : 0u) | (plan.lm_head.is_f16 ? 2u : 0u) | (f16 ? 4u : 0u);
     const bool wrote_argmax = !(in_place_commit && logits_out_buf != 0ULL);
-    if (logits_out_buf == 0ULL && plan.lm_head.kind == 1u && plan.lm_head.bits > 0u) {
-      encode_lm_head_argmax(
-          *cur_s, arena, sc.mixed_in,
-          BufRef{plan.lm_head.w_buf, plan.lm_head.w_off, 0},
-          BufRef{plan.lm_head.s_buf, plan.lm_head.s_off, 0},
-          BufRef{plan.lm_head.b_buf, plan.lm_head.b_off, 0},
-          L, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags);
-    } else {
-      const BufRef lg_dst = (logits_out_buf != 0ULL)
-          ? BufRef{logits_out_buf, logits_out_off, 0}
-          : arena.alloc_scratch(static_cast<std::uint64_t>(L) * V * 2ULL);
-      encode_q4_linear(*cur_s, arena, plan.lm_head, sc.mixed_in, lg_dst, L, sc, f16, f16);
-      if (wrote_argmax) {
-        cur_s->barrier();
-        struct { std::uint32_t V; std::uint32_t is_f16; } ap{V, f16 ? 1u : 0u};
-        id<MTLComputePipelineState> apso = OxilContext::instance().get_pipeline(
-            "oxil_q4_argmax_rows_v2", kQ4ArgmaxRowsSrc, "oxil_q4_argmax_rows", 31u);
-        cur_s->set_pipeline(apso);
-        cur_s->set_buffer(lg_dst, 0);
-        cur_s->set_buffer(argmax_shared, 1);
-        cur_s->set_bytes(&ap, sizeof(ap), 2);
-        cur_s->dispatch(MTLSizeMake(L, 1, 1), MTLSizeMake(256, 1, 1));
-      }
-    }
+    encode_q4_lm_head_and_argmax(
+        *cur_s, arena, plan, sc, L, logits_out_buf, logits_out_off, argmax_shared, wrote_argmax);
 
-    if (kick_end > 0u) {
+    if (kick_end > 0u && !both_m4) {
       body_stream.wait_for(kick_stream);
     }
     body_stream.commit_and_wait();
@@ -590,6 +684,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       kick_stream.wait_and_check_committed();
     }
     stream_guard.armed = false;
+    rt.transient_res.clear_step();
     if (prof_split) {
       stage_prof.ms[kProfLmHead] += body_stream.last_gpu_ms();
       stage_prof.calls[kProfLmHead] += 1u;

@@ -7,14 +7,20 @@ pub mod code;
 pub mod container;
 mod container_checks;
 mod container_validate;
+pub mod encode_bits;
+pub mod encode_matrix;
+pub mod encode_trellis;
 pub mod json_scan;
 pub mod loader;
 mod loader_moe;
 pub mod mmap_table;
 pub mod oqh;
+pub mod oqh_writer;
 pub mod rotation;
 pub mod sha256;
 pub mod weights;
+pub mod writer;
+mod writer_schema;
 
 pub use code::{
     TrellisCode, check_ring_pad_bits, decode_packed_rows, decode_ring, decode_tile, f16_is_finite,
@@ -25,18 +31,32 @@ pub use container::{
     DecodedFitqTensor, FITQ_CONTAINER_VERSION, FITQ_MAGIC, FitqDrafterMeta, FitqFile, FitqHeader,
     FitqNames, FitqPartSpan, FitqSourceFile, FitqTensorKind, FitqTensorRecord,
 };
+pub use encode_bits::{
+    EncodedU8Rows, FITQ_MAX_SCALE_F16, FITQ_MIN_SCALE_F16, best_f16_ls_scale, encode_plain8_matrix,
+    encode_u8_rows, f32_to_f16_rne, f32_to_fitq_scale_f16, pack_coarse_syms, pack_fine_quads,
+};
+pub use encode_matrix::{
+    CpuTrellisBackend, EncodedPackedMatrix, EncodedPackedRows, FitqTileBackend,
+    MetalTrellisBackend, encode_packed_matrix, encode_packedrow_table,
+};
+pub use encode_trellis::{FitqEffort, TrellisScratch, encode_ring, encode_tile};
 pub use loader::FitqWeightSource;
-pub use mmap_table::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
+pub(crate) use mmap_table::decode_fitq_ram_rows;
+pub use mmap_table::{
+    MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows, gather_sharded_fitq_rows_shaped,
+};
 pub use oqh::{
     OqhConfig, OqhTensorSpec, deduce_oqh_v2_spec, dequantize_oqh_v2_dense_cpu,
     validate_no_oqh_v1_keys,
 };
+pub use oqh_writer::OqhV2ShardWriter;
 pub use rotation::{
-    FitqExactDType, f8_e4m3_to_f32, f8_e5m2_to_f32, fwht_f64_in_place, rowwise_ok, unpack_signs,
-    unrotate_f64_to_f32,
+    FitqExactDType, f8_e4m3_to_f32, f8_e5m2_to_f32, fwht_f64_in_place, generate_signs, pack_signs,
+    rotate_f64_to_f32, rowwise_ok, unpack_signs, unrotate_f64_to_f32,
 };
 pub(crate) use weights::TrellisWarmupSig;
 pub use weights::{
     Plain8Linear, TrellisLinear, TrellisMixedSwitchLinear, TrellisSwitchLinear,
     hash_u32_slice_blake3,
 };
+pub use writer::{FitqStreamWriter, FitqWriterBuilder};

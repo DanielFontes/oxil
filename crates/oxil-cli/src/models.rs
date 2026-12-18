@@ -9,8 +9,8 @@ use crate::client;
 use crate::configs;
 use crate::discover::{
     dir_size_bytes, expand_tilde, find_in_path, format_bytes, home_dir, is_dflash_dir,
-    list_dflash_checkpoints, list_qwen4_checkpoints, normalize_checkpoint_path, resolve_dflash_dir,
-    resolve_model_dir, same_path, unified_ram_bytes,
+    is_mistral5_dir, list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints,
+    normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir, same_path, unified_ram_bytes,
 };
 use crate::server::{self, ServerConfig};
 use crate::user_config;
@@ -28,9 +28,20 @@ struct CheckpointMeta {
     probe: CheckpointProbe,
 }
 
-/// Lists all discovered `Qwen4` base models and `DFlash2` draft models on this Mac.
+/// Lists all discovered `Qwen4`, `Mistral 5`, and `DFlash2` checkpoints on this Mac.
 pub fn cmd_list(cfg: &ServerConfig) {
-    let base_paths = collect_with_pinned(list_qwen4_checkpoints(), cfg.model_dir.as_ref());
+    let pinned_is_m5 = cfg
+        .model_dir
+        .as_deref()
+        .is_some_and(|p| normalize_checkpoint_path(p).is_ok_and(|n| is_mistral5_dir(&n)));
+    let base_paths = collect_with_pinned(
+        list_qwen4_checkpoints(),
+        (!pinned_is_m5).then_some(cfg.model_dir.as_ref()).flatten(),
+    );
+    let m5_paths = collect_with_pinned(
+        list_mistral5_checkpoints(),
+        pinned_is_m5.then_some(cfg.model_dir.as_ref()).flatten(),
+    );
     let draft_paths = collect_with_pinned(list_dflash_checkpoints(), cfg.dflash_dir.as_ref());
     let live_model = client::get_health(&cfg.host, cfg.port)
         .ok()
@@ -63,7 +74,30 @@ pub fn cmd_list(cfg: &ServerConfig) {
         }
     }
 
-    println!("\n  Draft models (DFlash2):");
+    println!("\n  Base models (Mistral 5 Direct Metal 4):");
+    if m5_paths.is_empty() {
+        println!(
+            "    (none found — 64 GB: `oxil models pull mistral5-q3` | 96+ GB: `oxil models pull mistral5-native`)"
+        );
+    } else {
+        println!(
+            "    {:<2} {:<38} {:<10} {:<w$} {:<18} PATH",
+            "",
+            "NAME",
+            "SIZE",
+            "FORMAT",
+            "CAPS",
+            w = FORMAT_COL_WIDTH
+        );
+        for p in &m5_paths {
+            let meta = inspect_checkpoint(p, false);
+            let active = live_model.as_deref() == Some(meta.name.as_str())
+                || (live_model.is_none() && same_path(active_base.as_deref(), Some(p.as_path())));
+            print_row(&meta, active);
+        }
+    }
+
+    println!("\n  Draft models (DFlash2 for Qwen4):");
     if draft_paths.is_empty() {
         println!("    (none found — optional ~2x decode: `oxil models pull dflash2`)");
     } else {
@@ -74,10 +108,13 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
+        "\nSwitch: `oxil models use <name>` | Qwen4: `swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
     println!(
-        "Opt-in trellis (oQh v2 / open FITQ v1.0): `oxil models pull qwen4-oq3h|qwen4-oq2.5h|qwen4-oq4h|qwen4-fitq-4bpw`"
+        "Mistral 5 (95B, Metal 4 + MTP-d3): `oxil models pull mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
+    );
+    println!(
+        "Opt-in trellis (oQh v2 / FITQ v1.0): `oxil models pull qwen4-oq3h|qwen4-oq2.5h|qwen4-oq4h|qwen4-fitq-4bpw`"
     );
 }
 
@@ -348,6 +385,13 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         "qwen4-fitq-4bpw" | "qwen4-fitq" | "fitq-4bpw" | "fitq" => {
             "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw"
         }
+        // Mistral 5 Nano 95B-A7B (pure Direct Metal 4 + built-in MTP depth=3 + TQ4 1M context).
+        "mistral5" | "mistral5-q3" | "nemochonk-q3" | "m5-q3" => {
+            "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP"
+        }
+        "mistral5-native" | "mistral5-mxfp4" | "nemochonk" | "m5-native" => {
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        }
         _ => q,
     };
     if let Some((org, repo)) = mapped.split_once('/')
@@ -358,7 +402,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`, `qwen4-fitq-4bpw`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q3`, `mistral5-native`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-fitq-4bpw`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 
@@ -369,6 +413,7 @@ fn resolve_model_query(cfg: &ServerConfig, query: &str) -> Result<PathBuf, Strin
         return Ok(fs::canonicalize(&normalized).unwrap_or(normalized));
     }
     let mut all = collect_with_pinned(list_qwen4_checkpoints(), cfg.model_dir.as_ref());
+    all.extend(list_mistral5_checkpoints());
     all.extend(collect_with_pinned(
         list_dflash_checkpoints(),
         cfg.dflash_dir.as_ref(),
@@ -616,6 +661,9 @@ mod tests {
             CheckpointFormat::FitqV1,
             CheckpointFormat::FitqUnsupported,
             CheckpointFormat::FitqAmbiguous(2),
+            CheckpointFormat::Mistral5Mxfp4,
+            CheckpointFormat::Mistral5Q3Mixed,
+            CheckpointFormat::Mistral5Fitq,
         ] {
             assert!(
                 fmt.badge().chars().count() <= FORMAT_COL_WIDTH,
@@ -623,5 +671,24 @@ mod tests {
                 fmt.badge()
             );
         }
+    }
+
+    #[test]
+    fn resolves_mistral5_presets_without_bundling_dflash() {
+        let (r_q3, f_q3) = resolve_pull_spec("mistral5-q3").unwrap_or_default();
+        assert_eq!(r_q3, "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
+        assert_eq!(f_q3, "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
+        assert!(!should_bundle_dflash(&r_q3, &f_q3, false, Some(64), false));
+
+        let (r_nat, f_nat) = resolve_pull_spec("mistral5-native").unwrap_or_default();
+        assert_eq!(r_nat, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
+        assert_eq!(f_nat, "NemoChonk-Nano-95B-A7B-Preview");
+        assert!(!should_bundle_dflash(
+            &r_nat,
+            &f_nat,
+            false,
+            Some(128),
+            false
+        ));
     }
 }

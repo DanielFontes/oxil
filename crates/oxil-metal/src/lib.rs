@@ -1,6 +1,11 @@
 //! Clean-room direct Apple Metal 3.1/3.2/4.0 execution engine for OXIL hot decode (`zero libmlx`).
 
 mod ffi;
+mod ffi_m5;
+/// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
+pub mod mistral5;
+/// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
+pub mod mistral5_vision;
 
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
@@ -137,14 +142,25 @@ pub fn qwen4_selftest() -> bool {
     ffi::raw::oxil_metal_qwen4_selftest()
 }
 
+/// Pre-compiles sparse QSA selection & attention PSOs for `act_is_f16` and flushes the binary archive.
+pub fn qwen4_warmup_sparse(act_is_f16: bool) {
+    ffi::raw::oxil_metal_qwen4_warmup_sparse(act_is_f16);
+}
+
 /// Registers an externally pinned `MTLBuffer` (or its parent `MTLHeap`) in the weight residency set.
 pub fn pin_weight_buffer(mtl_buf: u64) {
     ffi::raw::oxil_metal_pin_weight(mtl_buf);
 }
 
-/// Commits pending weight residency allocations and requests GPU residency.
+/// Commits pending weight residency allocations.
 pub fn commit_weight_residency() {
     ffi::raw::oxil_metal_commit_weights();
+}
+
+/// Clears transient Metal 4 residency sets (`Qwen4` + `DFlash2`) after draining any pending GPU
+/// commit, without touching pinned weight shards. Call before dropping or recycling `libmlx` KV.
+pub fn clear_transient_residency() {
+    ffi::raw::oxil_metal_clear_transient_residency();
 }
 
 /// Clears all allocations from the weight residency set.
@@ -279,16 +295,15 @@ pub fn dflash_step(
     )?)
 }
 
-/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 8`, linear or
-/// 2-branch speculative tree) using 2-CB Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` =
-/// Layers `4..39` + Final HC + fused `lm_head + tile-argmax`).
+/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 16`, linear or
+/// light-first DFS-ordered speculative tree via `parents`, `<= 4` live fork slots) using 2-CB
+/// Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` = Layers `4..39` + Final HC + lm_head).
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn qwen4_forward_step(
     plan: &Qwen4PlanDesc,
     caches: &[Qwen4LayerCacheDesc],
     tok_ids: &[u32],
-    trunk_len: u32,
-    fork_idx: u32,
+    parents: &[i8],
     ple_emb: Option<(RawBuf, bool)>,
     tap_layers: &[u32],
     tap_mode: u32,
@@ -306,8 +321,7 @@ pub fn qwen4_forward_step(
         plan,
         caches,
         tok_ids,
-        trunk_len,
-        fork_idx,
+        parents,
         pe_b,
         pe_o,
         pe_f16,
@@ -331,8 +345,6 @@ pub fn qwen4_commit_step(
     plan: &Qwen4PlanDesc,
     caches: &[Qwen4LayerCacheDesc],
     commit_indices: &[u32],
-    trunk_len: u32,
-    fork_idx: u32,
     expected_snap_gen: u64,
     taps_out: Option<RawBuf>,
     prefer_metal4: bool,
@@ -343,8 +355,6 @@ pub fn qwen4_commit_step(
         plan,
         caches,
         commit_indices,
-        trunk_len,
-        fork_idx,
         expected_snap_gen,
         tp_b,
         tp_o,
@@ -356,6 +366,42 @@ pub fn qwen4_commit_step(
 /// Drains any pending asynchronous Metal 3 commit CB before MLX reads target caches or taps.
 pub fn qwen4_sync() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_qwen4_sync()?)
+}
+
+/// Executes a continuous-batching Direct Metal 3/4 `Qwen4-35B-A3B` decode step across `1 <= B <= 16`
+/// independent streams (`caches_flat` has length `B * n_layers`, indexed as `b * n_layers + li`),
+/// committing each stream's GDN/PLE/QSA caches in-place in 2 Early-Kick Command Buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_forward_batch_step(
+    plan: &Qwen4PlanDesc,
+    stream_ids: &[u64],
+    caches_flat: &[Qwen4LayerCacheDesc],
+    tok_ids: &[u32],
+    ple_emb: Option<(RawBuf, bool)>,
+    logits_out: Option<RawBuf>,
+    compute_argmax: bool,
+    prefer_metal4: bool,
+) -> Result<Qwen4StepOut, MetalError> {
+    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_qwen4_forward_batch_step(
+        plan,
+        stream_ids,
+        caches_flat,
+        tok_ids,
+        pe_b,
+        pe_o,
+        pe_f16,
+        lg_b,
+        lg_o,
+        compute_argmax,
+        prefer_metal4,
+    )?)
+}
+
+/// Releases cached per-stream Metal 4 residency sets once a multi-stream batch drains to `B = 0`.
+pub fn qwen4_clear_batch_residency() {
+    ffi::raw::oxil_metal_qwen4_clear_batch_residency();
 }
 
 /// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).
@@ -405,6 +451,26 @@ pub fn verify_qgemm_parity(
 /// Verifies Apple9/10 shader compilation and GPU-vs-CPU parity across v0.1.8 Direct Metal kernels.
 pub fn verify_v018_kernels() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_verify_v018_kernels()?)
+}
+
+/// Verifies Coup 2 (`v0.1.9`) Apple9/10 compilation, HC L16, MoE 3-bucket, GDN, QSA L16, and uint4 QGEMM parity.
+pub fn verify_v019_kernels() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_v019_kernels()?)
+}
+
+/// Encodes a batch of canonical `16x16` FITQ v1.0 trellis tiles (`256` targets, `64` step weights
+/// per tile) directly on Apple Silicon Metal GPU across all 7 codes (`code_id = 0..=6`) and effort
+/// presets (`effort_id = 0` Fast, `1` Standard, `2` High).
+pub fn fitq_encode_tiles(
+    code_id: u32,
+    effort_id: u32,
+    targets: &[f32],
+    weights: &[f32],
+    out_words: &mut [u32],
+) -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_fitq_encode_tiles(
+        code_id, effort_id, targets, weights, out_words,
+    )?)
 }
 
 #[cfg(test)]
@@ -627,5 +693,10 @@ mod tests {
     #[test]
     fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
         verify_v018_kernels()
+    }
+
+    #[test]
+    fn v019_coup2_kernel_parity_and_compile() -> Result<(), MetalError> {
+        verify_v019_kernels()
     }
 }

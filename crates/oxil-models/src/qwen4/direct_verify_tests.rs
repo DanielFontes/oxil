@@ -16,7 +16,7 @@ use oxil_backend::{TokenId, require_metal_backend};
 use crate::qwen4::oracle_tests::{
     build_mini_affine_qwen4_layers, build_mini_affine_qwen4_with_budget,
 };
-use crate::qwen4::spec_tree::SpecTreePlan;
+use crate::qwen4::spec_tree::{SpecTreePlan, linear_parents};
 use crate::qwen4::{
     DFlashTapMode, KvQuantMode, Qwen4LoadOptions, Qwen4MoeModel, ResolvedPleBacking,
     ResolvedVisionMode, compare_layer_traces, compute_logit_oracle_metrics,
@@ -69,12 +69,12 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
         let mlx_argmax = backend.argmax_tokens(&mlx_logits)?;
         model.commit_verify_state(&backend, &mut c_mlx, mlx_state, 3)?;
 
+        let lin_block = linear_parents(block.len());
         let dir_out = model
             .try_forward_verify_direct(
                 &backend,
                 &block,
-                block.len(),
-                0,
+                &lin_block,
                 &mut c_dir,
                 &tap_layers,
                 DFlashTapMode::PostNextHcMix,
@@ -156,17 +156,12 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
         let _ = model.forward(&backend, &prompt, &mut c_tree)?;
         let _ = model.forward(&backend, &prompt, &mut c_seq)?;
 
-        let plan = SpecTreePlan {
-            tokens: block.clone(),
-            trunk_len: 5,
-            fork_idx: 2,
-        };
+        let plan = SpecTreePlan::two_branch(block.clone(), 5, 2);
         let tree_out = model
             .try_forward_verify_direct(
                 &backend,
                 &plan.tokens,
-                plan.trunk_len,
-                plan.fork_idx,
+                &plan.parents,
                 &mut c_tree,
                 &[],
                 DFlashTapMode::LayerOutputMean,
@@ -210,20 +205,19 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
 
         // 3. Consecutive multi-step `fork_idx = 0` verify+commit (Step A trunk-win `keep = 2`,
         //    Step B alt-win `[0, 4, 5]`): verifies zero cross-step GDN/PLE/QSA/TQ4 state drift!
-        let step_a = SpecTreePlan {
-            tokens: [11u32, 22, 33, 44, 55, 66, 77, 88]
+        let step_a = SpecTreePlan::two_branch(
+            [11u32, 22, 33, 44, 55, 66, 77, 88]
                 .into_iter()
                 .map(TokenId)
                 .collect(),
-            trunk_len: 4,
-            fork_idx: 0,
-        };
+            4,
+            0,
+        );
         let out_a = model
             .try_forward_verify_direct(
                 &backend,
                 &step_a.tokens,
-                step_a.trunk_len,
-                step_a.fork_idx,
+                &step_a.parents,
                 &mut c_tree,
                 &[],
                 DFlashTapMode::LayerOutputMean,
@@ -237,20 +231,19 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
             let _ = model.forward_decode_reference_one(&backend, tok, &mut c_seq, false)?;
         }
 
-        let step_b = SpecTreePlan {
-            tokens: [13u32, 24, 35, 46, 57, 68, 79, 90]
+        let step_b = SpecTreePlan::two_branch(
+            [13u32, 24, 35, 46, 57, 68, 79, 90]
                 .into_iter()
                 .map(TokenId)
                 .collect(),
-            trunk_len: 4,
-            fork_idx: 0,
-        };
+            4,
+            0,
+        );
         let out_b = model
             .try_forward_verify_direct(
                 &backend,
                 &step_b.tokens,
-                step_b.trunk_len,
-                step_b.fork_idx,
+                &step_b.parents,
                 &mut c_tree,
                 &[],
                 DFlashTapMode::LayerOutputMean,
@@ -324,12 +317,12 @@ fn direct_qwen4_l16_linear_and_l12_additive_tree_parity() -> Result<(), Box<dyn 
         let _ = model.forward(&backend, &prompt, &mut c_dir)?;
         let _ = model.forward(&backend, &prompt, &mut c_seq)?;
 
+        let lin16 = linear_parents(16);
         let out16 = model
             .try_forward_verify_direct(
                 &backend,
                 &block16,
-                16,
-                0,
+                &lin16,
                 &mut c_dir,
                 &tap_layers,
                 DFlashTapMode::PostNextHcMix,
@@ -390,13 +383,13 @@ fn direct_qwen4_l16_linear_and_l12_additive_tree_parity() -> Result<(), Box<dyn 
         let _ = model.forward(&backend, &prompt, &mut c_tree)?;
         let _ = model.forward(&backend, &prompt, &mut cache_tree_ref)?;
 
-        let block12 = block16[..12].to_vec();
+        let plan12 = SpecTreePlan::two_branch(block16[..12].to_vec(), 8, 3);
+        let block12 = plan12.tokens.clone();
         let out12 = model
             .try_forward_verify_direct(
                 &backend,
-                &block12,
-                8,
-                3,
+                &plan12.tokens,
+                &plan12.parents,
                 &mut c_tree,
                 &tap_layers,
                 DFlashTapMode::PostNextHcMix,
@@ -538,12 +531,12 @@ fn direct_qwen4_greedy_l1_argmax_and_sparse_qsa_splits8_parity()
             &[],
             DFlashTapMode::PostNextHcMix,
         )?;
+        let lin_dec = linear_parents(decode_toks.len());
         let dir_l8 = model
             .try_forward_verify_direct(
                 &backend,
                 &decode_toks,
-                decode_toks.len(),
-                0,
+                &lin_dec,
                 &mut cache_dir,
                 &[],
                 DFlashTapMode::PostNextHcMix,
@@ -568,6 +561,175 @@ fn direct_qwen4_greedy_l1_argmax_and_sparse_qsa_splits8_parity()
             assert!(
                 m.kl_fwd < kl_lim && (m.top1_match || tie_ok),
                 "L=8 sparse QSA splits=8 pos {pos} diverged ({kv_mode:?}): {m:?}"
+            );
+        }
+
+        // 3. Active sparse QSA (`eff_blks = 160 > 128`, `splits = 8`) + arbitrary L=12 3-branch
+        //    tree verify + multi-gap commit + follow-up decode parity against sequential MLX!
+        let mut c_stree = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let mut c_sseq = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let _ = model.forward(&backend, &prompt, &mut c_stree)?;
+        let _ = model.forward(&backend, &prompt, &mut c_sseq)?;
+        let sp_parents: [i8; 12] = [-1, 0, 0, 2, 2, 4, 0, 6, 7, 6, 9, 10];
+        let sp_toks: Vec<TokenId> = [7u32, 13, 19, 29, 37, 43, 53, 61, 71, 79, 89, 97]
+            .into_iter()
+            .map(TokenId)
+            .collect();
+        let sp_out = model
+            .try_forward_verify_direct(
+                &backend,
+                &sp_toks,
+                &sp_parents,
+                &mut c_stree,
+                &[],
+                DFlashTapMode::PostNextHcMix,
+                true,
+                false,
+            )?
+            .ok_or("expected direct metal plan for sparse QSA arbitrary L=12 tree")?;
+        let sp_logits = sp_out.logits.ok_or("missing sparse QSA tree logits")?;
+        let sp_path = [0usize, 6, 9, 10, 11];
+        let _ = model.commit_verify_direct(
+            &backend,
+            &mut c_stree,
+            &sp_out.state,
+            &sp_path,
+            0,
+            false,
+        )?;
+        for &pos in &sp_path {
+            let (ref_l, _) =
+                model.forward_decode_reference_one(&backend, sp_toks[pos], &mut c_sseq, false)?;
+            let p_i = i32::try_from(pos)?;
+            let cand_l = backend.slice(&sp_logits, &[0, p_i, 0], &[1, p_i + 1, vocab_i32])?;
+            let m = compute_logit_oracle_metrics(&backend, &cand_l, &ref_l)?;
+            let rvec = ref_l.to_vec_f32()?;
+            let tie_ok = (rvec[m.ref_top1 as usize] - rvec[m.cand_top1 as usize]).abs()
+                <= 2.0 * m.max_abs_logit_diff + 1e-4;
+            assert!(
+                m.kl_fwd < 1e-3 && (m.top1_match || tie_ok),
+                "sparse QSA L=12 tree pos {pos} diverged ({kv_mode:?}): {m:?}"
+            );
+        }
+        let (sf_ref, _) =
+            model.forward_decode_reference_one(&backend, TokenId(103), &mut c_sseq, false)?;
+        let (sf_dir, _) =
+            model.forward_decode_one_audited(&backend, TokenId(103), &mut c_stree, false)?;
+        let sfm = compute_logit_oracle_metrics(&backend, &sf_dir, &sf_ref)?;
+        let sfvec = sf_ref.to_vec_f32()?;
+        let sftie = (sfvec[sfm.ref_top1 as usize] - sfvec[sfm.cand_top1 as usize]).abs()
+            <= 2.0 * sfm.max_abs_logit_diff + 1e-4;
+        assert!(
+            sfm.kl_fwd < 1e-3 && (sfm.top1_match || sftie),
+            "sparse QSA L=12 tree follow-up diverged ({kv_mode:?}): {sfm:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn direct_qwen4_arbitrary_multibranch_l14_tree_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let backend = require_metal_backend!();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxil_dir_mtree14_{stamp}"));
+    build_mini_affine_qwen4_layers(&backend, &dir, 8)?;
+
+    let model = Qwen4MoeModel::load_with_options(
+        &dir,
+        Qwen4LoadOptions {
+            ple_backing: ResolvedPleBacking::Mmap,
+            ple_row_cache_bytes: 1024 * 1024,
+            vision_mode: ResolvedVisionMode::Off,
+        },
+    )?;
+
+    let prompt: Vec<TokenId> = (1u32..=20).map(TokenId).collect();
+    // 14-node arbitrary DFS tree exercising 3 simultaneously live fork slots (slots 0, 1, 2),
+    // nested forks at depths 0, 1, 2, dilated PLE conv ancestry, QSA bitmask + multi-gap compact:
+    //   0 -> { 1, 2 -> { 3, 4 -> { 5, 6 }, 7 -> 8 -> 9 }, 10 -> 11 -> 12 -> 13 }
+    let parents: [i8; 14] = [-1, 0, 0, 2, 2, 4, 4, 2, 7, 8, 0, 10, 11, 12];
+    let tree_toks: Vec<TokenId> = [
+        15u32, 29, 31, 47, 53, 61, 71, 83, 89, 97, 101, 107, 113, 121,
+    ]
+    .into_iter()
+    .map(TokenId)
+    .collect();
+    let plan = SpecTreePlan::from_tree(tree_toks.clone(), parents.to_vec());
+    assert!(plan.has_fork());
+    assert!(!plan.is_mlx_tree_compat());
+
+    let tap_layers = [1usize, 3, 5];
+    let tap_width = tap_layers.len() * model.config().hidden_size;
+    let vocab_i32 = i32::try_from(model.config().vocab_size)?;
+
+    // Verify 3 distinct multi-gap winning paths against exact sequential L=1 MLX execution!
+    let paths: [&[usize]; 3] = [&[0, 2, 4, 6], &[0, 2, 7, 8, 9], &[0, 10, 11, 12, 13]];
+
+    for kv_mode in [KvQuantMode::Bf16, KvQuantMode::TurboQuant4] {
+        for &path in &paths {
+            let mut c_tree = model.new_cache_reserved(&backend, kv_mode, 96)?;
+            let mut c_seq = model.new_cache_reserved(&backend, kv_mode, 96)?;
+            let _ = model.forward(&backend, &prompt, &mut c_tree)?;
+            let _ = model.forward(&backend, &prompt, &mut c_seq)?;
+
+            let out = model
+                .try_forward_verify_direct(
+                    &backend,
+                    &plan.tokens,
+                    &plan.parents,
+                    &mut c_tree,
+                    &tap_layers,
+                    DFlashTapMode::PostNextHcMix,
+                    true,
+                    false,
+                )?
+                .ok_or("expected direct metal plan for arbitrary L=14 tree")?;
+            let logits = out.logits.ok_or("missing L=14 tree logits")?;
+            let kept = model
+                .commit_verify_direct(&backend, &mut c_tree, &out.state, path, tap_width, false)?
+                .ok_or("expected owned kept taps for L=14 tree")?;
+            assert_eq!(kept.3, path.len());
+
+            for &pos in path {
+                let (ref_l, _) = model.forward_decode_reference_one(
+                    &backend,
+                    tree_toks[pos],
+                    &mut c_seq,
+                    false,
+                )?;
+                let p_i = i32::try_from(pos)?;
+                let cand_l = backend.slice(&logits, &[0, p_i, 0], &[1, p_i + 1, vocab_i32])?;
+                let m = compute_logit_oracle_metrics(&backend, &cand_l, &ref_l)?;
+                let rvec = ref_l.to_vec_f32()?;
+                let tie_ok = (rvec[m.ref_top1 as usize] - rvec[m.cand_top1 as usize]).abs()
+                    <= 2.0 * m.max_abs_logit_diff + 1e-4;
+                assert!(
+                    m.kl_fwd < 5e-4 && (m.top1_match || tie_ok),
+                    "L=14 multi-branch tree pos {pos} on path {path:?} diverged ({kv_mode:?}): {m:?}"
+                );
+                assert_eq!(
+                    out.argmax_tokens[pos], m.cand_top1,
+                    "L=14 argmax[{pos}] mismatch ({kv_mode:?})"
+                );
+            }
+
+            // Follow-up decode after multi-gap commit must match exact sequential reference!
+            let (f_ref, _) =
+                model.forward_decode_reference_one(&backend, TokenId(55), &mut c_seq, false)?;
+            let (f_dir, _) =
+                model.forward_decode_one_audited(&backend, TokenId(55), &mut c_tree, false)?;
+            let fm = compute_logit_oracle_metrics(&backend, &f_dir, &f_ref)?;
+            let fvec = f_ref.to_vec_f32()?;
+            let ftie = (fvec[fm.ref_top1 as usize] - fvec[fm.cand_top1 as usize]).abs()
+                <= 2.0 * fm.max_abs_logit_diff + 1e-4;
+            assert!(
+                fm.kl_fwd < 5e-4 && (fm.top1_match || ftie),
+                "L=14 multi-branch follow-up on path {path:?} diverged ({kv_mode:?}): {fm:?}"
             );
         }
     }

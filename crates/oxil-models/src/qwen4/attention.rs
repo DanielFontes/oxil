@@ -9,6 +9,7 @@ use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::AttentionLayerCache;
 use crate::qwen4::cache_tq4::{KvQuantMode, slice_tq4_prefix, to_i32};
+use crate::qwen4::hypic_probe::concat_axis;
 pub use crate::qwen4::qsa_indexer::QsaStepCapture;
 use crate::qwen4::qsa_indexer::{QsaIndexer, QsaSelection};
 use crate::weights::{LinearWeights, WeightStore};
@@ -72,6 +73,87 @@ impl FullAttentionLayer {
             k_norm,
             indexer,
         })
+    }
+
+    /// Runs `QSA` softmax attention across `B` ragged streams packed into `input` (`[1, sum(T_b), H]`).
+    ///
+    /// Shares ONE `qkv_idx_proj`, ONE batched `qsa_decode_gate`, and ONE `o_proj` across all packed
+    /// tokens while updating each stream's KV cache, RoPE offset, and QSA indexer independently.
+    pub(super) fn forward_packed_batch(
+        &self,
+        backend: &MlxBackend,
+        input: &Tensor,
+        lengths: &[usize],
+        caches: &mut [&mut AttentionLayerCache],
+    ) -> Result<Tensor, ModelError> {
+        if lengths.is_empty() || lengths.len() != caches.len() {
+            return Err(ModelError::InvalidShape(format!(
+                "QSA packed batch mismatch: lengths={}, caches={}",
+                lengths.len(),
+                caches.len()
+            )));
+        }
+        if !self.can_use_fused(1) {
+            let h = to_i32(input.shape().last().copied().unwrap_or(0))?;
+            let mut outs = Vec::with_capacity(lengths.len());
+            let mut off = 0usize;
+            for (&len_b, cache) in lengths.iter().zip(caches.iter_mut()) {
+                let inp_b =
+                    backend.slice(input, &[0, to_i32(off)?, 0], &[1, to_i32(off + len_b)?, h])?;
+                outs.push(self.forward(backend, &inp_b, cache)?);
+                off += len_b;
+            }
+            return concat_axis(backend, &outs, 1);
+        }
+        let n_q = to_i32(self.num_heads)?;
+        let n_kv = to_i32(self.num_kv_heads)?;
+        let d = to_i32(self.head_dim)?;
+        let idx_h = to_i32(self.indexer.n_heads())?;
+        let idx_d = to_i32(self.indexer.head_dim())?;
+        let q_idx_ln = self.indexer.q_layernorm();
+
+        let fused = self.qkv_idx_proj.forward(backend, input)?;
+        let fused_w = to_i32(fused.shape().last().copied().unwrap_or(0))?;
+        let mut attn_outs = Vec::with_capacity(lengths.len());
+        let mut off = 0usize;
+        for (&len_b, cache) in lengths.iter().zip(caches.iter_mut()) {
+            let s0 = to_i32(off)?;
+            let s1 = to_i32(off + len_b)?;
+            let l_b = to_i32(len_b)?;
+            let fused_b = backend.slice(&fused, &[0, s0, 0], &[1, s1, fused_w])?;
+            let offset = to_i32(cache.offset)?;
+            let rope_offset = (offset + cache.mrope_position_delta).max(0);
+            let params = QsaDecodePrepParams {
+                num_heads: n_q,
+                num_kv_heads: n_kv,
+                head_dim: d,
+                idx_heads: idx_h,
+                idx_dim: idx_d,
+                offset: rope_offset,
+                rope_theta: self.rope_theta,
+                eps: self.eps,
+            };
+            let prep =
+                backend.qsa_decode_prep(&fused_b, &self.q_norm, &self.k_norm, q_idx_ln, params)?;
+            let qsa_selection = self.indexer.update_and_select_prepped_decode(
+                backend,
+                &prep.q_idx_rot,
+                &prep.raw_k_idx,
+                cache,
+            )?;
+            let (attn_b, _) = self.compute_attention(
+                backend,
+                (&prep.queries, &prep.keys, &prep.values),
+                cache,
+                qsa_selection.as_ref(),
+                (offset, 1, l_b, false),
+            )?;
+            attn_outs.push(attn_b);
+            off += len_b;
+        }
+        let attn_all = concat_axis(backend, &attn_outs, 2)?;
+        let gated = backend.qsa_decode_gate(&attn_all, &fused, n_q, d)?;
+        self.o_proj.forward(backend, &gated)
     }
 
     /// Runs causal/QSA-sparse attention and appends new keys, values, and indexer state.

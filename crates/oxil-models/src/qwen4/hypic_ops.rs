@@ -58,6 +58,27 @@ pub struct HypicPrefillReport {
 
 pub(super) const MAX_LIVE_STEP_TOKENS: usize = 2048;
 
+/// Computes a RAM-aware GPU prefill micro-step size to bound transient MLX graph peak memory on
+/// 24-36 GB unified-memory Macs while keeping full `2048`-token throughput on 48 GB+ Macs.
+///
+/// On 24 GB Macs (`recommended_working_set_bytes` ~16-18 GiB), a 512..2048-token 40-layer prefill
+/// sub-step spikes transient GPU memory by `+2.5..6 GiB` and crowds out Metal's working set at
+/// 32K-64K. Capping `< 20 GiB` working sets to `256` tokens bounds the transient peak to `~0.8 GiB`.
+#[must_use]
+pub(super) const fn live_step_tokens_for_working_set(
+    working_set_bytes: u64,
+    has_trellis_moe: bool,
+) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if working_set_bytes == 0 || working_set_bytes >= 32 * GIB {
+        MAX_LIVE_STEP_TOKENS
+    } else if working_set_bytes >= 20 * GIB {
+        if has_trellis_moe { 512 } else { 1024 }
+    } else {
+        256
+    }
+}
+
 pub(super) fn empty_report(total_tokens: usize) -> HypicPrefillReport {
     HypicPrefillReport {
         total_tokens,
@@ -82,7 +103,27 @@ pub(super) fn record_drift(report: &mut HypicPrefillReport, obs: &DriftObservati
     report.drift_gdn_max = report.drift_gdn_max.max(obs.gdn_state_drift_max);
 }
 
+pub(super) fn prefill_step_tokens_override() -> Option<usize> {
+    std::env::var("OXIL_PREFILL_STEP_TOKENS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 128)
+        .map(|n| n.min(MAX_LIVE_STEP_TOKENS))
+}
+
 impl Qwen4MoeModel {
+    /// Returns the active GPU prefill micro-step cap (`OXIL_PREFILL_STEP_TOKENS` override or
+    /// RAM-aware default from `recommended_working_set_bytes`).
+    #[must_use]
+    pub(super) fn live_prefill_step_tokens(&self, backend: &MlxBackend) -> usize {
+        if let Some(n) = prefill_step_tokens_override() {
+            return n;
+        }
+        let ws = backend.recommended_working_set_bytes().as_bytes();
+        let has_trellis = self.layers.iter().any(|l| l.mlp.has_trellis_experts());
+        live_step_tokens_for_working_set(ws, has_trellis)
+    }
+
     pub(super) fn forward_hidden_capturing(
         &self,
         backend: &MlxBackend,
@@ -215,7 +256,8 @@ impl Qwen4MoeModel {
         cached_next: &CachedChunkEntry,
         cache: &mut Qwen4Cache,
     ) -> Result<(Tensor, DriftObservation), ModelError> {
-        let split_at = tokens.len().saturating_sub(MAX_LIVE_STEP_TOKENS);
+        let step_cap = self.live_prefill_step_tokens(backend).max(seam_tokens);
+        let split_at = tokens.len().saturating_sub(step_cap);
         if split_at > 0 {
             let _ = self.run_live_chunked(backend, &tokens[..split_at], cache)?;
         }
@@ -283,6 +325,10 @@ impl Qwen4MoeModel {
         cache: &mut Qwen4Cache,
         entries: &[(&CachedChunkEntry, Option<usize>)],
     ) -> Result<(), ModelError> {
+        let f16_proto = self
+            .act_is_f16(backend)
+            .then(|| backend.zeros_f16(&[1]))
+            .transpose()?;
         let mut q_idx = 0usize;
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
             if let (AttentionBranch::Full(fa), LayerCache::Attention(attn)) =
@@ -300,6 +346,10 @@ impl Qwen4MoeModel {
                         };
                         let (k_tq, v_tq, raw_idx) =
                             sliced.stitch_to_tq4(backend, attn.offset, rope_theta)?;
+                        let raw_idx = match f16_proto.as_ref() {
+                            Some(proto) => backend.cast_like(&raw_idx, proto)?,
+                            None => raw_idx,
+                        };
                         attn.append_kv_tq4(backend, &k_tq, &v_tq)?;
                         fa.indexer().pool_raw_keys_only(backend, &raw_idx, attn)?;
                     }
@@ -329,6 +379,10 @@ impl Qwen4MoeModel {
                     continue;
                 }
 
+                let stitched_toks: usize = entries
+                    .iter()
+                    .map(|&(e, s)| e.token_len.saturating_sub(s.unwrap_or(0)))
+                    .sum();
                 let mut k_parts = Vec::with_capacity(entries.len());
                 let mut v_parts = Vec::with_capacity(entries.len());
                 let mut idx_parts = Vec::with_capacity(entries.len());
@@ -348,10 +402,47 @@ impl Qwen4MoeModel {
                 let k_cat = concat_axis(backend, &k_parts, 2)?;
                 let v_cat = concat_axis(backend, &v_parts, 2)?;
                 let idx_cat = concat_axis(backend, &idx_parts, 1)?;
-                let k_rot = fa.apply_key_rope(backend, &k_cat, attn.offset)?;
+                let (k_in, v_cat, idx_cat) = match f16_proto.as_ref() {
+                    Some(proto) => (
+                        backend.cast_like(&k_cat, proto)?,
+                        backend.cast_like(&v_cat, proto)?,
+                        backend.cast_like(&idx_cat, proto)?,
+                    ),
+                    None => (k_cat, v_cat, idx_cat),
+                };
+                let k_rot = fa.apply_key_rope(backend, &k_in, attn.offset)?;
 
                 let _ = attn.append_kv(backend, &k_rot, &v_cat)?;
                 fa.pool_raw_index_keys(backend, &idx_cat, attn)?;
+                // Pipeline-eval each restored BF16/F16 layer at >= 2K tokens or >= 4 chunks so
+                // `prefix_restore` never stacks 10 layers of transient KV/RoPE graphs simultaneously.
+                if entries.len() >= 4 || stitched_toks >= 2_048 {
+                    let mut ev = backend.eval_batch();
+                    if let Some(k) = attn.keys.as_ref() {
+                        ev.push(k);
+                    }
+                    if let Some(v) = attn.values.as_ref() {
+                        ev.push(v);
+                    }
+                    if let Some(p) = attn.pooled_index_keys.as_ref() {
+                        ev.push(p);
+                    }
+                    if let Some(b) = attn.quest_bounds.as_ref() {
+                        ev.push(b);
+                    }
+                    if let Some(t) = attn.raw_index_tail.as_ref() {
+                        ev.push(t);
+                    }
+                    ev.eval()?;
+                    drop(k_parts);
+                    drop(v_parts);
+                    drop(idx_parts);
+                    drop(k_in);
+                    drop(v_cat);
+                    drop(idx_cat);
+                    drop(k_rot);
+                    backend.clear_cache();
+                }
                 q_idx += 1;
             }
         }
@@ -364,17 +455,39 @@ impl Qwen4MoeModel {
         tokens: &[TokenId],
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut last = None;
         while offset < tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+            let end = (offset + step_cap).min(tokens.len());
             let (h, _) = self.forward_hidden(backend, &tokens[offset..end], cache, 0)?;
             if end < tokens.len() {
                 backend.eval(&h)?;
+                if step_cap <= 512 {
+                    cache.materialize(backend)?;
+                    backend.clear_cache();
+                }
             }
             last = Some(h);
             offset = end;
         }
         last.ok_or_else(|| ModelError::InvalidShape("empty live chunk".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_step_tokens_for_working_set;
+
+    #[test]
+    fn ram_aware_prefill_step_caps_tight_macs_without_slowing_48gb_plus() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(live_step_tokens_for_working_set(16 * GIB, true), 256);
+        assert_eq!(live_step_tokens_for_working_set(17 * GIB, false), 256);
+        assert_eq!(live_step_tokens_for_working_set(24 * GIB, true), 512);
+        assert_eq!(live_step_tokens_for_working_set(24 * GIB, false), 1024);
+        assert_eq!(live_step_tokens_for_working_set(32 * GIB, true), 2048);
+        assert_eq!(live_step_tokens_for_working_set(48 * GIB, true), 2048);
+        assert_eq!(live_step_tokens_for_working_set(0, true), 2048);
     }
 }

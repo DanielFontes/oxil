@@ -3,12 +3,19 @@
 mod anthropic;
 mod anthropic_sse;
 mod compat;
+mod constraints;
+mod mistral5_anthropic;
+mod mistral5_batch;
+mod mistral5_constrained;
+mod mistral5_routes;
+mod mistral5_sse;
 mod openai;
 mod routes;
 mod schema;
 mod schema_anthropic;
 mod sse;
 
+pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
 pub use routes::{
     ApiError, AppState, HealthResponse, ModelSummary, ModelsListResponse, ServerDefaults,
     build_router,
@@ -350,6 +357,24 @@ mod tests {
             ),
             ReasoningEffort::Off
         );
+        for (budget, want) in [
+            (1024usize, ReasoningEffort::Low),
+            (8192, ReasoningEffort::High),
+            (32_000, ReasoningEffort::XHigh),
+        ] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"thinking":{{"type":"enabled","budget_tokens":{budget}}}}}"#
+            );
+            let req_b: AnthropicMessagesRequest = serde_json::from_str(&body)?;
+            assert_eq!(
+                crate::anthropic::resolve_anthropic_effort(
+                    req_b.thinking.as_ref(),
+                    req_b.output_config.as_ref(),
+                    None
+                ),
+                want
+            );
+        }
         Ok(())
     }
 

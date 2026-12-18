@@ -419,7 +419,9 @@ impl Qwen4MoeModel {
                 tokens.len()
             )));
         }
-        backend.touch_residency();
+        if !self.direct_metal_ready() {
+            backend.touch_residency();
+        }
         let mut hidden = self.embed_and_tile(backend, tokens)?;
         let mut pending: PendingWrite = None;
         let mut snaps = Vec::with_capacity(self.layers.len());

@@ -260,18 +260,26 @@ std::string make_radix_g8_src(bool mapped) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
       uint rem = shared_state[1], acc = 0u;
+      bool found = false;
       for (int b = 255; b >= 0; --b) {
         uint c = hist_sum[b];
         if (acc + c >= rem) {
           shared_state[0] = pref | (uint(b) << shift);
           shared_state[1] = rem - acc;
           shared_state[2] = c;
+          found = true;
           break;
         }
         acc += c;
       }
+      if (!found) {
+        shared_state[0] = 0u;
+        shared_state[1] = 0u;
+        shared_state[2] = 0u;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_state[2] == 0u) break;
     if (shared_state[2] == 1u) { thresh_mask = ~0u << shift; break; }
   }
 
@@ -313,10 +321,13 @@ std::string make_radix_g8_src(bool mapped) {
 )";
 
   std::string emit = mapped
-      ? "        out_row[pos] = row_pages[e / page_blk] * int(page_blk) + int(e % page_blk);\n"
+      ? "        const int pid = row_pages[e / page_blk];\n"
+        "        out_row[pos] = (pid >= 0) ? (pid * int(page_blk) + int(e % page_blk)) : -1;\n"
       : "        out_row[pos] = int(e);\n";
 
-  return hdr + body + emit + "      }\n    }\n    out_base += shared_state[1];\n  }\n";
+  return hdr + body + emit
+      + "      }\n    }\n    out_base += shared_state[1];\n  }\n"
+      + "  for (uint pos = out_base + tid; pos < k_sel; pos += TG) out_row[pos] = -1;\n";
 }
 
 const std::string kRadixHelperHdr = R"(

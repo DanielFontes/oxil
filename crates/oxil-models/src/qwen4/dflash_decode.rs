@@ -18,9 +18,9 @@ use crate::qwen4::direct_spec_ops::{
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
-use crate::qwen4::spec_tree::{
-    SpecTreePlan, additive_spec_tree_enabled, truncating_spec_tree_enabled,
-};
+use crate::qwen4::spec_calibrator::{StepCosts, VerifyBudget};
+use crate::qwen4::spec_tree::{SpecTreePlan, spec_tree_enabled, truncating_spec_tree_enabled};
+use crate::qwen4::spec_tree_builder::build_adaptive_spec_tree;
 
 impl DFlash2DraftModel {
     /// Runs 100% lossless greedy `DFlash2` (`block_size = 8`) speculative decoding and returns
@@ -93,6 +93,10 @@ impl DFlash2DraftModel {
         ring.observe_token_ids(&[first_token]);
 
         let direct_l16 = model.supports_direct_l16(backend, target_cache);
+        let is_stochastic = sample_cfg.is_some_and(|c| !c.is_greedy());
+        let use_adaptive_tree = direct_l16 && spec_tree_enabled();
+        let mut spec_budget = VerifyBudget::new(is_stochastic);
+        let mut step_costs = StepCosts::new();
         let mut cur_tok = first_token;
         let mut verify_steps = 0usize;
         let mut proposed_drafts = 0usize;
@@ -162,20 +166,31 @@ impl DFlash2DraftModel {
                 temp,
                 &uniforms,
             )?;
-            draft_secs += td.elapsed().as_secs_f64();
+            let draft_step_secs = td.elapsed().as_secs_f64();
+            draft_secs += draft_step_secs;
 
             let max_props = num_props.min(remaining - 1);
-            let (tree_plan, active_props) = if sample_cfg.is_none()
-                && max_props == num_props
-                && direct_l16
-                && additive_spec_tree_enabled()
-                && model.can_verify_tree(target_cache)
-                && let Some(tree) = path
-                    .additive_tree
-                    .as_ref()
-                    .filter(|t| t.has_fork() && t.tokens.len() <= 16)
-            {
-                (tree.clone(), max_props)
+            let adaptive_tree = use_adaptive_tree.then(|| {
+                build_adaptive_spec_tree(
+                    cur_tok,
+                    &path,
+                    None,
+                    &spec_budget,
+                    &step_costs,
+                    temp,
+                    16,
+                    15usize.min(remaining - 1),
+                    prng.as_mut(),
+                )
+            });
+            let dyn_k = path
+                .dynamic_k
+                .min(num_props)
+                .max(2.min(num_props))
+                .min(max_props);
+            let fallback_plan;
+            let tree_plan: &SpecTreePlan = if let Some(at) = adaptive_tree.as_ref() {
+                &at.plan
             } else if sample_cfg.is_none()
                 && max_props == num_props
                 && truncating_spec_tree_enabled()
@@ -185,26 +200,25 @@ impl DFlash2DraftModel {
                     .as_ref()
                     .filter(|t| t.has_fork() && t.tokens.len() == 1 + max_props)
             {
-                (tree.clone(), max_props)
+                fallback_plan = tree.clone();
+                &fallback_plan
             } else {
-                let dyn_k = path
-                    .dynamic_k
-                    .min(num_props)
-                    .max(2.min(num_props))
-                    .min(max_props);
                 let mut verify_toks = Vec::with_capacity(1 + dyn_k);
                 verify_toks.push(cur_tok);
                 verify_toks.extend_from_slice(&path.tokens[..dyn_k]);
-                (SpecTreePlan::linear(verify_toks), dyn_k)
+                fallback_plan = SpecTreePlan::linear(verify_toks);
+                &fallback_plan
             };
+            let active_props = tree_plan.max_depth();
 
             let tv = Instant::now();
             let verified = verify_block_direct_or_mlx(
                 model,
                 self,
                 backend,
-                &tree_plan,
-                &path.tokens[..active_props],
+                tree_plan,
+                adaptive_tree.as_ref(),
+                &path.tokens[..dyn_k],
                 Some(&path),
                 target_cache,
                 sample_cfg,
@@ -213,7 +227,13 @@ impl DFlash2DraftModel {
                 false,
             )?;
             let accepted = verified.accepted_toks.len();
-            verify_secs += tv.elapsed().as_secs_f64();
+            let verify_step_secs = tv.elapsed().as_secs_f64();
+            verify_secs += verify_step_secs;
+            step_costs.observe_draft(draft_step_secs * 1e3);
+            step_costs.observe_verify(verified.verified_len, verify_step_secs * 1e3);
+            if !verified.edge_obs.is_empty() {
+                spec_budget.observe_step(&verified.edge_obs);
+            }
 
             // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any
             // post-EOS draft tokens and keeps `HotSession` 100% aligned for Turn 2 `hot_live`!
@@ -241,17 +261,16 @@ impl DFlash2DraftModel {
                 model,
                 backend,
                 target_cache,
-                &tree_plan,
+                tree_plan,
                 verified.v_state,
                 commit_indices,
                 tap_width_usize,
                 tap_width,
                 true,
             )?;
-            let committed_step: Vec<TokenId> = commit_indices
-                .iter()
-                .map(|&idx| tree_plan.tokens[idx])
-                .collect();
+            let mut committed_step = Vec::with_capacity(keep);
+            committed_step.push(cur_tok);
+            committed_step.extend_from_slice(&verified.accepted_toks[..emitted_drafts]);
             committed_tokens.extend_from_slice(&committed_step);
             ring.observe_token_ids(&committed_step);
             if let Some(seen) = seen_tokens.as_mut() {

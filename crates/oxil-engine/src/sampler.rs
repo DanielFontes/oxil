@@ -54,6 +54,17 @@ impl SamplingParams {
     }
 }
 
+/// Per-row GPU sampling strategy chosen for one stream in a heterogeneous continuous batch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BatchPrunePlan {
+    /// Fast greedy (`temp <= 0`, no `presence_penalty`): read GPU `argmax_tokens[b]` directly.
+    UseGpuArgmax,
+    /// Run per-row GPU tail pruner with `(cutoff, top_k)` and sample on CPU from pruned candidates.
+    GpuPrune { cutoff: f32, top_k: usize },
+    /// Skip GPU pruner (`cutoff = -1.0`) and fall back directly to Tier 2 full-row CPU slice.
+    FullRowFallback,
+}
+
 /// Stateful `SplitMix64` sampler supporting GPU argmax fast path, presence penalty, and CPU top-k/top-p nucleus sampling.
 pub struct TokenSampler {
     params: SamplingParams,
@@ -93,6 +104,131 @@ impl TokenSampler {
         } else {
             0.0
         }
+    }
+
+    /// Returns the sampler's immutable sampling parameters.
+    #[must_use]
+    pub(crate) const fn params(&self) -> &SamplingParams {
+        &self.params
+    }
+
+    /// Returns the active presence penalty (`0.0` when disabled or no tokens emitted yet).
+    #[must_use]
+    pub(crate) fn current_penalty(&self) -> f32 {
+        self.active_penalty()
+    }
+
+    /// Returns `raw_logit` adjusted by `penalty` if `id` was already generated.
+    #[must_use]
+    pub(crate) fn adjusted_logit(&self, id: u32, raw_logit: f32, penalty: f32) -> f32 {
+        if penalty != 0.0 && self.seen_tokens.contains(&id) {
+            raw_logit - penalty
+        } else {
+            raw_logit
+        }
+    }
+
+    /// Records a token emitted externally (e.g. during speculative Phase A `<think>`).
+    pub(crate) fn record_external_token(&mut self, tok: TokenId) {
+        let _ = self.record_emitted(tok);
+    }
+
+    /// Reverses a speculative `seen_tokens` insertion when a sampled premature EOS is suppressed.
+    pub(crate) fn unrecord_token(&mut self, tok: TokenId) {
+        self.seen_tokens.remove(&tok.0);
+    }
+
+    /// Returns the internal `SplitMix64` PRNG state for lossless promotion/demotion handoff.
+    #[must_use]
+    pub(crate) const fn rng_state(&self) -> u64 {
+        self.rng_state
+    }
+
+    /// Restores the internal `SplitMix64` PRNG state after yielding from `B == 1` speculative decode.
+    pub(crate) const fn set_rng_state(&mut self, state: u64) {
+        self.rng_state = state;
+    }
+
+    /// Returns `true` when pure GPU argmax is exact (`temperature <= 0` and `presence_penalty == 0`).
+    #[must_use]
+    pub(crate) fn is_fast_greedy(&self) -> bool {
+        self.params.is_greedy() && !self.params.has_presence_penalty()
+    }
+
+    /// Chooses the zero-copy batch sampling plan for this stream's row in `[B, V]` logits.
+    #[must_use]
+    pub(crate) fn batch_prune_plan(&self) -> BatchPrunePlan {
+        if self.is_fast_greedy() {
+            return BatchPrunePlan::UseGpuArgmax;
+        }
+        let penalty = self.active_penalty();
+        if self.params.is_greedy() {
+            if penalty == 0.0 {
+                return BatchPrunePlan::UseGpuArgmax;
+            }
+            if penalty > 0.0 {
+                let padded = 1usize.saturating_add(self.seen_tokens.len());
+                if padded <= 4096 {
+                    return BatchPrunePlan::GpuPrune {
+                        cutoff: penalty + 1e-3,
+                        top_k: padded,
+                    };
+                }
+            }
+            return BatchPrunePlan::FullRowFallback;
+        }
+        let gpu_top_k = if penalty == 0.0 {
+            Some(self.params.top_k)
+        } else if penalty > 0.0 && self.params.top_k > 0 {
+            let padded = self.params.top_k.saturating_add(self.seen_tokens.len());
+            (padded <= 4096).then_some(padded)
+        } else {
+            None
+        };
+        match gpu_top_k {
+            Some(top_k) => BatchPrunePlan::GpuPrune {
+                cutoff: 14.0 * self.params.temperature.max(1e-5) + penalty,
+                top_k,
+            },
+            None => BatchPrunePlan::FullRowFallback,
+        }
+    }
+
+    /// Samples one token from GPU-pruned `(token_id, logit)` pairs, returning `None` if empty.
+    /// Allows callers (e.g. grammar Phase A preview) to defer `seen_tokens` insertion until
+    /// the sampled token is accepted.
+    pub(crate) fn sample_from_pruned_row_opt_record(
+        &mut self,
+        row: Vec<(u32, f32)>,
+        record: bool,
+    ) -> Option<TokenId> {
+        if row.is_empty() {
+            return None;
+        }
+        let penalty = self.active_penalty();
+        let tok = if self.params.is_greedy() {
+            self.argmax_penalized_candidates(&row, penalty)?
+        } else {
+            self.sample_from_candidates(row, penalty)
+        };
+        Some(if record {
+            self.record_emitted(tok)
+        } else {
+            tok
+        })
+    }
+
+    /// Samples one token from a pre-filtered non-empty set of grammar-valid `(token_id, logit)` pairs,
+    /// applying exact `presence_penalty`, greedy tie-breaking, `temperature`, `top_k`, and `top_p`.
+    pub(crate) fn sample_from_valid_candidates(&mut self, valid: Vec<(u32, f32)>) -> TokenId {
+        let penalty = self.active_penalty();
+        let tok = if self.params.is_greedy() {
+            self.argmax_penalized_candidates(&valid, penalty)
+                .unwrap_or(TokenId(0))
+        } else {
+            self.sample_from_candidates(valid, penalty)
+        };
+        self.record_emitted(tok)
     }
 
     /// Selects the next [`TokenId`] from `[1, 1, vocab_size]` `logits`.
@@ -191,6 +327,28 @@ impl TokenSampler {
     /// Samples one token ID from a flat logit slice using temperature, presence penalty, top-k, and top-p.
     #[must_use]
     pub fn sample_from_slice(&mut self, logits: &[f32]) -> TokenId {
+        self.sample_from_slice_opt_record(logits, true)
+    }
+
+    /// Samples one token from `logits` while masking out all EOS token IDs (`eos_ids`), used only
+    /// for one-shot recovery when a tool-enabled turn attempts a premature empty EOS.
+    pub(crate) fn sample_logits_excluding_eos(
+        &mut self,
+        logits: &Tensor,
+        tokenizer: &oxil_models::Qwen4Tokenizer,
+    ) -> Result<TokenId, EngineError> {
+        let mut values = logits.to_vec_f32()?;
+        for &eos in tokenizer.eos_ids() {
+            if let Some(slot) = values.get_mut(eos.0 as usize) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        Ok(self.sample_from_slice(&values))
+    }
+
+    /// Variant of [`Self::sample_from_slice`] allowing callers to defer `seen_tokens` insertion.
+    #[must_use]
+    pub(crate) fn sample_from_slice_opt_record(&mut self, logits: &[f32], record: bool) -> TokenId {
         if logits.is_empty() {
             return TokenId(0);
         }
@@ -201,7 +359,11 @@ impl TokenSampler {
             } else {
                 argmax_slice_penalized(logits, penalty, &self.seen_tokens)
             };
-            return self.record_emitted(tok);
+            return if record {
+                self.record_emitted(tok)
+            } else {
+                tok
+            };
         }
         let inv_temp = 1.0 / self.params.temperature.max(1e-5);
         let candidates: Vec<(usize, f32)> = logits
@@ -219,7 +381,11 @@ impl TokenSampler {
             })
             .collect();
         let tok = self.sample_scaled_candidates(candidates);
-        self.record_emitted(tok)
+        if record {
+            self.record_emitted(tok)
+        } else {
+            tok
+        }
     }
 
     fn sample_scaled_candidates(&mut self, mut candidates: Vec<(usize, f32)>) -> TokenId {
@@ -329,6 +495,12 @@ impl ThinkStreamSplitter {
         }
     }
 
+    /// Returns `true` while still inside the `<think>...</think>` reasoning block.
+    #[must_use]
+    pub(crate) const fn is_in_think(&self) -> bool {
+        self.in_think
+    }
+
     /// Consumes a streamed text chunk and returns `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, chunk: &str) -> (String, String) {
         if !self.in_think {
@@ -427,6 +599,12 @@ impl StopSequenceFilter {
         let emit = self.pending[..cut].to_owned();
         self.pending.drain(..cut);
         (emit, None)
+    }
+
+    /// Returns `true` when held-back stop-sequence bytes contain non-whitespace visible content.
+    #[must_use]
+    pub(crate) fn has_non_ws_pending(&self) -> bool {
+        self.pending.chars().any(|c| !c.is_whitespace())
     }
 
     /// Flushes remaining buffered text when generation ends without matching a stop sequence.

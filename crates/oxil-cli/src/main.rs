@@ -4,6 +4,8 @@ mod agent_kind;
 mod agents;
 mod ask;
 mod bench;
+mod bench_helpers;
+mod bench_long;
 mod cache;
 mod checkpoint_info;
 mod client;
@@ -184,6 +186,12 @@ enum Commands {
         /// Fast ~10s 4-gate smoke benchmark instead of the full 6-gate 16K/HYPIC suite.
         #[arg(long)]
         quick: bool,
+        /// Adaptive long-context + NIAH + HotSession card calibrated to your Mac's RAM.
+        #[arg(long)]
+        long: bool,
+        /// Target context size for `--long` (e.g. `32k`, `64k`, `128k`, `256k`, `512k`; implies `--long`).
+        #[arg(long, value_name = "SIZE")]
+        context: Option<String>,
         /// Also print a ready-to-paste Markdown table for GitHub Hardware Benchmark issues.
         #[arg(long)]
         markdown: bool,
@@ -245,24 +253,24 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// List all discovered local `Qwen4` and `DFlash2` MLX checkpoints.
-    #[command(about = "List all discovered local Qwen4 and DFlash2 checkpoints")]
+    /// List all discovered local `Qwen4`, `Mistral 5`, and `DFlash2` checkpoints.
+    #[command(about = "List all discovered local Qwen4, Mistral 5, and DFlash2 checkpoints")]
     List,
     /// Select the active model or `DFlash2` drafter (persists to `config.json` and restarts if running).
     #[command(about = "Switch active model or DFlash2 drafter by name, substring, or path")]
     Use {
-        /// Model name, substring (e.g. `mlx-4bit`, `oq4e`, `dflash2`), or checkpoint path.
+        /// Model name, substring (e.g. `swift`, `mistral5`, `oq4e`, `dflash2`), or checkpoint path.
         model: String,
         /// Save the selection without restarting a running `oxil-server`.
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a clean preset (`swift-qwen4`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
+    /// Download a clean preset (`swift-qwen4`, `mistral5-q3`, `mistral5-native`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (swift-qwen4, qwen4-oq3e/oq2.5e, opt-in qwen4-oq3h/oq2.5h/fitq-4bpw, dflash2) or org/repo"
+        about = "Download a preset (swift-qwen4, mistral5-q3/mistral5-native, qwen4-oq3e/oq2.5e, dflash2) or org/repo"
     )]
     Pull {
-        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `qwen4-3bit-text`, opt-in `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-oq2h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
+        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q3`, `mistral5-native`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, opt-in `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]
@@ -460,9 +468,23 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         ),
         Commands::Bench {
             quick,
+            long,
+            context,
             markdown,
             out_json,
-        } => bench::cmd_bench(cfg, quick, markdown, out_json.as_deref()),
+        } => {
+            if quick && (long || context.is_some()) {
+                return Err(
+                    "cannot combine `--quick` with `--long` or `--context`; pick one benchmark mode"
+                        .to_owned(),
+                );
+            }
+            if long || context.is_some() {
+                bench_long::cmd_bench_long(cfg, context.as_deref(), markdown, out_json.as_deref())
+            } else {
+                bench::cmd_bench(cfg, quick, markdown, out_json.as_deref())
+            }
+        }
         Commands::Launch {
             dry_run,
             tool,

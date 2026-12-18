@@ -11,8 +11,11 @@ use std::thread;
 use oxil_backend::{ComputeBackend, MlxBackend, RawDType, Tensor, TensorShape};
 
 use crate::ModelError;
-use crate::fitq::code::{TrellisCode, f16_is_finite, f16_is_zero, f16_to_f32, row_words};
+use crate::fitq::code::{
+    TrellisCode, decode_packed_rows, f16_is_finite, f16_is_zero, f16_to_f32, row_words,
+};
 use crate::mmap_file::PreadFile;
+use crate::mmap_weights::f32_to_bf16_rne;
 use crate::row_cache::{QuantizedRowCache, RowCacheKey};
 
 /// Minimum cache-miss batch size before fanning out concurrent `pread` workers (`QD <= 8`).
@@ -217,17 +220,30 @@ impl MmapFitqTable {
             &lookups,
             Some(table_id),
             cache,
+            None,
         )
     }
 }
 
 /// Gathers `(table_idx, row_idx)` rows across multiple FITQ mmap tables in exact requested order,
-/// fusing homogeneous lookups into one contiguous buffer upload and one Metal decode launch.
+/// fusing homogeneous lookups into one contiguous buffer upload (decoded on CPU for small batches).
 pub fn gather_sharded_fitq_rows(
     backend: &MlxBackend,
     tables: &[MmapFitqTable],
     lookups: &[(usize, usize)],
+    cache: Option<&mut QuantizedRowCache>,
+) -> Result<Tensor, ModelError> {
+    gather_sharded_fitq_rows_shaped(backend, tables, lookups, cache, None)
+}
+
+/// Same as [`gather_sharded_fitq_rows`], optionally emitting `out_shape` directly without an
+/// extra GPU `reshape` op when the small-batch CPU decoder handles the lookup.
+pub fn gather_sharded_fitq_rows_shaped(
+    backend: &MlxBackend,
+    tables: &[MmapFitqTable],
+    lookups: &[(usize, usize)],
     mut cache: Option<&mut QuantizedRowCache>,
+    out_shape: Option<&[i32]>,
 ) -> Result<Tensor, ModelError> {
     let Some(&(first_tid, _)) = lookups.first() else {
         return Err(ModelError::InvalidShape(
@@ -250,7 +266,7 @@ pub fn gather_sharded_fitq_rows(
     }
 
     if homogeneous {
-        return gather_homogeneous(backend, tables, first, lookups, None, cache);
+        return gather_homogeneous(backend, tables, first, lookups, None, cache, out_shape);
     }
 
     let mut per_table: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
@@ -279,7 +295,11 @@ pub fn gather_sharded_fitq_rows(
     }
     let gathered = backend.concat_many(&chunks, 0)?;
     let inv_t = backend.tensor_from_i32(&inv_perm, &TensorShape::new(vec![inv_perm.len()]))?;
-    Ok(backend.take_axis(&gathered, &inv_t, 0)?)
+    let flat = backend.take_axis(&gathered, &inv_t, 0)?;
+    match out_shape {
+        Some(s) => Ok(backend.reshape(&flat, s)?),
+        None => Ok(flat),
+    }
 }
 
 fn gather_homogeneous(
@@ -289,6 +309,7 @@ fn gather_homogeneous(
     lookups: &[(usize, usize)],
     table_id_override: Option<u16>,
     mut cache: Option<&mut QuantizedRowCache>,
+    out_shape: Option<&[i32]>,
 ) -> Result<Tensor, ModelError> {
     let n = lookups.len();
     let d_len = first.data_row_bytes;
@@ -350,7 +371,7 @@ fn gather_homogeneous(
         }
     }
 
-    decode_gathered(backend, first, n, &data_buf, &scale_buf)
+    decode_gathered(backend, first, n, &data_buf, &scale_buf, out_shape)
 }
 
 fn make_cache_key(override_tid: Option<u16>, tid: usize, row: usize) -> Option<RowCacheKey> {
@@ -395,31 +416,183 @@ fn fetch_misses_pread(
     })
 }
 
+fn resolve_cpu_shape<'a>(
+    n_rows: usize,
+    cols: usize,
+    out_shape: Option<&'a [i32]>,
+    fallback: &'a mut [i32; 2],
+) -> Option<&'a [i32]> {
+    let total = n_rows.checked_mul(cols)?;
+    if let Some(s) = out_shape {
+        let prod = s.iter().try_fold(1usize, |acc, &d| {
+            usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
+        });
+        return (prod == Some(total)).then_some(s);
+    }
+    *fallback = [i32::try_from(n_rows).ok()?, i32::try_from(cols).ok()?];
+    Some(&fallback[..])
+}
+
+/// Decodes `1..=256` FITQ `Int8Row` rows on CPU directly into BF16 (0-ULP parity with Metal,
+/// zero `libmlx` Metal 3 compute launch during Direct Metal decode).
+pub(crate) fn try_decode_fitq_int8row_cpu_bf16(
+    backend: &MlxBackend,
+    q_bytes: &[u8],
+    rscale: &[f32],
+    n_rows: usize,
+    cols: usize,
+    out_shape: Option<&[i32]>,
+) -> Result<Option<Tensor>, ModelError> {
+    if n_rows == 0
+        || n_rows > 512
+        || cols == 0
+        || rscale.len() != n_rows
+        || q_bytes.len() != n_rows.saturating_mul(cols)
+    {
+        return Ok(None);
+    }
+    let mut fallback = [0i32; 2];
+    let Some(shape) = resolve_cpu_shape(n_rows, cols, out_shape, &mut fallback) else {
+        return Ok(None);
+    };
+    let mut out = vec![0u16; n_rows * cols];
+    for (r, &sc) in rscale.iter().enumerate() {
+        let src = &q_bytes[r * cols..(r + 1) * cols];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for (d, &qv) in dst.iter_mut().zip(src) {
+            *d = f32_to_bf16_rne((f32::from(qv) - 128.0_f32) * sc);
+        }
+    }
+    Ok(Some(backend.tensor_from_u16_act(&out, shape, false)?))
+}
+
+/// Decodes `1..=256` FITQ `PackedRow` trellis rows on CPU directly into BF16 (0-ULP parity with
+/// Metal, zero `libmlx` Metal 3 compute launch during Direct Metal decode).
+pub(crate) fn try_decode_fitq_packedrow_cpu_bf16(
+    backend: &MlxBackend,
+    words_bytes: &[u8],
+    rscale: &[f32],
+    n_rows: usize,
+    cols: usize,
+    code: TrellisCode,
+    out_shape: Option<&[i32]>,
+) -> Result<Option<Tensor>, ModelError> {
+    if n_rows == 0 || n_rows > 512 || cols == 0 || rscale.len() != n_rows {
+        return Ok(None);
+    }
+    let Ok(rw) = row_words(cols, code) else {
+        return Ok(None);
+    };
+    if words_bytes.len() != n_rows.saturating_mul(rw).saturating_mul(4) {
+        return Ok(None);
+    }
+    let mut fallback = [0i32; 2];
+    let Some(shape) = resolve_cpu_shape(n_rows, cols, out_shape, &mut fallback) else {
+        return Ok(None);
+    };
+    let words: Vec<u32> = words_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    let decoded = decode_packed_rows(&words, n_rows, cols, code)?;
+    let centre = code.centre();
+    let mut out = vec![0u16; n_rows * cols];
+    for (r, &sc) in rscale.iter().enumerate() {
+        let src = &decoded[r * cols..(r + 1) * cols];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for (d, &qv) in dst.iter_mut().zip(src) {
+            *d = f32_to_bf16_rne((f32::from(qv) - centre) * sc);
+        }
+    }
+    Ok(Some(backend.tensor_from_u16_act(&out, shape, false)?))
+}
+
+/// Small-batch RAM FITQ row decoder (`Int8Row` or `PackedRow`) using the zero-GPU CPU path
+/// before falling back to `libmlx` for oversized batches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_fitq_ram_rows(
+    backend: &MlxBackend,
+    kind: Option<(TrellisCode, usize)>,
+    d_bytes: &[u8],
+    rs_bytes: &[u8],
+    n_rows: usize,
+    d_cols: usize,
+    d_dt: RawDType,
+    out_shape: &[i32],
+) -> Result<Tensor, ModelError> {
+    if rs_bytes.len() == n_rows * 4 {
+        let rscale: Vec<f32> = rs_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let fast = match kind {
+            None if d_dt == RawDType::U8 => try_decode_fitq_int8row_cpu_bf16(
+                backend,
+                d_bytes,
+                &rscale,
+                n_rows,
+                d_cols,
+                Some(out_shape),
+            )?,
+            Some((code, cols)) if d_dt == RawDType::U32 => try_decode_fitq_packedrow_cpu_bf16(
+                backend,
+                d_bytes,
+                &rscale,
+                n_rows,
+                cols,
+                code,
+                Some(out_shape),
+            )?,
+            _ => None,
+        };
+        if let Some(t) = fast {
+            return Ok(t);
+        }
+    }
+    let d_cat =
+        backend.tensor_from_raw_bytes(d_bytes, &TensorShape::new(vec![n_rows, d_cols]), d_dt)?;
+    let rs_cat =
+        backend.tensor_from_raw_bytes(rs_bytes, &TensorShape::new(vec![n_rows]), RawDType::F32)?;
+    let iota = build_iota_i32(n_rows)?;
+    let idx_t = backend.tensor_from_i32(&iota, &TensorShape::new(vec![n_rows]))?;
+    let flat = match kind {
+        None => backend.fitq_decode_int8row(&d_cat, &rs_cat, &idx_t)?,
+        Some((code, cols)) => {
+            backend.fitq_decode_packedrow(&d_cat, &rs_cat, &idx_t, cols, code.code_id())?
+        }
+    };
+    Ok(backend.reshape(&flat, out_shape)?)
+}
+
 fn decode_gathered(
     backend: &MlxBackend,
     table: &MmapFitqTable,
     n_rows: usize,
     data_buf: &[u8],
     scale_buf: &[u8],
+    out_shape: Option<&[i32]>,
 ) -> Result<Tensor, ModelError> {
-    let idx: Vec<i32> = (0..n_rows)
-        .map(|i| {
-            i32::try_from(i)
-                .map_err(|_| ModelError::InvalidShape("gathered row index overflows i32".into()))
-        })
-        .collect::<Result<_, _>>()?;
-    let idx_t = backend.tensor_from_i32(&idx, &TensorShape::new(vec![n_rows]))?;
-
-    match table.kind {
+    let flat = match table.kind {
         MmapFitqRowKind::Int8Row => {
             let rscale = decode_checked_f16_scales(scale_buf, n_rows, 1.0_f32)?;
+            if let Some(fast) = try_decode_fitq_int8row_cpu_bf16(
+                backend, data_buf, &rscale, n_rows, table.cols, out_shape,
+            )? {
+                return Ok(fast);
+            }
+            let idx = build_iota_i32(n_rows)?;
+            let idx_t = backend.tensor_from_i32(&idx, &TensorShape::new(vec![n_rows]))?;
             let q = backend.tensor_from_raw_bytes(
                 data_buf,
                 &TensorShape::new(vec![n_rows, table.cols]),
                 RawDType::U8,
             )?;
             let rs = backend.tensor_from_f32(&rscale, &TensorShape::new(vec![n_rows]))?;
-            Ok(backend.fitq_decode_int8row(&q, &rs, &idx_t)?)
+            backend.fitq_decode_int8row(&q, &rs, &idx_t)?
         }
         MmapFitqRowKind::PackedRow {
             code,
@@ -428,15 +601,35 @@ fn decode_gathered(
         } => {
             let unit = f32::from_bits(unit_bits);
             let rscale = decode_checked_f16_scales(scale_buf, n_rows, unit)?;
+            if let Some(fast) = try_decode_fitq_packedrow_cpu_bf16(
+                backend, data_buf, &rscale, n_rows, table.cols, code, out_shape,
+            )? {
+                return Ok(fast);
+            }
+            let idx = build_iota_i32(n_rows)?;
+            let idx_t = backend.tensor_from_i32(&idx, &TensorShape::new(vec![n_rows]))?;
             let words = backend.tensor_from_raw_bytes(
                 data_buf,
                 &TensorShape::new(vec![n_rows, rw]),
                 RawDType::U32,
             )?;
             let rs = backend.tensor_from_f32(&rscale, &TensorShape::new(vec![n_rows]))?;
-            Ok(backend.fitq_decode_packedrow(&words, &rs, &idx_t, table.cols, code.code_id())?)
+            backend.fitq_decode_packedrow(&words, &rs, &idx_t, table.cols, code.code_id())?
         }
+    };
+    match out_shape {
+        Some(s) => Ok(backend.reshape(&flat, s)?),
+        None => Ok(flat),
     }
+}
+
+fn build_iota_i32(n_rows: usize) -> Result<Vec<i32>, ModelError> {
+    (0..n_rows)
+        .map(|i| {
+            i32::try_from(i)
+                .map_err(|_| ModelError::InvalidShape("gathered row index overflows i32".into()))
+        })
+        .collect()
 }
 
 fn decode_checked_f16_scales(
@@ -455,4 +648,89 @@ fn decode_checked_f16_scales(
         rscale.push(f16_to_f32(bits) * mul);
     }
     Ok(rscale)
+}
+
+#[cfg(test)]
+mod tests {
+    use oxil_backend::{ComputeBackend, MlxBackend, RawDType, TensorShape};
+
+    use super::{try_decode_fitq_int8row_cpu_bf16, try_decode_fitq_packedrow_cpu_bf16};
+    use crate::fitq::code::{TrellisCode, row_words};
+
+    #[test]
+    fn cpu_fitq_int8row_and_packedrow_match_metal_bit_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(backend) = MlxBackend::new() else {
+            return Ok(());
+        };
+        let n_rows = 4usize;
+        let cols = 288usize; // tests 1 full 256-val ring + 32-val remainder ring!
+        let rscale = vec![0.013_75_f32, -0.029_25_f32, 0.004_125_f32, 0.051_5_f32];
+        let iota: Vec<i32> = vec![0, 1, 2, 3];
+        let idx_t = backend.tensor_from_i32(&iota, &TensorShape::new(vec![n_rows]))?;
+        let rs_t = backend.tensor_from_f32(&rscale, &TensorShape::new(vec![n_rows]))?;
+        let out_shape = [1, 2, 2 * i32::try_from(cols)?];
+
+        // 1. Int8Row 0-ULP bit-exact parity.
+        let q_bytes: Vec<u8> = (0..(n_rows * cols))
+            .map(|i| u8::try_from((i * 73 + 19) % 256).unwrap_or(0))
+            .collect();
+        let cpu_i8 = try_decode_fitq_int8row_cpu_bf16(
+            &backend,
+            &q_bytes,
+            &rscale,
+            n_rows,
+            cols,
+            Some(&out_shape),
+        )?
+        .ok_or("CPU int8row decode returned None")?;
+        let q_t = backend.tensor_from_raw_bytes(
+            &q_bytes,
+            &TensorShape::new(vec![n_rows, cols]),
+            RawDType::U8,
+        )?;
+        let gpu_i8 = backend.reshape(
+            &backend.fitq_decode_int8row(&q_t, &rs_t, &idx_t)?,
+            &out_shape,
+        )?;
+        assert_eq!(cpu_i8.to_vec_f32()?, gpu_i8.to_vec_f32()?);
+
+        // 2. PackedRow 0-ULP bit-exact parity across all 7 FITQ codes.
+        for code in TrellisCode::ALL {
+            let rw = row_words(cols, code)?;
+            let mut w_bytes = Vec::with_capacity(n_rows * rw * 4);
+            let mut rng = 0xCAFE_BABE_1234_5678u64 ^ u64::try_from(code.code_id()).unwrap_or(0);
+            for _ in 0..(n_rows * rw) {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let w = u32::try_from(rng >> 32).unwrap_or(0);
+                w_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let cpu_p = try_decode_fitq_packedrow_cpu_bf16(
+                &backend,
+                &w_bytes,
+                &rscale,
+                n_rows,
+                cols,
+                code,
+                Some(&out_shape),
+            )?
+            .ok_or("CPU packedrow decode returned None")?;
+            let w_t = backend.tensor_from_raw_bytes(
+                &w_bytes,
+                &TensorShape::new(vec![n_rows, rw]),
+                RawDType::U32,
+            )?;
+            let gpu_p = backend.reshape(
+                &backend.fitq_decode_packedrow(&w_t, &rs_t, &idx_t, cols, code.code_id())?,
+                &out_shape,
+            )?;
+            assert_eq!(
+                cpu_p.to_vec_f32()?,
+                gpu_p.to_vec_f32()?,
+                "CPU vs Metal FITQ packedrow mismatch for code {}",
+                code.as_str()
+            );
+        }
+        Ok(())
+    }
 }

@@ -25,16 +25,16 @@ use crate::qwen4::direct_spec_ops::{
     propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
     verify_single_direct_or_mlx,
 };
-use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
+use crate::qwen4::mtp_decode::{MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SplitMixRng};
 use crate::qwen4::prompt_lookup::{MAX_SEED_TOKENS, SuffixLookup};
-use crate::qwen4::spec_tree::{
-    SpecTreePlan, additive_spec_tree_enabled, truncating_spec_tree_enabled,
-};
+use crate::qwen4::spec_calibrator::{StepCosts, VerifyBudget};
+use crate::qwen4::spec_tree::{SpecTreePlan, spec_tree_enabled, truncating_spec_tree_enabled};
+use crate::qwen4::spec_tree_builder::build_adaptive_spec_tree;
 
 /// Streams 100% lossless adaptive `DFlash2` (`L = 8`) <-> `L = 1` autoregressive decoding for
 /// greedy (`sample_cfg = None`) and exact Leviathan stochastic (`Some`) generation.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn decode_adaptive_dflash_l1_streaming<F>(
     model: &Qwen4MoeModel,
     dflash: &DFlash2DraftModel,
@@ -50,6 +50,42 @@ pub fn decode_adaptive_dflash_l1_streaming<F>(
 where
     F: FnMut(TokenId) -> bool,
 {
+    Ok(decode_adaptive_dflash_l1_streaming_yieldable(
+        model,
+        dflash,
+        backend,
+        target_cache,
+        ring,
+        first_token,
+        max_new_tokens,
+        sample_cfg,
+        committed_tokens,
+        on_token,
+        &mut || false,
+    )?
+    .stats)
+}
+
+/// Yieldable variant of [`decode_adaptive_dflash_l1_streaming`] that checks `should_yield()` after
+/// committing each verified block so `B == 1` can promote cleanly into continuous batching.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn decode_adaptive_dflash_l1_streaming_yieldable<F, Y>(
+    model: &Qwen4MoeModel,
+    dflash: &DFlash2DraftModel,
+    backend: &MlxBackend,
+    target_cache: &mut Qwen4Cache,
+    ring: &mut DFlashKvRing,
+    first_token: TokenId,
+    max_new_tokens: usize,
+    sample_cfg: Option<MtpSampleConfig>,
+    committed_tokens: &mut Vec<TokenId>,
+    on_token: &mut F,
+    should_yield: &mut Y,
+) -> Result<SpecDecodeOutcome, ModelError>
+where
+    F: FnMut(TokenId) -> bool,
+    Y: FnMut() -> bool,
+{
     let _commit_sync_guard = DirectCommitSyncGuard;
     let num_props = dflash.config().num_proposals();
     let tap_layers = &dflash.config().target_layer_ids;
@@ -62,8 +98,9 @@ where
         .filter(|c| c.has_presence_penalty())
         .map(|_| HashSet::from([first_token.0]));
 
-    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
     let tail_start = committed_tokens.len().saturating_sub(64);
+    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
+    policy.seed_prompt_context(&committed_tokens[tail_start..], first_token);
     ring.observe_token_ids(&committed_tokens[tail_start..]);
     ring.observe_token_ids(&[first_token]);
     let mut deferred = DeferredSync::new();
@@ -77,11 +114,15 @@ where
         sam
     };
     let direct_l16 = model.supports_direct_l16(backend, target_cache);
+    let use_adaptive_tree = direct_l16 && spec_tree_enabled();
+    let mut spec_budget = VerifyBudget::new(is_stochastic);
+    let mut step_costs = StepCosts::new();
     let mut cur_tok = first_token;
     let (mut verify_steps, mut proposed_drafts, mut accepted_drafts, mut produced) = (0, 0, 0, 0);
     let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut uniforms = vec![0.0_f32; num_props];
     let mut step_emitted = Vec::with_capacity(16);
+    let mut yielded = false;
     let t_start = Instant::now();
 
     while produced < max_new_tokens {
@@ -134,6 +175,7 @@ where
             commit_secs += tc.elapsed().as_secs_f64();
             verify_steps += 1;
             produced += 1;
+            cur_tok = next_tok;
             let _ = on_token(next_tok);
             break;
         }
@@ -148,7 +190,7 @@ where
             } else {
                 max_props
             };
-            let td = Instant::now();
+            let mut td = Instant::now();
             let lookup_props = if is_stochastic {
                 lookup.try_propose_stochastic_bounded(max_props, lookup_max)
             } else {
@@ -166,12 +208,14 @@ where
                     if deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
                         deferred.flush_dflash(dflash, backend, ring)?;
                         step_t0 = Instant::now();
+                        td = step_t0;
                     }
                     (None, true, props)
                 } else {
                     if !deferred.dflash_taps.is_empty() {
                         deferred.flush_dflash(dflash, backend, ring)?;
                         step_t0 = Instant::now();
+                        td = step_t0;
                     }
                     if let Some(r) = prng.as_mut() {
                         for u in &mut uniforms {
@@ -200,20 +244,32 @@ where
                     let toks = path.tokens[..dyn_k].to_vec();
                     (Some(path), false, toks)
                 };
-            draft_secs += td.elapsed().as_secs_f64();
+            let draft_step_secs = td.elapsed().as_secs_f64();
+            draft_secs += draft_step_secs;
 
-            let (tree_plan, active_props) = if sample_cfg.is_none()
+            let adaptive_tree = if use_adaptive_tree
                 && !used_lookup
-                && max_props == num_props
-                && direct_l16
-                && additive_spec_tree_enabled()
-                && model.can_verify_tree(target_cache)
-                && let Some(tree) = draft_path
-                    .as_ref()
-                    .and_then(|p| p.additive_tree.as_ref())
-                    .filter(|t| t.has_fork() && t.tokens.len() <= 16)
+                && let Some(path) = draft_path.as_ref()
             {
-                (tree.clone(), max_props)
+                let sam_peek = lookup.peek_continuation(15usize.min(remaining - 1));
+                let sam_arg = sam_peek.as_ref().map(|(m, v)| (*m, v.as_slice()));
+                Some(build_adaptive_spec_tree(
+                    cur_tok,
+                    path,
+                    sam_arg,
+                    &spec_budget,
+                    &step_costs,
+                    temp,
+                    16,
+                    15usize.min(remaining - 1),
+                    prng.as_mut(),
+                ))
+            } else {
+                None
+            };
+            let fallback_plan;
+            let tree_plan: &SpecTreePlan = if let Some(at) = adaptive_tree.as_ref() {
+                &at.plan
             } else if sample_cfg.is_none()
                 && !used_lookup
                 && max_props == num_props
@@ -224,15 +280,18 @@ where
                     .and_then(|p| p.greedy_tree.as_ref())
                     .filter(|t| t.has_fork() && t.tokens.len() == 1 + max_props)
             {
-                (tree.clone(), max_props)
+                fallback_plan = tree.clone();
+                &fallback_plan
             } else {
                 let mut verify_toks = Vec::with_capacity(1 + draft_tokens.len());
                 verify_toks.push(cur_tok);
                 verify_toks.extend_from_slice(&draft_tokens);
-                (SpecTreePlan::linear(verify_toks), draft_tokens.len())
+                fallback_plan = SpecTreePlan::linear(verify_toks);
+                &fallback_plan
             };
+            let active_props = tree_plan.max_depth();
             let active_draft_slice: &[TokenId] = if let Some(p) = draft_path.as_ref() {
-                &p.tokens[..active_props]
+                &p.tokens[..draft_tokens.len().min(p.tokens.len())]
             } else {
                 &draft_tokens
             };
@@ -242,7 +301,8 @@ where
                 model,
                 dflash,
                 backend,
-                &tree_plan,
+                tree_plan,
+                adaptive_tree.as_ref(),
                 active_draft_slice,
                 draft_path.as_ref(),
                 target_cache,
@@ -252,7 +312,15 @@ where
                 false,
             )?;
             let accepted = verified.accepted_toks.len();
-            verify_secs += tv.elapsed().as_secs_f64();
+            let verify_step_secs = tv.elapsed().as_secs_f64();
+            verify_secs += verify_step_secs;
+            if !used_lookup {
+                step_costs.observe_draft(draft_step_secs * 1e3);
+            }
+            step_costs.observe_verify(verified.verified_len, verify_step_secs * 1e3);
+            if !verified.edge_obs.is_empty() {
+                spec_budget.observe_step(&verified.edge_obs);
+            }
             if used_lookup {
                 if is_stochastic {
                     lookup.observe_outcome_stochastic(accepted);
@@ -287,17 +355,16 @@ where
                 model,
                 backend,
                 target_cache,
-                &tree_plan,
+                tree_plan,
                 verified.v_state,
                 commit_indices,
                 tap_width_usize,
                 tap_width,
                 true,
             )?;
-            let committed_step: Vec<TokenId> = commit_indices
-                .iter()
-                .map(|&idx| tree_plan.tokens[idx])
-                .collect();
+            let mut committed_step = Vec::with_capacity(keep);
+            committed_step.push(cur_tok);
+            committed_step.extend_from_slice(&verified.accepted_toks[..emitted_drafts]);
             committed_tokens.extend_from_slice(&committed_step);
             ring.observe_token_ids(&committed_step);
             if let Some(seen) = seen_tokens.as_mut() {
@@ -306,12 +373,25 @@ where
                 }
             }
             let done = stop || produced >= max_new_tokens;
+            let want_yield = !done && should_yield();
             let switched = !done
+                && !want_yield
                 && if used_lookup {
                     policy.observe_lookup(&step_emitted)
                 } else {
                     policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64())
                 };
+            if want_yield {
+                sync_direct_qwen4()?;
+                pending_taps = None;
+                commit_secs += tc.elapsed().as_secs_f64();
+                verify_steps += 1;
+                proposed_drafts += active_props;
+                accepted_drafts += accepted;
+                cur_tok = verified.bonus_or_fix;
+                yielded = true;
+                break;
+            }
             if done || switched {
                 sync_direct_qwen4()?;
                 deferred.flush_dflash(dflash, backend, ring)?;
@@ -372,8 +452,18 @@ where
                 deferred.dflash_tap_tokens += 1;
             }
             let done = stop || produced >= max_new_tokens;
-            let switched =
-                !done && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
+            let want_yield = !done && should_yield();
+            let switched = !done
+                && !want_yield
+                && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
+            if want_yield {
+                sync_direct_qwen4()?;
+                commit_secs += tc.elapsed().as_secs_f64();
+                verify_steps += 1;
+                cur_tok = next_tok;
+                yielded = true;
+                break;
+            }
             if done || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
                 deferred.flush_dflash(dflash, backend, ring)?;
             }
@@ -389,27 +479,36 @@ where
         }
     }
 
-    deferred.flush_dflash(dflash, backend, ring)?;
-    flush_pending_taps(
-        dflash,
-        model,
-        backend,
-        ring,
-        pending_taps.take(),
-        tap_width,
-        false,
-    )?;
-    ring.materialize(backend)?;
+    if yielded {
+        sync_direct_qwen4()?;
+    } else {
+        deferred.flush_dflash(dflash, backend, ring)?;
+        flush_pending_taps(
+            dflash,
+            model,
+            backend,
+            ring,
+            pending_taps.take(),
+            tap_width,
+            false,
+        )?;
+        ring.materialize(backend)?;
+    }
     backend.synchronize()?;
-    Ok(build_mtp_stats(
-        num_props,
-        verify_steps,
-        produced,
-        proposed_drafts,
-        accepted_drafts,
-        t_start.elapsed().as_secs_f64(),
-        draft_secs,
-        verify_secs,
-        commit_secs,
-    ))
+    Ok(SpecDecodeOutcome {
+        stats: build_mtp_stats(
+            num_props,
+            verify_steps,
+            produced,
+            proposed_drafts,
+            accepted_drafts,
+            t_start.elapsed().as_secs_f64(),
+            draft_secs,
+            verify_secs,
+            commit_secs,
+        ),
+        next_input_token: cur_tok,
+        yielded,
+        prng_state: prng.as_ref().map(SplitMixRng::state),
+    })
 }

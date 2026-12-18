@@ -9,11 +9,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use oxil_engine::{ChatInferenceRequest, EngineError, FinishReason, GenerationEvent, UsageStats};
 use oxil_models::{ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind};
-use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::compat::CompatJson;
+use crate::constraints::resolve_openai_constraint;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse, ChatCompletionRequest,
@@ -25,7 +25,7 @@ use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_t
 /// Handles `POST /v1/chat/completions` in JSON or SSE streaming mode.
 pub(crate) async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
-    CompatJson(req): CompatJson<ChatCompletionRequest>,
+    CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     if req.messages.is_empty() {
         return Err(ApiError(EngineError::InvalidRequest(
@@ -33,6 +33,13 @@ pub(crate) async fn chat_completions_handler(
         )));
     }
     let messages = convert_messages(&req.messages)?;
+    let (tools, constraint) = resolve_openai_constraint(
+        std::mem::take(&mut req.tools),
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+        req.response_format.as_ref(),
+    )
+    .map_err(ApiError)?;
     let engine = state
         .engine
         .as_ref()
@@ -53,11 +60,6 @@ pub(crate) async fn chat_completions_handler(
     let preserve_thinking = req.resolve_preserve_thinking();
     let presence_penalty = req.resolve_presence_penalty();
     let max_tokens = req.effective_max_tokens();
-    let tools = if req.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
-        Vec::new()
-    } else {
-        req.tools
-    };
     let stop_sequences = match req.stop {
         Some(StopParam::Single(s)) => vec![s],
         Some(StopParam::List(v)) => v,
@@ -81,6 +83,7 @@ pub(crate) async fn chat_completions_handler(
             preserve_thinking,
             max_tokens,
             sampling,
+            constraint,
             cancel: cancel.clone(),
         })
         .await

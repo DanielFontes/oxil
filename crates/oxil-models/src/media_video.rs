@@ -215,30 +215,71 @@ pub(crate) fn resolve_local_path(source: &str) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn looks_like_local_path(source: &str) -> bool {
+    let s = source.trim();
+    if s.starts_with("file://")
+        || s.starts_with("~/")
+        || s.starts_with("./")
+        || s.starts_with("../")
+    {
+        return true;
+    }
+    if s.starts_with("data:") || s.starts_with("http://") || s.starts_with("https://") {
+        return false;
+    }
+    if s.len() < 4096 && s.contains('/') {
+        let has_non_b64 = s.bytes().any(|b| {
+            !(b.is_ascii_alphanumeric()
+                || matches!(b, b'+' | b'/' | b'=' | b' ' | b'\n' | b'\r' | b'\t'))
+        });
+        let short_abs = s.starts_with('/') && s.len() < 512 && !s.starts_with("/9j/");
+        return has_non_b64 || short_abs;
+    }
+    false
+}
+
 pub(crate) fn load_media_bytes(
     source: &str,
     allow_local_paths: bool,
 ) -> Result<Vec<u8>, ModelError> {
+    const MAX_LOCAL_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
     let trimmed = source.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return Err(ModelError::InvalidShape(
             "remote HTTP(S) media URLs are disabled for local security; pass a base64 data URI or local file path".into(),
         ));
     }
-    if trimmed.starts_with("file://") && !allow_local_paths {
+    if !allow_local_paths && looks_like_local_path(trimmed) {
         return Err(ModelError::InvalidShape(
             "local media paths are disabled on non-loopback binds; pass a base64 data URI or start oxil-server with --allow-local-media".into(),
         ));
     }
-    if let Some(local) = resolve_local_path(trimmed) {
-        if !allow_local_paths {
-            return Err(ModelError::InvalidShape(
-                "local media paths are disabled on non-loopback binds; pass a base64 data URI or start oxil-server with --allow-local-media".into(),
-            ));
-        }
-        return fs::read(&local).map_err(|e| {
+    if allow_local_paths && let Some(local) = resolve_local_path(trimmed) {
+        use std::io::Read;
+        let file = fs::File::open(&local).map_err(|e| {
             ModelError::InvalidShape(format!("failed to read media {}: {e}", local.display()))
-        });
+        })?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_LOCAL_MEDIA_BYTES
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "media file {} exceeds 64 MiB limit",
+                local.display()
+            )));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_LOCAL_MEDIA_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                ModelError::InvalidShape(format!("failed to read media {}: {e}", local.display()))
+            })?;
+        if (buf.len() as u64) > MAX_LOCAL_MEDIA_BYTES {
+            return Err(ModelError::InvalidShape(format!(
+                "media file {} exceeds 64 MiB limit",
+                local.display()
+            )));
+        }
+        return Ok(buf);
     }
     let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
         rest.split_once(',')

@@ -15,15 +15,22 @@ struct Q4GdnParams {
   uint HK;
   uint HV;
   uint D;
-  uint trunk_len;
-  uint fork_idx;
+  uint is_tree;
   uint has_state;
   uint use_sigmoid_gate;
   float eps;
   uint a_log_dtype; // 0 = BF16, 1 = F16, 2 = F32
-  uint write_state; // 1 = commit in-place (write next_conv / state_out), 0 = skip dead writes!
-  uint pad0;
+  uint write_state; // 1 = commit in-place (linear only), 0 = skip dead writes!
+  uint step_chunk;  // 0 = full [0..L), >0 = parallel tgp.z step chunk size (write_state == 0 only)
+  uint pad1;
+  uint parent_packed[4];
+  uint load_packed[4];
+  uint save_packed[4];
 };
+
+inline int gdn_parent_of(constant Q4GdnParams& p, uint step) {
+  return int(int8_t((p.parent_packed[step >> 2u] >> ((step & 3u) * 8u)) & 0xFFu));
+}
 
 inline float4 gdn_ld4(const device OxilActT* p) {
   const vec<OxilActT, 4> v = ((const device vec<OxilActT, 4>*)p)[0];
@@ -40,7 +47,7 @@ inline float4 gdn_round4(float4 f) {
 }
 
 // Zero-barrier 1-SG (`TG=32`, `float4`) GDN conv1d(K=4) + SiLU + L2-norm Q/K + dedicated beta/g TG (`D == 128`).
-// Grid: {1, 2*HK + HV + 1, 1}, TG: {32, 1, 1}. ZERO `threadgroup_barrier`s!
+// Grid: {1, 2*HK + HV + 1, z_chunks}, TG: {32, 1, 1}. ZERO `threadgroup_barrier`s!
 kernel void oxil_q4_gdn_prep_d128(
     const device OxilActT* conv_state [[buffer(0)]],
     const device OxilActT* fused [[buffer(1)]],
@@ -54,9 +61,12 @@ kernel void oxil_q4_gdn_prep_d128(
     device OxilActT* beta_out [[buffer(9)]],
     device OxilActT* next_conv_out [[buffer(10)]],
     constant Q4GdnParams& p [[buffer(11)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
+    uint3 tgp [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D_FIX = 128u;
+  const uint step_start = (p.step_chunk > 0u) ? (tgp.z * p.step_chunk) : 0u;
+  const uint step_end = (p.step_chunk > 0u) ? metal::min(p.L, step_start + p.step_chunk) : p.L;
+  if (step_start >= p.L) return;
   const uint tg = tgp.y;
   const size_t conv_dim = size_t(2u * p.HK + p.HV) * D_FIX;
   const size_t z_dim = size_t(p.HV) * D_FIX;
@@ -69,7 +79,7 @@ kernel void oxil_q4_gdn_prep_d128(
           ? reinterpret_cast<const device float*>(a_log_raw)[h]
           : w16_ld(reinterpret_cast<const device ushort*>(a_log_raw)[h], p.a_log_dtype == 1u);
       const float neg_exp_a = -metal::precise::exp(a_val);
-      for (uint step = 0u; step < p.L; ++step) {
+      for (uint step = step_start; step < step_end; ++step) {
         const device OxilActT* f_tok = fused + size_t(step) * f_stride + conv_dim + z_dim;
         const float b_raw = act_ld(f_tok[h]);
         const float a_raw = act_ld(f_tok[size_t(p.HV) + size_t(h)]);
@@ -85,12 +95,21 @@ kernel void oxil_q4_gdn_prep_d128(
   }
 
   const uint c = tg * D_FIX + lane * 4u;
-  const bool has_fork = (p.trunk_len < p.L);
-  float4 s0 = gdn_ld4(conv_state + c);
-  float4 s1 = gdn_ld4(conv_state + conv_dim + c);
-  float4 s2 = gdn_ld4(conv_state + 2u * conv_dim + c);
-  float4 fs0 = 0.0f, fs1 = 0.0f, fs2 = 0.0f;
-  float4 ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f;
+  float4 s0, s1, s2;
+  if (step_start == 0u) {
+    s0 = gdn_ld4(conv_state + c);
+    s1 = gdn_ld4(conv_state + conv_dim + c);
+    s2 = gdn_ld4(conv_state + 2u * conv_dim + c);
+  } else {
+    const int p1 = (p.is_tree != 0u) ? gdn_parent_of(p, step_start) : (int(step_start) - 1);
+    const int p2 = (p1 >= 0) ? ((p.is_tree != 0u) ? gdn_parent_of(p, uint(p1)) : (p1 - 1)) : -1;
+    const int p3 = (p2 >= 0) ? ((p.is_tree != 0u) ? gdn_parent_of(p, uint(p2)) : (p2 - 1)) : -1;
+    s2 = (p1 >= 0) ? gdn_ld4(fused + size_t(p1) * f_stride + c) : gdn_ld4(conv_state + 2u * conv_dim + c);
+    s1 = (p2 >= 0) ? gdn_ld4(fused + size_t(p2) * f_stride + c)
+                   : gdn_ld4(conv_state + (p1 >= 0 ? 2u : 1u) * conv_dim + c);
+    s0 = (p3 >= 0) ? gdn_ld4(fused + size_t(p3) * f_stride + c)
+                   : gdn_ld4(conv_state + (p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * conv_dim + c);
+  }
 
   const device OxilActT* cw = conv_w + size_t(c) * 4u;
   const float4 w0 = float4(act_ld(cw[0]), act_ld(cw[4]), act_ld(cw[8]),  act_ld(cw[12]));
@@ -99,10 +118,18 @@ kernel void oxil_q4_gdn_prep_d128(
   const float4 w3 = float4(act_ld(cw[3]), act_ld(cw[7]), act_ld(cw[11]), act_ld(cw[15]));
   const float inv_sqrt_d = act_ld(act_st(metal::rsqrt(float(D_FIX))));
 
-  for (uint step = 0u; step < p.L; ++step) {
-    if (has_fork && step == p.trunk_len) {
-      ts0 = s0; ts1 = s1; ts2 = s2;
-      s0 = fs0; s1 = fs1; s2 = fs2;
+  for (uint step = step_start; step < step_end; ++step) {
+    if (p.is_tree != 0u && step > step_start) {
+      const int p1 = gdn_parent_of(p, step);
+      if (p1 != int(step) - 1) {
+        const int p2 = (p1 >= 0) ? gdn_parent_of(p, uint(p1)) : -1;
+        const int p3 = (p2 >= 0) ? gdn_parent_of(p, uint(p2)) : -1;
+        s2 = (p1 >= 0) ? gdn_ld4(fused + size_t(p1) * f_stride + c) : gdn_ld4(conv_state + 2u * conv_dim + c);
+        s1 = (p2 >= 0) ? gdn_ld4(fused + size_t(p2) * f_stride + c)
+                       : gdn_ld4(conv_state + (p1 >= 0 ? 2u : 1u) * conv_dim + c);
+        s0 = (p3 >= 0) ? gdn_ld4(fused + size_t(p3) * f_stride + c)
+                       : gdn_ld4(conv_state + (p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * conv_dim + c);
+      }
     }
     const float4 x3 = gdn_ld4(fused + size_t(step) * f_stride + c);
     const float4 y = gdn_round4(s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3);
@@ -110,7 +137,6 @@ kernel void oxil_q4_gdn_prep_d128(
         y.x * oxil_sigmoid(y.x), y.y * oxil_sigmoid(y.y),
         y.z * oxil_sigmoid(y.z), y.w * oxil_sigmoid(y.w)));
     s0 = s1; s1 = s2; s2 = x3;
-    if (has_fork && step == p.fork_idx) { fs0 = s0; fs1 = s1; fs2 = s2; }
 
     if (tg < p.HK) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
@@ -124,8 +150,7 @@ kernel void oxil_q4_gdn_prep_d128(
     }
   }
 
-  if (p.write_state != 0u) {
-    if (has_fork) { s0 = ts0; s1 = ts1; s2 = ts2; }
+  if (p.write_state != 0u && step_end == p.L) {
     gdn_st4(next_conv_out + c, s0);
     gdn_st4(next_conv_out + conv_dim + c, s1);
     gdn_st4(next_conv_out + 2u * conv_dim + c, s2);
@@ -157,13 +182,10 @@ kernel void oxil_q4_gdn_prep(
   const size_t conv_dim = size_t(2u * p.HK + p.HV) * size_t(p.D);
   const size_t z_dim = size_t(p.HV) * size_t(p.D);
   const size_t f_stride = conv_dim + z_dim + size_t(2u * p.HV);
-  const bool has_fork = (p.trunk_len < p.L);
 
   float s0 = act_ld(conv_state[c]);
   float s1 = act_ld(conv_state[conv_dim + c]);
   float s2 = act_ld(conv_state[2u * conv_dim + c]);
-  float fs0 = 0.0f, fs1 = 0.0f, fs2 = 0.0f;
-  float ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f;
 
   const size_t w_off = size_t(c) * 4u;
   const float w0 = act_ld(conv_w[w_off]);
@@ -175,18 +197,23 @@ kernel void oxil_q4_gdn_prep(
   const uint n_sgs = p.D / 32u;
 
   for (uint step = 0u; step < p.L; ++step) {
-    if (has_fork && step == p.trunk_len) {
-      ts0 = s0; ts1 = s1; ts2 = s2;
-      s0 = fs0; s1 = fs1; s2 = fs2;
+    if (p.is_tree != 0u && step > 0u) {
+      const int p1 = gdn_parent_of(p, step);
+      if (p1 != int(step) - 1) {
+        const int p2 = (p1 >= 0) ? gdn_parent_of(p, uint(p1)) : -1;
+        const int p3 = (p2 >= 0) ? gdn_parent_of(p, uint(p2)) : -1;
+        s2 = (p1 >= 0) ? act_ld(fused[size_t(p1) * f_stride + c]) : act_ld(conv_state[2u * conv_dim + c]);
+        s1 = (p2 >= 0) ? act_ld(fused[size_t(p2) * f_stride + c])
+                       : act_ld(conv_state[(p1 >= 0 ? 2u : 1u) * conv_dim + c]);
+        s0 = (p3 >= 0) ? act_ld(fused[size_t(p3) * f_stride + c])
+                       : act_ld(conv_state[(p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * conv_dim + c]);
+      }
     }
     const device OxilActT* f_tok = fused + size_t(step) * f_stride;
     const float x3 = act_ld(f_tok[c]);
     const float y = act_ld(act_st(s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3));
     const float yt = act_ld(act_st(y * oxil_sigmoid(y)));
     s0 = s1; s1 = s2; s2 = x3;
-    if (has_fork && step == p.fork_idx) {
-      fs0 = s0; fs1 = s1; fs2 = s2;
-    }
 
     if (tg < p.HK) {
       float ss = simd_sum(yt * yt);
@@ -233,29 +260,32 @@ kernel void oxil_q4_gdn_prep(
   }
 
   if (p.write_state != 0u) {
-    if (has_fork) { s0 = ts0; s1 = ts1; s2 = ts2; }
     next_conv_out[c] = act_st(s0);
     next_conv_out[conv_dim + c] = act_st(s1);
     next_conv_out[2u * conv_dim + c] = act_st(s2);
   }
 }
 
-// High-occupancy 4.4 KB SRAM (6x occupancy!), 4-row interleaved register-resident linear GDN verify (`L <= 8`).
-// Skips dead `state_out` DRAM writes (62.9 MB/step!) when `p.write_state == 0u`!
-// Grid: {8, HV, 1}, TG: {128, 1, 1}.
-kernel void oxil_q4_gdn_verify_l8(
-    const device OxilActT* q [[buffer(0)]],
-    const device OxilActT* k [[buffer(1)]],
-    const device OxilActT* v [[buffer(2)]],
-    const device float* g [[buffer(3)]],
-    const device OxilActT* beta [[buffer(4)]],
-    const device float* state_in [[buffer(5)]],
-    device OxilActT* out [[buffer(6)]],
-    device float* state_out [[buffer(7)]],
-    constant Q4GdnParams& p [[buffer(8)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+// Shared 4-row interleaved register-resident GDN verify core (linear OR 1-fork-slot tree, zero `tg_saved`).
+template <bool TREE_S1>
+inline void gdn_verify_4row_impl(
+    const device OxilActT* q,
+    const device OxilActT* k,
+    const device OxilActT* v,
+    const device float* g,
+    const device OxilActT* beta,
+    const device float* state_in,
+    device OxilActT* out,
+    device float* state_out,
+    constant Q4GdnParams& p,
+    uint2 tgp,
+    uint sg,
+    uint lane,
+    threadgroup vec<OxilActT, 4>* tg_q,
+    threadgroup vec<OxilActT, 4>* tg_k,
+    threadgroup OxilActT* tg_v,
+    threadgroup float* tg_g,
+    threadgroup float* tg_b) {
   constexpr uint D_FIX = 128u;
   constexpr uint DK4 = 32u;
   const uint tile = tgp.x;
@@ -264,13 +294,6 @@ kernel void oxil_q4_gdn_verify_l8(
   const uint steps = p.L;
   const uint dv_base = tile * 16u + sg * 4u;
   const uint kh = hv / (p.HV / p.HK);
-
-  // Native 16-bit Q/K/V in SRAM: ONLY 4,416 bytes (vs 17,408 bytes -> 6x TG occupancy!).
-  alignas(16) threadgroup vec<OxilActT, 4> tg_q[8 * 32];
-  alignas(16) threadgroup vec<OxilActT, 4> tg_k[8 * 32];
-  threadgroup OxilActT tg_v[8 * 16];
-  threadgroup float tg_g[8];
-  threadgroup float tg_b[8];
 
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
@@ -304,9 +327,21 @@ kernel void oxil_q4_gdn_verify_l8(
   float4 s1 = (p.has_state != 0u) ? st_in4[r1] : float4(0.0f);
   float4 s2 = (p.has_state != 0u) ? st_in4[r2] : float4(0.0f);
   float4 s3 = (p.has_state != 0u) ? st_in4[r3] : float4(0.0f);
+  float4 sv0 = float4(0.0f), sv1 = float4(0.0f), sv2 = float4(0.0f), sv3 = float4(0.0f);
   const uint dv_loc0 = sg * 4u;
 
   for (uint t = 0u; t < steps; ++t) {
+    if (TREE_S1) {
+      const uint ls = (p.load_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+      if (ls == 0u) {
+        s0 = sv0; s1 = sv1; s2 = sv2; s3 = sv3;
+      } else if (ls == 0xFEu) {
+        s0 = (p.has_state != 0u) ? st_in4[r0] : float4(0.0f);
+        s1 = (p.has_state != 0u) ? st_in4[r1] : float4(0.0f);
+        s2 = (p.has_state != 0u) ? st_in4[r2] : float4(0.0f);
+        s3 = (p.has_state != 0u) ? st_in4[r3] : float4(0.0f);
+      }
+    }
     const float4 kt = gdn_tg_ld4(tg_k[t * 32u + lane]);
     const float4 qt = gdn_tg_ld4(tg_q[t * 32u + lane]);
     const float gt = tg_g[t];
@@ -328,6 +363,10 @@ kernel void oxil_q4_gdn_verify_l8(
       device OxilActT* op = out + (size_t(t) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(dv_base);
       op[0] = act_st(o0); op[1] = act_st(o1); op[2] = act_st(o2); op[3] = act_st(o3);
     }
+    if (TREE_S1) {
+      const uint ss = (p.save_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+      if (ss == 0u) { sv0 = s0; sv1 = s1; sv2 = s2; sv3 = s3; }
+    }
   }
   if (p.write_state != 0u) {
     device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;
@@ -335,48 +374,86 @@ kernel void oxil_q4_gdn_verify_l8(
   }
 }
 
-// Register-resident FP32 GDN recurrent delta-rule update for L=1..16 (linear OR 2-branch tree, D=128).
-// Reads `state_in` and writes trunk-end state into `state_out` (can alias `state_in` ONLY on L=1!).
-// Grid: {8, HV, 1}, TG: {128, 1, 1} (4 SGs x 4 rows/SG = 16 rows/TG, float4 coalesced).
-kernel void oxil_q4_gdn_verify(
-    const device OxilActT* q [[buffer(0)]],
-    const device OxilActT* k [[buffer(1)]],
-    const device OxilActT* v [[buffer(2)]],
-    const device float* g [[buffer(3)]],
-    const device OxilActT* beta [[buffer(4)]],
-    const device float* state_in [[buffer(5)]],
-    device OxilActT* out [[buffer(6)]],
-    device float* state_out [[buffer(7)]],
-    constant Q4GdnParams& p [[buffer(8)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint ROWS_SG = 4u;
-  constexpr uint D_FIX = 128u;
-  constexpr uint DK4 = 32u;
-  const uint tile = tgp.x;
-  const uint hv = tgp.y;
-  const uint tid = sg * 32u + lane;
-  const uint steps = p.L;
-  const bool has_fork = (p.trunk_len < steps);
+// High-occupancy 4.4 KB SRAM (6x occupancy!), 4-row interleaved linear GDN verify (`L <= 8`).
+kernel void oxil_q4_gdn_verify_l8(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[8 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[8 * 32];
+  threadgroup OxilActT tg_v[8 * 16]; threadgroup float tg_g[8]; threadgroup float tg_b[8];
+  gdn_verify_4row_impl<false>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane, tg_q, tg_k, tg_v, tg_g, tg_b);
+}
+
+// High-occupancy 8.8 KB SRAM (3x occupancy!), 4-row interleaved linear GDN verify (`L <= 16`).
+kernel void oxil_q4_gdn_verify_l16_lin(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[16 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
+  threadgroup OxilActT tg_v[16 * 16]; threadgroup float tg_g[16]; threadgroup float tg_b[16];
+  gdn_verify_4row_impl<false>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane, tg_q, tg_k, tg_v, tg_g, tg_b);
+}
+
+// High-occupancy 4.4 KB SRAM 4-row + register fork-slot GDN verify (`L <= 8, max_fork_slots == 1`).
+kernel void oxil_q4_gdn_verify_tree_s1_l8(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[8 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[8 * 32];
+  threadgroup OxilActT tg_v[8 * 16]; threadgroup float tg_g[8]; threadgroup float tg_b[8];
+  gdn_verify_4row_impl<true>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane, tg_q, tg_k, tg_v, tg_g, tg_b);
+}
+
+// High-occupancy 8.8 KB SRAM 4-row + register fork-slot GDN verify (`L <= 16, max_fork_slots == 1`).
+kernel void oxil_q4_gdn_verify_tree_s1_l16(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[16 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
+  threadgroup OxilActT tg_v[16 * 16]; threadgroup float tg_g[16]; threadgroup float tg_b[16];
+  gdn_verify_4row_impl<true>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane, tg_q, tg_k, tg_v, tg_g, tg_b);
+}
+
+// Multi-fork-slot GDN verify core (`SLOTS == 3` -> 14,976 B <= 16 KB = 2 TGs/core; `SLOTS == 4` fallback).
+template <uint SLOTS>
+inline void gdn_verify_saved_impl(
+    const device OxilActT* q, const device OxilActT* k,
+    const device OxilActT* v, const device float* g,
+    const device OxilActT* beta, const device float* state_in,
+    device OxilActT* out, device float* state_out,
+    constant Q4GdnParams& p, uint2 tgp, uint sg, uint lane,
+    threadgroup vec<OxilActT, 4>* tg_q, threadgroup vec<OxilActT, 4>* tg_k,
+    threadgroup OxilActT* tg_v, threadgroup float* tg_g, threadgroup float* tg_b,
+    threadgroup float4* tg_saved) {
+  constexpr uint ROWS_SG = 4u, D_FIX = 128u, DK4 = 32u;
+  const uint tile = tgp.x, hv = tgp.y, tid = sg * 32u + lane, steps = p.L;
   const uint dv_base = tile * 16u + sg * ROWS_SG;
   const uint kh = hv / (p.HV / p.HK);
-
-  threadgroup float4 tg_q[16 * 32];
-  threadgroup float4 tg_k[16 * 32];
-  threadgroup float tg_v[16 * 16];
-  threadgroup float tg_g[16];
-  threadgroup float tg_b[16];
-
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
       const size_t qk = (size_t(t) * size_t(p.HK) + size_t(kh)) * D_FIX + size_t(lane) * 4u;
-      tg_q[t * 32u + lane] = float4(act_ld(q[qk]), act_ld(q[qk + 1u]), act_ld(q[qk + 2u]), act_ld(q[qk + 3u]));
+      tg_q[t * 32u + lane] = ((const device vec<OxilActT, 4>*)(q + qk))[0];
     }
   } else if (sg == 1u) {
     for (uint t = 0u; t < steps; ++t) {
       const size_t qk = (size_t(t) * size_t(p.HK) + size_t(kh)) * D_FIX + size_t(lane) * 4u;
-      tg_k[t * 32u + lane] = float4(act_ld(k[qk]), act_ld(k[qk + 1u]), act_ld(k[qk + 2u]), act_ld(k[qk + 3u]));
+      tg_k[t * 32u + lane] = ((const device vec<OxilActT, 4>*)(k + qk))[0];
     }
   } else if (sg == 2u && lane < steps) {
     const size_t gb = size_t(lane) * size_t(p.HV) + size_t(hv);
@@ -384,44 +461,69 @@ kernel void oxil_q4_gdn_verify(
     tg_b[lane] = act_ld(beta[gb]);
   }
   for (uint idx = tid; idx < steps * 16u; idx += 128u) {
-    const uint vt_idx = idx >> 4u;
-    const uint dv_loc = idx & 15u;
-    const size_t v_off =
-        (size_t(vt_idx) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc);
-    tg_v[idx] = act_ld(v[v_off]);
+    const uint vt_idx = idx >> 4u, dv_loc = idx & 15u;
+    tg_v[idx] = v[(size_t(vt_idx) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc)];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const size_t s_head = size_t(hv) * D_FIX * DK4;
   const device float4* st_in4 = reinterpret_cast<const device float4*>(state_in) + s_head;
   device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;
-
   for (uint r = 0u; r < ROWS_SG; ++r) {
-    const uint dv = dv_base + r;
-    const uint dv_loc = sg * ROWS_SG + r;
+    const uint dv = dv_base + r, dv_loc = sg * ROWS_SG + r;
     const size_t row_off = size_t(dv) * DK4 + size_t(lane);
     float4 s = (p.has_state != 0u) ? st_in4[row_off] : float4(0.0f);
-    float4 s_fork = float4(0.0f);
-    float4 s_trunk_end = float4(0.0f);
     for (uint t = 0u; t < steps; ++t) {
-      if (has_fork && t == p.trunk_len) {
-        s_trunk_end = s;
-        s = s_fork;
+      if (p.is_tree != 0u) {
+        const uint ls = (p.load_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+        if (ls < SLOTS) s = tg_saved[(ls * 4u + sg) * 32u + lane];
+        else if (ls == 0xFEu) s = (p.has_state != 0u) ? st_in4[row_off] : float4(0.0f);
       }
-      const float4 kt = tg_k[t * 32u + lane];
+      const float4 kt = gdn_tg_ld4(tg_k[t * 32u + lane]);
       s *= tg_g[t];
       const float kv = simd_sum(metal::dot(s, kt));
-      s += ((tg_v[t * 16u + dv_loc] - kv) * tg_b[t]) * kt;
-      const float o = simd_sum(metal::dot(s, tg_q[t * 32u + lane]));
-      if (lane == 0u) {
-        out[(size_t(t) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(dv)] = act_st(o);
+      s += ((act_ld(tg_v[t * 16u + dv_loc]) - kv) * tg_b[t]) * kt;
+      const float o = simd_sum(metal::dot(s, gdn_tg_ld4(tg_q[t * 32u + lane])));
+      if (lane == 0u) out[(size_t(t) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(dv)] = act_st(o);
+      if (p.is_tree != 0u) {
+        const uint ss = (p.save_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+        if (ss < SLOTS) tg_saved[(ss * 4u + sg) * 32u + lane] = s;
       }
-      if (has_fork && t == p.fork_idx) s_fork = s;
     }
-    if (p.write_state != 0u) {
-      st_out4[row_off] = has_fork ? s_trunk_end : s;
-    }
+    if (p.write_state != 0u) st_out4[row_off] = s;
   }
+}
+
+// 14,976 B (<= 16 KB -> 2 TGs/core!) FP32 GDN verify covering ALL light-first DFS trees (`max_fork_slots <= 3`).
+kernel void oxil_q4_gdn_verify_s3(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[16 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
+  threadgroup OxilActT tg_v[16 * 16]; threadgroup float tg_g[16]; threadgroup float tg_b[16];
+  alignas(16) threadgroup float4 tg_saved[3 * 4 * 32];
+  gdn_verify_saved_impl<3u>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane,
+                            tg_q, tg_k, tg_v, tg_g, tg_b, tg_saved);
+}
+
+// 4-slot fallback FP32 GDN verify for arbitrary non-light-first trees (`max_fork_slots == 4`).
+kernel void oxil_q4_gdn_verify(
+    const device OxilActT* q [[buffer(0)]], const device OxilActT* k [[buffer(1)]],
+    const device OxilActT* v [[buffer(2)]], const device float* g [[buffer(3)]],
+    const device OxilActT* beta [[buffer(4)]], const device float* state_in [[buffer(5)]],
+    device OxilActT* out [[buffer(6)]], device float* state_out [[buffer(7)]],
+    constant Q4GdnParams& p [[buffer(8)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[16 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
+  threadgroup OxilActT tg_v[16 * 16]; threadgroup float tg_g[16]; threadgroup float tg_b[16];
+  alignas(16) threadgroup float4 tg_saved[4 * 4 * 32];
+  gdn_verify_saved_impl<4u>(q, k, v, g, beta, state_in, out, state_out, p, tgp, sg, lane,
+                            tg_q, tg_k, tg_v, tg_g, tg_b, tg_saved);
 }
 
 // Zero-barrier 1-SG (`TG=32`, `float4`) fused RMSNorm + SiLU/sigmoid gate (`D == 128`).

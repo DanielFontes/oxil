@@ -36,7 +36,12 @@ pub(crate) fn build_anthropic_sse(
             "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": { "input_tokens": 0, "output_tokens": 0 }
+                "usage": {
+                    "input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 0
+                }
             }
         });
         if !send_evt(&sse_tx, "message_start", &start) {
@@ -87,6 +92,8 @@ pub(crate) fn build_anthropic_sse(
                 } => {
                     close_active_block(&sse_tx, &mut active);
                     let (stop_reason, stop_sequence) = anthropic_stop_reason(&finish_reason);
+                    let cached_input = usage.cached_tokens.min(usage.prompt_tokens);
+                    let uncached_input = usage.prompt_tokens.saturating_sub(cached_input);
                     let _ = send_evt(
                         &sse_tx,
                         "message_delta",
@@ -94,8 +101,9 @@ pub(crate) fn build_anthropic_sse(
                             "type": "message_delta",
                             "delta": { "stop_reason": stop_reason, "stop_sequence": stop_sequence },
                             "usage": {
-                                "input_tokens": usage.prompt_tokens,
-                                "cache_read_input_tokens": usage.cached_tokens,
+                                "input_tokens": uncached_input,
+                                "cache_creation_input_tokens": 0,
+                                "cache_read_input_tokens": cached_input,
                                 "output_tokens": usage.completion_tokens
                             },
                             "x_oxil": OxilMetricsJson::from(metrics)

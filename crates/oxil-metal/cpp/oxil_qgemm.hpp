@@ -100,6 +100,7 @@ bool oxil_metal_selftest();
 
 void oxil_metal_pin_weight(std::uint64_t mtl_buf);
 void oxil_metal_commit_weights();
+void oxil_metal_clear_transient_residency();
 void oxil_metal_clear_weights();
 std::uint64_t oxil_metal_resident_count();
 

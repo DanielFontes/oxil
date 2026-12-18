@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::client::{self, ServerEndpoint};
 use crate::discover::{
-    expand_tilde, find_server_bin, home_dir, lsof_listener_pid, pid_alive, read_log_tail,
-    resolve_dflash_dir, resolve_model_dir, send_signal,
+    expand_tilde, find_server_bin, home_dir, is_mistral5_dir, lsof_listener_pid, pid_alive,
+    read_log_tail, resolve_dflash_dir, resolve_model_dir, send_signal,
 };
 use crate::update;
 use crate::user_config;
@@ -362,11 +362,19 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
             .decode_backend
             .as_deref()
             .map_or_else(String::new, |b| format!(" | backend={b}"));
-        println!(
-            "oxil: running (PID {pid}) | model={model}{backend} | ctx={ctx} | kv={kv} | ple={ple} | \
-             vision={vis} | dflash={} | mtp={} | ram={gb:.2} GB",
-            h.dflash_loaded, h.mtp_loaded
-        );
+        if h.is_mistral5() {
+            println!(
+                "oxil: running (PID {pid}) | model={model}{backend} | ctx={ctx} | kv={kv} | \
+                 vision={vis} | mtp={} | ram={gb:.2} GB",
+                h.mtp_loaded
+            );
+        } else {
+            println!(
+                "oxil: running (PID {pid}) | model={model}{backend} | ctx={ctx} | kv={kv} | ple={ple} | \
+                 vision={vis} | dflash={} | mtp={} | ram={gb:.2} GB",
+                h.dflash_loaded, h.mtp_loaded
+            );
+        }
         if let Some(msg) =
             update::server_version_mismatch(h.version.as_deref(), update::CURRENT_VERSION)
         {
@@ -444,21 +452,24 @@ pub(crate) fn build_server_args(
             cfg.cache_dir.to_string_lossy().into_owned(),
         ]);
     }
-    if !has_cli_flag(extra_args, "--ple-offload") {
+    let is_m5 = is_mistral5_dir(&model_dir);
+    if !is_m5 && !has_cli_flag(extra_args, "--ple-offload") {
         args.extend(["--ple-offload".to_owned(), cfg.ple_offload.clone()]);
     }
-    if !has_cli_flag(extra_args, "--ple-cache-mb") {
+    if !is_m5 && !has_cli_flag(extra_args, "--ple-cache-mb") {
         args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
     }
     if !has_cli_flag(extra_args, "--vision") {
         args.extend(["--vision".to_owned(), cfg.vision.clone()]);
     }
-    if cfg.no_dflash
+    if !is_m5
+        && cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
     {
         args.push("--no-dflash".to_owned());
-    } else if !cfg.no_dflash
+    } else if !is_m5
+        && !cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
         && let Some(df) = resolve_dflash_dir(cfg)

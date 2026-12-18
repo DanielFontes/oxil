@@ -1,8 +1,18 @@
 //! CLI benchmark runner for `oxil`.
 
+mod batch_bench;
 mod dflash_compare;
+mod fitq_bench;
+mod fitq_quant;
 mod hypic_bench;
 mod metrics;
+mod mistral5_batch_bench;
+mod mistral5_bench;
+mod mistral5_oracle;
+mod mistral5_oracle_math;
+mod mistral5_quant;
+mod mistral5_session_bench;
+mod mistral5_vision_bench;
 mod oracle;
 mod qwen4_verify;
 
@@ -10,9 +20,14 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
+use fitq_bench::run_fitq_bench;
+use fitq_quant::{FitqQuantOpts, run_fitq_quant};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
+use mistral5_bench::{Mistral5BenchOpts, run_mistral5_bench};
+use mistral5_quant::run_mistral5_quant_q3;
 use oracle::{OracleOpts, run_oracle};
 use oxil_backend::{ComputeBackend, MlxBackend, TensorShape};
 use oxil_engine::current_phys_footprint;
@@ -150,6 +165,129 @@ enum Command {
         #[arg(long, default_value_t = false)]
         skip_exact_cold: bool,
     },
+    /// Benchmarks continuous multi-stream batching throughput across concurrency tiers (`1,4,8,16,32`).
+    Batch {
+        /// Path to the local `qwen4_moe` checkpoint directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Optional `DFlash2` companion draft checkpoint directory (active on `B == 1` & demotion).
+        #[arg(long)]
+        dflash_dir: Option<PathBuf>,
+        /// Comma-separated concurrency levels to benchmark (e.g. `1,4,8,16`).
+        #[arg(long, default_value = "1,4,8,16")]
+        concurrency: String,
+        /// Approximate prompt tokens per stream.
+        #[arg(long, default_value_t = 128)]
+        prompt_tokens: usize,
+        /// Maximum completion tokens per stream.
+        #[arg(long, default_value_t = 128)]
+        gen_tokens: usize,
+        /// Live KV cache quantization mode (`tq4` or `bf16`).
+        #[arg(long, default_value = "tq4")]
+        kv_quant: String,
+        /// PLE n-gram table storage (`auto`, `ram`, or `mmap`).
+        #[arg(long, default_value = "auto")]
+        ple_offload: String,
+        /// Sampling temperature (`0.0` = greedy).
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Share a common `prompt_tokens`-token system prefix across all concurrent streams (swarm mode).
+        #[arg(long, default_value_t = false)]
+        shared_prefix: bool,
+        /// Explicit `--max-batch-size` override (`0` = max requested concurrency).
+        #[arg(long, default_value_t = 0)]
+        max_batch_size: usize,
+        /// Disable bundled `Lightning MTP` head.
+        #[arg(long, default_value_t = false)]
+        no_mtp: bool,
+        /// Skip initial untimed solo warmup pass.
+        #[arg(long, default_value_t = false)]
+        no_warmup: bool,
+    },
+    /// Benchmarks & audits Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) on Direct Metal 4.
+    Mistral5 {
+        /// Path to the local Mistral 5 checkpoint directory (`params.json` + `tekken.json`).
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Mode: `parity`, `speed`, `niah`, or `soak`.
+        #[arg(long, default_value = "parity")]
+        mode: String,
+        /// DSA KV cache mode (`fp8` or `tq4`).
+        #[arg(long, default_value = "fp8")]
+        kv_quant: String,
+        /// Prefill chunk size (`1..=512`, default `512` for grouped MoE + MMA saturation).
+        #[arg(long, default_value_t = 512)]
+        chunk_size: usize,
+        /// Max decode tokens per test.
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        /// Target context length for `niah` mode (e.g. `32768`, `131072`, `524288`).
+        #[arg(long, default_value_t = 32768)]
+        ctx_len: usize,
+        /// Keep `qscale_weight` trunk layers in BF16 instead of FP8 on load.
+        #[arg(long, default_value_t = false)]
+        no_fp8_trunk: bool,
+        /// Disable integrated `MTP depth=3` speculative decoding.
+        #[arg(long, default_value_t = false)]
+        no_mtp: bool,
+        /// Optional path to dump FP32 first-token logits for external KL comparison.
+        #[arg(long)]
+        dump_logits: Option<PathBuf>,
+        /// Optional path to reference FP32 logits `.f32` file for KL comparison.
+        #[arg(long)]
+        compare_logits: Option<PathBuf>,
+        /// Number of turns in `soak` mode.
+        #[arg(long, default_value_t = 12)]
+        soak_turns: usize,
+    },
+    /// Quantizes Mistral 5 MXFP4 checkpoint into `Q3-Mixed` (`3-bit` affine `gs=64` trunk experts + MXFP4 MTP).
+    Mistral5Quant {
+        /// Input native Mistral 5 checkpoint directory.
+        #[arg(long)]
+        input_dir: PathBuf,
+        /// Output directory for `Q3-Mixed` pack.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
+    /// Benchmarks OXIL's FITQ v1.0 Trellis + Hadamard offline encoder across all 7 codes (`t2`..`t6`).
+    FitqBench {
+        /// Optional native Mistral 5 checkpoint directory to also benchmark real MXFP4 expert matrices.
+        #[arg(long)]
+        mistral5_dir: Option<PathBuf>,
+        /// Effort preset (`fast`, `standard`, or `high`).
+        #[arg(long, default_value = "standard")]
+        effort: String,
+        /// Use Apple Silicon Metal GPU trellis encoder (`MetalTrellisBackend`) instead of CPU.
+        #[arg(long, default_value_t = false)]
+        metal: bool,
+    },
+    /// Quantizes a Mistral 5 or Qwen4 checkpoint into OXIL FITQ v1.0 / `oQh` v2 trellis shards.
+    FitqQuant {
+        /// Target model architecture (`mistral5` or `qwen4`).
+        #[arg(long)]
+        arch: String,
+        /// Input source checkpoint directory.
+        #[arg(long)]
+        input_dir: PathBuf,
+        /// Output `oQh` v2 directory (ignored when `--dry-run` is set).
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// FITQ trellis code (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`).
+        #[arg(long, default_value = "t2p5")]
+        code: String,
+        /// Effort preset (`fast`, `standard`, or `high`).
+        #[arg(long, default_value = "standard")]
+        effort: String,
+        /// Run on CPU instead of Apple Silicon Metal GPU (`MetalTrellisBackend`).
+        #[arg(long, default_value_t = false)]
+        cpu: bool,
+        /// Plan-only mode: report exact tensor inventory, tile count, and estimated output GiB.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional cap on number of trellis-quantized matrices (for fast end-to-end smoke checks).
+        #[arg(long)]
+        max_tensors: Option<usize>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -259,6 +397,118 @@ fn main() -> Result<(), Box<dyn Error>> {
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Batch {
+            model_dir,
+            dflash_dir,
+            concurrency,
+            prompt_tokens,
+            gen_tokens,
+            kv_quant,
+            ple_offload,
+            temperature,
+            shared_prefix,
+            max_batch_size,
+            no_mtp,
+            no_warmup,
+        }) => {
+            let kv_mode = parse_kv_mode(&kv_quant)?;
+            let ple_mode = PleOffloadMode::from_label(&ple_offload).ok_or_else(|| {
+                format!(
+                    "unsupported --ple-offload '{ple_offload}' (expected 'auto', 'ram', or 'mmap')"
+                )
+            })?;
+            let concurrencies: Vec<usize> = concurrency
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = run_batch_bench(&BatchBenchOpts {
+                model_dir,
+                dflash_dir,
+                concurrencies,
+                prompt_tokens,
+                gen_tokens,
+                kv_mode,
+                ple_offload: ple_mode,
+                temperature,
+                shared_prefix,
+                max_batch_size,
+                no_mtp,
+                warmup: !no_warmup,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Mistral5 {
+            model_dir,
+            mode,
+            kv_quant,
+            chunk_size,
+            max_tokens,
+            ctx_len,
+            no_fp8_trunk,
+            no_mtp,
+            dump_logits,
+            compare_logits,
+            soak_turns,
+        }) => {
+            let kv_mode = match kv_quant.to_ascii_lowercase().as_str() {
+                "fp8" => oxil_models::Mistral5KvMode::Fp8,
+                "tq4" | "turboquant4" => oxil_models::Mistral5KvMode::Tq4,
+                other => {
+                    return Err(format!(
+                        "unsupported mistral5 --kv-quant '{other}' (expected 'fp8' or 'tq4')"
+                    )
+                    .into());
+                }
+            };
+            run_mistral5_bench(&Mistral5BenchOpts {
+                model_dir,
+                mode,
+                kv_mode,
+                chunk_size,
+                max_tokens,
+                ctx_len,
+                quantize_trunk_fp8: !no_fp8_trunk,
+                enable_mtp: !no_mtp,
+                dump_logits,
+                compare_logits,
+                soak_turns,
+            })?;
+        }
+        Some(Command::Mistral5Quant {
+            input_dir,
+            output_dir,
+        }) => {
+            run_mistral5_quant_q3(&input_dir, &output_dir)?;
+        }
+        Some(Command::FitqBench {
+            mistral5_dir,
+            effort,
+            metal,
+        }) => {
+            run_fitq_bench(mistral5_dir.as_deref(), &effort, metal)?;
+        }
+        Some(Command::FitqQuant {
+            arch,
+            input_dir,
+            output_dir,
+            code,
+            effort,
+            cpu,
+            dry_run,
+            max_tensors,
+        }) => {
+            run_fitq_quant(&FitqQuantOpts {
+                arch,
+                input_dir,
+                output_dir,
+                code,
+                effort,
+                use_metal: !cpu,
+                dry_run,
+                max_tensors,
+            })?;
         }
         None => run_smoke(cli.dim, cli.iters)?,
     }

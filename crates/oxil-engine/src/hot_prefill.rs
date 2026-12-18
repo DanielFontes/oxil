@@ -2,7 +2,9 @@
 //! and last-message edits at zero re-stitch cost, with on-the-fly `NVMe` SSD chunk recording and
 //! automatic fallback to tiered `HYPIC-Qwen4` stitching.
 
-use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use oxil_backend::{ByteBudget, ComputeBackend, MlxBackend, Tensor, TokenId};
 use oxil_kv::{ChunkReuseMode, HypicStore};
 use oxil_models::{
     DFlash2DraftModel, DFlashKvRing, DFlashKvSnap, HotMtpSnap, HotMtpState, HotSessionSnapshot,
@@ -10,6 +12,9 @@ use oxil_models::{
 };
 
 use crate::hot_pool::{HotSessionPool, PoolDecision};
+use crate::memory::{
+    MemoryGuard, MemoryPressureLevel, current_phys_footprint, macos_vm_pressure_level,
+};
 use crate::types::EngineError;
 
 /// Extra KV tokens pre-reserved on hot sessions to avoid reallocations across consecutive turns.
@@ -82,6 +87,8 @@ pub(crate) fn run_adaptive_prefill(
     chunks: &[Vec<TokenId>],
     flat_tokens: &[TokenId],
     max_tokens: usize,
+    memory_guard: &MemoryGuard,
+    gpu_active_bytes: &AtomicU64,
 ) -> Result<PrefillRun, EngineError> {
     let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
     let reserve_total =
@@ -156,15 +163,75 @@ pub(crate) fn run_adaptive_prefill(
                 parked_side,
                 reason,
             } => {
-                if !parked_side && hot_pool.evict_for_new_slot(flat_tokens.len()) {
+                // Release Metal 4 transient residency before evicting cached KV/ring buffers into MLX.
+                oxil_backend::oxil_metal::clear_transient_residency();
+                let evicted = if parked_side {
+                    hot_pool.evict_lru_for_parked_side(flat_tokens.len(), kv_mode)
+                } else {
+                    hot_pool.evict_for_new_slot(flat_tokens.len(), kv_mode)
+                };
+                if evicted {
                     backend.clear_cache();
                 }
                 (parked_side, reason, diverged_at)
             }
         };
 
-    let prefill =
-        model.prefill_for_serving(backend, model_id, &chunk_refs, store, kv_mode, mtp, dflash)?;
+    let prefill = model
+        .prefill_for_serving_checked(
+            backend,
+            model_id,
+            &chunk_refs,
+            store,
+            kv_mode,
+            mtp,
+            dflash,
+            |st| {
+                let gpu = backend.memory_stats().active;
+                gpu_active_bytes.store(gpu.as_bytes(), Ordering::Relaxed);
+                let phys = current_phys_footprint();
+                if memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok {
+                    if st.has_ssd_tier() {
+                        let _ = st.evict_ram_to_budget(0);
+                    } else {
+                        let _ = st.evict_ram_for_pressure();
+                    }
+                    backend.clear_cache();
+                    let mut gpu2 = backend.memory_stats().active;
+                    gpu_active_bytes.store(gpu2.as_bytes(), Ordering::Relaxed);
+                    let mut phys2 = current_phys_footprint();
+                    if memory_guard.evaluate(gpu2, phys2) == MemoryPressureLevel::Hard {
+                        if st.has_ssd_tier() {
+                            let _ = st.flush_ssd();
+                            let _ = st.evict_ram_to_budget(0);
+                            backend.clear_cache();
+                            gpu2 = backend.memory_stats().active;
+                            gpu_active_bytes.store(gpu2.as_bytes(), Ordering::Relaxed);
+                            phys2 = current_phys_footprint();
+                        }
+                        if memory_guard.evaluate(gpu2, phys2) == MemoryPressureLevel::Hard {
+                            return Err(oxil_models::ModelError::MemoryPressure(format!(
+                                "prefill aborted under hard memory pressure (phys={phys2} gpu={gpu2} vm_level={})",
+                                macos_vm_pressure_level(),
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|err| match err {
+            oxil_models::ModelError::MemoryPressure(_) => {
+                let gpu = backend.memory_stats().active;
+                let phys = current_phys_footprint();
+                EngineError::MemoryPressure {
+                    observed: ByteBudget(gpu.as_bytes().max(phys.as_bytes())),
+                    ceiling: memory_guard.ceiling(),
+                    retry_after_secs: memory_guard.retry_after_secs(),
+                }
+            }
+            other => EngineError::Model(other),
+        })?;
     let cache_mode = if preserve_existing_hot {
         "parked_side"
     } else if prefill.report.stitched_tokens > 0 {

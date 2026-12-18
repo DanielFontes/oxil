@@ -120,8 +120,8 @@ class OxilDetachedResidency {
       bool need_start = !held_;
       dirty_ = false;
       held_ = true;
-      dirty_fast_.store(false, std::memory_order_relaxed);
-      held_fast_.store(true, std::memory_order_relaxed);
+      dirty_fast_.store(false, std::memory_order_release);
+      held_fast_.store(true, std::memory_order_release);
       if (!need_commit && !need_start) return;
       if (@available(macOS 15.0, *)) {
         if (need_commit) {
@@ -143,18 +143,21 @@ class OxilDetachedResidency {
     if (!enabled_) return;
 #if OXIL_HAS_RESIDENCY_SDK
     dispatch_sync(serial_q_, ^{
+      const bool was_held = held_;
       registered_.clear();
       total_bytes_ = 0;
       dirty_ = false;
       held_ = false;
       count_.store(0, std::memory_order_relaxed);
-      dirty_fast_.store(false, std::memory_order_relaxed);
-      held_fast_.store(false, std::memory_order_relaxed);
+      dirty_fast_.store(false, std::memory_order_release);
+      held_fast_.store(false, std::memory_order_release);
       dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
       if (@available(macOS 15.0, *)) {
+        if (was_held) {
+          [set_ endResidency];
+        }
         [set_ removeAllAllocations];
         [set_ commit];
-        [set_ endResidency];
       }
     });
 #endif
@@ -176,6 +179,7 @@ class OxilDetachedResidency {
  private:
   void on_heartbeat() {
 #if OXIL_HAS_RESIDENCY_SDK
+    if (!held_) return;
     const std::int64_t idle_ns =
         oxil_steady_now_ns() - last_use_ns_.load(std::memory_order_relaxed);
     constexpr std::int64_t kIdleTimeoutNs = 30LL * 1000LL * 1000LL * 1000LL;

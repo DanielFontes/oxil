@@ -146,6 +146,7 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
     let mut ttft_ms: Option<f64> = None;
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
+    let mut saw_done = false;
     let mut line = String::new();
 
     loop {
@@ -162,11 +163,19 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
         };
         let data = data.trim();
         if data == "[DONE]" {
+            saw_done = true;
             break;
         }
         let Ok(ev) = serde_json::from_str::<Value>(data) else {
             continue;
         };
+        if let Some(err) = ev.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err.to_string(), str::to_owned);
+            return Err(format!("server error: {msg}"));
+        }
         if let Some(usage) = ev.get("usage").and_then(Value::as_object) {
             if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_u64) {
                 prompt_tokens = usize::try_from(p).unwrap_or(usize::MAX);
@@ -195,6 +204,13 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
                 }
             }
         }
+    }
+
+    if !saw_done && prompt_tokens == 0 && completion_tokens == 0 && content.is_empty() {
+        return Err(
+            "SSE stream ended without output or [DONE] (inspect ~/.cache/oxil-hypic/server.log)"
+                .to_owned(),
+        );
     }
 
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -340,5 +356,32 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn surfaces_sse_error_event_and_rejects_empty_truncated_stream() {
+        let err_frame = "data: {\"error\":{\"message\":\"[METAL] Insufficient Memory\"}}\n\n";
+        let raw_err =
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{err_frame}");
+        let res = consume_http_sse(
+            BufReader::new(raw_err.as_bytes()),
+            Instant::now(),
+            &mut |_| {},
+        );
+        assert!(res.is_err());
+        if let Err(msg) = res {
+            assert!(
+                msg.contains("Insufficient Memory"),
+                "unexpected error: {msg}"
+            );
+        }
+
+        let raw_eof = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let eof = consume_http_sse(
+            BufReader::new(raw_eof.as_bytes()),
+            Instant::now(),
+            &mut |_| {},
+        );
+        assert!(eof.is_err());
     }
 }

@@ -143,7 +143,7 @@ void verify_dense_skinny_router(id<MTLDevice> dev) {
       for (std::uint32_t i = 0; i < N * K; ++i) wp[i] = f32_to_bf16_v(rng.next_f() * 0.05f);
       std::memset(yp, 0, y_b);
 
-      OxilCommandStream stream(false);
+      OxilCommandStream stream(false, /*attach_weights=*/false);
       stream.begin();
       QgemmParams params{M, N, K, 64u, 16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
       encode_dense_skinny_router(
@@ -263,7 +263,7 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     Q4HcNormP np{L, H, HC, HC, 1u, 1u, EPS, 0xFFFFFFFFu};
     Q4HcFusedP fp{L, H, HC, 1u, 1u, 1u, 0u, 0u, 0, 1u, 0u, EPS};
 
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     if (L <= 2u) {
       const std::uint32_t ndg = (L == 2u) ? 16u : 4u;
@@ -422,10 +422,10 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
   struct Q4MoeP {
     std::uint32_t L, H, NI, NE, TOPK, has_packed_sg, rt_f16, sh_f16, norm_topk_prob, gu_q4, dn_q4, pad;
   };
-  for (std::uint32_t L : {1u, 8u, 16u}) {
+  for (std::uint32_t L : {1u, 8u, 16u, 32u}) {
     OxilArena arena(dev, 65536ULL, 131072ULL);
-    const std::uint64_t o_rl = 0ULL, o_si = 16384ULL, o_sw = 24576ULL;
-    const std::uint64_t o_ms = 32768ULL, o_mb = 40960ULL, o_so = 49152ULL, o_ia = 57344ULL;
+    const std::uint64_t o_rl = 0ULL, o_si = 32768ULL, o_sw = 40960ULL;
+    const std::uint64_t o_ms = 49152ULL, o_mb = 57344ULL, o_mb16 = 65536ULL, o_so = 73728ULL, o_ia = 81920ULL;
     auto* rl = static_cast<std::uint16_t*>(arena.shared_ptr(o_rl));
     for (std::uint32_t t = 0; t < L; ++t) {
       for (std::uint32_t e = 0; e <= NE; ++e) rl[t * (NE + 1u) + e] = f32_to_bf16_v(rng.next_f() * 2.0f);
@@ -434,11 +434,11 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
       rl[t * (NE + 1u) + 241u] = f32_to_bf16_v(4.0f);
     }
     Q4MoeP mp{L, H, NI, NE, TOPK, 1u, 0u, 0u, 1u, 1u, 1u, 0u};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_route_pack_256", false, 4u, 64u, 4u, 64u));
-    stream.set_buffer(arena.shared_ref(o_rl, 16384ULL), 0);
-    stream.set_buffer(arena.shared_ref(o_rl, 16384ULL), 1);
+    stream.set_buffer(arena.shared_ref(o_rl, 32768ULL), 0);
+    stream.set_buffer(arena.shared_ref(o_rl, 32768ULL), 1);
     stream.set_buffer(arena.shared_ref(o_si, 4096ULL), 2);
     stream.set_buffer(arena.shared_ref(o_sw, 4096ULL), 3);
     stream.set_buffer(arena.shared_ref(o_ms, 4096ULL), 4);
@@ -446,6 +446,7 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
     stream.set_buffer(arena.shared_ref(o_so, 4096ULL), 6);
     stream.set_buffer(arena.shared_ref(o_ia, 4096ULL), 7);
     stream.set_bytes(&mp, sizeof(mp), 8);
+    stream.set_buffer(arena.shared_ref(o_mb16, 4096ULL), 9);
     stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     stream.commit_and_wait();
 
@@ -453,36 +454,34 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
     const auto* sw = static_cast<const float*>(arena.shared_ptr(o_sw));
     const auto* ms = static_cast<const std::uint32_t*>(arena.shared_ptr(o_ms));
     const auto* mb = static_cast<const std::uint32_t*>(arena.shared_ptr(o_mb));
+    const auto* mb16 = static_cast<const std::uint32_t*>(arena.shared_ptr(o_mb16));
     const auto* ia = static_cast<const std::uint32_t*>(arena.shared_ptr(o_ia));
     for (std::uint32_t t = 0; t < L; ++t) {
-      // Highest-index tie-breaker must rank 241 at k_slot=0 and 17 at k_slot=1!
-      const std::uint32_t e0 = si[384u + t * TOPK + 0u];
-      const std::uint32_t e1 = si[384u + t * TOPK + 1u];
+      const std::uint32_t e0 = si[768u + t * TOPK + 0u], e1 = si[768u + t * TOPK + 1u];
       if (e0 != 241u || e1 != 17u) {
-        throw std::runtime_error(
-            "oxil_q4_moe_route_pack_256 tie-break failed (L=" + std::to_string(L) + " t="
-            + std::to_string(t) + "): e0=" + std::to_string(e0) + " e1=" + std::to_string(e1));
+        throw std::runtime_error("oxil_q4_moe_route_pack_256 tie-break failed (L=" + std::to_string(L) + ")");
       }
       float wsum = 0.0f;
-      for (std::uint32_t k = 0; k < TOPK; ++k) wsum += sw[si[256u + t * TOPK + k]];
-      if (std::abs(wsum - 1.0f) > 2e-2f) {
-        throw std::runtime_error("oxil_q4_moe_route_pack_256 norm_topk_prob sum != 1");
-      }
+      for (std::uint32_t k = 0; k < TOPK; ++k) wsum += sw[si[512u + t * TOPK + k]];
+      if (std::abs(wsum - 1.0f) > 2e-2f) throw std::runtime_error("oxil_q4_moe_route_pack_256 norm_topk_prob sum != 1");
     }
-    const std::uint32_t u_s = ms[128u * 3u], u_b = mb[47u * 3u];
-    if (ia[2] != u_s || ia[5] != u_b || ia[8] != u_s || ia[11] != u_b) {
+    const std::uint32_t u_s = ms[257u * 3u], u_b = mb[95u * 3u], u_b16 = mb16[35u * 3u];
+    if (ia[2] != u_s || ia[5] != u_b || ia[8] != u_s || ia[11] != u_b || ia[14] != u_b16 || ia[17] != u_b16 ||
+        ia[4] != (NI + 15u) / 16u || ia[13] != (NI + 15u) / 16u) {
       throw std::runtime_error("oxil_q4_moe_route_pack_256 indirect_args mismatch");
     }
     std::uint32_t routed_covered = 0u, shared_covered = 0u;
-    for (std::uint32_t i = 0; i < u_s; ++i) {
-      if (ms[i * 3u] == 0xFFFFFFFFu) shared_covered += ms[i * 3u + 2u];
-      else routed_covered += ms[i * 3u + 2u];
-    }
-    for (std::uint32_t i = 0; i < u_b; ++i) {
-      if (mb[i * 3u] == 0xFFFFFFFFu) shared_covered += mb[i * 3u + 2u];
-      else routed_covered += mb[i * 3u + 2u];
-    }
-    if (shared_covered != L || routed_covered != L * TOPK) {
+    auto tally = [&](const std::uint32_t* m, std::uint32_t n) {
+      for (std::uint32_t i = 0; i < n; ++i) {
+        if (m[i * 3u] == 0xFFFFFFFFu) shared_covered += m[i * 3u + 2u]; else routed_covered += m[i * 3u + 2u];
+      }
+    };
+    tally(ms, u_s); tally(mb, u_b); tally(mb16, u_b16);
+    const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
+    const bool b16_bad = bf16_hw
+        ? (L > 8u && (u_b16 < 3u || mb16[0] != 0xFFFFFFFFu || mb16[2] != std::min(L, 16u)))
+        : (u_b16 != 0u);
+    if (shared_covered != L || routed_covered != L * TOPK || b16_bad) {
       throw std::runtime_error("oxil_q4_moe_route_pack_256 bucket partition count mismatch");
     }
   }
@@ -541,7 +540,7 @@ void verify_qsa_select_topk_all_paths(id<MTLDevice> dev) {
     Q4QsaSelP sp{
         1u, tc.n_blk, tc.n_blk * 4u, 4u, tc.k_sel, 4u, 128u,
         64u, 64u, page_blk, k_pages, 1.0f / std::sqrt(128.0f)};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", false));
     stream.set_buffer(arena.shared_ref(o_sc, 32768ULL), 0);
@@ -604,9 +603,9 @@ void verify_multibit_moe_small_and_hc_l12(id<MTLDevice> dev) {
     const std::uint64_t b_dn_rs = std::uint64_t(H) * (NI / GS) * 2ULL;
     const std::uint64_t b_dn_s = std::uint64_t(H) * (NI * sb / 8u);
     const std::uint64_t b_dn_ss = std::uint64_t(H) * (NI / GS) * 2ULL;
-    const std::uint64_t b_act = 130ULL * NI * 2ULL;
-    const std::uint64_t b_sl = 130ULL * H * 2ULL;
-    const std::uint64_t b_si = 512ULL * 4ULL, b_ms = 512ULL * 4ULL, b_sw = 130ULL * 4ULL, b_sg = 4ULL * 2ULL;
+    const std::uint64_t b_act = 288ULL * NI * 2ULL;
+    const std::uint64_t b_sl = 288ULL * H * 2ULL;
+    const std::uint64_t b_si = 1024ULL * 4ULL, b_ms = 258ULL * 3ULL * 4ULL, b_sw = 256ULL * 4ULL, b_sg = 4ULL * 2ULL;
     std::uint64_t off = 0ULL;
     const auto o_x = off; off = align256(off + b_x);
     const auto o_gur = off; off = align256(off + b_gu_r);
@@ -648,16 +647,16 @@ void verify_multibit_moe_small_and_hc_l12(id<MTLDevice> dev) {
     auto* sw = static_cast<float*>(arena.shared_ptr(o_sw));
     auto* sg_p = static_cast<std::uint16_t*>(arena.shared_ptr(o_sg));
     std::memset(si, 0, b_si); std::memset(ms, 0, b_ms);
-    // Bucket 0: routed expert 0 (`start=0, count=2`, tokens 0 & 1); Bucket 1: shared (`start=128, count=2`).
-    si[0] = 0u; si[2] = 1u; si[256] = 0u; si[257] = 1u; si[384] = 0u; si[385] = 0u;
+    // Bucket 0: routed expert 0 (`start=0, count=2`, tokens 0 & 1); Bucket 1: shared (`start=256, count=2`).
+    si[0] = 0u; si[2] = 1u; si[512] = 0u; si[513] = 1u; si[768] = 0u; si[769] = 0u;
     ms[0] = 0u; ms[1] = 0u; ms[2] = 2u;
-    ms[3] = 0xFFFFFFFFu; ms[4] = 128u; ms[5] = 2u;
-    ms[128u * 3u] = 2u;
+    ms[3] = 0xFFFFFFFFu; ms[4] = 256u; ms[5] = 2u;
+    ms[257u * 3u] = 2u;
     sw[0] = 0.6f; sw[1] = 0.4f;
     sg_p[0] = f32_to_bf16_v(0.5f);
 
     Q4MoeP mp{2u, H, NI, 4u, TOPK, 0u, 0u, 0u, 1u, 1u, 1u, 0u};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_small", false, bits, GS, sb, GS));
     stream.set_buffer(arena.shared_ref(o_x, b_x), 0);
@@ -742,7 +741,7 @@ void verify_multibit_moe_small_and_hc_l12(id<MTLDevice> dev) {
         const float gs_v = ref_swiglu(dot_row(gus, guss, gusb, xp + tk * H, r, H, sb),
                                       dot_row(gus, guss, gusb, xp + tk * H, NI + r, H, sb));
         const double er = static_cast<double>(bf16_to_f32_v(act_got[tk * NI + r]) - gr);
-        const double es = static_cast<double>(bf16_to_f32_v(act_got[(128u + tk) * NI + r]) - gs_v);
+        const double es = static_cast<double>(bf16_to_f32_v(act_got[(256u + tk) * NI + r]) - gs_v);
         d_gu += er * er + es * es;
         r_gu += double(gr) * gr + double(gs_v) * gs_v;
       }
@@ -751,10 +750,10 @@ void verify_multibit_moe_small_and_hc_l12(id<MTLDevice> dev) {
     for (std::uint32_t c = 0; c < H; ++c) {
       const float r0 = dot_row(dnr, dnrs, dnrb, act_got, c, NI, bits);
       const float r1 = dot_row(dnr, dnrs, dnrb, act_got + NI, c, NI, bits);
-      const float s0 = dot_row(dns, dnss, dnsb, act_got + 128u * NI, c, NI, sb);
+      const float s0 = dot_row(dns, dnss, dnsb, act_got + 256u * NI, c, NI, sb);
       const double e0 = static_cast<double>(bf16_to_f32_v(sl_got[c]) - r0);
       const double e1 = static_cast<double>(bf16_to_f32_v(sl_got[H + c]) - r1);
-      const double es = static_cast<double>(bf16_to_f32_v(sl_got[128u * H + c]) - s0);
+      const double es = static_cast<double>(bf16_to_f32_v(sl_got[256u * H + c]) - s0);
       d_dn += e0 * e0 + e1 * e1 + es * es;
       r_dn += double(r0) * r0 + double(r1) * r1 + double(s0) * s0;
       const float comb_ref = bf16_round(

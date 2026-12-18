@@ -156,8 +156,8 @@ fn inspect_agent(
         AgentKind::Opencode | AgentKind::OpencodeDesktop | AgentKind::Openwork => {
             configs::inspect_opencode(base, running_model)
         }
-        AgentKind::Openclaw => configs_extra::inspect_openclaw(base),
-        AgentKind::Hermes => configs_extra::inspect_hermes(base),
+        AgentKind::Openclaw => configs_extra::inspect_openclaw(base, running_model),
+        AgentKind::Hermes => configs_extra::inspect_hermes(base, running_model),
         _ => ("ready", format!("oxil launch {}", kind.slug())),
     }
 }

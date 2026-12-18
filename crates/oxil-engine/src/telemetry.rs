@@ -93,6 +93,7 @@ pub(crate) struct OutputSummary<'a> {
     pub(crate) content_chars: usize,
     pub(crate) tool_calls_out: &'a [String],
     pub(crate) mtp_stats: Option<&'a MtpDecodeStats>,
+    pub(crate) constrained_steps: usize,
     pub(crate) finish_reason: &'a FinishReason,
     pub(crate) cancelled: bool,
 }
@@ -212,8 +213,9 @@ impl TelemetrySink {
             ),
             None => (false, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0),
         };
-        let step_ms = if verify_steps > 0 {
-            (timings.decode_secs * 1_000.0) / (verify_steps as f64)
+        let total_steps = verify_steps.saturating_add(out.constrained_steps);
+        let step_ms = if total_steps > 0 {
+            (timings.decode_secs * 1_000.0) / (total_steps as f64)
         } else if extra_toks > 0 {
             (timings.decode_secs * 1_000.0) / (extra_toks as f64)
         } else {

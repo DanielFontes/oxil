@@ -46,9 +46,10 @@ pub(super) fn prefer_metal4_queue() -> bool {
         ) {
             return true;
         }
-        // Use Metal 4 queues natively on Apple10+ (M5/M6 with hardware NAX); keep native
-        // Metal 3 queues on Apple7/8/9 (M1..M4) to avoid macOS 27 MTL4 emulation p95 jitter.
-        oxil_metal::probe_caps().has_metal4_nax
+        // Enable native Metal 4 queues + cached residency sets on all Apple Silicon Macs (M1..M6)
+        // running macOS 26+, falling back cleanly to Metal 3 on macOS 15 or when `OXIL_NO_METAL4=1`.
+        let caps = oxil_metal::probe_caps();
+        caps.has_metal4_queue && caps.has_residency_set
     })
 }
 

@@ -19,8 +19,6 @@ use crate::qwen4::hypic_ops::{empty_report, record_drift};
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 
-const MAX_HYPIC_LIVE_TAP_STEP: usize = 2048;
-
 enum SeamOutcome {
     Stitched { hidden: Tensor, next_idx: usize },
     ExactFallback { hidden: Tensor },
@@ -81,6 +79,7 @@ impl Qwen4MoeModel {
             let opts = StreamRecordOpts {
                 seam_tokens: cfg.seam_tokens,
                 is_prefix_only,
+                capture_qsa: true,
                 decay_threshold: cfg.decay_threshold,
                 kv_mode,
                 chunk_start_global: total_tokens,
@@ -330,10 +329,11 @@ impl Qwen4MoeModel {
             let tap_layers = &df.config().target_layer_ids;
             let tap_mode = df.tap_mode();
             let tap_w = to_i32(tap_layers.len() * df.config().hidden_size)?;
+            let step_cap = self.live_prefill_step_tokens(ctx.backend);
             let mut offset = 0usize;
             let mut last = None;
             while offset < tokens.len() {
-                let end = (offset + MAX_HYPIC_LIVE_TAP_STEP).min(tokens.len());
+                let end = (offset + step_cap).min(tokens.len());
                 let sub = &tokens[offset..end];
                 let sub_start = ctx.global_pos + offset;
                 let sub_end = ctx.global_pos + end;
@@ -342,6 +342,10 @@ impl Qwen4MoeModel {
                     ring.advance_skipped_prefix(sub.len());
                     if end < tokens.len() {
                         ctx.backend.eval(&h)?;
+                        if step_cap <= 512 {
+                            ctx.cache.materialize(ctx.backend)?;
+                            ctx.backend.clear_cache();
+                        }
                     }
                     last = Some(h);
                 } else {
@@ -373,6 +377,10 @@ impl Qwen4MoeModel {
                     }
                     if end < tokens.len() {
                         ctx.backend.eval(&h)?;
+                        if step_cap <= 512 {
+                            ctx.cache.materialize(ctx.backend)?;
+                            ctx.backend.clear_cache();
+                        }
                     }
                     last = Some(h);
                 }

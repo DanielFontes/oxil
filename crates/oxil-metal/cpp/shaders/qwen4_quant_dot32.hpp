@@ -52,8 +52,12 @@ inline float4 q4_prescale_v4(float4 v) {
 
 // 16-element register-only dot product (pre-scaled `p0..p3`, zero stack array!).
 template <int BITS>
-inline float q4_reg16_dot(const device uint8_t* wp, float4 p0, float4 p1, float4 p2, float4 p3) {
-  if constexpr (BITS == 4) {
+inline float q4_reg16_dot(
+    const device uint8_t* wp, float4 p0, float4 p1, float4 p2, float4 p3, bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    return (dot(q4_w16_ld4(wp, wf16), p0) + dot(q4_w16_ld4(wp + 8u, wf16), p1))
+         + (dot(q4_w16_ld4(wp + 16u, wf16), p2) + dot(q4_w16_ld4(wp + 24u, wf16), p3));
+  } else if constexpr (BITS == 4) {
     const uint2 wv = ((const device uint2*)wp)[0];
     return q4_nibble_dot8_pre(wv.x, p0, p1) + q4_nibble_dot8_pre(wv.y, p2, p3);
   } else if constexpr (BITS == 8) {
@@ -93,12 +97,24 @@ inline float q4_reg16_dot(const device uint8_t* wp, float4 p0, float4 p1, float4
   }
 }
 
-// 32-element coalesced dual-row dot product (`BITS in {2, 3, 4, 6, 8}`, 2x activation reuse!).
+// 32-element coalesced dual-row dot product (`BITS in {0(dense), 2, 3, 4, 6, 8}`, 2x activation reuse!).
 template <int BITS>
 inline void q4_dot32_2x1(
     const device uint8_t* wpa, const device uint8_t* wpb, const device OxilActT* xp,
-    float sc0, float bi0, float sc1, float bi1, thread float& a0, thread float& a1) {
-  if constexpr (BITS == 4) {
+    float sc0, float bi0, float sc1, float bi1, thread float& a0, thread float& a1,
+    bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float4 v = q4_act_ld4(xp + uint(j) * 4u);
+      d0 += dot(q4_w16_ld4(wpa + uint(j) * 8u, wf16), v);
+      d1 += dot(q4_w16_ld4(wpb + uint(j) * 8u, wf16), v);
+    }
+    a0 += d0;
+    a1 += d1;
+    return;
+  } else if constexpr (BITS == 4) {
     q4_q4_dot32_2x1(
         ((const device uint4*)wpa)[0], ((const device uint4*)wpb)[0],
         xp, sc0, bi0, sc1, bi1, a0, a1);
@@ -140,14 +156,28 @@ inline void q4_dot32_2x1(
   a1 = fma(sc1, qs1, fma(bi1, xs, a1));
 }
 
-// 32-element coalesced dual-row dual-token dot product (`BITS in {2, 3, 4, 6, 8}`).
+// 32-element coalesced dual-row dual-token dot product (`BITS in {0(dense), 2, 3, 4, 6, 8}`).
 template <int BITS>
 inline void q4_dot32_2x2(
     const device uint8_t* wpa, const device uint8_t* wpb,
     const device OxilActT* xp0, const device OxilActT* xp1,
     float sc0, float bi0, float sc1, float bi1,
-    thread float& a00, thread float& a10, thread float& a01, thread float& a11) {
-  if constexpr (BITS == 4) {
+    thread float& a00, thread float& a10, thread float& a01, thread float& a11,
+    bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    float d00 = 0.0f, d10 = 0.0f, d01 = 0.0f, d11 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float4 wa = q4_w16_ld4(wpa + uint(j) * 8u, wf16);
+      const float4 wb = q4_w16_ld4(wpb + uint(j) * 8u, wf16);
+      const float4 u = q4_act_ld4(xp0 + uint(j) * 4u);
+      const float4 v = q4_act_ld4(xp1 + uint(j) * 4u);
+      d00 += dot(wa, u); d10 += dot(wb, u);
+      d01 += dot(wa, v); d11 += dot(wb, v);
+    }
+    a00 += d00; a10 += d10; a01 += d01; a11 += d11;
+    return;
+  } else if constexpr (BITS == 4) {
     q4_q4_dot32_2x2(
         ((const device uint4*)wpa)[0], ((const device uint4*)wpb)[0],
         xp0, xp1, sc0, bi0, sc1, bi1, a00, a10, a01, a11);

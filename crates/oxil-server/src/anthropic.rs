@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::anthropic_sse::{anthropic_stop_reason, build_anthropic_sse};
 use crate::compat::CompatJson;
+use crate::constraints::resolve_anthropic_constraint;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AnthropicContent, AnthropicMessage, AnthropicMessageResponse, AnthropicMessagesRequest,
@@ -32,6 +33,12 @@ pub(crate) async fn messages_handler(
         )));
     }
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let (tools, constraint) = resolve_anthropic_constraint(
+        req.tools,
+        req.tool_choice.as_ref(),
+        req.output_config.as_ref().and_then(|c| c.format.as_ref()),
+    )
+    .map_err(ApiError)?;
     let engine = state
         .engine
         .as_ref()
@@ -46,13 +53,6 @@ pub(crate) async fn messages_handler(
     let msg_id = format!("msg_oxil_{}", req_id.0);
     let cancel = CancellationToken::new();
 
-    let disable_tools = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(serde_json::Value::as_str)
-        == Some("none");
-    let tools = if disable_tools { Vec::new() } else { req.tools };
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
@@ -76,6 +76,7 @@ pub(crate) async fn messages_handler(
             preserve_thinking: true,
             max_tokens: req.max_tokens,
             sampling,
+            constraint,
             cancel: cancel.clone(),
         })
         .await
@@ -177,7 +178,14 @@ pub(crate) fn resolve_anthropic_effort(
     {
         return ReasoningEffort::Off;
     }
-    explicit_effort.unwrap_or(ReasoningEffort::High)
+    if let Some(explicit) = explicit_effort {
+        return explicit;
+    }
+    match th.budget_tokens {
+        Some(1..=2_048) => ReasoningEffort::Low,
+        Some(b) if b > 16_384 => ReasoningEffort::XHigh,
+        _ => ReasoningEffort::High,
+    }
 }
 
 fn push_anthropic_system_msg(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
@@ -341,7 +349,7 @@ fn push_anthropic_assistant(out: &mut Vec<ChatMessage>, content: &AnthropicConte
     }
 }
 
-async fn collect_anthropic_json(
+pub(crate) async fn collect_anthropic_json(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     id: String,
     model: String,
@@ -392,6 +400,7 @@ async fn collect_anthropic_json(
     }
     blocks.extend(tool_uses);
     let (stop_reason, stop_sequence) = anthropic_stop_reason(&finish_reason);
+    let cached_input = usage.cached_tokens.min(usage.prompt_tokens);
     let body = AnthropicMessageResponse {
         id,
         kind: "message",
@@ -401,8 +410,9 @@ async fn collect_anthropic_json(
         stop_reason,
         stop_sequence,
         usage: AnthropicUsage {
-            input_tokens: usage.prompt_tokens,
-            cache_read_input_tokens: usage.cached_tokens,
+            input_tokens: usage.prompt_tokens.saturating_sub(cached_input),
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: cached_input,
             output_tokens: usage.completion_tokens,
         },
         x_oxil: OxilMetricsJson::from(metrics),

@@ -13,7 +13,6 @@ use crate::qwen4::dflash_taps::{concat_taps, extract_hc_tap};
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hot_snap::materialize_hot_states;
 use crate::qwen4::hyper_conn::GatedResidual;
-use crate::qwen4::hypic_ops::MAX_LIVE_STEP_TOKENS;
 use crate::qwen4::mrope::{VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin};
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::vision::Qwen4VisionTower;
@@ -217,10 +216,11 @@ impl Qwen4MoeModel {
         let mrope_section = self.config.rope_parameters.mrope_section;
         let rope_theta = self.config.rope_parameters.rope_theta;
 
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut last_chunk_hidden: Option<Tensor> = None;
         while offset < tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+            let end = (offset + step_cap).min(tokens.len());
             let sub_toks = &tokens[offset..end];
             let sub_emb = backend.slice(
                 &embedded,

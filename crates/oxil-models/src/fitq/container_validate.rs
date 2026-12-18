@@ -408,7 +408,7 @@ fn checked_mul(a: usize, b: usize, ctx: &str) -> Result<usize, ModelError> {
         .ok_or_else(|| refuse(ctx, "byte size overflow"))
 }
 
-fn expected_part_sizes(
+pub(super) fn expected_part_sizes(
     kind: &FitqTensorKind,
     shape: &[usize],
 ) -> Result<Vec<(&'static str, usize)>, ModelError> {

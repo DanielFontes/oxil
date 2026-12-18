@@ -171,26 +171,36 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
         }
         return Ok(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
     }
-    if raw.join("config.json").is_file() {
+    if raw.join("config.json").is_file() || is_mistral5_dir(raw) {
         return Ok(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
     }
     Err(format!(
-        "model directory {} does not contain config.json",
+        "model directory {} does not contain config.json or Mistral 5 params.json+tekken.json",
         raw.display()
     ))
 }
 
-/// Resolves the target `Qwen4` MLX checkpoint directory from CLI flag, env, or standard roots.
+/// Returns `true` when `dir` is a Mistral 5 (`NemoChonk`) checkpoint directory (`params.json` + `tekken.json`).
+#[must_use]
+pub fn is_mistral5_dir(dir: &Path) -> bool {
+    dir.join("params.json").is_file() && dir.join("tekken.json").is_file()
+}
+
+/// Resolves the target base checkpoint (`Qwen4` or `Mistral 5`) from CLI flag, env, or standard roots.
 pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
     if let Some(dir) = &cfg.model_dir {
         return normalize_checkpoint_path(dir);
     }
-    list_qwen4_checkpoints().into_iter().next().ok_or_else(|| {
-        "no supported Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models.\n\
-         Pick one for your Mac with:\n  oxil setup\n\
-         or download directly with `oxil models pull swift-qwen4` / pass --model-dir <path>."
-            .to_owned()
-    })
+    list_qwen4_checkpoints()
+        .into_iter()
+        .next()
+        .or_else(|| list_mistral5_checkpoints().into_iter().next())
+        .ok_or_else(|| {
+            "no supported Qwen4 or Mistral 5 checkpoint found in ~/models or ~/.lmstudio/models.\n\
+             Pick one for your Mac with:\n  oxil setup\n\
+             or download directly with `oxil models pull swift-qwen4` / `oxil models pull mistral5-q3`."
+                .to_owned()
+        })
 }
 
 /// Resolves an optional `DFlash2` companion draft checkpoint directory.
@@ -351,6 +361,43 @@ pub fn list_qwen4_checkpoints() -> Vec<PathBuf> {
         (rank, full_lower)
     });
     dedup_paths(found)
+}
+
+/// Scans standard checkpoint roots for all `Mistral 5` (`NemoChonk`) checkpoints.
+pub fn list_mistral5_checkpoints() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in checkpoint_roots() {
+        collect_mistral5_checkpoints(&root, 3, &mut found);
+    }
+    let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
+    found.sort_by_cached_key(|p| {
+        let probe = inspect_checkpoint_dir(p);
+        let rank = match (ram_gib, probe.format) {
+            (Some(g), CheckpointFormat::Mistral5Mxfp4) if g >= 96 => 0u8,
+            (_, CheckpointFormat::Mistral5Q3Mixed) => 1u8,
+            (_, CheckpointFormat::Mistral5Fitq) => 2u8,
+            _ => 3u8,
+        };
+        (rank, p.to_string_lossy().to_ascii_lowercase())
+    });
+    dedup_paths(found)
+}
+
+fn collect_mistral5_checkpoints(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if is_mistral5_dir(dir) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                collect_mistral5_checkpoints(&entry.path(), depth - 1, out);
+            }
+        }
+    }
 }
 
 /// Scans standard checkpoint roots for all `DFlash2` draft checkpoints.

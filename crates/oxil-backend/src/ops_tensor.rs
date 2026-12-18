@@ -54,6 +54,26 @@ impl MlxBackend {
         )?))
     }
 
+    /// Appends raw little-endian row bytes from an evaluated contiguous 1D/2D tensor directly
+    /// from Apple Silicon unified memory (zero Metal 3 GPU submission). Returns `Ok(None)` if the
+    /// tensor is unevaluated, non-contiguous, or uses an unsupported dtype.
+    pub fn append_rows_raw_bytes(
+        &self,
+        table: &Tensor,
+        rows: &[i32],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<RawDType>, BackendError> {
+        let code = raw_extra::array_append_rows_raw_bytes(&table.inner, rows, out)?;
+        Ok(match code {
+            0 => Some(RawDType::F32),
+            1 => Some(RawDType::Bf16),
+            2 => Some(RawDType::F16),
+            3 => Some(RawDType::U8),
+            4 => Some(RawDType::U32),
+            _ => None,
+        })
+    }
+
     /// Allocates a zero tensor matching `dtype_ref`'s dtype.
     pub fn zeros_like_dtype(
         &self,
@@ -292,7 +312,7 @@ impl MlxBackend {
 
 #[cfg(test)]
 mod tests {
-    use crate::{BackendError, RawDType, TensorShape};
+    use crate::{BackendError, ComputeBackend, RawDType, TensorShape};
 
     #[test]
     fn tensor_from_raw_bytes_roundtrips_all_supported_dtypes() -> Result<(), BackendError> {
@@ -338,6 +358,50 @@ mod tests {
 
         let err = b.tensor_from_raw_bytes(&[0u8; 3], &TensorShape::new(vec![1]), RawDType::U32);
         assert!(matches!(err, Err(BackendError::InvalidShape(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn append_rows_raw_bytes_copies_2d_1d_and_sliced_offset_exact() -> Result<(), BackendError> {
+        let b = crate::require_metal_backend!();
+        let vals: Vec<f32> = (0u16..12).map(f32::from).collect();
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mat = b.tensor_from_raw_bytes(&raw, &TensorShape::new(vec![4, 3]), RawDType::F32)?;
+        b.eval(&mat)?;
+
+        let mut out = Vec::new();
+        let dt = b.append_rows_raw_bytes(&mat, &[3, 1], &mut out)?;
+        assert_eq!(dt, Some(RawDType::F32));
+        let gathered =
+            b.tensor_from_raw_bytes(&out, &TensorShape::new(vec![2, 3]), RawDType::F32)?;
+        assert_eq!(gathered.to_vec_f32()?, vec![9.0, 10.0, 11.0, 3.0, 4.0, 5.0]);
+
+        // Verify non-zero byte offset on a sliced 2D view.
+        let sub = b.slice(&mat, &[1, 0], &[4, 3])?;
+        b.eval(&sub)?;
+        let mut sub_out = Vec::new();
+        assert_eq!(
+            b.append_rows_raw_bytes(&sub, &[2, 0], &mut sub_out)?,
+            Some(RawDType::F32)
+        );
+        let sub_g =
+            b.tensor_from_raw_bytes(&sub_out, &TensorShape::new(vec![2, 3]), RawDType::F32)?;
+        assert_eq!(sub_g.to_vec_f32()?, vec![9.0, 10.0, 11.0, 3.0, 4.0, 5.0]);
+
+        // Verify 1D table + out-of-bounds rejection.
+        let vec_u8 = b.tensor_from_raw_bytes(
+            &[10u8, 20, 30, 40],
+            &TensorShape::new(vec![4]),
+            RawDType::U8,
+        )?;
+        b.eval(&vec_u8)?;
+        let mut u8_out = Vec::new();
+        assert_eq!(
+            b.append_rows_raw_bytes(&vec_u8, &[2, 0], &mut u8_out)?,
+            Some(RawDType::U8)
+        );
+        assert_eq!(u8_out, vec![30u8, 10u8]);
+        assert!(b.append_rows_raw_bytes(&vec_u8, &[4], &mut u8_out).is_err());
         Ok(())
     }
 }

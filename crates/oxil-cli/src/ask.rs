@@ -177,13 +177,13 @@ fn build_payload(model_id: &str, prompt: &str, opts: &AskOpts) -> Result<Value, 
                     Value::String("off".to_owned()),
                 );
             }
-            "low" | "high" | "xhigh" => {
+            "low" | "medium" | "high" | "xhigh" | "max" => {
                 req.insert("enable_thinking".to_owned(), Value::Bool(true));
                 req.insert("reasoning_effort".to_owned(), Value::String(r));
             }
             _ => {
                 return Err(format!(
-                    "invalid --reasoning '{reason}': expected off, low, high, or xhigh"
+                    "invalid --reasoning '{reason}': expected off, low, medium, high, xhigh, or max"
                 ));
             }
         }

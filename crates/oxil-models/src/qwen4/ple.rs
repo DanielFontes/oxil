@@ -6,6 +6,7 @@ use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::GdnLayerCache;
+use crate::qwen4::hypic_probe::concat_axis;
 use crate::qwen4::ple_backing::PleBacking;
 use crate::qwen4::ple_config::{PleHashParams, ResolvedPleBacking, load_or_derive_hash_params};
 use crate::row_cache::RowCacheStats;
@@ -146,6 +147,93 @@ impl PleLayer {
     ) -> Result<Tensor, ModelError> {
         let (out, _) = self.forward_with_snap(backend, hidden_states, tokens, cache)?;
         Ok(out)
+    }
+
+    /// Runs PLE across `B` ragged streams packed end-to-end into `hidden_states` (`[1, sum(T_b), HC*H]`).
+    ///
+    /// Shares ONE `backing.lookup`, ONE `kv_proj`, and shared elementwise norms/gating across all
+    /// packed tokens, slicing only the causal dilated `conv1d` per stream so each `caches[b]` is
+    /// mathematically identical to sequential [`Self::forward`].
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn forward_packed_batch(
+        &self,
+        backend: &MlxBackend,
+        hidden_states: &Tensor,
+        token_slices: &[&[TokenId]],
+        caches: &mut [&mut GdnLayerCache],
+    ) -> Result<Tensor, ModelError> {
+        if token_slices.is_empty() || token_slices.len() != caches.len() {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE packed batch mismatch: slices={}, caches={}",
+                token_slices.len(),
+                caches.len()
+            )));
+        }
+        let total_t: usize = token_slices.iter().map(|s| s.len()).sum();
+        let l = to_i32(total_t)?;
+        let hc = to_i32(self.hc_count)?;
+        let h = to_i32(self.hidden_size)?;
+        let hc_h = to_i32(self.hc_count * self.hidden_size)?;
+        let total_heads = (self.ngram_size - 1) * self.heads_per_ngram;
+        let mut flat_ids = Vec::with_capacity(total_t * total_heads);
+        for (toks, cache) in token_slices.iter().zip(caches.iter_mut()) {
+            let ids = self.compute_ngram_ids(toks, cache);
+            flat_ids.extend_from_slice(&ids);
+        }
+        let embeddings = self
+            .backing
+            .lookup(backend, &flat_ids, total_t, self.ple_embed_dim)?;
+
+        let kv = self.kv_proj.forward(backend, &embeddings)?;
+        let k_proj = backend.slice(&kv, &[0, 0, 0], &[1, l, hc_h])?;
+        let values = backend.slice(&kv, &[0, 0, hc_h], &[1, l, hc_h + h])?;
+
+        let k_norm = backend.zero_centered_rms_norm_metal(&k_proj, &self.norm_key, h, self.eps)?;
+        let keys = backend.reshape(&k_norm, &[1, l, hc, h])?;
+        let q_norm =
+            backend.zero_centered_rms_norm_metal(hidden_states, &self.norm_query, h, self.eps)?;
+        let queries = backend.reshape(&q_norm, &[1, l, hc, h])?;
+
+        let dot = backend.sum_axis(&backend.mul(&keys, &queries)?, -1, true)?;
+        let scaled = backend.scale(&dot, 1.0 / (self.hidden_size as f32).sqrt())?;
+        let gate = backend.sign_sqrt_clamped(&scaled, 1e-6)?;
+
+        let val_exp = backend.expand_dims(&values, -2)?;
+        let gated_4d = backend.mul(&backend.sigmoid(&gate)?, &val_exp)?;
+        let gated_values = backend.reshape(&gated_4d, &[1, l, hc_h])?;
+
+        let normed =
+            backend.zero_centered_rms_norm_metal(&gated_values, &self.norm_conv, h, self.eps)?;
+        let state_len = to_i32(self.short_conv_state_len)?;
+        let dilation = to_i32(self.conv_dilation)?;
+        let mut conv_outs = Vec::with_capacity(token_slices.len());
+        let mut off = 0usize;
+        for (toks, cache) in token_slices.iter().zip(caches.iter_mut()) {
+            let t_b = toks.len();
+            let s0 = to_i32(off)?;
+            let s1 = to_i32(off + t_b)?;
+            let norm_b = backend.slice(&normed, &[0, s0, 0], &[1, s1, hc_h])?;
+            let prev_state = match cache.ple_conv_state.take() {
+                Some(st) => st,
+                None => backend.zeros_like_dtype(&[1, state_len, hc_h], &norm_b)?,
+            };
+            let conv_in = backend.concat2(&prev_state, &norm_b, 1)?;
+            let total_b = state_len + to_i32(t_b)?;
+            cache.ple_conv_state =
+                Some(backend.slice(&conv_in, &[0, total_b - state_len, 0], &[1, total_b, hc_h])?);
+            let conv_b = backend.silu(&backend.conv1d(
+                &conv_in,
+                &self.conv1d_weight,
+                1,
+                0,
+                dilation,
+                hc_h,
+            )?)?;
+            conv_outs.push(conv_b);
+            off += t_b;
+        }
+        let conv_all = concat_axis(backend, &conv_outs, 1)?;
+        Ok(backend.add(&gated_values, &conv_all)?)
     }
 
     /// Runs PLE and returns an O(1) rollback snapshot for batched speculative verification.
@@ -419,29 +507,105 @@ impl PleLayer {
         out
     }
 
-    /// Looks up PLE n-gram embeddings for direct Metal execution WITHOUT mutating
-    /// `cache.ple_token_history` (compatible with both `--ple-offload mmap` and `ram`).
+    /// Looks up PLE n-gram embeddings for direct Metal execution along any arbitrary tree
+    /// (`parents[0] == -1`, `0 <= parents[i] < i`) WITHOUT mutating `cache.ple_token_history`.
     pub(super) fn lookup_embeddings_for_direct(
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
-        trunk_len: usize,
-        fork_idx: usize,
+        parents: &[i8],
         cache: &GdnLayerCache,
     ) -> Result<Tensor, ModelError> {
-        let mut tmp_cache = GdnLayerCache {
-            conv_state: None,
-            recurrent_state: None,
-            ple_conv_state: None,
-            ple_token_history: cache.ple_token_history.clone(),
-        };
-        let ngram_ids = if trunk_len < tokens.len() {
-            self.compute_ngram_ids_tree(tokens, trunk_len, fork_idx, &mut tmp_cache)
-        } else {
-            self.compute_ngram_ids(tokens, &mut tmp_cache)
-        };
+        let ngram_ids = self.compute_ngram_ids_arbitrary_tree(tokens, parents, cache);
         self.backing
             .lookup(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
+    }
+
+    /// Looks up PLE n-gram embeddings for a continuous batch of `B` independent decode streams
+    /// (`1` new token per stream) WITHOUT mutating any stream's `ple_token_history`.
+    pub(super) fn lookup_embeddings_for_batch_direct(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        caches: &[&GdnLayerCache],
+    ) -> Result<Tensor, ModelError> {
+        if tokens.len() != caches.len() || tokens.is_empty() {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE batch lookup mismatch: tokens={}, caches={}",
+                tokens.len(),
+                caches.len()
+            )));
+        }
+        let total_heads = (self.ngram_size - 1) * self.heads_per_ngram;
+        let mut flat_ids = Vec::with_capacity(tokens.len() * total_heads);
+        for (&tok, gc) in tokens.iter().zip(caches.iter()) {
+            let ids = self.compute_ngram_ids_arbitrary_tree(&[tok], &[-1], gc);
+            flat_ids.extend_from_slice(&ids);
+        }
+        self.backing
+            .lookup(backend, &flat_ids, tokens.len(), self.ple_embed_dim)
+    }
+
+    fn compute_ngram_ids_arbitrary_tree(
+        &self,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cache: &GdnLayerCache,
+    ) -> Vec<usize> {
+        let context_len = self.ngram_size - 1;
+        let history_prefix: Vec<i64> = if cache.ple_token_history.len() == context_len {
+            cache.ple_token_history.clone()
+        } else {
+            vec![self.eos_token_id; context_len]
+        };
+        let total_heads = context_len * self.heads_per_ngram;
+        let mut out = Vec::with_capacity(tokens.len() * total_heads);
+        let mut shifted = vec![self.eos_token_id; self.ngram_size];
+
+        for (i, tok) in tokens.iter().enumerate() {
+            shifted[0] = i64::from(tok.0);
+            let mut cur = parents
+                .get(i)
+                .map_or_else(|| isize::try_from(i).unwrap_or(0) - 1, |&p| isize::from(p));
+            let mut hist_rem = context_len;
+            let mut hit_eos = false;
+            for slot in shifted.iter_mut().skip(1) {
+                if hit_eos {
+                    *slot = self.eos_token_id;
+                } else if cur >= 0 {
+                    let cu = usize::try_from(cur).unwrap_or(0);
+                    let anc_tok = i64::from(tokens[cu].0);
+                    cur = parents.get(cu).map_or_else(|| cur - 1, |&p| isize::from(p));
+                    if anc_tok == self.eos_token_id {
+                        hit_eos = true;
+                    }
+                    *slot = anc_tok;
+                } else if hist_rem > 0 {
+                    hist_rem -= 1;
+                    let hist_tok = history_prefix[hist_rem];
+                    if hist_tok == self.eos_token_id {
+                        hit_eos = true;
+                    }
+                    *slot = hist_tok;
+                } else {
+                    hit_eos = true;
+                    *slot = self.eos_token_id;
+                }
+            }
+            for ngram in 2..=self.ngram_size {
+                let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
+                for p in 1..ngram {
+                    mixed ^= shifted[p].wrapping_mul(self.layer_multipliers[p]);
+                }
+                let head_start = (ngram - 2) * self.heads_per_ngram;
+                for h_idx in head_start..(head_start + self.heads_per_ngram) {
+                    let vocab = self.head_vocab_sizes[h_idx];
+                    let id = mixed.rem_euclid(vocab) + self.head_offsets[h_idx];
+                    out.push(usize::try_from(id).unwrap_or(0));
+                }
+            }
+        }
+        out
     }
 
     /// Commits `commit_indices` into `cache.ple_token_history` after direct Metal execution.

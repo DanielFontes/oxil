@@ -14,6 +14,8 @@ use crate::qwen4::mtp::MtpDraftModel;
 pub(super) const TOOL_CALL_OPEN_ID: u32 = 248_058;
 /// Qwen4 `</tool_call>` closing token.
 pub(super) const TOOL_CALL_CLOSE_ID: u32 = 248_059;
+/// Qwen4 `<think>` opening token (reasoning traces oscillate between hard steps and structured derivations).
+pub(super) const THINK_OPEN_ID: u32 = 248_068;
 /// Qwen4 `</think>` closing token (often immediately followed by high-AL code output).
 pub(super) const THINK_CLOSE_ID: u32 = 248_069;
 /// Qwen4 triple-backtick code-fence tokens (`"```"` and `" ```"` in `tiktoken.model`).
@@ -23,7 +25,7 @@ const SPACE_CODE_FENCE_ID: u32 = 52_451;
 const DFLASH_EVAL_WINDOW: usize = 6;
 /// Wider evaluation window inside fenced code blocks so one hard line never ejects `DFlash2`.
 const DFLASH_CODE_EVAL_WINDOW: usize = 8;
-/// Wider evaluation window under stochastic sampling (`temperature > 0.0`) to absorb variance.
+/// Wider evaluation window under stochastic sampling (`temperature > 0.0`) or `<think>` traces.
 const DFLASH_STOCHASTIC_EVAL_WINDOW: usize = 10;
 /// Initial `MTP` steps inside fenced complex code blocks before re-probing `DFlash2` (`12 -> 24`).
 const MTP_CODE_REPROBE_INTERVAL: usize = 12;
@@ -53,11 +55,13 @@ pub(super) enum ActiveDrafter {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct AdaptivePolicy {
     pub(super) active: ActiveDrafter,
     stochastic: bool,
     in_tool_call: bool,
     in_code_fence: bool,
+    in_think: bool,
     df_win_steps: usize,
     df_win_toks: usize,
     df_win_secs: f64,
@@ -79,7 +83,7 @@ impl AdaptivePolicy {
             stochastic,
             mtp_ema_al,
             DEFAULT_STEP_TIME_RATIO,
-            (1.10, 2.30),
+            (1.10, 3.00),
         )
     }
 
@@ -96,6 +100,7 @@ impl AdaptivePolicy {
     ) -> Self {
         let in_tool_call = first_tok.0 == TOOL_CALL_OPEN_ID;
         let in_code_fence = !in_tool_call && is_code_fence(first_tok.0);
+        let in_think = first_tok.0 == THINK_OPEN_ID;
         // Hardware-agnostic prior: expected fallback accepted tokens/step (`1 + acc` or `1.0`).
         // Throughput comparison uses dimensionless `(df_al / df_secs)` vs `(fb_al / fb_secs)`
         // so switching works identically on M1 Pro, loaded M1 Max, and M3 Ultra.
@@ -108,6 +113,7 @@ impl AdaptivePolicy {
             stochastic,
             in_tool_call,
             in_code_fence,
+            in_think,
             df_win_steps: 0,
             df_win_toks: 0,
             df_win_secs: 0.0,
@@ -122,8 +128,27 @@ impl AdaptivePolicy {
         }
     }
 
+    /// Seeds initial `<think>` state from the prompt tail (e.g. `<|im_start|>assistant\n<think>\n`)
+    /// so algorithmic reasoning blocks do not prematurely eject `DFlash2` on a single hard window.
+    pub(super) fn seed_prompt_context(&mut self, prompt_tail: &[TokenId], first_tok: TokenId) {
+        let mut thinking = false;
+        for &tok in prompt_tail {
+            if tok.0 == THINK_OPEN_ID {
+                thinking = true;
+            } else if tok.0 == THINK_CLOSE_ID {
+                thinking = false;
+            }
+        }
+        if first_tok.0 == THINK_OPEN_ID {
+            thinking = true;
+        } else if first_tok.0 == THINK_CLOSE_ID {
+            thinking = false;
+        }
+        self.in_think = thinking;
+    }
+
     /// Observes tokens emitted by `SuffixLookup` (`SAM`) without blaming `DFlash2`'s EMA window
-    /// for a lookup miss, while keeping `<tool_call>` and code-fence state strictly synchronized.
+    /// for a lookup miss, while keeping `<tool_call>`, `<think>`, and code-fence state synchronized.
     pub(super) fn observe_lookup(&mut self, emitted: &[TokenId]) -> bool {
         let mut saw_tool_open = false;
         for &tok in emitted {
@@ -132,6 +157,10 @@ impl AdaptivePolicy {
                 saw_tool_open = true;
             } else if tok.0 == TOOL_CALL_CLOSE_ID {
                 self.in_tool_call = false;
+            } else if tok.0 == THINK_OPEN_ID {
+                self.in_think = true;
+            } else if tok.0 == THINK_CLOSE_ID {
+                self.in_think = false;
             } else if !self.in_tool_call && is_code_fence(tok.0) {
                 self.in_code_fence = !self.in_code_fence;
             }
@@ -151,6 +180,10 @@ impl AdaptivePolicy {
                 saw_tool_open = true;
             } else if tok.0 == TOOL_CALL_CLOSE_ID {
                 self.in_tool_call = false;
+            } else if tok.0 == THINK_OPEN_ID {
+                self.in_think = true;
+            } else if tok.0 == THINK_CLOSE_ID {
+                self.in_think = false;
             } else if !self.in_tool_call && is_code_fence(tok.0) {
                 self.in_code_fence = !self.in_code_fence;
             }
@@ -162,11 +195,11 @@ impl AdaptivePolicy {
         self.df_win_steps += 1;
         self.df_win_toks += emitted.len();
         self.df_win_secs += step_secs;
-        // Once `DFlash2` is active inside a long `<tool_call>` body (`write`/`edit` > 24 MTP steps),
-        // treat it with code-block tolerance rather than prose thresholds so one hard line never
-        // ejects `DFlash2` back to `MTP`.
-        let code_like = self.in_code_fence || self.in_tool_call;
-        let (eval_win, ratio) = if self.stochastic {
+        // Treat fenced code, long `<tool_call>` bodies, and `<think>` reasoning traces with wider
+        // tolerance so brief high-entropy steps never prematurely eject `DFlash2` to `MTP` (`k=1`).
+        let code_like = self.in_code_fence || self.in_tool_call || self.in_think;
+        let require_streak = self.stochastic || (self.in_think && !self.in_tool_call);
+        let (eval_win, ratio) = if require_streak {
             (
                 DFLASH_STOCHASTIC_EVAL_WINDOW,
                 if code_like {
@@ -191,7 +224,7 @@ impl AdaptivePolicy {
             let min_df_al = self.mtp_ema_al * time_ratio * ratio;
             self.reset_dflash_window();
             if df_al < min_df_al {
-                if self.stochastic {
+                if require_streak {
                     self.df_low_streak += 1;
                     if self.df_low_streak < 2 {
                         return false;
@@ -204,11 +237,12 @@ impl AdaptivePolicy {
             }
             self.df_low_streak = 0;
             self.df_windows_passed += 1;
-            self.mtp_reprobe_interval = if self.in_code_fence && !self.in_tool_call {
-                MTP_CODE_REPROBE_INTERVAL
-            } else {
-                MTP_REPROBE_MIN_INTERVAL
-            };
+            self.mtp_reprobe_interval =
+                if (self.in_code_fence || self.in_think) && !self.in_tool_call {
+                    MTP_CODE_REPROBE_INTERVAL
+                } else {
+                    MTP_REPROBE_MIN_INTERVAL
+                };
         }
         false
     }
@@ -223,7 +257,10 @@ impl AdaptivePolicy {
             } else if tok.0 == TOOL_CALL_CLOSE_ID {
                 self.in_tool_call = false;
                 saw_tool_close = true;
+            } else if tok.0 == THINK_OPEN_ID {
+                self.in_think = true;
             } else if tok.0 == THINK_CLOSE_ID {
+                self.in_think = false;
                 saw_think_close = true;
             } else if !self.in_tool_call && is_code_fence(tok.0) {
                 self.in_code_fence = !self.in_code_fence;
@@ -276,7 +313,7 @@ impl AdaptivePolicy {
         self.df_windows_passed = 0;
         self.df_low_streak = 0;
         self.mtp_steps_since_probe = 0;
-        let min_iv = if self.in_code_fence && !self.in_tool_call {
+        let min_iv = if (self.in_code_fence || self.in_think) && !self.in_tool_call {
             MTP_CODE_REPROBE_INTERVAL
         } else {
             MTP_REPROBE_MIN_INTERVAL
@@ -539,5 +576,27 @@ mod tests {
         assert_eq!(p.active, ActiveDrafter::DFlash);
         assert!(p.observe_lookup(&[TokenId(TOOL_CALL_OPEN_ID)]));
         assert_eq!(p.active, ActiveDrafter::Mtp);
+    }
+
+    #[test]
+    fn adaptive_policy_protects_thinking_from_premature_mtp_drop() {
+        let mut p = AdaptivePolicy::new(TokenId(42), 2_048, false);
+        p.seed_prompt_context(&[TokenId(10), TokenId(THINK_OPEN_ID)], TokenId(42));
+        // A single low 10-step window during algorithmic `<think>` must NOT eject `DFlash2`.
+        for _ in 0..DFLASH_STOCHASTIC_EVAL_WINDOW {
+            assert!(!p.observe_dflash(&[TokenId(1)], 0.036));
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        // Only a second consecutive low window drops down to `MTP`, with fast 12-step re-probe.
+        for _ in 0..(DFLASH_STOCHASTIC_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1)], 0.036));
+        }
+        assert!(p.observe_dflash(&[TokenId(1)], 0.036));
+        assert_eq!(p.active, ActiveDrafter::Mtp);
+        assert_eq!(p.mtp_reprobe_interval, MTP_CODE_REPROBE_INTERVAL);
+        // Closing `</think>` immediately restores `DFlash2` for final code output.
+        assert!(p.observe_mtp(&[TokenId(THINK_CLOSE_ID)], 0.024));
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert!(!p.in_think);
     }
 }

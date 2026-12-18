@@ -3,6 +3,7 @@
 fn main() {
     let watched = [
         "src/ffi.rs",
+        "src/ffi_m5.rs",
         "cpp/oxil_types.hpp",
         "cpp/oxil_context.hpp",
         "cpp/oxil_context.mm",
@@ -17,11 +18,44 @@ fn main() {
         "cpp/oxil_dflash.mm",
         "cpp/oxil_qwen4.hpp",
         "cpp/oxil_qwen4.mm",
+        "cpp/oxil_qwen4_batch.mm",
+        "cpp/oxil_qwen4_batch_waves.mm",
+        "cpp/oxil_qwen4_pso.mm",
         "cpp/oxil_qwen4_encode.mm",
         "cpp/oxil_qwen4_attn.mm",
         "cpp/oxil_qwen4_commit.mm",
         "cpp/oxil_qwen4_fitq.mm",
         "cpp/oxil_v018_verify.mm",
+        "cpp/oxil_v019_verify.mm",
+        "cpp/oxil_mistral5.hpp",
+        "cpp/oxil_mistral5_state.hpp",
+        "cpp/oxil_mistral5_vision.hpp",
+        "cpp/oxil_mistral5_runtime.hpp",
+        "cpp/oxil_mistral5_init.mm",
+        "cpp/oxil_mistral5_state.mm",
+        "cpp/oxil_mistral5_hypic.mm",
+        "cpp/oxil_mistral5_vision.mm",
+        "cpp/oxil_mistral5_batch.mm",
+        "cpp/oxil_mistral5_residency.mm",
+        "cpp/oxil_mistral5_ops.mm",
+        "cpp/oxil_mistral5_concurrent.mm",
+        "cpp/oxil_mistral5_fitq.mm",
+        "cpp/oxil_mistral5_exec.mm",
+        "cpp/oxil_fitq_encode.hpp",
+        "cpp/oxil_fitq_encode.mm",
+        "cpp/shaders/fitq_encode.hpp",
+        "cpp/shaders/mistral5_common.hpp",
+        "cpp/shaders/mistral5_linear.hpp",
+        "cpp/shaders/mistral5_lm_head.hpp",
+        "cpp/shaders/mistral5_gdp.hpp",
+        "cpp/shaders/mistral5_gdp_hypic.hpp",
+        "cpp/shaders/mistral5_vision.hpp",
+        "cpp/shaders/mistral5_batch.hpp",
+        "cpp/shaders/mistral5_dsa.hpp",
+        "cpp/shaders/mistral5_moe.hpp",
+        "cpp/shaders/mistral5_moe_dedup.hpp",
+        "cpp/shaders/mistral5_fitq_moe.hpp",
+        "cpp/shaders/mistral5_moe_grouped.hpp",
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
@@ -37,6 +71,8 @@ fn main() {
         "cpp/shaders/qwen4_qsa_select.hpp",
         "cpp/shaders/qwen4_qsa_attn.hpp",
         "cpp/shaders/qwen4_moe_common.hpp",
+        "cpp/shaders/qwen4_moe_fast.hpp",
+        "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
         "cpp/shaders/qwen4_fitq_linear.hpp",
@@ -46,7 +82,7 @@ fn main() {
         println!("cargo:rerun-if-changed={file}");
     }
 
-    cxx_build::bridge("src/ffi.rs")
+    cxx_build::bridges(["src/ffi.rs", "src/ffi_m5.rs"])
         .file("cpp/oxil_context.mm")
         .file("cpp/oxil_encoder.mm")
         .file("cpp/oxil_arena.mm")
@@ -54,11 +90,26 @@ fn main() {
         .file("cpp/oxil_qgemm_skinny.mm")
         .file("cpp/oxil_dflash.mm")
         .file("cpp/oxil_qwen4.mm")
+        .file("cpp/oxil_qwen4_batch.mm")
+        .file("cpp/oxil_qwen4_batch_waves.mm")
+        .file("cpp/oxil_qwen4_pso.mm")
         .file("cpp/oxil_qwen4_encode.mm")
         .file("cpp/oxil_qwen4_attn.mm")
         .file("cpp/oxil_qwen4_commit.mm")
         .file("cpp/oxil_qwen4_fitq.mm")
         .file("cpp/oxil_v018_verify.mm")
+        .file("cpp/oxil_v019_verify.mm")
+        .file("cpp/oxil_mistral5_init.mm")
+        .file("cpp/oxil_mistral5_state.mm")
+        .file("cpp/oxil_mistral5_hypic.mm")
+        .file("cpp/oxil_mistral5_vision.mm")
+        .file("cpp/oxil_mistral5_batch.mm")
+        .file("cpp/oxil_mistral5_residency.mm")
+        .file("cpp/oxil_mistral5_ops.mm")
+        .file("cpp/oxil_mistral5_concurrent.mm")
+        .file("cpp/oxil_mistral5_fitq.mm")
+        .file("cpp/oxil_mistral5_exec.mm")
+        .file("cpp/oxil_fitq_encode.mm")
         .include("cpp")
         .flag("-fobjc-arc")
         .flag_if_supported("-std=c++20")

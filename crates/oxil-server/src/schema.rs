@@ -127,6 +127,12 @@ pub struct ChatCompletionRequest {
     /// Optional tool choice control (`"none"`, `"auto"`, `"required"`, or object).
     #[serde(default)]
     pub tool_choice: Option<Value>,
+    /// Optional toggle allowing or forbidding parallel `<tool_call>` emissions (`true` by default).
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    /// Optional structured output constraint (`text`, `json_object`, or `json_schema`).
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
     /// Maximum tokens to generate (`max_tokens`).
     #[serde(default)]
     pub max_tokens: Option<usize>,
@@ -143,6 +149,9 @@ pub struct ChatCompletionRequest {
     /// Top-K truncation count (`-1` or `0` disables top-K truncation).
     #[serde(default, deserialize_with = "deserialize_optional_top_k")]
     pub top_k: Option<usize>,
+    /// Optional `min_p` probability floor (`0.005` is Mistral 5's official recommendation).
+    #[serde(default)]
+    pub min_p: Option<f32>,
     /// Optional literal stop string(s).
     #[serde(default)]
     pub stop: Option<StopParam>,
@@ -252,6 +261,38 @@ fn tier_controls(
     } else {
         None
     }
+}
+
+/// `OpenAI` `response_format` structured output control (`text`, `json_object`, `json_schema`).
+#[derive(Debug, Default, Deserialize)]
+pub struct ResponseFormat {
+    /// Format mode (`"text"`, `"json_object"`, or `"json_schema"`).
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub kind: String,
+    /// Nested `json_schema` specification when `type == "json_schema"`.
+    #[serde(default)]
+    pub json_schema: Option<JsonSchemaFormat>,
+    /// Optional direct `schema` fallback accepted by some OpenAI-compatible SDKs.
+    #[serde(default)]
+    pub schema: Option<Value>,
+}
+
+/// Nested `response_format.json_schema` object (`{ name, strict, schema }`).
+#[derive(Debug, Default, Deserialize)]
+pub struct JsonSchemaFormat {
+    /// Optional schema name label.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    /// Optional strict enforcement flag (`oxil` always enforces schema grammar strictly).
+    #[serde(default)]
+    pub strict: Option<bool>,
+    /// JSON Schema document enforced on the assistant output.
+    #[serde(default)]
+    pub schema: Option<Value>,
 }
 
 /// Optional `chat_template_kwargs` object used by vLLM / SGLang / `pi-ai` / Qwen clients.

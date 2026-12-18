@@ -707,6 +707,39 @@ pub(super) fn inspect_switch_weights(
             d.is_f16 = s_dt == 1;
             Ok(Some((d, ne, out_f, in_f)))
         }
-        SwitchLinearWeights::Dense(_) => Ok(None),
+        SwitchLinearWeights::Dense(w) => {
+            let ws = w.shape();
+            if ws.len() != 3 {
+                return Ok(None);
+            }
+            let (ne, out_f, in_f) = (ws[0], ws[1], ws[2]);
+            if ne == 0 || out_f == 0 || in_f == 0 || !in_f.is_multiple_of(64) {
+                return Ok(None);
+            }
+            let Some((wb, w_dt, w_nb)) = inspect_tensor_aligned_n(backend, w, 16)? else {
+                return Ok(None);
+            };
+            let min_w = (ne as u64)
+                .saturating_mul(out_f as u64)
+                .saturating_mul(in_f as u64)
+                .saturating_mul(2);
+            if (w_dt != 0 && w_dt != 1) || w_nb < min_w {
+                return Ok(None);
+            }
+            let mut d = empty_linear_desc();
+            d.kind = 0;
+            d.w_buf = wb.mtl_buf;
+            d.w_off = wb.offset;
+            d.s_buf = wb.mtl_buf;
+            d.s_off = wb.offset;
+            d.b_buf = wb.mtl_buf;
+            d.b_off = wb.offset;
+            d.out_features = u32::try_from(out_f).unwrap_or(0);
+            d.in_features = u32::try_from(in_f).unwrap_or(0);
+            d.bits = 0;
+            d.group_size = 64;
+            d.is_f16 = w_dt == 1;
+            Ok(Some((d, ne, out_f, in_f)))
+        }
     }
 }

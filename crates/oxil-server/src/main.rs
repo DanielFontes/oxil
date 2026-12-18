@@ -13,10 +13,11 @@ use oxil_engine::{
     default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
 };
 use oxil_models::{
-    KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
-    ResolvedPleBacking, ResolvedVisionMode, VisionMode, discover_model_dirs,
+    KvQuantMode, M5HotPoolConfig, Mistral5Config, Mistral5KvMode, ModelArchitecture, ModelConfig,
+    PleOffloadMode, ReasoningEffort, ResolvedPleBacking, ResolvedVisionMode, VisionMode,
+    discover_model_dirs,
 };
-use oxil_server::{AppState, ServerDefaults, build_router};
+use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -144,6 +145,10 @@ struct Cli {
     /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags.
     #[arg(long)]
     default_reasoning: Option<String>,
+
+    /// Maximum concurrent streams decoded in a continuous batch (auto-scaled by unified RAM if omitted).
+    #[arg(long)]
+    max_batch_size: Option<usize>,
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
@@ -548,6 +553,35 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         KvQuantArg::Bf16 => KvQuantMode::Bf16,
     };
 
+    if !cli.no_load && Mistral5Config::is_mistral5_dir(&model_root) {
+        let m5_kv = match cli.kv_quant {
+            KvQuantArg::Tq4 => Mistral5KvMode::Tq4,
+            KvQuantArg::Bf16 => Mistral5KvMode::Fp8,
+        };
+        let pool_cfg = M5HotPoolConfig {
+            max_slots: hot_pool_max_slots.clamp(1, 4),
+            max_checkpoints: hot_pool_max_checkpoints.clamp(1, 4),
+            max_pool_bytes: oxil_models::default_m5_hot_pool_bytes(phys_ram),
+            chunk_tokens: cli.chunk_tokens,
+            ssd_cache_dir,
+            ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
+        };
+        return serve_mistral5(
+            &model_root,
+            &cli.host,
+            cli.port,
+            m5_kv,
+            !cli.no_mtp,
+            vision_mode,
+            allow_local_media,
+            cli.max_batch_size
+                .unwrap_or_else(|| oxil_models::default_m5_max_batch_size(phys_ram)),
+            pool_cfg,
+            build_server_defaults(&cli),
+        )
+        .await;
+    }
+
     let (engine, mlx_version) = if cli.no_load {
         let backend = MlxBackend::new()?;
         info!(gpu = %backend.gpu_capabilities().summary_line(), "Metal Direct runtime initialized");
@@ -635,12 +669,14 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             hot_pool_bytes,
             hot_pool_max_slots,
             hot_pool_max_checkpoints,
+            max_batch_size: cli.max_batch_size.unwrap_or(0),
             memory_guard,
         })?;
         let info_meta = eng.model_info();
         info!(
             model = %info_meta.model_id,
             decode_backend = %info_meta.decode_backend,
+            max_batch_size = info_meta.max_batch_size,
             load_secs = format!("{:.2}", info_meta.load_secs),
             ple_offload = info_meta.ple_backing.as_label(),
             vision_mode = info_meta

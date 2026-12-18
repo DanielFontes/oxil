@@ -25,6 +25,16 @@ pub struct SparseMoeLayer {
 }
 
 impl SparseMoeLayer {
+    /// Returns `true` when routed experts use FITQ / `oQh` trellis weights (higher prefill MoE
+    /// rotation scratch per token on tight unified-memory Macs).
+    #[must_use]
+    pub(super) const fn has_trellis_experts(&self) -> bool {
+        matches!(
+            self.switch_gate_up,
+            SwitchLinearWeights::Trellis(_) | SwitchLinearWeights::TrellisMixed(_)
+        )
+    }
+
     /// Loads `mlp.*` weights and fuses `gate + up` projections for routed and shared experts.
     pub fn load(
         backend: &MlxBackend,
@@ -82,26 +92,55 @@ impl SparseMoeLayer {
             store.take_linear(&format!("{prefix}.shared_expert.down_proj"), quant)?;
         let shared_expert_gate =
             store.take_linear(&format!("{prefix}.shared_expert_gate"), quant)?;
-        let router_with_shgate = match (
-            router.as_quantized_affine(),
-            shared_expert_gate.as_quantized_affine(),
-        ) {
-            (Some((rw, rs, rb, rbits, rgs)), Some((gw, gs, gb, gbits, ggs)))
-                if rbits == gbits && rgs == ggs =>
+        let router_with_shgate = match (&router, &shared_expert_gate) {
+            (LinearWeights::Dense(rw), LinearWeights::Dense(gw))
+                if rw.shape().len() == 2
+                    && gw.shape().len() == 2
+                    && gw.shape().first() == Some(&1)
+                    && rw.shape().get(1) == gw.shape().get(1) =>
             {
-                let fw = backend.concat2(rw, gw, 0)?;
-                let fs = backend.concat2(rs, gs, 0)?;
-                let fb = backend.concat2(rb, gb, 0)?;
-                Some(LinearWeights::Quantized {
-                    weight: fw,
-                    scales: fs,
-                    biases: Some(fb),
-                    bits: rbits,
-                    group_size: rgs,
-                    mode: "affine".to_owned(),
-                })
+                let r_rows = rw.shape().first().copied().unwrap_or(0);
+                let cols = rw.shape().get(1).copied().unwrap_or(0);
+                let r_exp = u64::try_from(r_rows.saturating_mul(cols))
+                    .ok()
+                    .and_then(|n| n.checked_mul(2));
+                let g_exp = u64::try_from(cols).ok().and_then(|n| n.checked_mul(2));
+                let f_exp = u64::try_from(r_rows.saturating_add(1).saturating_mul(cols))
+                    .ok()
+                    .and_then(|n| n.checked_mul(2));
+                if r_exp == Some(rw.nbytes().0) && g_exp == Some(gw.nbytes().0) {
+                    let fw = backend.concat2(rw, gw, 0)?;
+                    // Mixed BF16 + F16 promotes to FP32 (4 B/elem) in MLX; accept only lossless 2 B/elem!
+                    if f_exp == Some(fw.nbytes().0) {
+                        Some(LinearWeights::Dense(fw))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
-            _ => None,
+            _ => match (
+                router.as_quantized_affine(),
+                shared_expert_gate.as_quantized_affine(),
+            ) {
+                (Some((rw, rs, rb, rbits, rgs)), Some((gw, gs, gb, gbits, ggs)))
+                    if rbits == gbits && rgs == ggs =>
+                {
+                    let fw = backend.concat2(rw, gw, 0)?;
+                    let fs = backend.concat2(rs, gs, 0)?;
+                    let fb = backend.concat2(rb, gb, 0)?;
+                    Some(LinearWeights::Quantized {
+                        weight: fw,
+                        scales: fs,
+                        biases: Some(fb),
+                        bits: rbits,
+                        group_size: rgs,
+                        mode: "affine".to_owned(),
+                    })
+                }
+                _ => None,
+            },
         };
         let mut ev = backend.eval_batch();
         if eval_switch_gate_up {

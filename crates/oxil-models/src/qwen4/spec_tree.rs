@@ -31,21 +31,6 @@ pub(super) fn truncating_spec_tree_enabled() -> bool {
     })
 }
 
-/// Returns `true` when non-truncating additive `L = 9..=12` 2-branch tree verification is enabled
-/// via `OXIL_ADDITIVE_SPEC_TREE=1`. Keeps all `7` trunk proposals intact (`trunk_len = 8`) and
-/// appends `1..=4` runner-up branch tokens when Direct Metal `L <= 16` is active.
-#[must_use]
-pub(super) fn additive_spec_tree_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        spec_tree_enabled()
-            && matches!(
-                std::env::var("OXIL_ADDITIVE_SPEC_TREE").as_deref(),
-                Ok("1" | "true" | "TRUE")
-            )
-    })
-}
-
 /// Returns `true` unless the user disables adaptive speculative tree verification via `OXIL_NO_SPEC_TREE=1`.
 #[must_use]
 pub(super) fn spec_tree_enabled() -> bool {
@@ -58,29 +43,50 @@ pub(super) fn spec_tree_enabled() -> bool {
     })
 }
 
-/// Extracts `[1, commit_indices.len(), width]` rows in chronological winning-path order from `t`.
+/// Extracts `[1, commit_indices.len(), width]` rows in strictly-ascending chronological winning
+/// path order from `t` (fast single slice when contiguous `0..keep`, else minimal run concats).
 pub(super) fn gather_tree_seq_3d(
     backend: &MlxBackend,
     t: &Tensor,
-    plan: &SpecTreePlan,
     commit_indices: &[usize],
     width: i32,
 ) -> Result<Tensor, ModelError> {
     let keep = commit_indices.len();
-    let used_alt = plan.has_fork()
-        && keep > plan.fork_idx + 1
-        && commit_indices[plan.fork_idx + 1] == plan.trunk_len;
-    if !used_alt {
+    if keep == 0 {
+        return Ok(backend.slice(t, &[0, 0, 0], &[1, 0, width])?);
+    }
+    if commit_indices.iter().enumerate().all(|(i, &idx)| idx == i) {
         return Ok(backend.slice(t, &[0, 0, 0], &[1, to_i32(keep)?, width])?);
     }
-    let alt_keep = keep - (plan.fork_idx + 1);
-    let a = backend.slice(t, &[0, 0, 0], &[1, to_i32(plan.fork_idx + 1)?, width])?;
-    let b = backend.slice(
+    let mut acc: Option<Tensor> = None;
+    let mut run_start = commit_indices[0];
+    let mut run_end = run_start + 1;
+    for &idx in &commit_indices[1..] {
+        if idx == run_end {
+            run_end += 1;
+        } else {
+            let seg = backend.slice(
+                t,
+                &[0, to_i32(run_start)?, 0],
+                &[1, to_i32(run_end)?, width],
+            )?;
+            acc = Some(match acc {
+                Some(prev) => backend.concat2(&prev, &seg, 1)?,
+                None => seg,
+            });
+            run_start = idx;
+            run_end = idx + 1;
+        }
+    }
+    let last = backend.slice(
         t,
-        &[0, to_i32(plan.trunk_len)?, 0],
-        &[1, to_i32(plan.trunk_len + alt_keep)?, width],
+        &[0, to_i32(run_start)?, 0],
+        &[1, to_i32(run_end)?, width],
     )?;
-    Ok(backend.concat2(&a, &b, 1)?)
+    Ok(match acc {
+        Some(prev) => backend.concat2(&prev, &last, 1)?,
+        None => last,
+    })
 }
 
 /// Returns `true` only when the user explicitly opts into MoE-aware draft-depth throttling via
@@ -148,22 +154,39 @@ pub(super) const DEPTH_DISCOUNT: f32 = 0.90;
 /// Minimum conditional probability of the #2 candidate at fork depth `f` to consider branching.
 const MIN_ALT_ROOT_PROB: f32 = 0.14;
 /// Minimum conditional probability of the #2 candidate for an additive `L = 9..=12` branch.
+#[cfg(test)]
 const MIN_ADDITIVE_ALT_PROB: f32 = 0.18;
 /// Minimum expected extra accepted tokens required before paying the `M = 9..=12` second MMA pass.
+#[cfg(test)]
 const MIN_ADDITIVE_ALT_GAIN: f32 = 0.28;
 /// Minimum expected-token gain (`E[tree] - E[linear]`) required before replacing linear tail slots.
 const MIN_EXPECTED_GAIN: f32 = 0.06;
 
-/// Flat 2-branch speculative verification plan (`1 <= trunk_len <= tokens.len() <= 16`).
+/// Flat speculative verification tree plan (`1 <= tokens.len() <= 16`, arbitrary DFS topology).
 ///
-/// - Trunk occupies indices `0 .. trunk_len` (`tokens[0]` is the verified anchor `cur_tok`).
-/// - When `trunk_len < tokens.len()`, alt branch occupies `trunk_len .. tokens.len()` and forks
-///   directly after `tokens[fork_idx]` (`0 <= fork_idx < trunk_len`).
+/// - `parents[0] == -1` (root = verified anchor `cur_tok`), `0 <= parents[i] < i` for `i >= 1`.
+/// - When the tree is pure linear or a single-fork 2-branch tree (`tokens.len() <= 8`),
+///   `trunk_len` and `fork_idx` remain populated for `libmlx` fallback compatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SpecTreePlan {
     pub(super) tokens: Vec<TokenId>,
+    pub(super) parents: Vec<i8>,
     pub(super) trunk_len: usize,
     pub(super) fork_idx: usize,
+}
+
+/// Builds linear parent pointers `[-1, 0, 1, ..., len - 2]`.
+#[must_use]
+pub(super) fn linear_parents(len: usize) -> Vec<i8> {
+    (0..len)
+        .map(|i| {
+            if i == 0 {
+                -1
+            } else {
+                i8::try_from(i - 1).unwrap_or(0)
+            }
+        })
+        .collect()
 }
 
 impl SpecTreePlan {
@@ -171,17 +194,87 @@ impl SpecTreePlan {
     #[must_use]
     pub(super) fn linear(tokens: Vec<TokenId>) -> Self {
         let trunk_len = tokens.len();
+        let parents = linear_parents(trunk_len);
         Self {
             tokens,
+            parents,
             trunk_len,
             fork_idx: 0,
         }
     }
 
-    /// Returns `true` when an alternate branch is present (`trunk_len < tokens.len()`).
+    /// Creates a 2-branch speculative tree (`trunk = 0..trunk_len`, `alt = trunk_len..L` forked
+    /// after `fork_idx`).
+    #[must_use]
+    pub(super) fn two_branch(tokens: Vec<TokenId>, trunk_len: usize, fork_idx: usize) -> Self {
+        let mut parents = linear_parents(tokens.len());
+        if trunk_len < tokens.len() {
+            parents[trunk_len] = i8::try_from(fork_idx).unwrap_or(0);
+        }
+        Self {
+            tokens,
+            parents,
+            trunk_len,
+            fork_idx,
+        }
+    }
+
+    /// Creates a speculative tree from arbitrary valid topological parent pointers (`L <= 16`).
+    #[must_use]
+    pub(super) fn from_tree(tokens: Vec<TokenId>, parents: Vec<i8>) -> Self {
+        let mut non_seq = Vec::new();
+        for (i, &p) in parents.iter().enumerate().skip(1) {
+            if usize::try_from(p).ok() != Some(i - 1) {
+                non_seq.push((i, usize::try_from(p).unwrap_or(0)));
+            }
+        }
+        let (trunk_len, fork_idx) = match non_seq.as_slice() {
+            [] => (tokens.len(), 0),
+            [(tl, fi)] => (*tl, *fi),
+            _ => (0, 0),
+        };
+        Self {
+            tokens,
+            parents,
+            trunk_len,
+            fork_idx,
+        }
+    }
+
+    /// Returns `true` when at least one branch fork exists (`!is_pure_linear`).
     #[must_use]
     pub(super) fn has_fork(&self) -> bool {
-        self.trunk_len < self.tokens.len()
+        self.parents
+            .iter()
+            .enumerate()
+            .skip(1)
+            .any(|(i, &p)| usize::try_from(p).ok() != Some(i - 1))
+    }
+
+    /// Returns `true` when the `libmlx` 2-branch tree fallback (`L <= 8`) can execute this plan.
+    #[must_use]
+    pub(super) fn is_mlx_tree_compat(&self) -> bool {
+        self.has_fork()
+            && self.trunk_len > 0
+            && self.trunk_len < self.tokens.len()
+            && self.tokens.len() <= 8
+    }
+
+    /// Returns the maximum path depth (`>= 0`, i.e., max draft tokens acceptable along any branch).
+    #[must_use]
+    pub(super) fn max_depth(&self) -> usize {
+        let n = self.tokens.len();
+        if n <= 1 || self.parents.len() != n {
+            return 0;
+        }
+        let mut depth = vec![0usize; n];
+        let mut best = 0usize;
+        for i in 1..n {
+            let p = usize::try_from(self.parents[i]).unwrap_or(0);
+            depth[i] = depth[p] + 1;
+            best = best.max(depth[i]);
+        }
+        best
     }
 }
 
@@ -308,11 +401,7 @@ pub(super) fn build_best_greedy_tree(
         tokens.push(anchor);
         tokens.extend_from_slice(&trunk_toks[..trunk_props]);
         tokens.extend_from_slice(&alt_toks);
-        SpecTreePlan {
-            tokens,
-            trunk_len: 1 + trunk_props,
-            fork_idx,
-        }
+        SpecTreePlan::two_branch(tokens, 1 + trunk_props, fork_idx)
     } else {
         let mut tokens = Vec::with_capacity(1 + slots);
         tokens.push(anchor);
@@ -328,6 +417,7 @@ pub(super) fn build_best_greedy_tree(
 ///
 /// Returns `None` when the trunk is confident and no alternate branch exceeds
 /// [`MIN_ADDITIVE_ALT_GAIN`]. Max path depth along either branch is always `<= slots`.
+#[cfg(test)]
 #[must_use]
 pub(super) fn build_additive_greedy_tree(
     anchor: TokenId,
@@ -420,22 +510,23 @@ pub(super) fn build_additive_greedy_tree(
     tokens.push(anchor);
     tokens.extend_from_slice(&trunk_toks);
     tokens.extend_from_slice(&alt_toks);
-    Some(SpecTreePlan {
-        tokens,
-        trunk_len: 1 + slots,
-        fork_idx,
-    })
+    Some(SpecTreePlan::two_branch(tokens, 1 + slots, fork_idx))
 }
 
-/// Losslessly verifies `plan` against target greedy `argmax` predictions at each tree node.
+/// Losslessly verifies any arbitrary `plan` (`parents[0] == -1`, `0 <= parents[i] < i`) against
+/// target greedy `argmax` predictions at each tree node.
 pub(super) fn verify_greedy_tree(
     plan: &SpecTreePlan,
     target_argmax: &[i32],
 ) -> Result<TreeVerifyOutcome, ModelError> {
-    if plan.tokens.is_empty() || target_argmax.len() < plan.tokens.len() {
+    if plan.tokens.is_empty()
+        || plan.parents.len() != plan.tokens.len()
+        || target_argmax.len() < plan.tokens.len()
+    {
         return Err(ModelError::InvalidShape(format!(
-            "tree verify length mismatch: tokens={}, argmax={}",
+            "tree verify length mismatch: tokens={}, parents={}, argmax={}",
             plan.tokens.len(),
+            plan.parents.len(),
             target_argmax.len()
         )));
     }
@@ -449,41 +540,27 @@ pub(super) fn verify_greedy_tree(
     let mut accepted_tokens = Vec::with_capacity(plan.tokens.len().saturating_sub(1));
     node_indices.push(0);
 
-    let mut i = 0usize;
+    let mut u = 0usize;
+    let mut used_alt = false;
     loop {
-        let pred = to_tok(target_argmax[i])?;
-        if i + 1 < plan.trunk_len && plan.tokens[i + 1] == pred {
-            i += 1;
-            node_indices.push(i);
+        let pred = to_tok(target_argmax[u])?;
+        let u_i8 = i8::try_from(u).unwrap_or(-1);
+        let matched = ((u + 1)..plan.tokens.len())
+            .find(|&c| plan.parents[c] == u_i8 && plan.tokens[c] == pred);
+        if let Some(c) = matched {
+            if c != u + 1 {
+                used_alt = true;
+            }
+            u = c;
+            node_indices.push(u);
             accepted_tokens.push(pred);
             continue;
-        }
-        if plan.has_fork() && i == plan.fork_idx && plan.tokens[plan.trunk_len] == pred {
-            // Alt branch rescue! Walk the alt chain starting at `plan.trunk_len`.
-            let mut j = plan.trunk_len;
-            node_indices.push(j);
-            accepted_tokens.push(pred);
-            loop {
-                let alt_pred = to_tok(target_argmax[j])?;
-                if j + 1 < plan.tokens.len() && plan.tokens[j + 1] == alt_pred {
-                    j += 1;
-                    node_indices.push(j);
-                    accepted_tokens.push(alt_pred);
-                } else {
-                    return Ok(TreeVerifyOutcome {
-                        node_indices,
-                        accepted_tokens,
-                        bonus_or_fix: alt_pred,
-                        used_alt: true,
-                    });
-                }
-            }
         }
         return Ok(TreeVerifyOutcome {
             node_indices,
             accepted_tokens,
             bonus_or_fix: pred,
-            used_alt: false,
+            used_alt,
         });
     }
 }
@@ -536,14 +613,14 @@ mod tests {
     #[test]
     fn verify_greedy_tree_rescues_alt_branch_and_handles_trunk_match() {
         // Trunk: [1, 10, 12, 14, 16] (len 5), Alt forked at 0: [11, 20, 22] (indices 5, 6, 7).
-        let plan = SpecTreePlan {
-            tokens: [1, 10, 12, 14, 16, 11, 20, 22]
+        let plan = SpecTreePlan::two_branch(
+            [1, 10, 12, 14, 16, 11, 20, 22]
                 .into_iter()
                 .map(TokenId)
                 .collect(),
-            trunk_len: 5,
-            fork_idx: 0,
-        };
+            5,
+            0,
+        );
         // Case 1: Target rejects trunk[1]=10 and picks alt[0]=11, then 20, then bonus 99!
         let out_alt = verify_greedy_tree(&plan, &[11, 0, 0, 0, 0, 20, 99, 0]);
         assert!(out_alt.is_ok());

@@ -31,12 +31,10 @@ pub(super) struct DirectVerifyState {
     plan: Qwen4PlanDesc,
     caches: Vec<Qwen4LayerCacheDesc>,
     tokens: Vec<TokenId>,
-    trunk_len: usize,
-    fork_idx: usize,
     snap_gen: u64,
 }
 
-/// Result of a direct Metal speculative verify step (`1 <= L <= 16`, linear or 2-branch tree).
+/// Result of a direct Metal speculative verify step (`1 <= L <= 16`, linear or arbitrary tree).
 pub(super) struct DirectVerifyOut {
     pub(super) argmax_tokens: Vec<u32>,
     pub(super) logits: Option<Tensor>,
@@ -44,7 +42,7 @@ pub(super) struct DirectVerifyOut {
     pub(super) state: DirectVerifyState,
 }
 
-fn alloc_zeros_act(
+pub(super) fn alloc_zeros_act(
     backend: &MlxBackend,
     shape: &[i32],
     act_is_f16: bool,
@@ -139,6 +137,7 @@ impl Qwen4MoeModel {
                         false
                     };
                     if cur_cap < needed || dtype_mismatch {
+                        oxil_metal::clear_transient_residency();
                         reserve_attention_cache_typed(backend, c, &self.config, needed, act_f16)?;
                     }
                     let cr = fa.indexer.compress_ratio;
@@ -157,6 +156,7 @@ impl Qwen4MoeModel {
                             .unwrap_or(0)
                             < min_blks
                     {
+                        oxil_metal::clear_transient_residency();
                         let cap_b = min_blks.next_multiple_of(64);
                         let fresh = alloc_zeros_act(
                             backend,
@@ -198,6 +198,7 @@ impl Qwen4MoeModel {
                             .unwrap_or(0)
                             < cr
                     {
+                        oxil_metal::clear_transient_residency();
                         let fresh =
                             alloc_zeros_act(backend, &[1, to_i32(cr)?, to_i32(idx_dim)?], act_f16)?;
                         let next = if let Some(old) = c.raw_index_tail.take()
@@ -231,6 +232,7 @@ impl Qwen4MoeModel {
                         && eff_blks > direct_limit
                         && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
                     if use_quest && c.pooled_blocks / QUEST_PAGE_BLOCKS > c.quest_pages {
+                        oxil_metal::clear_transient_residency();
                         QsaIndexer::flush_quest_pages(backend, c)?;
                     }
                     if use_quest
@@ -448,14 +450,12 @@ impl Qwen4MoeModel {
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
-        trunk_len: usize,
-        fork_idx: usize,
+        parents: &[i8],
         cache: &Qwen4Cache,
     ) -> Result<Option<Option<(Tensor, RawBuf, bool)>>, ModelError> {
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter()) {
             if let (Some(ple), LayerCache::Gdn(gc)) = (&layer.ple, slot) {
-                let emb =
-                    ple.lookup_embeddings_for_direct(backend, tokens, trunk_len, fork_idx, gc)?;
+                let emb = ple.lookup_embeddings_for_direct(backend, tokens, parents, gc)?;
                 let info = backend.inspect_metal_buf(&emb)?;
                 if !info.is_contiguous
                     || !info.raw.offset.is_multiple_of(16)
@@ -469,7 +469,7 @@ impl Qwen4MoeModel {
         Ok(Some(None))
     }
 
-    fn commit_direct_metadata(
+    pub(super) fn commit_direct_metadata(
         &self,
         cache: &mut Qwen4Cache,
         tokens: &[TokenId],
@@ -511,7 +511,7 @@ impl Qwen4MoeModel {
         if token.0 >= plan.embed_tokens.out_features {
             return Ok(None);
         }
-        let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], 1, 0, cache)? else {
+        let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], &[-1], cache)? else {
             return Ok(None);
         };
         let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, 1, false)?
@@ -541,8 +541,7 @@ impl Qwen4MoeModel {
             &plan,
             &layer_caches,
             &[token.0],
-            1,
-            0,
+            &[-1],
             ple_arg,
             &[],
             0,
@@ -584,7 +583,7 @@ impl Qwen4MoeModel {
         if token.0 >= plan.embed_tokens.out_features {
             return Ok(None);
         }
-        let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], 1, 0, cache)? else {
+        let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], &[-1], cache)? else {
             return Ok(None);
         };
         let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, 1, false)?
@@ -598,8 +597,7 @@ impl Qwen4MoeModel {
             &plan,
             &layer_caches,
             &[token.0],
-            1,
-            0,
+            &[-1],
             ple_arg,
             &[],
             0,
@@ -630,7 +628,7 @@ impl Qwen4MoeModel {
             .unwrap_or(false)
     }
 
-    /// Runs 2-CB Early-Kick direct Metal 3/4 speculative verify (`1 <= L <= 16`, linear or 2-branch
+    /// Runs 2-CB Early-Kick direct Metal 3/4 speculative verify (`1 <= L <= 16`, linear or arbitrary
     /// tree). When `need_logits == false` (greedy), skips full logits write via tile-argmax.
     /// When `need_hidden == true`, writes final materialized `[1, L, HC*H]` hidden states directly
     /// into an owned MLX `Tensor` (zero extra kernels, for `Lightning MTP` sync).
@@ -639,8 +637,7 @@ impl Qwen4MoeModel {
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
-        trunk_len: usize,
-        fork_idx: usize,
+        parents: &[i8],
         cache: &mut Qwen4Cache,
         tap_layers: &[usize],
         tap_mode: DFlashTapMode,
@@ -648,7 +645,7 @@ impl Qwen4MoeModel {
         need_hidden: bool,
     ) -> Result<Option<DirectVerifyOut>, ModelError> {
         let l = tokens.len();
-        if l == 0 || l > 16 {
+        if l == 0 || l > 16 || parents.len() != l {
             return Ok(None);
         }
         let Some(plan) = self.resolve_direct_plan(backend)? else {
@@ -657,10 +654,12 @@ impl Qwen4MoeModel {
         if tokens.iter().any(|t| t.0 >= plan.embed_tokens.out_features) {
             return Ok(None);
         }
-        let has_fork = trunk_len < l;
-        let Some(ple_holder) =
-            self.lookup_ple_upfront(backend, tokens, trunk_len, fork_idx, cache)?
-        else {
+        let has_fork = parents
+            .iter()
+            .enumerate()
+            .skip(1)
+            .any(|(i, &p)| usize::try_from(p).ok() != Some(i - 1));
+        let Some(ple_holder) = self.lookup_ple_upfront(backend, tokens, parents, cache)? else {
             return Ok(None);
         };
         let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, l, has_fork)?
@@ -702,8 +701,7 @@ impl Qwen4MoeModel {
             &plan,
             &layer_caches,
             &tok_u32,
-            u32::try_from(trunk_len).unwrap_or(0),
-            u32::try_from(fork_idx).unwrap_or(0),
+            parents,
             ple_arg,
             &tap_u32,
             tap_mode_u32,
@@ -724,8 +722,6 @@ impl Qwen4MoeModel {
                 plan,
                 caches: layer_caches,
                 tokens: tokens.to_vec(),
-                trunk_len,
-                fork_idx,
                 snap_gen: step_out.snap_gen,
             },
         }))
@@ -762,8 +758,6 @@ impl Qwen4MoeModel {
             &state.plan,
             &state.caches,
             &idx_u32,
-            u32::try_from(state.trunk_len).unwrap_or(0),
-            u32::try_from(state.fork_idx).unwrap_or(0),
             state.snap_gen,
             taps_raw,
             prefer_metal4_queue(),

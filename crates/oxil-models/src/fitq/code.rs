@@ -355,7 +355,7 @@ pub fn check_ring_pad_bits(
 
 /// Extracts the `L`-bit MSB-first tail-biting window for step `t` from `coarse_words`.
 #[inline]
-fn extract_window(
+pub(super) fn extract_window(
     coarse_words: &[u32],
     b_bits: usize,
     ks_c: usize,

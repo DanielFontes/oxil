@@ -458,18 +458,26 @@ const std::string kQsaSelectTopkSrc = R"(
     if (tid == 0u) {
       uint rem = shared_state[1];
       uint acc = 0u;
+      bool found = false;
       for (int b = 255; b >= 0; --b) {
         uint c = hist_sum[b];
         if (acc + c >= rem) {
           shared_state[0] = pref | (uint(b) << shift);
           shared_state[1] = rem - acc;
           shared_state[2] = c;
+          found = true;
           break;
         }
         acc += c;
       }
+      if (!found) {
+        shared_state[0] = 0u;
+        shared_state[1] = 0u;
+        shared_state[2] = 0u;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_state[2] == 0u) break;
   }
 
   const uint thresh = shared_state[0] & 0xFFFFFF00u;
@@ -516,6 +524,7 @@ const std::string kQsaSelectTopkSrc = R"(
     }
     out_base += shared_state[1];
   }
+  for (uint pos = out_base + tid; pos < k_sel; pos += TG) out_row[pos] = -1;
 )";
 
 }  // namespace

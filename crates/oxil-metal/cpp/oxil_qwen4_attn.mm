@@ -12,14 +12,17 @@ struct Q4GdnParams {
   std::uint32_t HK;
   std::uint32_t HV;
   std::uint32_t D;
-  std::uint32_t trunk_len;
-  std::uint32_t fork_idx;
+  std::uint32_t is_tree;
   std::uint32_t has_state;
   std::uint32_t use_sigmoid_gate;
   float eps;
   std::uint32_t a_log_dtype;
   std::uint32_t write_state;
-  std::uint32_t pad0;
+  std::uint32_t step_chunk;
+  std::uint32_t pad1;
+  std::uint32_t parent_packed[4];
+  std::uint32_t load_packed[4];
+  std::uint32_t save_packed[4];
 };
 
 struct Q4QsaPrepParams {
@@ -32,11 +35,10 @@ struct Q4QsaPrepParams {
   std::uint32_t kv_cap;
   std::uint32_t past_len;
   std::int32_t rope_offset;
-  std::uint32_t trunk_len;
-  std::int32_t fork_idx;
   std::uint32_t kv_is_tq4;
   float neg_log2_step;
   float eps;
+  std::uint32_t depth_packed[4];
 };
 
 struct Q4QsaPoolParams {
@@ -73,8 +75,7 @@ struct Q4QsaAttnParams {
   std::uint32_t D;
   std::uint32_t kv_cap;
   std::int32_t past_len;
-  std::int32_t trunk_len;
-  std::int32_t fork_idx;
+  std::uint32_t is_tree;
   std::int32_t compress;
   std::int32_t k_sel;
   std::int32_t has_sparse;
@@ -82,7 +83,9 @@ struct Q4QsaAttnParams {
   float scale;
   std::uint32_t is_tq4;
   std::uint32_t fused_w;
+  std::uint32_t pad0;
   std::uint32_t pad1;
+  std::uint32_t ancestor_mask_packed[8];
 };
 
 }  // namespace
@@ -95,10 +98,9 @@ void encode_q4_gdn_branch(
     const Qwen4LayerCacheDesc& lc,
     const Qwen4GdnSnapRef& gs,
     const Qwen4ScratchRefs& sc,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     bool in_place_commit) {
+  const std::uint32_t L = tree.L;
   const auto& g = ly.gdn;
   const bool f16 = plan.act_is_f16;
   encode_q4_linear_parts(stream, arena, g.in_proj_all, sc.mixed_in, gs.fused, L, sc, f16, f16);
@@ -107,11 +109,16 @@ void encode_q4_gdn_branch(
 
   const BufRef conv_in{lc.gdn_conv_buf, lc.gdn_conv_off, 0};
   const BufRef state_in{lc.gdn_state_buf, lc.gdn_state_off, 0};
-  Q4GdnParams gp{
-      L, g.num_k_heads, g.num_v_heads, g.head_dim, trunk_len, fork_idx,
-      lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
-      g.a_log_dtype, in_place_commit ? 1u : 0u, 0u};
   const bool d128 = (g.head_dim == 128u && (g.num_v_heads & 1u) == 0u);
+  const std::uint32_t prep_chunk = (d128 && !in_place_commit && L >= 4u) ? 2u : 0u;
+  const std::uint32_t prep_z = (prep_chunk > 0u) ? ((L + prep_chunk - 1u) / prep_chunk) : 1u;
+  Q4GdnParams gp{
+      L, g.num_k_heads, g.num_v_heads, g.head_dim, tree.is_tree ? 1u : 0u,
+      lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
+      g.a_log_dtype, in_place_commit ? 1u : 0u, prep_chunk, 0u,
+      {tree.parent_packed[0], tree.parent_packed[1], tree.parent_packed[2], tree.parent_packed[3]},
+      {tree.load_packed[0], tree.load_packed[1], tree.load_packed[2], tree.load_packed[3]},
+      {tree.save_packed[0], tree.save_packed[1], tree.save_packed[2], tree.save_packed[3]}};
   stream.set_pipeline(get_q4_gdn_pso(d128 ? "oxil_q4_gdn_prep_d128" : "oxil_q4_gdn_prep", f16));
   stream.set_buffer(conv_in, 0);
   stream.set_buffer(gs.fused, 1);
@@ -126,14 +133,23 @@ void encode_q4_gdn_branch(
   stream.set_buffer(in_place_commit ? conv_in : sc.gdn_conv_tmp, 10);
   stream.set_bytes(&gp, sizeof(gp), 11);
   if (d128) {
-    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads + 1u, 1), MTLSizeMake(32, 1, 1));
+    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads + 1u, prep_z), MTLSizeMake(32, 1, 1));
   } else {
     stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads, 1), MTLSizeMake(g.head_dim, 1, 1));
   }
   stream.barrier();
 
-  const bool fast_l8 = (L <= 8u && trunk_len >= L && d128);
-  stream.set_pipeline(get_q4_gdn_pso(fast_l8 ? "oxil_q4_gdn_verify_l8" : "oxil_q4_gdn_verify", f16));
+  const char* verify_fn = "oxil_q4_gdn_verify";
+  if (d128) {
+    if (!tree.is_tree) {
+      verify_fn = (L <= 8u) ? "oxil_q4_gdn_verify_l8" : "oxil_q4_gdn_verify_l16_lin";
+    } else if (tree.max_fork_slots <= 1u) {
+      verify_fn = (L <= 8u) ? "oxil_q4_gdn_verify_tree_s1_l8" : "oxil_q4_gdn_verify_tree_s1_l16";
+    } else if (tree.max_fork_slots <= 3u) {
+      verify_fn = "oxil_q4_gdn_verify_s3";
+    }
+  }
+  stream.set_pipeline(get_q4_gdn_pso(verify_fn, f16));
   stream.set_buffer(sc.gdn_q, 0);
   stream.set_buffer(gs.k, 1);
   stream.set_buffer(gs.v, 2);
@@ -169,10 +185,9 @@ void encode_q4_qsa_branch(
     const Qwen4LayerCacheDesc& lc,
     const BufRef& raw_k_idx,
     const Qwen4ScratchRefs& sc,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     bool in_place_commit) {
+  const std::uint32_t L = tree.L;
   const auto& qa = ly.qsa;
   const bool f16 = plan.act_is_f16;
   encode_q4_linear_parts(stream, arena, qa.qkv_idx_proj, sc.mixed_in, sc.qsa_fused, L, sc, f16, f16);
@@ -186,8 +201,9 @@ void encode_q4_qsa_branch(
   const BufRef v_sc{lc.v_sc_buf, lc.v_sc_off, 0};
   Q4QsaPrepParams qpp{
       qa.num_heads, qa.num_kv_heads, qa.head_dim, qa.idx_heads, qa.idx_dim, L,
-      lc.kv_cap, lc.kv_offset, lc.rope_offset, trunk_len, static_cast<std::int32_t>(fork_idx),
-      lc.kv_is_tq4 ? 1u : 0u, neg_log2_step, plan.rms_norm_eps};
+      lc.kv_cap, lc.kv_offset, lc.rope_offset,
+      lc.kv_is_tq4 ? 1u : 0u, neg_log2_step, plan.rms_norm_eps,
+      {tree.depth_packed[0], tree.depth_packed[1], tree.depth_packed[2], tree.depth_packed[3]}};
   stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_prep_scatter", f16));
   stream.set_buffer(sc.qsa_fused, 0);
   stream.set_buffer(BufRef{qa.q_norm_buf, qa.q_norm_off, 0}, 1);
@@ -204,7 +220,7 @@ void encode_q4_qsa_branch(
   stream.dispatch(MTLSizeMake(1, qa.num_heads + 2u * qa.num_kv_heads + qa.idx_heads + 1u, L), MTLSizeMake(32, 1, 1));
   stream.barrier();
 
-  const bool has_fork = (trunk_len < L);
+  const bool has_fork = tree.is_tree;
   const std::uint32_t new_blks = (!has_fork) ? ((lc.raw_tail_len + L) / qa.compress_ratio) : 0u;
   const std::uint32_t eff_blks = lc.pooled_blocks + new_blks;
   if ((!has_fork && new_blks > 0u) || in_place_commit) {
@@ -304,10 +320,12 @@ void encode_q4_qsa_branch(
       (2u * qa.num_heads + 2u * qa.num_kv_heads) * qa.head_dim + (qa.idx_heads + 1u) * qa.idx_dim;
   Q4QsaAttnParams ap{
       L, qa.num_heads, qa.num_kv_heads, qa.head_dim, lc.kv_cap,
-      static_cast<std::int32_t>(lc.kv_offset), static_cast<std::int32_t>(trunk_len),
-      static_cast<std::int32_t>(fork_idx), static_cast<std::int32_t>(qa.compress_ratio),
+      static_cast<std::int32_t>(lc.kv_offset), tree.is_tree ? 1u : 0u,
+      static_cast<std::int32_t>(qa.compress_ratio),
       static_cast<std::int32_t>(qa.block_topk), has_sparse ? 1 : 0, splits, qa.scale,
-      lc.kv_is_tq4 ? 1u : 0u, fused_w, 0u};
+      lc.kv_is_tq4 ? 1u : 0u, fused_w, 0u, 0u,
+      {tree.mask_packed[0], tree.mask_packed[1], tree.mask_packed[2], tree.mask_packed[3],
+       tree.mask_packed[4], tree.mask_packed[5], tree.mask_packed[6], tree.mask_packed[7]}};
   if (lc.kv_is_tq4) {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", f16));
     stream.set_buffer(sc.qsa_q, 0);

@@ -18,6 +18,7 @@ const QWEN4_RESERVED_SPECIALS: usize = 276;
 pub struct Qwen4Tokenizer {
     encoder: HashMap<Vec<u8>, u32>,
     decoder: Vec<Vec<u8>>,
+    num_base_tokens: usize,
     special_by_len_desc: Vec<(String, u32)>,
     special_min_byte_mask: [bool; 256],
     eos_ids: Vec<TokenId>,
@@ -148,6 +149,7 @@ impl Qwen4Tokenizer {
         Ok(Self {
             encoder,
             decoder,
+            num_base_tokens: num_base,
             special_by_len_desc,
             special_min_byte_mask,
             eos_ids,
@@ -166,6 +168,13 @@ impl Qwen4Tokenizer {
         self.decoder.len()
     }
 
+    /// Returns `true` when `id` is a special or reserved control token (`>= num_base_tokens`).
+    #[must_use]
+    pub fn is_special(&self, id: TokenId) -> bool {
+        let idx = id.0 as usize;
+        idx >= self.num_base_tokens && idx < self.decoder.len()
+    }
+
     /// Stop / EOS token IDs (`<|im_end|>` and `<|endoftext|>`).
     #[must_use]
     pub fn eos_token_ids(&self) -> &[TokenId] {
@@ -176,6 +185,12 @@ impl Qwen4Tokenizer {
     #[must_use]
     pub fn is_eos(&self, id: TokenId) -> bool {
         self.eos_ids.contains(&id)
+    }
+
+    /// Returns all EOS token IDs (`<|im_end|>`, `<|endoftext|>`, etc.) for O(1) logit masking.
+    #[must_use]
+    pub fn eos_ids(&self) -> &[TokenId] {
+        &self.eos_ids
     }
 
     /// Token ID of `<|im_end|>` if present.

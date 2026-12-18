@@ -16,7 +16,6 @@ use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hot_snap::materialize_hot_states;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
-use crate::qwen4::hypic_ops::MAX_LIVE_STEP_TOKENS;
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 use crate::qwen4::mtp::MtpDraftModel;
@@ -105,8 +104,12 @@ impl Qwen4MoeModel {
             let is_last = idx + 1 == chunks.len();
             let (content_hash, chain_hash) = hashes[idx];
 
+            let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+            let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+            let allow_ram_only = store.has_ssd_tier() || !tight_ws || chunk_end <= 4_096;
             // Complete large chunk starting inside the delta: flush pending slice first, then record.
-            if chunk_start >= matched_tokens
+            if allow_ram_only
+                && chunk_start >= matched_tokens
                 && !is_last
                 && chunk.len() >= MIN_HOT_RECORD_CHUNK_TOKENS
                 && !store.has_chunk(content_hash)
@@ -132,6 +135,7 @@ impl Qwen4MoeModel {
                     StreamRecordOpts {
                         seam_tokens: cfg.seam_tokens,
                         is_prefix_only,
+                        capture_qsa: true,
                         decay_threshold: cfg.decay_threshold,
                         kv_mode,
                         chunk_start_global: chunk_start,
@@ -165,7 +169,12 @@ impl Qwen4MoeModel {
                 store.insert_chunk_checked(entry, boundary)?;
                 recorded_chunks += 1;
                 if store.has_ssd_tier() {
-                    let _ = store.evict_ram_to_budget(HOT_SSD_RAM_BUDGET_BYTES);
+                    let budget = if tight_ws {
+                        64 * 1024 * 1024
+                    } else {
+                        HOT_SSD_RAM_BUDGET_BYTES
+                    };
+                    let _ = store.evict_ram_to_budget(budget);
                 }
                 materialize_hot_states(
                     backend,
@@ -257,10 +266,11 @@ impl Qwen4MoeModel {
         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
     ) -> Result<Tensor, ModelError> {
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut last_chunk_hidden: Option<Tensor> = None;
         while offset < tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+            let end = (offset + step_cap).min(tokens.len());
             let sub_toks = &tokens[offset..end];
             let sub_end_global = slice_start_global + end;
             let (h, maybe_taps) = if let Some((df, _, tap_start)) = dflash_ctx.as_ref()
@@ -295,7 +305,7 @@ impl Qwen4MoeModel {
                 if let Some((_, ms)) = mtp_ctx.as_ref() {
                     ms.materialize(backend)?;
                 }
-                if end % 4096 < MAX_LIVE_STEP_TOKENS {
+                if step_cap <= 512 || end % 4096 < step_cap {
                     backend.clear_cache();
                 }
             }

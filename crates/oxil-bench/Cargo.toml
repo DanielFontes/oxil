@@ -15,9 +15,13 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+image.workspace = true
+libc.workspace = true
 oxil-backend.workspace = true
 oxil-engine.workspace = true
 oxil-kv.workspace = true
 oxil-models.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

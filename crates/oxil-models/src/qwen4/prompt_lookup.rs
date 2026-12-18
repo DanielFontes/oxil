@@ -290,6 +290,26 @@ impl SuffixLookup {
         Some(out)
     }
 
+    /// Read-only peek of any suffix continuation (`match_len >= 3`, up to `max_len` tokens) for
+    /// merging into the unified adaptive speculative tree alongside `DFlash2`, without mutating
+    /// standalone bypass cooldown or attempt counters.
+    #[must_use]
+    pub(crate) fn peek_continuation(&self, max_len: usize) -> Option<(usize, Vec<TokenId>)> {
+        if max_len == 0 || self.match_len < MIN_MATCH {
+            return None;
+        }
+        let begin = self.match_end + 1;
+        if begin >= self.tokens.len() {
+            return None;
+        }
+        let take = (self.tokens.len() - begin).min(max_len);
+        let mut out = Vec::with_capacity(take);
+        for &tok in &self.tokens[begin..begin + take] {
+            out.push(TokenId(tok));
+        }
+        Some((self.match_len, out))
+    }
+
     /// Convenience wrapper capping proposals at `active_props`.
     #[cfg(test)]
     #[must_use]

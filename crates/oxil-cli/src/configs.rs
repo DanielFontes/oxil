@@ -73,7 +73,7 @@ pub fn inspect_opencode(base_url: &str, running_model: Option<&str>) -> (&'stati
         ),
         Some(u) if u != want => ("needs repair", format!("points at {u} (server is {want})")),
         Some(_) if model.starts_with("oxil/") => {
-            let configured = model.trim_start_matches("oxil/");
+            let configured = model.strip_prefix("oxil/").unwrap_or(model);
             if let Some(live) = running_model
                 && configured != live
             {
@@ -127,25 +127,7 @@ pub fn setup_opencode(ep: &ServerEndpoint) -> Result<(), String> {
         .as_object_mut()
         .ok_or_else(|| format!("'provider' in {} must be a JSON object", path.display()))?;
 
-    let mut input_modalities = vec![json!("text")];
-    if ep.vision_loaded {
-        input_modalities.push(json!("image"));
-    }
-
-    let model_entry = json!({
-        "name": format!("{} (oxil)", ep.model_id),
-        "tool_call": true,
-        "reasoning": true,
-        "attachment": ep.vision_loaded,
-        "modalities": { "input": input_modalities, "output": ["text"] },
-        "limit": { "context": ep.context_length, "output": 65536 },
-        "variants": {
-            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
-            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
-        }
-    });
+    let model_entry = build_ai_sdk_model_entry(ep);
 
     let mut models = Map::new();
     models.insert(ep.model_id.clone(), model_entry);
@@ -257,6 +239,40 @@ pub fn disconnect_opencode() -> Result<Vec<String>, String> {
     Ok(changed)
 }
 
+/// Builds the shared `@ai-sdk/openai-compatible` model metadata block for `OpenCode` and `Kilo Code`.
+fn build_ai_sdk_model_entry(ep: &ServerEndpoint) -> Value {
+    let mut input_modalities = vec![json!("text")];
+    if ep.vision_loaded {
+        input_modalities.push(json!("image"));
+    }
+    let lower = ep.model_id.to_ascii_lowercase();
+    let is_m5 = lower.contains("nemochonk") || lower.contains("mistral5");
+    let variants = if is_m5 {
+        json!({
+            "off":  { "reasoningEffort": "none", "reasoning_effort": "off",  "enable_thinking": false, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "low":  { "reasoningEffort": "low",  "reasoning_effort": "low",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "high": { "reasoningEffort": "high", "reasoning_effort": "high", "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "max":  { "reasoningEffort": "max",  "reasoning_effort": "max",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 }
+        })
+    } else {
+        json!({
+            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
+            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
+        })
+    };
+    json!({
+        "name": format!("{} (oxil)", ep.model_id),
+        "tool_call": true,
+        "reasoning": true,
+        "attachment": ep.vision_loaded,
+        "modalities": { "input": input_modalities, "output": ["text"] },
+        "limit": { "context": ep.context_length, "output": 65536 },
+        "variants": variants
+    })
+}
+
 /// Writes an isolated `Kilo Code` config file (`KILO_CONFIG`), leaving user config untouched.
 pub fn setup_kilo(ep: &ServerEndpoint) -> Result<PathBuf, String> {
     let path = kilo_config_path();
@@ -268,11 +284,7 @@ pub fn setup_kilo(ep: &ServerEndpoint) -> Result<PathBuf, String> {
                 "name": "oxil (Apple Silicon)",
                 "options": { "baseURL": format!("{}/v1", ep.base_url), "apiKey": "oxil" },
                 "models": {
-                    ep.model_id.clone(): {
-                        "name": format!("{} (oxil)", ep.model_id),
-                        "tool_call": true,
-                        "limit": { "context": ep.context_length, "output": 65536 }
-                    }
+                    ep.model_id.clone(): build_ai_sdk_model_entry(ep)
                 }
             }
         },

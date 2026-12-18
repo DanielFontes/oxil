@@ -430,7 +430,7 @@ kernel void oxil_q4_fitq_plain8_qmv(
 }
 
 struct Q4FitqEmbedParams {
-  uint tok_ids[16];
+  uint tok_ids[32];
   uint L;
   uint H;
   uint HC;

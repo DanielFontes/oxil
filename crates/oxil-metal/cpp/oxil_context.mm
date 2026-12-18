@@ -4,6 +4,7 @@
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -183,7 +184,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v018r7_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v019r4_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -221,28 +222,24 @@ void OxilContext::init_binary_archive() {
 void OxilContext::init_residency() {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
-    MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-    desc.label = @"oxil.metal.weights";
-    desc.initialCapacity = 1024;
-    NSError* err = nil;
-    id<MTLResidencySet> set = [device_ newResidencySetWithDescriptor:desc error:&err];
-    if (set) {
-      weight_res_set_ = set;
-      max_residency_bytes_ = (caps_.recommended_working_set_bytes * 85ULL) / 100ULL;
-      caps_.has_residency_set = true;
-      if (queue_m3_) {
-        [queue_m3_ addResidencySet:set];
-      }
-#if OXIL_HAS_METAL4_SDK
-      if (@available(macOS 26.0, *)) {
-        if (queue_m4_) {
-          [queue_m4_ addResidencySet:set];
-        }
-      }
-#endif
-    } else {
-      weight_residency_capped_ = true;
+    // Probe whether this device actually supports MTLResidencySet (paravirtualized macOS VMs
+    // expose the OS 15+ selector but return nil from newResidencySetWithDescriptor).
+    MTLResidencySetDescriptor* probe_desc = [[MTLResidencySetDescriptor alloc] init];
+    probe_desc.initialCapacity = 4;
+    NSError* probe_err = nil;
+    id<MTLResidencySet> probe_set = [device_ newResidencySetWithDescriptor:probe_desc error:&probe_err];
+    if (!probe_set) {
+      caps_.has_residency_set = false;
+      return;
     }
+    // Hard-cap weight residency shards at 16 (well below Metal's 32-set-per-queue limit,
+    // leaving 16+ slots free for OxilBatchResidency's <= 10 per-CB sets on all Macs up to 512 GB).
+    constexpr std::uint64_t kMaxWeightShards = 16ULL;
+    max_residency_bytes_ = (caps_.recommended_working_set_bytes * 85ULL) / 100ULL;
+    const std::uint64_t target =
+        (max_residency_bytes_ > 0ULL) ? (max_residency_bytes_ / kMaxWeightShards) : (2048ULL << 20);
+    shard_cap_bytes_ = std::max<std::uint64_t>(target, 512ULL << 20);
+    caps_.has_residency_set = true;
   }
 #endif
 }
@@ -379,11 +376,7 @@ void OxilContext::flush_binary_archive() {
 
 void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
 #if OXIL_HAS_METAL32_SDK
-  if (!buf) return;
-  if (!weight_res_set_) {
-    weight_residency_capped_ = true;
-    return;
-  }
+  if (!buf || !caps_.has_residency_set) return;
   if (@available(macOS 15.0, *)) {
     // Sub-allocated MLX buffers (<= 256B) live on an MTLHeap; register the parent heap.
     id<MTLAllocation> alloc = (buf.heap != nil) ? static_cast<id<MTLAllocation>>(buf.heap)
@@ -398,11 +391,41 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
       weight_residency_capped_ = true;
       return;
     }
-    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
-    [set addAllocation:alloc];
+    constexpr std::size_t kMaxWeightShards = 16u;
+    std::size_t target_idx = weight_shards_.size();
+    const bool need_new = weight_shards_.empty() ||
+        (weight_shards_.back().bytes > 0 &&
+         weight_shards_.back().bytes + bytes > shard_cap_bytes_);
+    if (!need_new) {
+      target_idx = weight_shards_.size() - 1u;
+    } else if (weight_shards_.size() < kMaxWeightShards) {
+      MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+      desc.label = [NSString stringWithFormat:@"oxil.metal.weights.s%zu", weight_shards_.size()];
+      desc.initialCapacity = 128;
+      NSError* err = nil;
+      id<MTLResidencySet> set = [device_ newResidencySetWithDescriptor:desc error:&err];
+      if (!set) {
+        weight_residency_capped_ = true;
+        return;
+      }
+      weight_shards_.push_back(WeightResShard{set, 0ULL, true, false, false});
+      target_idx = weight_shards_.size() - 1u;
+    } else {
+      // At kMaxWeightShards: place in the least-loaded shard to keep total sets strictly <= 16.
+      auto min_it = std::min_element(
+          weight_shards_.begin(), weight_shards_.end(),
+          [](const WeightResShard& a, const WeightResShard& b) { return a.bytes < b.bytes; });
+      target_idx = static_cast<std::size_t>(std::distance(weight_shards_.begin(), min_it));
+    }
+    WeightResShard& shard = weight_shards_[target_idx];
+    [static_cast<id<MTLResidencySet>>(shard.set) addAllocation:alloc];
+    shard.bytes += bytes;
+    shard.dirty = true;
     weight_allocs_.emplace(key, bytes);
     weight_bytes_ += bytes;
     weight_res_dirty_ = true;
+    weight_m3_ready_.store(false, std::memory_order_release);
+    weight_m4_ready_.store(false, std::memory_order_release);
   }
 #else
   (void)buf;
@@ -411,13 +434,16 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
 
 void OxilContext::commit_weight_residency() {
 #if OXIL_HAS_METAL32_SDK
-  if (!weight_res_set_) return;
+  if (!caps_.has_residency_set) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
     if (!weight_res_dirty_) return;
-    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
-    [set commit];
-    [set requestResidency];
+    for (auto& shard : weight_shards_) {
+      if (shard.dirty && shard.set) {
+        [static_cast<id<MTLResidencySet>>(shard.set) commit];
+        shard.dirty = false;
+      }
+    }
     weight_res_dirty_ = false;
   }
 #endif
@@ -425,16 +451,28 @@ void OxilContext::commit_weight_residency() {
 
 void OxilContext::clear_weight_residency() {
 #if OXIL_HAS_METAL32_SDK
-  if (!weight_res_set_) {
-    weight_residency_capped_ = true;
-    return;
-  }
+  if (!caps_.has_residency_set) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
-    id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
-    [set endResidency];
-    [set removeAllAllocations];
-    [set commit];
+    weight_m3_ready_.store(false, std::memory_order_release);
+    weight_m4_ready_.store(false, std::memory_order_release);
+    for (auto& shard : weight_shards_) {
+      id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
+      if (!set) continue;
+      if (shard.attached_m3 && queue_m3_) {
+        [queue_m3_ removeResidencySet:set];
+      }
+#if OXIL_HAS_METAL4_SDK
+      if (@available(macOS 26.0, *)) {
+        if (shard.attached_m4 && queue_m4_) {
+          [queue_m4_ removeResidencySet:set];
+        }
+      }
+#endif
+      [set removeAllAllocations];
+      [set commit];
+    }
+    weight_shards_.clear();
     weight_allocs_.clear();
     weight_bytes_ = 0;
     weight_res_dirty_ = false;
@@ -459,21 +497,68 @@ bool OxilContext::weight_residency_capped() const {
   return weight_residency_capped_;
 }
 
-void OxilContext::attach_residency_m3(id<MTLCommandBuffer> cb) {
+void OxilContext::ensure_weight_residency_m3() {
 #if OXIL_HAS_METAL32_SDK
-  if (!cb || !weight_res_set_) return;
+  if (!caps_.has_residency_set || !queue_m3_) return;
+  if (weight_m3_ready_.load(std::memory_order_acquire)) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
-    if (weight_res_dirty_) {
-      id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
-      [set commit];
-      [set requestResidency];
-      weight_res_dirty_ = false;
+    weight_m4_ready_.store(false, std::memory_order_release);
+    for (auto& shard : weight_shards_) {
+      id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
+      if (!set) continue;
+      // Keep weight shards attached to only one active queue at a time (M3 xor M4) so both
+      // queues never hold competing residency bindings simultaneously under tight RAM.
+#if OXIL_HAS_METAL4_SDK
+      if (@available(macOS 26.0, *)) {
+        if (shard.attached_m4 && queue_m4_) {
+          [queue_m4_ removeResidencySet:set];
+          shard.attached_m4 = false;
+        }
+      }
+#endif
+      if (shard.dirty) {
+        [set commit];
+        shard.dirty = false;
+      }
+      if (!shard.attached_m3) {
+        [queue_m3_ addResidencySet:set];
+        shard.attached_m3 = true;
+      }
     }
-    [cb useResidencySet:static_cast<id<MTLResidencySet>>(weight_res_set_)];
+    weight_res_dirty_ = false;
+    weight_m3_ready_.store(true, std::memory_order_release);
   }
-#else
-  (void)cb;
+#endif
+}
+
+void OxilContext::ensure_weight_residency_m4() {
+#if OXIL_HAS_METAL4_SDK
+  if (!caps_.has_residency_set) return;
+  if (weight_m4_ready_.load(std::memory_order_acquire)) return;
+  if (@available(macOS 26.0, *)) {
+    if (!queue_m4_) return;
+    std::lock_guard<std::mutex> lk(res_mu_);
+    weight_m3_ready_.store(false, std::memory_order_release);
+    for (auto& shard : weight_shards_) {
+      id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
+      if (!set) continue;
+      if (shard.attached_m3 && queue_m3_) {
+        [queue_m3_ removeResidencySet:set];
+        shard.attached_m3 = false;
+      }
+      if (shard.dirty) {
+        [set commit];
+        shard.dirty = false;
+      }
+      if (!shard.attached_m4) {
+        [queue_m4_ addResidencySet:set];
+        shard.attached_m4 = true;
+      }
+    }
+    weight_res_dirty_ = false;
+    weight_m4_ready_.store(true, std::memory_order_release);
+  }
 #endif
 }
 

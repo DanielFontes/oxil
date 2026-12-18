@@ -11,7 +11,7 @@ use crate::configs::{backup_once, backup_path};
 use crate::discover::{expand_tilde, home_dir};
 
 /// Inspects `OpenClaw`'s connection state to `oxil`.
-pub fn inspect_openclaw(base_url: &str) -> (&'static str, String) {
+pub fn inspect_openclaw(base_url: &str, running_model: Option<&str>) -> (&'static str, String) {
     let path = home_dir().join(".openclaw").join("openclaw.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return (
@@ -37,6 +37,15 @@ pub fn inspect_openclaw(base_url: &str) -> (&'static str, String) {
         ),
         Some(u) if u != want => ("needs repair", format!("points at {u} (server is {want})")),
         Some(_) if primary.starts_with("oxil/") => {
+            let configured = primary.strip_prefix("oxil/").unwrap_or(primary);
+            if let Some(live) = running_model
+                && configured != live
+            {
+                return (
+                    "needs repair",
+                    format!("configured for {configured}, server runs {live}"),
+                );
+            }
             ("connected", format!("default model {primary}"))
         }
         Some(_) => ("connected", "provider registered".to_owned()),
@@ -44,7 +53,7 @@ pub fn inspect_openclaw(base_url: &str) -> (&'static str, String) {
 }
 
 /// Inspects `Hermes Agent`'s connection state to `oxil`.
-pub fn inspect_hermes(base_url: &str) -> (&'static str, String) {
+pub fn inspect_hermes(base_url: &str, running_model: Option<&str>) -> (&'static str, String) {
     let path = home_dir().join(".hermes").join("config.yaml");
     let Ok(raw) = fs::read_to_string(&path) else {
         return ("not connected", "oxil launch hermes connects it".to_owned());
@@ -53,7 +62,20 @@ pub fn inspect_hermes(base_url: &str) -> (&'static str, String) {
     let want = format!("{base_url}/v1");
     match fields.get("base_url").map(String::as_str) {
         Some(u) if u == want => {
-            let model = fields.get("default").map_or("configured", String::as_str);
+            let Some(model) = fields.get("default").map(String::as_str) else {
+                return (
+                    "needs repair",
+                    "missing model.default (run `oxil launch hermes`)".to_owned(),
+                );
+            };
+            if let Some(live) = running_model
+                && model != live
+            {
+                return (
+                    "needs repair",
+                    format!("configured for {model}, server runs {live}"),
+                );
+            }
             ("connected", format!("default model {model}"))
         }
         Some(u) if u.contains("127.0.0.1") || u.contains("localhost") => {
@@ -75,6 +97,10 @@ pub fn setup_openclaw(bin: &Path, ep: &ServerEndpoint) -> Result<(), String> {
         backup_once("openclaw", &cfg_path)?;
     }
 
+    let mut input_modalities = vec![json!("text")];
+    if ep.vision_loaded {
+        input_modalities.push(json!("image"));
+    }
     let provider_json = json!({
         "baseUrl": format!("{}/v1", ep.base_url),
         "apiKey": "oxil",
@@ -82,6 +108,8 @@ pub fn setup_openclaw(bin: &Path, ep: &ServerEndpoint) -> Result<(), String> {
         "models": [{
             "id": ep.model_id,
             "name": format!("{} (oxil)", ep.model_id),
+            "reasoning": true,
+            "input": input_modalities,
             "contextWindow": ep.context_length,
             "maxTokens": 65536
         }]
@@ -220,7 +248,13 @@ pub fn parse_hermes_model_yaml(yaml: &str) -> std::collections::BTreeMap<String,
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            let raw_val = v.trim();
+            let no_comment = if raw_val.starts_with('"') || raw_val.starts_with('\'') {
+                raw_val
+            } else {
+                raw_val.split('#').next().unwrap_or(raw_val).trim()
+            };
+            let val = no_comment.trim_matches('"').trim_matches('\'').trim();
             if !val.is_empty() && matches!(key, "provider" | "base_url" | "default" | "api_key") {
                 out.insert(key.to_owned(), val.to_owned());
             }

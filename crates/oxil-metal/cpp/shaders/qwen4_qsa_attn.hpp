@@ -24,8 +24,7 @@ struct Q4QsaAttnParams {
   uint D;
   uint kv_cap;
   int past_len;
-  int trunk_len;
-  int fork_idx;
+  uint is_tree;
   int compress;
   int k_sel;
   int has_sparse;
@@ -33,8 +32,18 @@ struct Q4QsaAttnParams {
   float scale;
   uint is_tq4;
   uint fused_w;
+  uint pad0;
   uint pad1;
+  uint ancestor_mask_packed[8];
 };
+
+inline bool qsa_tree_vis(constant Q4QsaAttnParams& p, uint q_idx, int tpos) {
+  if (tpos < p.past_len) return true;
+  const uint rel = uint(tpos - p.past_len);
+  if (rel >= p.L) return false;
+  const uint mask = (p.ancestor_mask_packed[q_idx >> 1u] >> ((q_idx & 1u) * 16u)) & 0xFFFFu;
+  return ((mask >> rel) & 1u) != 0u;
+}
 
 // Pass 1 (or single-pass when splits == 1): Hadamard-domain Block-H64 TQ4 GQA=8 attention (D=256, C=4).
 // 1.1 KB SRAM (1-block `kc`/`vc` staged in parallel by all 256 threads + 1-cycle constant LUT),
@@ -69,8 +78,7 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   const uint sp = q_sp % uint(p.splits);
   const uint tid = sg * 32u + lane;
   const uint q_h = kv_h * 8u + sg;
-  const bool has_fork = (p.trunk_len < int(p.L));
-  const bool is_alt_q = has_fork && (int(q_idx) >= p.trunk_len);
+  const bool has_fork = (p.is_tree != 0u);
 
   alignas(16) threadgroup uint8_t kc[COMPRESS * C_TOK];
   alignas(16) threadgroup uint8_t vc[COMPRESS * C_TOK];
@@ -107,10 +115,11 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
     const int blk = (p.has_sparse != 0) ? top_blocks[blk_base + size_t(bi)] : bi;
     if (blk < 0 || blk >= complete_blks) continue;
     const int base_pos = blk * COMPRESS;
-    if (is_alt_q) {
-      const int fl = p.past_len + p.fork_idx;
-      const int tl = p.past_len + p.trunk_len;
-      if (base_pos > fl && base_pos + 3 < tl) continue;
+    if (has_fork && base_pos + 3 >= p.past_len) {
+      if (!qsa_tree_vis(p, q_idx, base_pos) && !qsa_tree_vis(p, q_idx, base_pos + 1) &&
+          !qsa_tree_vis(p, q_idx, base_pos + 2) && !qsa_tree_vis(p, q_idx, base_pos + 3)) {
+        continue;
+      }
     }
 
     if (tid < U32_PER_BLK) {
@@ -130,7 +139,7 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
 
     for (int t = 0; t < COMPRESS; ++t) {
       const int tpos = base_pos + t;
-      if (is_alt_q && tpos > p.past_len + p.fork_idx && tpos < p.past_len + p.trunk_len) continue;
+      if (has_fork && !qsa_tree_vis(p, q_idx, tpos)) continue;
       float dot = 0.0f;
 #pragma unroll
       for (int b = 0; b < NB; ++b) {
@@ -178,7 +187,7 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (int t = 0; t < chunk; ++t) {
         const int tpos = c_start + t;
-        if (is_alt_q && tpos > p.past_len + p.fork_idx && tpos < p.past_len + p.trunk_len) continue;
+        if (has_fork && !qsa_tree_vis(p, q_idx, tpos)) continue;
         float dot = 0.0f;
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
@@ -270,8 +279,7 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
   const uint sp = q_sp % uint(p.splits);
   const uint tid = sg * 32u + lane;
   const uint q_h = kv_h * 8u + sg;
-  const bool has_fork = (p.trunk_len < int(p.L));
-  const bool is_alt_q = has_fork && (int(q_idx) >= p.trunk_len);
+  const bool has_fork = (p.is_tree != 0u);
 
   alignas(16) threadgroup OxilActT ks[COMPRESS * D_FIX];
   alignas(16) threadgroup OxilActT vs[COMPRESS * D_FIX];
@@ -300,13 +308,11 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
     if (blk < 0 || blk >= complete_blks) continue;
     const int base_pos = blk * COMPRESS;
     bool v0 = true, v1 = true, v2 = true, v3 = true;
-    if (is_alt_q) {
-      const int fl = p.past_len + p.fork_idx;
-      const int tl = p.past_len + p.trunk_len;
-      v0 = !(base_pos + 0 > fl && base_pos + 0 < tl);
-      v1 = !(base_pos + 1 > fl && base_pos + 1 < tl);
-      v2 = !(base_pos + 2 > fl && base_pos + 2 < tl);
-      v3 = !(base_pos + 3 > fl && base_pos + 3 < tl);
+    if (has_fork && base_pos + 3 >= p.past_len) {
+      v0 = qsa_tree_vis(p, q_idx, base_pos + 0);
+      v1 = qsa_tree_vis(p, q_idx, base_pos + 1);
+      v2 = qsa_tree_vis(p, q_idx, base_pos + 2);
+      v3 = qsa_tree_vis(p, q_idx, base_pos + 3);
       if (!v0 && !v1 && !v2 && !v3) continue;
     }
 
@@ -368,7 +374,7 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (int t = 0; t < chunk; ++t) {
         const int tpos = c_start + t;
-        if (is_alt_q && tpos > p.past_len + p.fork_idx && tpos < p.past_len + p.trunk_len) continue;
+        if (has_fork && !qsa_tree_vis(p, q_idx, tpos)) continue;
         float dot = 0.0f;
 #pragma unroll
         for (uint c = 0u; c < 8u; ++c) {
@@ -439,8 +445,7 @@ kernel void oxil_q4_qsa_attn_dense_p1(
   const uint gqa = p.NQ / p.NKV;
   const uint kv_h = q_h / gqa;
   const uint nc = p.D / 32u;
-  const bool has_fork = (p.trunk_len < int(p.L));
-  const bool is_alt_q = has_fork && (int(q_idx) >= p.trunk_len);
+  const bool has_fork = (p.is_tree != 0u);
 
   const device OxilActT* qp = q + (size_t(q_h) * size_t(p.L) + size_t(q_idx)) * size_t(p.D);
   float qv[8], acc[8];
@@ -459,7 +464,7 @@ kernel void oxil_q4_qsa_attn_dense_p1(
 #define OXIL_STEP_DENSE_TOK(TPOS) \
   do { \
     const int _ox_tpos = (TPOS); \
-    if (!(is_alt_q && _ox_tpos > p.past_len + p.fork_idx && _ox_tpos < p.past_len + p.trunk_len)) { \
+    if (!has_fork || qsa_tree_vis(p, q_idx, _ox_tpos)) { \
       const device OxilActT* kp = kh + size_t(_ox_tpos) * size_t(p.D); \
       const device OxilActT* vp = vh + size_t(_ox_tpos) * size_t(p.D); \
       float dot = 0.0f; \

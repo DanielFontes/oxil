@@ -54,9 +54,10 @@ const std::string kQsaSparseP1Src = R"(
   const uint ld_tok = tid / uint(D / LOAD_ELEMS);
   const uint ld_off = (tid % uint(D / LOAD_ELEMS)) * uint(LOAD_ELEMS);
 
+  const int complete_blks = (past_len + int(q_idx) + 1) / COMPRESS;
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = blk_row[bi];
-    if (blk < 0) continue;
+    if (blk < 0 || blk >= complete_blks) continue;
     const size_t tok_pos = size_t(blk) * size_t(COMPRESS) + size_t(ld_tok);
     const device T* kg = k_head + tok_pos * size_t(D) + size_t(ld_off);
     const device T* vg = v_head + tok_pos * size_t(D) + size_t(ld_off);

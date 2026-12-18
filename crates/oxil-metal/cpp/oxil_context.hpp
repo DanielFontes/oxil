@@ -2,6 +2,7 @@
 
 #include "oxil_types.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -65,8 +66,10 @@ class OxilContext {
   std::uint64_t weight_residency_epoch() const;
   bool weight_residency_capped() const;
 
-  // Attaches static weight residency set to a Metal 3 command buffer (no-op if unsupported).
-  void attach_residency_m3(id<MTLCommandBuffer> cb);
+  // Ensures sharded static weight residency sets are committed and lazily attached ONLY to
+  // the queue actually in use (lock-free fast path once steady-state).
+  void ensure_weight_residency_m3();
+  void ensure_weight_residency_m4();
 
   // Flushes any newly compiled pipelines into the atomic on-disk MTLBinaryArchive.
   void flush_binary_archive();
@@ -91,14 +94,24 @@ class OxilContext {
   std::unordered_map<std::string, id<MTLComputePipelineState>> pso_cache_;
   mutable std::mutex archive_mu_;
 
+  struct WeightResShard {
+    id set = nil;  // id<MTLResidencySet> on macOS 15+
+    std::uint64_t bytes = 0;
+    bool dirty = false;
+    bool attached_m3 = false;
+    bool attached_m4 = false;
+  };
   mutable std::mutex res_mu_;
-  id weight_res_set_ = nil; // id<MTLResidencySet> on macOS 15+
+  std::vector<WeightResShard> weight_shards_;
   std::unordered_map<const void*, std::uint64_t> weight_allocs_;
   std::uint64_t weight_bytes_ = 0;
   std::uint64_t max_residency_bytes_ = 0;
+  std::uint64_t shard_cap_bytes_ = 0;
   std::uint64_t res_epoch_ = 1;
   bool weight_res_dirty_ = false;
   bool weight_residency_capped_ = false;
+  std::atomic<bool> weight_m3_ready_{false};
+  std::atomic<bool> weight_m4_ready_{false};
 };
 
 #endif

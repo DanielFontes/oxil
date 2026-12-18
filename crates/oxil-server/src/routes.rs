@@ -136,6 +136,13 @@ pub struct HealthResponse {
     /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_backend: Option<String>,
+    /// Maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_batch_size: Option<usize>,
+    /// Requests currently prefilling or actively decoding.
+    pub active_requests: usize,
+    /// Admitted requests currently queued waiting for an available batch slot.
+    pub queued_requests: usize,
     /// Maximum native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.
@@ -276,6 +283,9 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         kv_mode,
         ple_offload,
         decode_backend,
+        max_batch_size,
+        active_requests,
+        queued_requests,
         max_context_tokens,
     ) = match state.engine.as_ref() {
         Some(eng) => {
@@ -295,11 +305,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
                 Some(kv),
                 Some(ple),
                 Some(info.decode_backend.clone()),
+                Some(info.max_batch_size),
+                eng.active_requests(),
+                eng.queued_requests(),
                 Some(info.max_context_tokens),
             )
         }
         None => (
-            None, false, false, false, None, false, None, None, None, None,
+            None, false, false, false, None, false, None, None, None, None, 0, 0, None,
         ),
     };
 
@@ -320,6 +333,9 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         kv_mode,
         ple_offload,
         decode_backend,
+        max_batch_size,
+        active_requests,
+        queued_requests,
         max_context_tokens,
         phys_footprint_bytes: phys.as_bytes(),
         gpu_active_bytes: gpu.as_bytes(),
@@ -420,6 +436,9 @@ mod tests {
                 kv_mode: expected.map(|_| "tq4"),
                 ple_offload: expected,
                 decode_backend: expected.map(|_| "direct-metal3".to_owned()),
+                max_batch_size: expected.map(|_| 16),
+                active_requests: 0,
+                queued_requests: 0,
                 max_context_tokens: expected.map(|_| 262_144),
                 phys_footprint_bytes: 0,
                 gpu_active_bytes: 0,

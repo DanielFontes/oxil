@@ -342,7 +342,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
             cfg.reasoning = Some(parse_enum(
                 value,
                 "reasoning",
-                &["off", "low", "high", "xhigh"],
+                &["off", "low", "medium", "high", "xhigh", "max"],
             )?);
         }
         "temperature" => {

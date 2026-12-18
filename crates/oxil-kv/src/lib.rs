@@ -3,6 +3,8 @@
 mod drift_guard;
 mod gdn_transition;
 mod hypic_store;
+mod m5_format;
+mod m5_nvme_store;
 mod matcher;
 mod nvme_codec;
 mod nvme_lru;
@@ -19,6 +21,12 @@ use thiserror::Error;
 pub use drift_guard::{DriftGuard, DriftGuardConfig, DriftObservation, DriftVerdict};
 pub use gdn_transition::{GdnFileTransition, GdnLayerTransition};
 pub use hypic_store::{CachedChunkEntry, HypicStore, PrefixBoundarySnapshot};
+pub use m5_format::{
+    M5ChunkMeta, M5ChunkRecord, M5S1_FLAG_HAS_GDP, M5S1_FLAG_HAS_HYPIC, M5S1_FLAG_HAS_MTP,
+    M5SectionMask, encode_m5s1_to_writer, hash32_to_hex, parse_m5s1_header, read_m5s1_file,
+    read_m5s1_header,
+};
+pub use m5_nvme_store::{M5NvmeStore, M5StoreStats};
 pub use matcher::{ChunkMatcher, PlannerConfig};
 pub use nvme_store::NvmeTier;
 pub use pre_rope_store::{

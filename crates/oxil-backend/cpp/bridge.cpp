@@ -4,12 +4,18 @@
 #include "mlx/version.h"
 
 #include <algorithm>
+#include <atomic>
+#ifdef __APPLE__
+#include <Availability.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/utsname.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -69,6 +75,10 @@ std::uint64_t recommended_working_set_bytes() {
   return 0;
 }
 
+namespace {
+std::atomic<bool> g_gpu_inited{false};
+}  // namespace
+
 bool gpu_is_available() {
   static std::once_flag env_tune_once;
   std::call_once(env_tune_once, []() {
@@ -86,25 +96,55 @@ bool gpu_is_available() {
   if (ok) {
     static std::once_flag init_mem_once;
     std::call_once(init_mem_once, []() {
-      // Scale freed MLX allocator cache by GPU working set (256 MiB <= 24 GiB, 512 MiB <= 40 GiB,
-      // 1 GiB > 40 GiB) so compact Macs never hoard freed Metal buffers inside phys_footprint,
-      // and wire up to 85% of Apple Silicon's recommended working set so weights stay resident.
+      // Scale freed MLX allocator cache and per-CB buffer ceiling by GPU working set so 24 GB Macs
+      // (`ws <= 20 GiB`) flush prefill sub-steps promptly instead of hoarding multi-GB transient
+      // buffers inside `phys_footprint`.
       const std::uint64_t ws = recommended_working_set_bytes();
       constexpr std::uint64_t kGiB = 1024ULL << 20;
-      const std::size_t cache_limit = (ws > 0 && ws <= 24ULL * kGiB)
-                                          ? (256ULL << 20)
-                                          : (ws > 0 && ws <= 40ULL * kGiB)
-                                                ? (512ULL << 20)
-                                                : (1024ULL << 20);
+      if (ws > 0 && ws <= 20ULL * kGiB && std::getenv("MLX_MAX_MB_PER_BUFFER") == nullptr) {
+        mx::config::update("MLX_MAX_MB_PER_BUFFER", 512);
+      }
+      const std::size_t cache_limit = (ws > 0 && ws <= 20ULL * kGiB)
+                                          ? (128ULL << 20)
+                                          : (ws > 0 && ws <= 24ULL * kGiB)
+                                                ? (256ULL << 20)
+                                                : (ws > 0 && ws <= 40ULL * kGiB)
+                                                      ? (512ULL << 20)
+                                                      : (1024ULL << 20);
       mx::set_cache_limit(cache_limit);
-      if (ws > 0) {
+      // On macOS 15+ (Darwin >= 24) built with macOS 15+ SDK, Direct Metal (`oxil-metal`,
+      // Metal 3 or Metal 4) owns sharded `MTLResidencySet`s for static weights. Leaving libmlx's
+      // wired_limit at 0 avoids a second competing 30+ GB MLX Metal 3 residency set fighting
+      // `oxil-metal` under tight RAM (which caused a 200-500 ms/step eviction storm in v0.1.8).
+      const bool direct_metal_active = []() {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+        const char* no_dir = std::getenv("OXIL_NO_DIRECT_QWEN4");
+        if (no_dir && (std::strcmp(no_dir, "1") == 0 || std::strcmp(no_dir, "true") == 0 ||
+                       std::strcmp(no_dir, "TRUE") == 0)) {
+          return false;
+        }
+        struct utsname u{};
+        if (uname(&u) != 0) return false;
+        return std::atoi(u.release) >= 24;
+#else
+        return false;
+#endif
+      }();
+      const char* no_wired = std::getenv("OXIL_NO_MLX_WIRED");
+      const bool skip_wired =
+          direct_metal_active || (no_wired && no_wired[0] != '\0' && no_wired[0] != '0');
+      if (ws > 0 && !skip_wired) {
         mx::set_wired_limit(static_cast<std::size_t>((ws * 85ULL) / 100ULL));
       }
+      g_gpu_inited.store(true, std::memory_order_release);
     });
   }
   return ok;
 }
-std::uint64_t active_memory_bytes() { return static_cast<std::uint64_t>(mx::get_active_memory()); }
+std::uint64_t active_memory_bytes() {
+  if (!g_gpu_inited.load(std::memory_order_acquire)) return 0;
+  return static_cast<std::uint64_t>(mx::get_active_memory());
+}
 std::uint64_t peak_memory_bytes() { return static_cast<std::uint64_t>(mx::get_peak_memory()); }
 void reset_peak_memory() { mx::reset_peak_memory(); }
 

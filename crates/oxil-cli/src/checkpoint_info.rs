@@ -22,6 +22,12 @@ pub enum CheckpointFormat {
     FitqUnsupported,
     /// Ambiguous directory containing multiple `*.fitq` files without safetensors weights.
     FitqAmbiguous(usize),
+    /// Native Mistral 5 (`NemoChonk`) MXFP4 + FP8 checkpoint (`params.json` + `tekken.json`).
+    Mistral5Mxfp4,
+    /// OXIL Mistral 5 `Q3-Mixed` (`3-bit` affine trunk experts + native MTP/DSA/GDP) checkpoint.
+    Mistral5Q3Mixed,
+    /// OXIL Mistral 5 `FITQ` / `oQh v2` trellis-quantized checkpoint.
+    Mistral5Fitq,
 }
 
 impl CheckpointFormat {
@@ -35,7 +41,19 @@ impl CheckpointFormat {
             Self::FitqV1 => "FITQ v1.0",
             Self::FitqUnsupported => "FITQ (unsupported)",
             Self::FitqAmbiguous(_) => "FITQ (multi-file)",
+            Self::Mistral5Mxfp4 => "M5 MXFP4+FP8",
+            Self::Mistral5Q3Mixed => "M5 Q3-Mixed",
+            Self::Mistral5Fitq => "M5 FITQ",
         }
+    }
+
+    /// Returns `true` when this checkpoint is a Mistral 5 (`NemoChonk`) family model.
+    #[must_use]
+    pub const fn is_mistral5(self) -> bool {
+        matches!(
+            self,
+            Self::Mistral5Mxfp4 | Self::Mistral5Q3Mixed | Self::Mistral5Fitq
+        )
     }
 
     /// Returns `true` when this checkpoint format is actively rejected by `oxil-server`.
@@ -86,6 +104,9 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
+    if dir.join("params.json").is_file() && dir.join("tekken.json").is_file() {
+        return inspect_mistral5_dir(dir, folder_name);
+    }
     let config_val = fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
@@ -111,6 +132,54 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         has_vision,
         has_mtp,
         has_unquantized_ple,
+    }
+}
+
+fn inspect_mistral5_dir(dir: &Path, folder_name: &str) -> CheckpointProbe {
+    let params = fs::read_to_string(dir.join("params.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let idx = fs::read_to_string(dir.join("consolidated.safetensors.index.json")).ok();
+    let lower = folder_name.to_ascii_lowercase();
+    let format = if idx.as_deref().is_some_and(|s| s.contains(".tq_words\""))
+        || lower.contains("fitq")
+        || lower.contains("-t2")
+        || lower.contains("-t3")
+    {
+        CheckpointFormat::Mistral5Fitq
+    } else if idx
+        .as_deref()
+        .is_some_and(|s| s.contains(".biases\"") || s.contains("oxil_q3"))
+        || lower.contains("q3")
+    {
+        CheckpointFormat::Mistral5Q3Mixed
+    } else {
+        CheckpointFormat::Mistral5Mxfp4
+    };
+    let bits_label = Some(match format {
+        CheckpointFormat::Mistral5Q3Mixed => "3-bit".to_owned(),
+        CheckpointFormat::Mistral5Fitq => {
+            extract_bpw_token(&lower).unwrap_or_else(|| "FITQ".to_owned())
+        }
+        _ => "4-bit".to_owned(),
+    });
+    let has_vision = idx
+        .as_deref()
+        .is_some_and(|s| s.contains("vision_encoder."))
+        || (idx.is_none()
+            && params
+                .as_ref()
+                .is_some_and(|v| v.get("vision_encoder").is_some_and(Value::is_object)));
+    let has_mtp = params
+        .as_ref()
+        .is_some_and(|v| v.get("mtp").is_some_and(Value::is_object))
+        || idx.as_deref().is_some_and(|s| s.contains("\"mtp."));
+    CheckpointProbe {
+        format,
+        bits_label,
+        has_vision,
+        has_mtp,
+        has_unquantized_ple: false,
     }
 }
 

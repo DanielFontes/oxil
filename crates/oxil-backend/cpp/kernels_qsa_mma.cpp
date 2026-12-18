@@ -106,7 +106,7 @@ const std::string kTq4MmaSrc = R"(
       const int blk = tile_blks[tok >> 2u];
       const bool base_valid = is_tail
           ? (int(tok) < tail_len)
-          : (blk >= 0 && (!has_fork || blk < complete_blks));
+          : (blk >= 0 && blk < complete_blks);
       const size_t tpos = is_tail
           ? (size_t(tail_start) + size_t(tok))
           : (size_t(blk) * 4u + size_t(tok & 3u));
@@ -157,7 +157,7 @@ const std::string kTq4MmaSrc = R"(
       const int blk = tile_blks[t >> 2u];
       const bool base_valid = is_tail
           ? (int(t) < tail_len)
-          : (blk >= 0 && (!has_fork || blk < complete_blks));
+          : (blk >= 0 && blk < complete_blks);
       const int tpos_s = is_tail ? (tail_start + int(t)) : (blk * 4 + int(t & 3u));
       const bool masked_trunk = is_alt_q
           && (tpos_s > past_len + fork_idx) && (tpos_s < past_len + trunk_len);
@@ -198,7 +198,7 @@ const std::string kTq4MmaSrc = R"(
       const int blk = tile_blks[tok >> 2u];
       const bool base_valid = is_tail
           ? (int(tok) < tail_len)
-          : (blk >= 0 && (!has_fork || blk < complete_blks));
+          : (blk >= 0 && blk < complete_blks);
       const size_t tpos = is_tail
           ? (size_t(tail_start) + size_t(tok))
           : (size_t(blk) * 4u + size_t(tok & 3u));

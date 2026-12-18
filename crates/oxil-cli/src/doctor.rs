@@ -7,9 +7,9 @@ use crate::cache;
 use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir, parse_bits_label};
 use crate::client;
 use crate::discover::{
-    find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
-    macos_version, normalize_checkpoint_path, same_path, sysctl_string, system_cmd,
-    unified_ram_bytes,
+    find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints,
+    list_mistral5_checkpoints, list_qwen4_checkpoints, macos_version, normalize_checkpoint_path,
+    same_path, sysctl_string, system_cmd, unified_ram_bytes,
 };
 use crate::profiles::{
     HardwareTier, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB,
@@ -487,6 +487,7 @@ fn find_libmlx_dylib() -> Option<PathBuf> {
 
 fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
     let qwen_models = list_qwen4_checkpoints();
+    let m5_models = list_mistral5_checkpoints();
     let dflash_models = list_dflash_checkpoints();
     let pinned_norm = match &cfg.model_dir {
         Some(raw_pinned) => match normalize_checkpoint_path(raw_pinned) {
@@ -495,40 +496,56 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
                 return CheckRow::fail(
                     "Checkpoints",
                     msg,
-                    "pass a valid Qwen4 checkpoint folder (or single .fitq directory) with config.json",
+                    "pass a valid Qwen4 (config.json / .fitq) or Mistral 5 (params.json + tekken.json) checkpoint folder",
                 );
             }
         },
         None => None,
     };
-    let total = qwen_models.len()
-        + usize::from(
-            pinned_norm.is_some()
-                && !qwen_models
-                    .iter()
-                    .any(|p| same_path(Some(p.as_path()), pinned_norm.as_deref())),
-        );
+    let known_pinned = pinned_norm.as_deref().is_some_and(|pn| {
+        qwen_models
+            .iter()
+            .chain(m5_models.iter())
+            .any(|p| same_path(Some(p.as_path()), Some(pn)))
+    });
+    let total =
+        qwen_models.len() + m5_models.len() + usize::from(pinned_norm.is_some() && !known_pinned);
     if total == 0 {
         return CheckRow::fail(
             "Checkpoints",
-            "no Qwen4 MLX checkpoint found in ~/models or ~/.lmstudio/models",
-            "run `oxil setup` or `oxil models pull swift-qwen4` (optional: `oxil models pull dflash2`)",
+            "no Qwen4 or Mistral 5 checkpoint found in ~/models or ~/.lmstudio/models",
+            "run `oxil setup` or `oxil models pull swift-qwen4` / `oxil models pull mistral5-q3`",
         );
     }
     let active_dir = pinned_norm
         .as_deref()
-        .or_else(|| qwen_models.first().map(PathBuf::as_path));
+        .or_else(|| qwen_models.first().map(PathBuf::as_path))
+        .or_else(|| m5_models.first().map(PathBuf::as_path));
     let active_name = active_dir
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        .unwrap_or("qwen4");
+        .unwrap_or("model");
     let dflash_present = cfg.dflash_dir.is_some() || !dflash_models.is_empty();
-    let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
     let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
     let ple_mode = cfg.ple_offload.trim();
 
     if let Some(dir) = active_dir {
         let probe = inspect_checkpoint_dir(dir);
+        if probe.format.is_mistral5() {
+            let mtp_note = if cfg.no_mtp {
+                "MTP disabled (L=1)"
+            } else if probe.has_mtp {
+                "MTP depth=3 ready"
+            } else {
+                "no MTP"
+            };
+            let detail = format!(
+                "{total} model(s) (active: {active_name} [{}]) | Direct Metal 4 · {mtp_note}",
+                probe.format.badge()
+            );
+            return CheckRow::ok("Checkpoints", detail);
+        }
+        let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
         let model_bits = probe.bits_label.as_deref().and_then(parse_bits_label);
         let effective_mmap = ple_mode.eq_ignore_ascii_case("mmap")
             || (ple_mode.eq_ignore_ascii_case("auto")
@@ -538,7 +555,7 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
                             && matches!(model_bits, Some(b) if b >= 6))
                 }));
         let base_detail = format!(
-            "{total} Qwen4 model(s) (active: {active_name} [{}]) | {spec_note}",
+            "{total} model(s) (active: {active_name} [{}]) | {spec_note}",
             probe.format.badge()
         );
         match probe.format {
@@ -565,7 +582,10 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             }
             CheckpointFormat::StandardAffine
             | CheckpointFormat::OqhV2
-            | CheckpointFormat::FitqV1 => {}
+            | CheckpointFormat::FitqV1
+            | CheckpointFormat::Mistral5Mxfp4
+            | CheckpointFormat::Mistral5Q3Mixed
+            | CheckpointFormat::Mistral5Fitq => {}
         }
         if probe.has_unquantized_ple {
             let hint = "unquantized ~41 GB BF16 PLE table (`-ngram-mtp`) cannot use PLE mmap; switch to `swift-qwen4` / `qwen4-oq3h` / `qwen4-oq2.5h` or pass `ple_offload ram` on 96+ GB Macs";
@@ -577,9 +597,10 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
         }
         return CheckRow::ok("Checkpoints", base_detail);
     }
+    let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
     CheckRow::ok(
         "Checkpoints",
-        format!("{total} Qwen4 model(s) (active: {active_name}) | {spec_note}"),
+        format!("{total} model(s) (active: {active_name}) | {spec_note}"),
     )
 }
 

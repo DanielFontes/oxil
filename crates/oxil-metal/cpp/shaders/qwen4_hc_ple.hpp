@@ -60,7 +60,7 @@ inline std::string build_qwen4_hc_ple_source(bool use_bf16_hw, bool act_is_f16) 
   std::string src = build_qwen4_act_preamble(use_bf16_hw, act_is_f16);
   src += R"(
 struct Q4EmbedParams {
-  uint tok_ids[16];
+  uint tok_ids[32];
   uint L;
   uint H;
   uint HC;
@@ -351,14 +351,14 @@ struct Q4PleParams {
   uint state_len;
   uint kernel_size;
   uint dilation;
-  uint trunk_len;
-  uint fork_idx;
   float eps;
   float inv_sqrt_h;
   uint nk_groups;
   uint nq_groups;
   uint nc_groups;
   uint pad;
+  uint parent_packed[4];
+  uint depth_packed[4];
 };
 
 // Fused PLE gating + 3x zero-centered RMSNorm (`norm_key`, `norm_query`, `norm_conv`).
@@ -462,8 +462,7 @@ kernel void oxil_q4_ple_conv_add(
   const uint width = p.HC * p.H;
   if (tok >= p.L || c >= width) return;
 
-  const bool is_alt = (p.trunk_len < p.L) && (tok >= p.trunk_len);
-  const uint depth = is_alt ? (p.fork_idx + 1u + (tok - p.trunk_len)) : tok;
+  const uint depth = (p.depth_packed[tok >> 2u] >> ((tok & 3u) * 8u)) & 0xFFu;
   float acc = 0.0f;
   for (uint j = 0u; j < p.kernel_size; ++j) {
     // Chronological position inside `[prev_state (state_len) | path (depth + 1)]`:
@@ -474,9 +473,12 @@ kernel void oxil_q4_ple_conv_add(
       x_val = act_ld(prev_state[size_t(pos) * size_t(width) + size_t(c)]);
     } else {
       const uint path_i = pos - p.state_len;
-      const uint src_tok = (is_alt && path_i > p.fork_idx)
-          ? (p.trunk_len + (path_i - p.fork_idx - 1u))
-          : path_i;
+      uint src_tok = tok;
+      uint rem = (depth > path_i) ? (depth - path_i) : 0u;
+      while (rem > 0u) {
+        src_tok = (p.parent_packed[src_tok >> 2u] >> ((src_tok & 3u) * 8u)) & 0xFFu;
+        --rem;
+      }
       x_val = act_ld(normed[size_t(src_tok) * size_t(width) + size_t(c)]);
     }
     acc = fma(x_val, act_ld(conv_w[size_t(c) * size_t(p.kernel_size) + size_t(j)]), acc);

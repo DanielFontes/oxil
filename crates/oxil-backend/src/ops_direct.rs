@@ -264,6 +264,10 @@ impl MlxBackend {
         if to_detach.is_empty() {
             return Ok(infos);
         }
+        // Release Metal 4 transient/batch residency sets BEFORE replacing or freeing shared
+        // MLX Metal buffers during CoW detach (0 cost on steady-state steps when `to_detach` is empty).
+        oxil_metal::clear_transient_residency();
+        oxil_metal::qwen4_clear_batch_residency();
         let mut src_bufs = Vec::with_capacity(to_detach.len());
         let mut src_offs = Vec::with_capacity(to_detach.len());
         let mut dst_bufs = Vec::with_capacity(to_detach.len());

@@ -155,6 +155,147 @@ pub fn unrotate_f64_to_f32(
     Ok(work.into_iter().map(|v| v as f32).collect())
 }
 
+/// Packs `n` sign flags (`0` = `+1.0`, `1` = `-1.0`) LSB-first into little-endian `u32` words
+/// with strictly zero unused high tail bits (exact inverse of [`unpack_signs`], FITQ §5.5 & §11.1).
+pub fn pack_signs(neg: &[u8]) -> Result<Vec<u32>, ModelError> {
+    if neg.is_empty() {
+        return Err(ModelError::InvalidShape(
+            "sign vector must be non-empty".into(),
+        ));
+    }
+    let mut words = vec![0u32; neg.len().div_ceil(32)];
+    for (i, &bit) in neg.iter().enumerate() {
+        if bit > 1 {
+            return Err(ModelError::InvalidShape(format!(
+                "sign flag at index {i} must be 0 or 1, got {bit}"
+            )));
+        }
+        if bit != 0 {
+            words[i >> 5] |= 1u32 << (i & 31);
+        }
+    }
+    Ok(words)
+}
+
+/// Generates deterministic Rademacher `±1` sign flags (`0`/`1`) and their packed `u32` words
+/// from `(seed, tag)` via BLAKE3 XOF so sibling projections share identical `sign_in` vectors.
+pub fn generate_signs(n: usize, seed: u64, tag: &str) -> Result<(Vec<u8>, Vec<u32>), ModelError> {
+    if n == 0 {
+        return Err(ModelError::InvalidShape(
+            "sign vector length must be positive".into(),
+        ));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"OXIL-FITQ-SIGN-v1:");
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(tag.as_bytes());
+    let mut xof = hasher.finalize_xof();
+    let mut raw = vec![0u8; n.div_ceil(8)];
+    xof.fill(&mut raw);
+    let mut flags = Vec::with_capacity(n);
+    for i in 0..n {
+        flags.push((raw[i >> 3] >> (i & 7)) & 1);
+    }
+    let words = pack_signs(&flags)?;
+    Ok((flags, words))
+}
+
+/// Forward Sylvester Hadamard rotation `W_tilde = H_{rot_out} diag(sig_out) W diag(sig_in) H_{rot_in}`
+/// computed in `f64` and rounded once to `f32` (exact inverse of [`unrotate_f64_to_f32`], FITQ §7.2).
+#[allow(clippy::cast_possible_truncation)]
+pub fn rotate_f64_to_f32(
+    orig: &[f32],
+    rows: usize,
+    cols: usize,
+    sig_in: Option<&[u8]>,
+    rot_in: usize,
+    sig_out: Option<&[u8]>,
+    rot_out: usize,
+) -> Result<Vec<f32>, ModelError> {
+    if rows == 0 || cols == 0 {
+        return Err(ModelError::InvalidShape(format!(
+            "rotate requires positive dimensions, got [{rows}, {cols}]"
+        )));
+    }
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| ModelError::InvalidShape("rotate element count overflow".into()))?;
+    if orig.len() != total {
+        return Err(ModelError::InvalidShape(format!(
+            "rotate expects {total} elements for [{rows}, {cols}], got {}",
+            orig.len()
+        )));
+    }
+    if rot_in == 0 || !rot_in.is_power_of_two() || !cols.is_multiple_of(rot_in) {
+        return Err(ModelError::InvalidShape(format!(
+            "rot_in={rot_in} must be a power of two dividing cols={cols}"
+        )));
+    }
+    if rot_out == 0 || !rot_out.is_power_of_two() || !rows.is_multiple_of(rot_out) {
+        return Err(ModelError::InvalidShape(format!(
+            "rot_out={rot_out} must be a power of two dividing rows={rows}"
+        )));
+    }
+
+    let mut work: Vec<f64> = orig
+        .iter()
+        .map(|&v| if v.is_finite() { f64::from(v) } else { 0.0 })
+        .collect();
+
+    if rot_in > 1 {
+        let sin = sig_in.ok_or_else(|| {
+            ModelError::InvalidShape(format!("rot_in={rot_in} requires input signs"))
+        })?;
+        if sin.len() != cols {
+            return Err(ModelError::InvalidShape(format!(
+                "input signs len {} != cols {cols}",
+                sin.len()
+            )));
+        }
+        for row in work.chunks_exact_mut(cols) {
+            for (v, &s) in row.iter_mut().zip(sin.iter()) {
+                if s != 0 {
+                    *v = -*v;
+                }
+            }
+            fwht_f64_in_place(row, rot_in)?;
+        }
+    }
+
+    if rot_out > 1 {
+        let sout = sig_out.ok_or_else(|| {
+            ModelError::InvalidShape(format!("rot_out={rot_out} requires output signs"))
+        })?;
+        if sout.len() != rows {
+            return Err(ModelError::InvalidShape(format!(
+                "output signs len {} != rows {rows}",
+                sout.len()
+            )));
+        }
+        let mut col_buf = vec![0.0_f64; rot_out];
+        for rb in (0..rows).step_by(rot_out) {
+            for c in 0..cols {
+                for lr in 0..rot_out {
+                    let mut val = work[(rb + lr) * cols + c];
+                    if sout[rb + lr] != 0 {
+                        val = -val;
+                    }
+                    col_buf[lr] = val;
+                }
+                fwht_f64_in_place(&mut col_buf, rot_out)?;
+                for lr in 0..rot_out {
+                    work[(rb + lr) * cols + c] = col_buf[lr];
+                }
+            }
+        }
+    }
+
+    Ok(work
+        .into_iter()
+        .map(|v| v.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32)
+        .collect())
+}
+
 /// Checks FITQ §7.4 per-row conformance tolerance (`|got - ref| <= 2^-22 * max_j |ref[r,j]|`, exact `0.0` on zero rows).
 #[must_use]
 pub fn rowwise_ok(got: &[f32], expected: &[f32], rows: usize, cols: usize) -> bool {

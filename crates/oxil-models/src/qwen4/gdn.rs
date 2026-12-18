@@ -6,7 +6,7 @@ use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::TrellisWarmupSig;
 use crate::qwen4::cache::GdnLayerCache;
-use crate::qwen4::hypic_probe::{PendingGdnCapture, PendingGdnSeam};
+use crate::qwen4::hypic_probe::{PendingGdnCapture, PendingGdnSeam, concat_axis};
 use crate::weights::{LinearWeights, WeightStore};
 use crate::weights_fuse::fuse_linears_along_rows;
 
@@ -114,6 +114,62 @@ impl GatedDeltaNetLayer {
             prep.batch,
             prep.seq_len,
         )
+    }
+
+    /// Runs `GatedDeltaNet` across `B` ragged streams packed into `input` (`[1, sum(T_b), H]`).
+    ///
+    /// Shares ONE `in_proj_all`, ONE batched `rms_norm_gated_fused_metal`, and ONE `out_proj`
+    /// across all packed tokens while running causal `conv1d` and FP32 recurrence per stream.
+    pub(super) fn forward_packed_batch(
+        &self,
+        backend: &MlxBackend,
+        input: &Tensor,
+        lengths: &[usize],
+        caches: &mut [&mut GdnLayerCache],
+    ) -> Result<Tensor, ModelError> {
+        if lengths.is_empty() || lengths.len() != caches.len() {
+            return Err(ModelError::InvalidShape(format!(
+                "GDN packed batch mismatch: lengths={}, caches={}",
+                lengths.len(),
+                caches.len()
+            )));
+        }
+        let fused = self.in_proj_all.forward(backend, input)?;
+        let total_t = to_i32(lengths.iter().sum::<usize>())?;
+        let fused_w = to_i32(fused.shape().last().copied().unwrap_or(0))?;
+        let key_dim = to_i32(self.num_k_heads * self.head_k_dim)?;
+        let value_dim = to_i32(self.num_v_heads * self.head_v_dim)?;
+        let conv_dim = key_dim * 2 + value_dim;
+        let can_fused = self.conv_kernel_size == 4
+            && self.head_k_dim == self.head_v_dim
+            && matches!(self.head_k_dim, 32 | 64 | 96 | 128);
+
+        let mut rec_outs = Vec::with_capacity(lengths.len());
+        let mut off = 0usize;
+        for (&len_b, cache) in lengths.iter().zip(caches.iter_mut()) {
+            let s0 = to_i32(off)?;
+            let s1 = to_i32(off + len_b)?;
+            let l_b = to_i32(len_b)?;
+            let fused_b = backend.slice(&fused, &[0, s0, 0], &[1, s1, fused_w])?;
+            let prep = if can_fused {
+                self.prepare_inputs_fused(backend, &fused_b, cache, l_b)?
+            } else {
+                self.prepare_inputs_unfused(backend, &fused_b, cache, 1, l_b)?
+            };
+            let step = backend.gated_delta_update(
+                &prep.q_norm,
+                &prep.k_norm,
+                &prep.values,
+                &prep.decay,
+                &prep.beta,
+                cache.recurrent_state.as_ref(),
+            )?;
+            cache.recurrent_state = Some(step.next_state);
+            rec_outs.push(step.output);
+            off += len_b;
+        }
+        let rec_all = concat_axis(backend, &rec_outs, 1)?;
+        self.finalize_output_fused(backend, &rec_all, &fused, conv_dim, 1, total_t)
     }
 
     /// Executes one chunk forward pass and returns lazy capture handles for batched affine extraction.
@@ -233,6 +289,25 @@ impl GatedDeltaNetLayer {
         let batch = to_i32(shape.first().copied().unwrap_or(1))?;
         let seq_len = to_i32(shape.get(1).copied().unwrap_or(1))?;
 
+        let fused = self.in_proj_all.forward(backend, input)?;
+        if batch == 1
+            && self.conv_kernel_size == 4
+            && self.head_k_dim == self.head_v_dim
+            && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
+        {
+            return self.prepare_inputs_fused(backend, &fused, cache, seq_len);
+        }
+        self.prepare_inputs_unfused(backend, &fused, cache, batch, seq_len)
+    }
+
+    fn prepare_inputs_unfused(
+        &self,
+        backend: &MlxBackend,
+        fused: &Tensor,
+        cache: &mut GdnLayerCache,
+        batch: i32,
+        seq_len: i32,
+    ) -> Result<PreparedGdnInputs, ModelError> {
         let key_dim = to_i32(self.num_k_heads * self.head_k_dim)?;
         let value_dim = to_i32(self.num_v_heads * self.head_v_dim)?;
         let conv_dim = key_dim * 2 + value_dim;
@@ -242,28 +317,19 @@ impl GatedDeltaNetLayer {
         let dv = to_i32(self.head_v_dim)?;
         let state_len = to_i32(self.conv_kernel_size - 1)?;
 
-        let fused = self.in_proj_all.forward(backend, input)?;
-        if batch == 1
-            && self.conv_kernel_size == 4
-            && self.head_k_dim == self.head_v_dim
-            && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
-        {
-            return self.prepare_inputs_fused(backend, &fused, cache, seq_len);
-        }
-
-        let mixed_qkv = backend.slice(&fused, &[0, 0, 0], &[batch, seq_len, conv_dim])?;
+        let mixed_qkv = backend.slice(fused, &[0, 0, 0], &[batch, seq_len, conv_dim])?;
         let raw_out_gate = backend.slice(
-            &fused,
+            fused,
             &[0, 0, conv_dim],
             &[batch, seq_len, conv_dim + value_dim],
         )?;
         let beta_proj = backend.slice(
-            &fused,
+            fused,
             &[0, 0, conv_dim + value_dim],
             &[batch, seq_len, conv_dim + value_dim + hv],
         )?;
         let decay_proj = backend.slice(
-            &fused,
+            fused,
             &[0, 0, conv_dim + value_dim + hv],
             &[batch, seq_len, conv_dim + value_dim + 2 * hv],
         )?;

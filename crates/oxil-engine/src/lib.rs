@@ -1,7 +1,20 @@
 //! Inference scheduler, admission control, and Apple Silicon memory safety for `oxil`.
 
+mod batch_scheduler;
+mod batch_slot;
+#[cfg(test)]
+mod batch_tests;
 mod decode_dispatch;
 mod emitter;
+mod grammar;
+mod grammar_lex;
+mod grammar_m5;
+mod grammar_schema;
+mod grammar_schema_mask;
+#[cfg(test)]
+mod grammar_tests;
+mod grammar_tool;
+mod grammar_types;
 mod hot_pool;
 mod hot_prefill;
 mod media_cache;
@@ -10,14 +23,18 @@ mod memory;
 mod reclaim;
 mod runtime;
 mod sampler;
+mod single_turn;
 mod telemetry;
 mod types;
 mod worker;
 
+pub use grammar::validate_constraint;
+pub use grammar_m5::Mistral5ConstrainedDecoder;
+pub use grammar_types::{StructuredOutputConstraint, ToolConstraintSpec};
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_phys_footprint,
     default_hot_checkpoints, default_hot_pool_bytes, default_hot_pool_slots,
-    default_memory_ceiling, physical_memory_bytes,
+    default_max_batch_size, default_memory_ceiling, est_stream_cache_bytes, physical_memory_bytes,
 };
 pub use sampler::{SamplingParams, StopSequenceFilter, ThinkStreamSplitter, TokenSampler};
 pub use types::{

@@ -331,6 +331,9 @@ impl HypicStore {
         if self.nvme.is_none() {
             return 0;
         }
+        // Release completed background NVMe shard tensors immediately so in-flight writer buffers
+        // never hide hundreds of MiB outside `self.total_bytes()`.
+        let _ = self.drain_completed_ssd_writes();
         let mut evicted = 0usize;
         while self.total_bytes() > max_ram_bytes {
             let Some((&oldest_hash, _)) = self.lru_stamp.iter().min_by_key(|&(_, &ts)| ts) else {

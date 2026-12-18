@@ -213,3 +213,29 @@ fn pool_enforces_max_slots_trim_checkpoints_and_lru_eviction() {
     assert_eq!(pool.evict_all(), 1);
     assert_eq!(pool.slot_count(), 0);
 }
+
+#[test]
+fn bf16_budget_and_parked_side_shed_lru_without_dropping_mru() {
+    use oxil_models::KvQuantMode;
+
+    // 250 MiB pool: 2 empty sessions hold ~144 MiB (72 MiB GDN each).
+    let mut pool = HotSessionPool::with_limits(250 * 1024 * 1024, 4, 3);
+    pool.push_mru(empty_session(8_000, &[4_000, 8_000]));
+    pool.push_mru(empty_session(10_000, &[5_000, 10_000]));
+    assert_eq!(pool.slot_count(), 2);
+
+    // Incoming 2_000-token parked_side request in BF16 (~45 MiB KV + 72 MiB GDN = ~117 MiB):
+    // 144 + 117 > 250 MiB -> sheds the older LRU slot (8_000) while preserving MRU (10_000)!
+    assert!(pool.evict_lru_for_parked_side(2_000, KvQuantMode::Bf16));
+    assert_eq!(pool.slot_count(), 1);
+
+    // Re-add a second slot and verify TQ4 vs BF16 accounting difference on `evict_for_new_slot`:
+    // 2_000 tok in TQ4 = ~12.8 MiB + 72 MiB = ~84.8 MiB -> 144 + 84.8 = 228.8 MiB <= 250 MiB (no evict).
+    // 2_000 tok in BF16 = ~45.1 MiB + 72 MiB = ~117.1 MiB -> 144 + 117.1 = 261.1 MiB > 250 MiB (evicts!).
+    pool.push_mru(empty_session(10_500, &[10_500]));
+    assert_eq!(pool.slot_count(), 2);
+    assert!(!pool.evict_for_new_slot(2_000, KvQuantMode::TurboQuant4));
+    assert_eq!(pool.slot_count(), 2);
+    assert!(pool.evict_for_new_slot(2_000, KvQuantMode::Bf16));
+    assert_eq!(pool.slot_count(), 1);
+}

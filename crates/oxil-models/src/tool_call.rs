@@ -264,7 +264,10 @@ pub fn parse_qwen4_tool_call_body_with_tools(
     call_id: String,
     tools: &[Value],
 ) -> Option<ParsedToolCall> {
-    let trimmed = inner.trim_matches(['\r', '\n']);
+    let trimmed = strip_optional_code_fence(inner.trim());
+    if trimmed.starts_with('{') {
+        return parse_json_tool_call_fallback(trimmed, call_id, tools);
+    }
     let after_open = trimmed.strip_prefix("<function=")?;
     let name_end = after_open.find('>')?;
     let name = after_open[..name_end].trim().to_owned();
@@ -273,8 +276,21 @@ pub fn parse_qwen4_tool_call_body_with_tools(
     }
     let after_name = &after_open[name_end + 1..];
     let body_raw = after_name.trim_start_matches(['\r', '\n']);
-    let fn_close = body_raw.rfind("</function>")?;
-    let params_body = &body_raw[..fn_close];
+    // Only strip a true outer closing `</function>` tag (never match literal `"</function>"`
+    // inside a parameter value editing XML/code files).
+    let params_body = if let Some(prefix) = body_raw.trim_end().strip_suffix("</function>") {
+        prefix
+    } else if !tools.is_empty() {
+        if has_declared_tool(tools, &name) {
+            body_raw
+        } else {
+            return None;
+        }
+    } else if body_raw.contains("<parameter=") || body_raw.trim().is_empty() {
+        body_raw
+    } else {
+        return None;
+    };
 
     let param_props = find_tool_properties(tools, &name);
     let args_map = parse_parameters(params_body, param_props);
@@ -284,6 +300,66 @@ pub fn parse_qwen4_tool_call_body_with_tools(
         id: call_id,
         name,
         arguments,
+        arguments_json,
+    })
+}
+
+/// Returns `true` if `fn_name` matches a tool declared in OpenAI or Anthropic `tools` schemas.
+#[must_use]
+pub fn has_declared_tool(tools: &[Value], fn_name: &str) -> bool {
+    tools.iter().any(|tool| {
+        let Some(obj) = tool.as_object() else {
+            return false;
+        };
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        func.get("name").and_then(Value::as_str) == Some(fn_name)
+    })
+}
+
+fn strip_optional_code_fence(s: &str) -> &str {
+    let Some(rest) = s.strip_prefix("```") else {
+        return s;
+    };
+    let Some(nl) = rest.find('\n') else {
+        return s;
+    };
+    let body = &rest[nl + 1..];
+    body.strip_suffix("```").map_or(s, str::trim)
+}
+
+fn parse_json_tool_call_fallback(
+    trimmed: &str,
+    call_id: String,
+    tools: &[Value],
+) -> Option<ParsedToolCall> {
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = parsed.as_object()?;
+    let name = obj.get("name").and_then(Value::as_str)?.trim().to_owned();
+    if name.is_empty() || (!tools.is_empty() && !has_declared_tool(tools, &name)) {
+        return None;
+    }
+    let raw_args = obj
+        .get("arguments")
+        .or_else(|| obj.get("parameters"))
+        .or_else(|| obj.get("input"));
+    let args_val = match raw_args {
+        Some(Value::Object(m)) => Value::Object(m.clone()),
+        Some(Value::String(s)) if s.trim().is_empty() => Value::Object(Map::new()),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s).ok() {
+            Some(Value::Object(m)) => Value::Object(m),
+            _ => return None,
+        },
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(_) => return None,
+    };
+    let arguments_json = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+    Some(ParsedToolCall {
+        id: call_id,
+        name,
+        arguments: args_val,
         arguments_json,
     })
 }
@@ -324,7 +400,11 @@ fn parse_parameters(body: &str, props: Option<&Map<String, Value>>) -> Map<Strin
         let Some(gt) = after_tag.find('>') else {
             break;
         };
-        let key = after_tag[..gt].to_owned();
+        let key = after_tag[..gt].trim().to_owned();
+        if !is_valid_param_key(&key) {
+            cursor = &after_tag[gt + 1..];
+            continue;
+        }
         let mut val_start = &after_tag[gt + 1..];
         if let Some(rest) = val_start.strip_prefix("\r\n") {
             val_start = rest;
@@ -332,10 +412,16 @@ fn parse_parameters(body: &str, props: Option<&Map<String, Value>>) -> Map<Strin
             val_start = rest;
         }
 
-        let Some(close_idx) = val_start.find("</parameter>") else {
-            break;
+        let (mut raw_val, next_cursor) = if let Some(close_idx) = val_start.find("</parameter>") {
+            (
+                &val_start[..close_idx],
+                &val_start[close_idx + "</parameter>".len()..],
+            )
+        } else if let Some(next_p) = find_line_anchored_param(val_start, props) {
+            (&val_start[..next_p], &val_start[next_p..])
+        } else {
+            (val_start, "")
         };
-        let mut raw_val = &val_start[..close_idx];
         if let Some(stripped) = raw_val.strip_suffix("\r\n") {
             raw_val = stripped;
         } else if let Some(stripped) = raw_val.strip_suffix('\n') {
@@ -343,9 +429,32 @@ fn parse_parameters(body: &str, props: Option<&Map<String, Value>>) -> Map<Strin
         }
         let parsed = parse_parameter_value(raw_val, param_is_strict_string(props, &key));
         args.insert(key, parsed);
-        cursor = &val_start[close_idx + "</parameter>".len()..];
+        cursor = next_cursor;
     }
     args
+}
+
+fn is_valid_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '{' | '}'))
+}
+
+fn find_line_anchored_param(val: &str, props: Option<&Map<String, Value>>) -> Option<usize> {
+    let mut scan = 0usize;
+    while let Some(rel) = val[scan..].find("\n<parameter=") {
+        let tag_pos = scan + rel + 1;
+        let after = &val[tag_pos + "<parameter=".len()..];
+        if let Some(gt) = after.find('>') {
+            let cand_key = after[..gt].trim();
+            if is_valid_param_key(cand_key) && props.is_none_or(|p| p.contains_key(cand_key)) {
+                return Some(tag_pos);
+            }
+        }
+        scan = tag_pos + 1;
+    }
+    None
 }
 
 fn parse_parameter_value(raw_val: &str, force_string: bool) -> Value {
@@ -516,6 +625,72 @@ mod tests {
             assert_eq!(tc.arguments["old_string"], Value::String("True".to_owned()));
             assert_eq!(tc.arguments["enabled"], Value::Bool(true));
             assert_eq!(tc.arguments["count"], serde_json::json!(5));
+        }
+    }
+
+    #[test]
+    fn tolerant_parser_handles_whitespace_missing_closes_and_json_fallback() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "limit": { "type": "integer" } }
+                }
+            }
+        })];
+        // Leading spaces/tabs + missing `</function>` + missing final `</parameter>`.
+        let messy = "  \t<function=read_file>\n\
+                     <parameter=path>\nsrc/lib.rs\n</parameter>\n\
+                     <parameter= limit >\n42\n";
+        let tc = parse_qwen4_tool_call_body_with_tools(messy, "call_messy".into(), &tools);
+        assert!(tc.is_some(), "messy XML tool call should recover");
+        if let Some(tc) = tc {
+            assert_eq!(tc.name, "read_file");
+            assert_eq!(tc.arguments["path"], "src/lib.rs");
+            assert_eq!(tc.arguments["limit"], 42);
+        }
+
+        // JSON object fallback (object and stringified arguments).
+        let json_obj = r#"  {"name": "read_file", "arguments": {"path": "a.rs"}}  "#;
+        let tc2 = parse_qwen4_tool_call_body_with_tools(json_obj, "call_j1".into(), &tools);
+        assert!(tc2.is_some(), "JSON object fallback should parse");
+        if let Some(tc2) = tc2 {
+            assert_eq!(tc2.name, "read_file");
+            assert_eq!(tc2.arguments["path"], "a.rs");
+        }
+
+        let json_str = r#"{"name": "read_file", "arguments": "{\"path\":\"b.rs\"}"}"#;
+        let tc3 = parse_qwen4_tool_call_body_with_tools(json_str, "call_j2".into(), &tools);
+        assert!(tc3.is_some(), "stringified JSON arguments should parse");
+        if let Some(tc3) = tc3 {
+            assert_eq!(tc3.name, "read_file");
+            assert_eq!(tc3.arguments["path"], "b.rs");
+        }
+
+        // Unknown tool in JSON fallback must be rejected when declared tools exist.
+        let bad = r#"{"name": "undeclared_fn", "arguments": {}}"#;
+        assert!(parse_qwen4_tool_call_body_with_tools(bad, "call_bad".into(), &tools).is_none());
+
+        // Code payload containing literal `</function>` and `<parameter=` must NOT be truncated.
+        let code_body = "\n<function=read_file>\n<parameter=path>\n\
+                         let x = s.find(\"<parameter=\"); // </function>\n</parameter>\n";
+        let tc4 = parse_qwen4_tool_call_body_with_tools(code_body, "call_code".into(), &tools);
+        assert!(tc4.is_some());
+        if let Some(tc4) = tc4 {
+            assert_eq!(
+                tc4.arguments["path"],
+                "let x = s.find(\"<parameter=\"); // </function>"
+            );
+        }
+
+        // JSON fallback with markdown fence and `"input"` / `"parameters"` key.
+        let fenced = "```json\n{\"name\":\"read_file\",\"input\":{\"path\":\"c.rs\"}}\n```";
+        let tc5 = parse_qwen4_tool_call_body_with_tools(fenced, "call_fence".into(), &tools);
+        assert!(tc5.is_some());
+        if let Some(tc5) = tc5 {
+            assert_eq!(tc5.arguments["path"], "c.rs");
         }
     }
 }

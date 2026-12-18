@@ -319,6 +319,66 @@ impl MlxBackend {
         }
         Ok(rows)
     }
+
+    /// Per-row variant of [`Self::logits_tail_pruned`] for heterogeneous continuous batches `[B, V]`.
+    ///
+    /// - Rows with `cutoffs[r] < 0.0` are skipped on GPU and return `Some(vec![])`.
+    /// - Rows exceeding the 4096-candidate cap return `None` individually without aborting siblings.
+    #[allow(clippy::type_complexity)]
+    pub fn logits_tail_pruned_per_row(
+        &self,
+        logits: &Tensor,
+        cutoffs: &[f32],
+        top_ks: &[usize],
+    ) -> Result<Vec<Option<Vec<(u32, f32)>>>, BackendError> {
+        if cutoffs.len() != top_ks.len() {
+            return Err(BackendError::InvalidShape(format!(
+                "logits_tail_pruned_per_row mismatch: cutoffs={}, top_ks={}",
+                cutoffs.len(),
+                top_ks.len()
+            )));
+        }
+        let ks_i32: Vec<i32> = top_ks
+            .iter()
+            .map(|&k| i32::try_from(k).unwrap_or(i32::MAX))
+            .collect();
+        let packed = crate::ffi_extra::raw_extra::op_logits_tail_pruned_per_row(
+            &logits.inner,
+            cutoffs,
+            &ks_i32,
+        )?;
+        let mut rows = Vec::with_capacity(cutoffs.len());
+        let mut idx = 0usize;
+        while idx < packed.len() {
+            let hdr = packed[idx];
+            idx += 1;
+            if hdr == u64::MAX {
+                rows.push(None);
+                continue;
+            }
+            let count = usize::try_from(hdr)
+                .map_err(|_| BackendError::InvalidShape("row candidate count overflow".into()))?;
+            let end = idx.saturating_add(count).min(packed.len());
+            let mut row = Vec::with_capacity(end - idx);
+            for &word in &packed[idx..end] {
+                #[allow(clippy::cast_possible_truncation)]
+                let id = (word >> 32) as u32;
+                #[allow(clippy::cast_possible_truncation)]
+                let val = f32::from_bits(word as u32);
+                row.push((id, val));
+            }
+            rows.push(Some(row));
+            idx = end;
+        }
+        if rows.len() != cutoffs.len() {
+            return Err(BackendError::InvalidShape(format!(
+                "logits_tail_pruned_per_row decoded {} rows, expected {}",
+                rows.len(),
+                cutoffs.len()
+            )));
+        }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +406,38 @@ mod tests {
         let mut r1 = rows[1].clone();
         r1.sort_by_key(|&(id, _)| id);
         assert_eq!(r1, vec![(7, 8.0), (200_000, 6.25)]);
+        Ok(())
+    }
+
+    #[test]
+    fn metal_logits_tail_pruned_per_row_handles_skip_normal_and_overflow()
+    -> Result<(), crate::BackendError> {
+        let backend = crate::require_metal_backend!();
+        let vocab = 16_384usize;
+        let mut data = vec![-25.0_f32; 3 * vocab];
+        // Row 0: sparse peaks (normal).
+        data[11] = 10.0;
+        data[9000] = 8.5;
+        // Row 1: skipped (cutoff < 0.0).
+        data[vocab + 5] = 7.0;
+        // Row 2: 5000 tokens equal to max (exceeds 4096 cap -> returns None without aborting row 0).
+        for slot in &mut data[2 * vocab..2 * vocab + 5000] {
+            *slot = 5.0;
+        }
+        let logits_f32 = backend.tensor_from_f32(&data, &TensorShape::new(vec![3, vocab]))?;
+        let logits_bf16 = backend.cast_bf16(&logits_f32)?;
+        let rows =
+            backend.logits_tail_pruned_per_row(&logits_bf16, &[3.0, -1.0, 2.0], &[0, 0, 0])?;
+        assert_eq!(rows.len(), 3);
+        let Some(mut r0) = rows[0].clone() else {
+            return Err(crate::BackendError::InvalidShape(
+                "row 0 should succeed".to_string(),
+            ));
+        };
+        r0.sort_by_key(|&(id, _)| id);
+        assert_eq!(r0, vec![(11, 10.0), (9000, 8.5)]);
+        assert_eq!(rows[1], Some(vec![]), "row 1 with cutoff < 0 must skip");
+        assert!(rows[2].is_none(), "row 2 overflowing 4096 must return None");
         Ok(())
     }
 
@@ -396,6 +488,44 @@ mod tests {
         assert!(d_out < 5e-3, "out mismatch: {d_out}");
         assert!(d_s1 < 1e-4, "s1 mismatch: {d_s1}");
         assert!(d_s2 < 1e-4, "s2 mismatch: {d_s2}");
+        Ok(())
+    }
+
+    #[test]
+    fn logits_tail_pruned_per_row_detects_multibin_overflow_when_topk_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let b = crate::require_metal_backend!();
+        let vocab = 8_192usize;
+        // Row 0: 1000 tokens at 10.0 (bin 0) + 4000 tokens at 8.95 (bin 16) with cutoff 4.0, top_k=0.
+        // Total in-cutoff = 5000 > 4096 -> MUST return `None` (overflow) instead of truncating to bin 0!
+        // Row 1: only 5 tokens in-cutoff -> MUST return `Some(5 tokens)` without being affected by Row 0!
+        let mut data = vec![0.0_f32; 2 * vocab];
+        for v in &mut data[0..1_000] {
+            *v = 10.0;
+        }
+        for v in &mut data[1_000..5_000] {
+            *v = 8.95;
+        }
+        for v in &mut data[vocab..vocab + 5] {
+            *v = 10.0;
+        }
+        let logits = b.tensor_from_f32(&data, &TensorShape::new(vec![2, vocab]))?;
+        let pruned = b.logits_tail_pruned_per_row(&logits, &[4.0, 4.0], &[0, 0])?;
+        assert_eq!(pruned.len(), 2);
+        assert!(
+            pruned[0].is_none(),
+            "expected None overflow on 5000 multi-bin candidates with top_k=0"
+        );
+        assert_eq!(pruned[1].as_ref().map(Vec::len), Some(5));
+
+        // Single-row variant must also signal overflow (empty outer Vec) rather than silent truncation.
+        let r0 = b.slice(&logits, &[0, 0], &[1, i32::try_from(vocab)?])?;
+        let single = b.logits_tail_pruned(&r0, 4.0, 0)?;
+        assert_eq!(
+            single.len(),
+            0,
+            "single-row logits_tail_pruned must signal overflow on multi-bin >4096 with top_k=0"
+        );
         Ok(())
     }
 }

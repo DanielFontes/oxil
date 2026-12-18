@@ -25,7 +25,7 @@ struct Q4QsaSelectParams {
   float inv_sqrt_d;
 };
 
-// Exact FP32 QSA block scoring (`D_IDX = 128`): 16 blocks/TG (4/SG), SRAM-cached `q_rot` for L<=8, H<=4.
+// Exact FP32 QSA block scoring (`D_IDX = 128`): 16 blocks/TG (4/SG), SRAM-cached `q_rot` in strips of 8 for L<=16, H<=4.
 // Grid: {ceil(n_blk / 16), 1, 1}, TG: {128, 1, 1} (4 SGs/TG).
 kernel void oxil_q4_qsa_score_blocks(
     const device OxilActT* q_rot [[buffer(0)]],
@@ -36,75 +36,87 @@ kernel void oxil_q4_qsa_score_blocks(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const bool cache_q = (p.L <= 8u && p.h_idx <= 4u);
+  const bool cache_q = (p.h_idx <= 4u);
   threadgroup vec<OxilActT, 4> q_s[4u * 8u * 32u];
-  if (cache_q) {
-    const uint total_v4 = p.h_idx * p.L * 32u;
-    for (uint idx = tid; idx < total_v4; idx += 128u) {
-      const device OxilActT* qp = q_rot + size_t(idx) * 4u;
-      q_s[idx] = vec<OxilActT, 4>(qp[0], qp[1], qp[2], qp[3]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
 
   const uint b0 = tgp.x * 16u + sg * 4u;
-  if (b0 >= p.n_blk) return;
   const uint complete_max = (p.past_len + p.L) / p.compress;
 
-  bool v[4];
-  float4 kv[4];
+  bool v[4] = {false, false, false, false};
+  float4 kv[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
   bool any_v = false;
+  if (b0 < p.n_blk) {
 #pragma unroll
-  for (uint j = 0u; j < 4u; ++j) {
-    const uint blk = b0 + j;
-    v[j] = (blk < p.n_blk && blk < complete_max);
-    if (v[j]) {
-      const device OxilActT* kp = k_pool + size_t(blk) * 128u + size_t(lane) * 4u;
-      kv[j] = float4(act_ld(kp[0]), act_ld(kp[1]), act_ld(kp[2]), act_ld(kp[3]));
-      any_v = true;
-    } else {
-      kv[j] = float4(0.0f);
-      if (blk < p.n_blk && lane == 0u) {
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint blk = b0 + j;
+      v[j] = (blk < p.n_blk && blk < complete_max);
+      if (v[j]) {
+        const device OxilActT* kp = k_pool + size_t(blk) * 128u + size_t(lane) * 4u;
+        kv[j] = float4(act_ld(kp[0]), act_ld(kp[1]), act_ld(kp[2]), act_ld(kp[3]));
+        any_v = true;
+      } else if (blk < p.n_blk && lane == 0u) {
         for (uint qi = 0u; qi < p.L; ++qi) {
           scores[size_t(qi) * size_t(p.n_blk) + size_t(blk)] = -1.0f;
         }
       }
     }
   }
-  if (!any_v) return;
 
-  for (uint qi = 0u; qi < p.L; ++qi) {
-    const uint complete = metal::min((p.past_len + qi + 1u) / p.compress, p.n_blk);
-    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-    for (uint h = 0u; h < p.h_idx; ++h) {
-      float4 qf;
-      if (cache_q) {
-        const vec<OxilActT, 4> qr = q_s[(h * p.L + qi) * 32u + lane];
-        qf = float4(act_ld(qr[0]), act_ld(qr[1]), act_ld(qr[2]), act_ld(qr[3]));
-      } else {
+  for (uint q0 = 0u; q0 < p.L; q0 += 8u) {
+    const uint q_cnt = metal::min(8u, p.L - q0);
+    if (cache_q) {
+      const uint stride_h = q_cnt * 32u;
+      const uint total_v4 = p.h_idx * stride_h;
+      for (uint idx = tid; idx < total_v4; idx += 128u) {
+        const uint h_ld = idx / stride_h;
+        const uint rem = idx - h_ld * stride_h;
+        const uint qi_loc = rem >> 5u;
+        const uint l_ld = rem & 31u;
         const device OxilActT* qp =
-            q_rot + (size_t(h) * size_t(p.L) + size_t(qi)) * 128u + size_t(lane) * 4u;
-        qf = float4(act_ld(qp[0]), act_ld(qp[1]), act_ld(qp[2]), act_ld(qp[3]));
+            q_rot + (size_t(h_ld) * size_t(p.L) + size_t(q0 + qi_loc)) * 128u + size_t(l_ld) * 4u;
+        q_s[idx] = vec<OxilActT, 4>(qp[0], qp[1], qp[2], qp[3]);
       }
-      const float d0 = simd_sum(metal::dot(qf, kv[0]));
-      const float d1 = simd_sum(metal::dot(qf, kv[1]));
-      const float d2 = simd_sum(metal::dot(qf, kv[2]));
-      const float d3 = simd_sum(metal::dot(qf, kv[3]));
-      if (d0 > 0.0f) t0 += d0;
-      if (d1 > 0.0f) t1 += d1;
-      if (d2 > 0.0f) t2 += d2;
-      if (d3 > 0.0f) t3 += d3;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0u) {
-      const float ts[4] = {t0, t1, t2, t3};
+    if (any_v) {
+      for (uint qi_loc = 0u; qi_loc < q_cnt; ++qi_loc) {
+        const uint qi = q0 + qi_loc;
+        const uint complete = metal::min((p.past_len + qi + 1u) / p.compress, p.n_blk);
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (uint h = 0u; h < p.h_idx; ++h) {
+          float4 qf;
+          if (cache_q) {
+            const vec<OxilActT, 4> qr = q_s[(h * q_cnt + qi_loc) * 32u + lane];
+            qf = float4(act_ld(qr[0]), act_ld(qr[1]), act_ld(qr[2]), act_ld(qr[3]));
+          } else {
+            const device OxilActT* qp =
+                q_rot + (size_t(h) * size_t(p.L) + size_t(qi)) * 128u + size_t(lane) * 4u;
+            qf = float4(act_ld(qp[0]), act_ld(qp[1]), act_ld(qp[2]), act_ld(qp[3]));
+          }
+          const float d0 = simd_sum(metal::dot(qf, kv[0]));
+          const float d1 = simd_sum(metal::dot(qf, kv[1]));
+          const float d2 = simd_sum(metal::dot(qf, kv[2]));
+          const float d3 = simd_sum(metal::dot(qf, kv[3]));
+          if (d0 > 0.0f) t0 += d0;
+          if (d1 > 0.0f) t1 += d1;
+          if (d2 > 0.0f) t2 += d2;
+          if (d3 > 0.0f) t3 += d3;
+        }
+        if (lane == 0u) {
+          const float ts[4] = {t0, t1, t2, t3};
 #pragma unroll
-      for (uint j = 0u; j < 4u; ++j) {
-        if (v[j]) {
-          const uint blk = b0 + j;
-          scores[size_t(qi) * size_t(p.n_blk) + size_t(blk)] =
-              (blk < complete) ? (ts[j] * p.inv_sqrt_d) : -1.0f;
+          for (uint j = 0u; j < 4u; ++j) {
+            if (v[j]) {
+              const uint blk = b0 + j;
+              scores[size_t(qi) * size_t(p.n_blk) + size_t(blk)] =
+                  (blk < complete) ? (ts[j] * p.inv_sqrt_d) : -1.0f;
+            }
+          }
         }
       }
+    }
+    if (cache_q && q0 + 8u < p.L) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }
@@ -371,6 +383,7 @@ kernel void oxil_q4_qsa_select_topk(
       const uint bmask = nbins - 1u;
       const uint pmask = ~0u << (sh + ((pass == 0) ? 7u : 6u));
       const uint pref = st[0];
+      const uint rem = st[1];
       if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < real_eq; i += TG) {
@@ -389,7 +402,6 @@ kernel void oxil_q4_qsa_select_topk(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint before = sg_base[sg] + (sg_pref - c);
-      const uint rem = st[1];
       if (tid < nbins && before < rem && before + c >= rem) {
         st[0] = pref | ((nbins - 1u - tid) << sh);
         st[1] = rem - before;
@@ -430,6 +442,7 @@ kernel void oxil_q4_qsa_select_topk(
       const uint sh = shifts[pass], nbins = 1u << widths[pass], bmask = nbins - 1u;
       const uint pmask = ~0u << (sh + widths[pass]);
       const uint pref = st[0];
+      const uint rem = st[1];
       if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint e = tid; e < active; e += TG) {
@@ -451,7 +464,6 @@ kernel void oxil_q4_qsa_select_topk(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint before = sg_base[sg] + (sg_pref - c);
-      const uint rem = st[1];
       if (tid < nbins && before < rem && before + c >= rem) {
         st[0] = pref | ((nbins - 1u - tid) << sh);
         st[1] = rem - before;

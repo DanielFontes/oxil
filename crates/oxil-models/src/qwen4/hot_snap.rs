@@ -49,11 +49,8 @@ fn opt_nbytes(t: Option<&Tensor>) -> u64 {
 }
 
 impl Qwen4Cache {
-    /// Materializes every live tensor in this cache (GDN states, KV, pooled keys, `quest_bounds`,
-    /// and `raw_index_tail`) in one batched MLX eval, detaching all lazy ancestor computation
-    /// graphs so multi-turn hot sessions never leak GPU active memory.
-    pub fn materialize(&self, backend: &MlxBackend) -> Result<(), ModelError> {
-        let mut batch = backend.eval_batch();
+    /// Appends every live tensor in this cache to `batch`, returning the number of tensors queued.
+    pub(crate) fn push_to_eval_batch(&self, batch: &mut oxil_backend::EvalBatch) -> usize {
         let mut count = 0usize;
         for slot in &self.layers {
             match slot {
@@ -88,7 +85,15 @@ impl Qwen4Cache {
                 }
             }
         }
-        if count > 0 {
+        count
+    }
+
+    /// Materializes every live tensor in this cache (GDN states, KV, pooled keys, `quest_bounds`,
+    /// and `raw_index_tail`) in one batched MLX eval, detaching all lazy ancestor computation
+    /// graphs so multi-turn hot sessions never leak GPU active memory.
+    pub fn materialize(&self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let mut batch = backend.eval_batch();
+        if self.push_to_eval_batch(&mut batch) > 0 {
             batch.eval()?;
         }
         Ok(())
@@ -108,6 +113,8 @@ impl Qwen4Cache {
             }
         }
         if count > 0 {
+            oxil_backend::oxil_metal::clear_transient_residency();
+            oxil_backend::oxil_metal::qwen4_clear_batch_residency();
             batch.eval()?;
         }
         Ok(())

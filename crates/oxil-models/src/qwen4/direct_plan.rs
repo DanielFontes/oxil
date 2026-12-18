@@ -183,7 +183,6 @@ impl Qwen4MoeModel {
 
     /// Builds and caches a pinned direct Metal 3/4 execution plan for this model, returning
     /// `Ok(None)` cleanly (and negatively caching once) if any weight uses an unsupported format.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn resolve_direct_plan(
         &self,
         backend: &MlxBackend,
@@ -198,6 +197,20 @@ impl Qwen4MoeModel {
                 None => {}
             }
         }
+        let resolved = self.resolve_direct_plan_inner(backend)?;
+        // Exotic shape declined Direct Metal on the `None -> Unsupported` transition: wire weights
+        // once via libmlx's detached residency fallback since `load_with_options_and_mtp` skipped it.
+        if resolved.is_none() && oxil_backend::oxil_metal::probe_caps().has_residency_set {
+            self.register_resident_weights(backend);
+        }
+        Ok(resolved)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn resolve_direct_plan_inner(
+        &self,
+        backend: &MlxBackend,
+    ) -> Result<Option<Qwen4PlanDesc>, ModelError> {
         if self.config.hidden_size == 0
             || !self.config.hidden_size.is_multiple_of(64)
             || self.config.vocab_size == 0
@@ -432,13 +445,14 @@ impl Qwen4MoeModel {
                 return Ok(self.cache_direct_unsupported("unsupported_moe_switch_weights"));
             };
             let is_fitq_moe = rt_gu.kind == 2 && rt_dn.kind == 2;
+            let is_std_moe = rt_gu.kind <= 1 && rt_dn.kind <= 1;
             let ni_ok = if is_fitq_moe {
                 ni.is_multiple_of(16)
                     && ni.is_multiple_of(usize::try_from(rt_gu.rot_out.max(1)).unwrap_or(1))
             } else {
                 ni.is_multiple_of(64)
             };
-            if rt_gu.kind != rt_dn.kind
+            if !(is_fitq_moe || is_std_moe)
                 || ne != ne2
                 || ne > 512
                 || moe.top_k == 0
@@ -480,21 +494,10 @@ impl Qwen4MoeModel {
                 return Ok(self.cache_direct_unsupported("unsupported_moe_shared_expert"));
             };
             let sh_ni = usize::try_from(sh_dn.in_features).unwrap_or(0);
-            let sh_ok = if is_fitq_moe {
-                sh_ni > 0
-                    && usize::try_from(sh_gu.out_features).unwrap_or(0) == 2 * sh_ni
-                    && usize::try_from(sh_gu.in_features).unwrap_or(0) == h
-                    && usize::try_from(sh_dn.out_features).unwrap_or(0) == h
-            } else {
-                sh_gu.kind == 1
-                    && sh_dn.kind == 1
-                    && sh_gu.bits > 0
-                    && sh_dn.bits > 0
-                    && sh_ni == ni
-                    && usize::try_from(sh_gu.out_features).unwrap_or(0) == 2 * ni
-                    && usize::try_from(sh_gu.in_features).unwrap_or(0) == h
-                    && usize::try_from(sh_dn.out_features).unwrap_or(0) == h
-            };
+            let sh_ok = sh_ni > 0
+                && usize::try_from(sh_gu.out_features).unwrap_or(0) == 2 * sh_ni
+                && usize::try_from(sh_gu.in_features).unwrap_or(0) == h
+                && usize::try_from(sh_dn.out_features).unwrap_or(0) == h;
             if !sh_ok
                 || usize::try_from(rt_gu.in_features).unwrap_or(0) != h
                 || usize::try_from(rt_dn.out_features).unwrap_or(0) != h

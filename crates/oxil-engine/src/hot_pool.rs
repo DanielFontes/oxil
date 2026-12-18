@@ -2,6 +2,7 @@
 //! sub-agents hot in RAM simultaneously without cross-session eviction or rewind ping-pong.
 
 use oxil_backend::TokenId;
+use oxil_models::KvQuantMode;
 
 use crate::hot_prefill::HotSession;
 
@@ -17,8 +18,13 @@ const EPHEMERAL_SIDE_MAX_TOKENS: usize = 2_048;
 const PROTECTED_HOT_MIN_TOKENS: usize = 2_048;
 /// Fallback per-session GDN recurrent state footprint when cache tensors are not yet populated.
 const GDN_STATE_EST_BYTES: u64 = 72 * 1024 * 1024;
-/// Approximate TQ4 KV + QSA indexer bytes per live token (`~6.25 KB/tok`).
-const EST_BYTES_PER_TOKEN: u64 = 6_400;
+/// Approximate live KV + QSA indexer bytes per token by KV quantization mode.
+const fn est_kv_bytes_per_token(kv_mode: KvQuantMode) -> u64 {
+    match kv_mode {
+        KvQuantMode::TurboQuant4 => 6_400,
+        KvQuantMode::Bf16 => 22_528,
+    }
+}
 /// Maximum discarded tokens for an in-place `hot_rewind` when SSD can fork into a free slot.
 const MAX_INPLACE_REWIND_FOR_FORK: usize = 4_096;
 
@@ -142,9 +148,13 @@ impl HotSessionPool {
 
     /// Evicts oldest LRU slots before allocating a new session if slot count or RAM budget is full.
     /// Returns `true` if at least one slot was dropped (caller should flush Metal cache).
-    pub(crate) fn evict_for_new_slot(&mut self, incoming_tokens: usize) -> bool {
-        let incoming_est =
-            (incoming_tokens as u64).saturating_mul(EST_BYTES_PER_TOKEN) + GDN_STATE_EST_BYTES;
+    pub(crate) fn evict_for_new_slot(
+        &mut self,
+        incoming_tokens: usize,
+        kv_mode: KvQuantMode,
+    ) -> bool {
+        let incoming_est = (incoming_tokens as u64).saturating_mul(est_kv_bytes_per_token(kv_mode))
+            + GDN_STATE_EST_BYTES;
         let mut evicted = false;
         while !self.slots.is_empty()
             && (self.slots.len() >= self.max_slots
@@ -154,6 +164,31 @@ impl HotSessionPool {
             evicted = true;
         }
         evicted
+    }
+
+    /// Protects the active MRU hot session during a `parked_side` request while still shedding
+    /// older LRU slots (or unshared rewind checkpoints) if the pool + ephemeral side request
+    /// would exceed `max_pool_bytes`.
+    pub(crate) fn evict_lru_for_parked_side(
+        &mut self,
+        incoming_tokens: usize,
+        kv_mode: KvQuantMode,
+    ) -> bool {
+        let incoming_est = (incoming_tokens as u64).saturating_mul(est_kv_bytes_per_token(kv_mode))
+            + GDN_STATE_EST_BYTES;
+        let mut freed = false;
+        while self.slots.len() > 1
+            && self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes
+        {
+            self.slots.remove(0);
+            freed = true;
+        }
+        if self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes
+            && self.trim_checkpoints_all() > 0
+        {
+            freed = true;
+        }
+        freed
     }
 
     /// Inserts `session` at the MRU end and enforces slot count + total RAM budget.

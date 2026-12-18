@@ -42,12 +42,12 @@ kernel void oxil_q4_fitq_moe_topk_dedup(
   const uint P = L * TOPK;
   const uint r_stride = NE + ((p.has_packed_sg != 0u) ? 1u : 0u);
 
-  threadgroup uint tg_idx[128];
-  threadgroup uint tg_uexp[128];
-  threadgroup uint tg_ucnt[128];
+  threadgroup uint tg_idx[256];
+  threadgroup uint tg_uexp[256];
+  threadgroup uint tg_ucnt[256];
 
-  if (sg < L) {
-    const device OxilActT* row = router_logits + size_t(sg) * size_t(r_stride);
+  for (uint tok = sg; tok < L; tok += 16u) {
+    const device OxilActT* row = router_logits + size_t(tok) * size_t(r_stride);
     float lmax = -FLT_MAX;
     for (uint e = lane; e < NE; e += 32u) lmax = metal::max(lmax, act_ld(row[e]));
     const float maxval = simd_max(lmax);
@@ -83,13 +83,13 @@ kernel void oxil_q4_fitq_moe_topk_dedup(
     if (lane == 0u) {
       const float norm_inv = (p.norm_topk != 0u && total > 0.0f) ? (1.0f / total) : 1.0f;
       for (uint j = 0u; j < TOPK; ++j) {
-        const uint pi = sg * TOPK + j;
+        const uint pi = tok * TOPK + j;
         indices[pi] = sel_i[j];
         scores[pi] = sel_p[j] * norm_inv;
         tg_idx[pi] = sel_i[j];
       }
-      const float sg_raw = (p.has_packed_sg != 0u) ? act_ld(row[NE]) : act_ld(sh_in[sg]);
-      sh_gate_out[sg] = oxil_sigmoid(sg_raw);
+      const float sg_raw = (p.has_packed_sg != 0u) ? act_ld(row[NE]) : act_ld(sh_in[tok]);
+      sh_gate_out[tok] = oxil_sigmoid(sg_raw);
     }
   }
 
@@ -104,7 +104,7 @@ kernel void oxil_q4_fitq_moe_topk_dedup(
       const uint packed_pair = (tok << 8u) | slot;
       bool found = false;
       for (uint u = 0u; u < u_total; ++u) {
-        if (tg_uexp[u] == exp_id) {
+        if (tg_uexp[u] == exp_id && tg_ucnt[u] < 16u) {
           const uint c = tg_ucnt[u];
           uniq_pairs[u * 16u + c] = packed_pair;
           tg_ucnt[u] = c + 1u;

@@ -33,7 +33,7 @@ struct Q4FitqQmvParams {
 };
 
 struct Q4FitqEmbedParams {
-  std::uint32_t tok_ids[16];
+  std::uint32_t tok_ids[32];
   std::uint32_t L;
   std::uint32_t H;
   std::uint32_t HC;
@@ -125,24 +125,6 @@ id<MTLComputePipelineState> get_fitq_qmv_pso(
   return pso;
 }
 
-id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16) {
-  const std::uint64_t h = hash_fitq_tag(fn, out_is_f16 ? 0x731ULL : 0x730ULL);
-  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
-  auto it = tl_cache.find(h);
-  if (it != tl_cache.end()) return it->second;
-  auto& ctx = OxilContext::instance();
-  const bool bf16 = ctx.caps().has_metal32_bfloat;
-  const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4faux_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
-  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
-  if (!pso) {
-    std::string src = build_qwen4_fitq_aux_source(bf16, out_is_f16);
-    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
-  }
-  tl_cache.emplace(h, pso);
-  return pso;
-}
-
 id<MTLComputePipelineState> get_fitq_moe_route_pso(const char* fn, bool act_is_f16) {
   const std::uint64_t h = hash_fitq_tag(fn, act_is_f16 ? 0x741ULL : 0x740ULL);
   thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
@@ -151,7 +133,7 @@ id<MTLComputePipelineState> get_fitq_moe_route_pso(const char* fn, bool act_is_f
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4fmr2_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4fmr3_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_fitq_moe_route_source(bf16, act_is_f16);
@@ -216,6 +198,24 @@ void validate_fitq_dims(
 }
 
 }  // namespace
+
+id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16) {
+  const std::uint64_t h = hash_fitq_tag(fn, out_is_f16 ? 0x731ULL : 0x730ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4faux2_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_fitq_aux_source(bf16, out_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
 
 std::uint32_t fitq_trellis_split_k(std::uint32_t n_rows, std::uint32_t k_cols) {
   const std::uint32_t n_tr = n_rows / 16u;
@@ -350,7 +350,7 @@ void encode_q4_fitq_embed(
     throw std::invalid_argument("oxil-metal fitq packedrow embed requires code_id<=6, row_words>0, H%32==0");
   }
   Q4FitqEmbedParams ep{};
-  const std::uint32_t n_copy = std::min<std::uint32_t>(L, 16u);
+  const std::uint32_t n_copy = std::min<std::uint32_t>(L, 32u);
   for (std::uint32_t i = 0; i < n_copy; ++i) ep.tok_ids[i] = tok_ids[i];
   ep.L = L;
   ep.H = H;
@@ -381,10 +381,12 @@ void encode_q4_fitq_moe_block(
   const bool f16 = plan.act_is_f16;
 
   // 1. Router (+ optional unpacked shared expert gate).
+  const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
   const bool r_non_fitq = (m.router.kind <= 1u);
   const bool sg_non_fitq = m.has_packed_sg || (m.sh_gate.kind <= 1u);
-  const bool prescale_r = (r_non_fitq && (m.router.bits == 0u || L >= 3u))
-      || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u));
+  const bool prescale_r = !bf16_hw
+      && ((r_non_fitq && (m.router.bits == 0u || L >= 3u))
+          || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u)));
   if (prescale_r) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();

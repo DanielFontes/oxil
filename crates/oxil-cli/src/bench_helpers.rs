@@ -1,0 +1,334 @@
+//! Shared benchmark helpers used by both `oxil bench` and `oxil bench --long`.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::client::HealthInfo;
+use crate::discover::{macos_version, sysctl_string, unified_ram_bytes};
+use crate::profiles::{PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB};
+use crate::server::ServerConfig;
+
+/// Probed Apple Silicon host and live server configuration shared across bench modes.
+pub(crate) struct HostMeta {
+    pub(crate) chip: String,
+    pub(crate) model_hw: String,
+    pub(crate) ram_gb: u64,
+    pub(crate) macos: String,
+    pub(crate) kv_mode: String,
+    pub(crate) ple_offload: String,
+    pub(crate) decode_backend: String,
+    pub(crate) is_m5: bool,
+}
+
+impl HostMeta {
+    pub(crate) fn probe(health: &HealthInfo) -> Self {
+        let is_m5 = health.is_mistral5();
+        Self {
+            chip: sysctl_string("machdep.cpu.brand_string")
+                .unwrap_or_else(|| "Apple Silicon".to_owned()),
+            model_hw: sysctl_string("hw.model").unwrap_or_else(|| "Mac".to_owned()),
+            ram_gb: unified_ram_bytes().unwrap_or(0) / (1024 * 1024 * 1024),
+            macos: macos_version().unwrap_or_else(|| "unknown".to_owned()),
+            kv_mode: health
+                .kv_mode
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            ple_offload: health
+                .ple_offload
+                .clone()
+                .unwrap_or_else(|| if is_m5 { "n/a" } else { "unknown" }.to_owned()),
+            decode_backend: health
+                .decode_backend
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            is_m5,
+        }
+    }
+}
+
+pub(crate) fn format_ctx_label(tokens: usize) -> String {
+    if tokens == 0 {
+        "0 tok".to_owned()
+    } else if tokens.is_multiple_of(1_048_576) {
+        format!("{}M", tokens / 1_048_576)
+    } else if tokens.is_multiple_of(1_024) {
+        format!("{}K", tokens / 1_024)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+pub(crate) fn format_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn unix_nonce() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| {
+        let secs = d.as_secs();
+        let nanos = u64::from(d.subsec_nanos());
+        secs.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct TelemetryKvRow {
+    #[serde(default)]
+    ts_unix_ms: u64,
+    #[serde(default)]
+    prompt_tokens: usize,
+    #[serde(default)]
+    live_kv_mb: f64,
+    #[serde(default)]
+    live_indexer_mb: f64,
+}
+
+pub(crate) fn chat_req(
+    model: &str,
+    messages: &serde_json::Value,
+    temp: f64,
+    max_tokens: usize,
+) -> serde_json::Value {
+    json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temp,
+        "max_tokens": max_tokens,
+        "enable_thinking": false
+    })
+}
+
+pub(crate) fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn format_ctx_k_precise(tokens: usize) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1000.0)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+/// Parses `used = <N>M` (or `G` / `K`) from macOS `sysctl -n vm.swapusage` output into MiB.
+pub(crate) fn parse_swap_used_mb(raw: &str) -> Option<f64> {
+    let after = raw.split("used =").nth(1)?;
+    let token = after.split_whitespace().next()?;
+    if let Some(num) = token.strip_suffix('M') {
+        num.parse::<f64>().ok()
+    } else if let Some(num) = token.strip_suffix('G') {
+        num.parse::<f64>().ok().map(|g| g * 1024.0)
+    } else if let Some(num) = token.strip_suffix('K') {
+        num.parse::<f64>().ok().map(|k| k / 1024.0)
+    } else {
+        token.parse::<f64>().ok()
+    }
+}
+
+pub(crate) fn read_swap_used_mb() -> Option<f64> {
+    sysctl_string("vm.swapusage").and_then(|s| parse_swap_used_mb(&s))
+}
+
+pub(crate) fn format_swap_warning(
+    delta_mb: f64,
+    ple_offload: &str,
+    ram_gb: u64,
+    dual_drafters: bool,
+) -> String {
+    if ple_offload == "n/a" {
+        format!(
+            "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or use a smaller quant (e.g. `mistral5-q3`) for peak numbers."
+        )
+    } else if ple_offload == "mmap" {
+        if ram_gb > 0 && ram_gb <= 28 && dual_drafters {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark (PLE mmap is already active). Close heavy apps or pass `--no-mtp` (~530 MB saved) / a smaller quant for peak numbers."
+            )
+        } else {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark (PLE mmap is already active). Close heavy apps or use a smaller quant for peak numbers."
+            )
+        }
+    } else {
+        format!(
+            "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
+        )
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::"
+    )
+}
+
+/// Reads live KV cache bytes from `/health` (`kv_cache_bytes`), falling back to the freshest
+/// matching local `telemetry.jsonl` record for loopback servers when `/health` omits it.
+pub(crate) fn resolve_kv_cache_bytes(
+    cfg: &ServerConfig,
+    health: Option<&HealthInfo>,
+    since_unix_ms: u64,
+    expected_prompt_tokens: usize,
+) -> u64 {
+    if let Some(h) = health
+        && h.kv_cache_bytes > 0
+    {
+        return h.kv_cache_bytes;
+    }
+    if !is_loopback_host(&cfg.host) {
+        return 0;
+    }
+    read_kv_bytes_from_telemetry(&cfg.telemetry_file(), since_unix_ms, expected_prompt_tokens)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn read_kv_bytes_from_telemetry(
+    path: &Path,
+    since_unix_ms: u64,
+    expected_prompt_tokens: usize,
+) -> u64 {
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let rows: Vec<TelemetryKvRow> = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect();
+    let best = rows
+        .iter()
+        .rev()
+        .take(16)
+        .find(|r| {
+            r.ts_unix_ms >= since_unix_ms
+                && r.live_kv_mb > 0.0
+                && (expected_prompt_tokens == 0
+                    || r.prompt_tokens.abs_diff(expected_prompt_tokens) <= 128)
+        })
+        .or_else(|| {
+            rows.iter()
+                .rev()
+                .take(8)
+                .find(|r| r.ts_unix_ms >= since_unix_ms && r.live_kv_mb > 0.0)
+        });
+    best.map_or(0, |r| {
+        ((r.live_kv_mb + r.live_indexer_mb.max(0.0)) * 1_000_000.0)
+            .round()
+            .max(0.0) as u64
+    })
+}
+
+fn model_looks_high_precision(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["6bit", "6-bit", "oq6e", "8bit", "8-bit", "oq8e"]
+        .into_iter()
+        .any(|needle| {
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(needle) {
+                let idx = pos + rel;
+                let prev_digit = lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit());
+                if !prev_digit {
+                    return true;
+                }
+                pos = idx + needle.len();
+            }
+            false
+        })
+}
+
+/// Inspects live server health before running `oxil bench` and flags sub-optimal settings
+/// (missing `DFlash2`, swap-prone PLE RAM on `<= 52 GB` Macs or 6/8-bit on `<= 80 GB`,
+/// disabled Direct Metal, or memory pressure) so users never unknowingly publish a degraded card.
+pub(crate) fn collect_bench_warnings(
+    h: &HealthInfo,
+    ram_gb: u64,
+    dflash_local: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let is_m5 = h.is_mistral5();
+    if is_m5 {
+        if !h.mtp_loaded {
+            warnings.push(
+                "Mistral 5 built-in MTP depth=3 is disabled (slower decode). Fix: `oxil config unset no_mtp && oxil restart`"
+                    .to_owned(),
+            );
+        }
+        if h.kv_mode.as_deref() == Some("fp8") && ram_gb > 0 && ram_gb <= 64 {
+            warnings.push(
+                "KV cache is `fp8` (2x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                    .to_owned(),
+            );
+        }
+    } else {
+        if !h.dflash_loaded {
+            let fix = if dflash_local {
+                "oxil config unset no_dflash && oxil restart"
+            } else {
+                "oxil models pull dflash2 && oxil restart"
+            };
+            warnings.push(format!(
+                "DFlash2 is NOT loaded (~1.7-2x slower decode). Fix: `{fix}`"
+            ));
+        }
+        let ple_ram = h.ple_offload.as_deref() == Some("ram");
+        let high_prec_tight = ram_gb > 0
+            && ram_gb <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
+            && h.loaded_model
+                .as_deref()
+                .is_some_and(model_looks_high_precision);
+        if ple_ram && ((ram_gb > 0 && ram_gb <= PLE_AUTO_MMAP_THRESHOLD_GIB) || high_prec_tight) {
+            warnings.push(format!(
+                "PLE table is in RAM on a {ram_gb} GB Mac (swap risk). Fix: `oxil config set ple_offload mmap && oxil restart`"
+            ));
+        }
+        if h.kv_mode.as_deref() == Some("bf16") && ram_gb > 0 && ram_gb <= 64 {
+            warnings.push(
+                "KV cache is `bf16` (6x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(ref b) = h.decode_backend
+        && b.contains("libmlx")
+    {
+        warnings.push(format!(
+            "Direct Metal decode is not fully active (`{b}`). Unset `OXIL_NO_DIRECT_QWEN4` / `OXIL_NO_DIRECT_DFLASH` for peak Direct Metal speed."
+        ));
+    }
+    if let Some(ref p) = h.memory_pressure
+        && !p.eq_ignore_ascii_case("ok")
+        && !p.eq_ignore_ascii_case("normal")
+    {
+        let hint = if is_m5 {
+            "close heavy apps or switch to `mistral5-q3`"
+        } else {
+            "close heavy apps or run `oxil config set ple_offload mmap && oxil restart`"
+        };
+        warnings.push(format!("Memory pressure is `{p}`; {hint}."));
+    }
+    warnings
+}

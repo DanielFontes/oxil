@@ -66,11 +66,10 @@ struct Q4QsaPrepParams {
   uint kv_cap;
   uint past_len;
   int rope_offset;
-  uint trunk_len;
-  int fork_idx;
   uint kv_is_tq4;
   float neg_log2_step;
   float eps;
+  uint depth_packed[4];
 };
 
 // 1-launch fused QSA split + Q/K/Q_idx zero-centered norm + NeoX RoPE (rot=64) +
@@ -96,7 +95,7 @@ kernel void oxil_q4_qsa_prep_scatter(
   const size_t fused_w = size_t(2u * p.NQ + 2u * p.NKV) * size_t(p.D)
                        + size_t(p.N_IDX + 1u) * size_t(p.D_IDX);
   const device OxilActT* f_tok = fused + size_t(tok) * fused_w;
-  const int tok_depth = (tok < p.trunk_len) ? int(tok) : (p.fork_idx + 1 + int(tok - p.trunk_len));
+  const int tok_depth = int((p.depth_packed[tok >> 2u] >> ((tok & 3u) * 8u)) & 0xFFu);
   const float pos = float(p.rope_offset + tok_depth);
   const float angle = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
   const float cs = metal::precise::cos(angle);
@@ -333,15 +332,17 @@ struct Q4KvCompactParams {
   uint NKV;
   uint D;
   uint kv_cap;
-  uint src0;
-  uint dst0;
-  uint alt_keep;
+  uint past_len;
+  uint keep;
   uint kv_is_tq4;
-  uint pad;
+  uint pad0;
+  uint pad1;
+  uint commit_idx[16];
 };
 
-// Compacts accepted alt-branch KV slots `[src0..src0+alt_keep)` -> `[dst0..dst0+alt_keep)` in-place.
-// Loops sequentially in ascending `i` (since `dst0 < src0`) inside 1 TG/head -> 100% overlap-race-free!
+// Compacts accepted arbitrary tree path KV slots `past_len + commit_idx[i]` -> `past_len + i` in-place.
+// Strictly ascending `0 == commit_idx[0] < commit_idx[1] < ...` implies `i <= commit_idx[i]`, so
+// looping ascending `i` inside 1 TG/head is 100% overlap-race-free for ANY tree topology!
 // Grid: {1, NKV, 1}, TG: {256, 1, 1}.
 kernel void oxil_q4_qsa_compact_alt(
     device uint8_t* k_main [[buffer(0)]],
@@ -352,9 +353,11 @@ kernel void oxil_q4_qsa_compact_alt(
     uint3 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   const uint kh = tgp.y;
-  for (uint i = 0u; i < p.alt_keep; ++i) {
-    const size_t s_slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.src0 + i);
-    const size_t d_slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.dst0 + i);
+  for (uint i = 0u; i < p.keep; ++i) {
+    const uint src_i = p.commit_idx[i];
+    if (src_i == i) continue;
+    const size_t s_slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.past_len + src_i);
+    const size_t d_slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.past_len + i);
     if (p.kv_is_tq4 == 0u) {
       if (tid < p.D) {
         reinterpret_cast<device OxilActT*>(k_main)[d_slot * size_t(p.D) + size_t(tid)] =

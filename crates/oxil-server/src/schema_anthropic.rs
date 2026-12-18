@@ -59,12 +59,30 @@ pub struct AnthropicMessagesRequest {
     pub output_config: Option<AnthropicOutputConfig>,
 }
 
-/// Anthropic `output_config` block controlling adaptive reasoning effort.
+/// Anthropic `output_config` block controlling adaptive reasoning effort and structured output format.
 #[derive(Debug, Deserialize)]
 pub struct AnthropicOutputConfig {
     /// Effort level (`"low"`, `"medium"`, `"high"`, `"max"`).
     #[serde(default)]
     pub effort: Option<String>,
+    /// Optional structured output format (`{ "type": "json_schema", "schema": { ... } }`).
+    #[serde(default)]
+    pub format: Option<AnthropicOutputFormat>,
+}
+
+/// Anthropic `output_config.format` structured output constraint.
+#[derive(Debug, Default, Deserialize)]
+pub struct AnthropicOutputFormat {
+    /// Format kind (`"json_schema"`, `"json_object"`, or `"text"`).
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub kind: String,
+    /// JSON Schema document when `type == "json_schema"`.
+    #[serde(default)]
+    pub schema: Option<Value>,
 }
 
 const fn default_max_tokens() -> usize {
@@ -214,6 +232,7 @@ pub(crate) enum AnthropicOutBlock {
 #[allow(clippy::struct_field_names)]
 pub(crate) struct AnthropicUsage {
     pub input_tokens: usize,
+    pub cache_creation_input_tokens: usize,
     pub cache_read_input_tokens: usize,
     pub output_tokens: usize,
 }

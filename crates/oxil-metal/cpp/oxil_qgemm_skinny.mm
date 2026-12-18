@@ -95,20 +95,14 @@ bool qgemm_needs_prescale(
     std::uint32_t dtype_flags,
     std::uint64_t w_off) noexcept {
   const auto& caps = OxilContext::instance().caps();
+  // Apple9/Apple10+ (`has_metal32_bfloat`): ALL MMA/NAX kernels consume raw BF16/F16 `x` directly!
+  if (caps.has_metal32_bfloat) return false;
   if (bits == 0u) {
     if (dense_router_skinny_eligible(m, n, k)) return false;
-    if (using_metal4 && caps.has_metal4_nax && m >= 3u && dtype_flags == 0u
-        && (k % 64u) == 0u && (w_off % 128u) == 0u) {
-      return false;
-    }
     return true;
   }
   if (m <= 2u) return false;
-  if (using_metal4 && caps.has_metal4_nax && m >= 3u && bits == 4u && gs == 64u
-      && prefix_rows == 0u && dtype_flags == 0u && (k % 256u) == 0u && (w_off % 128u) == 0u) {
-    return false;
-  }
-  if (caps.has_metal32_bfloat && n >= 4096u) return false;
+  (void)using_metal4; (void)gs; (void)prefix_rows; (void)dtype_flags; (void)w_off;
   return true;
 }
 

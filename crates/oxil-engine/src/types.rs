@@ -12,6 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::grammar_types::StructuredOutputConstraint;
 use crate::memory::MemoryGuard;
 use crate::sampler::SamplingParams;
 
@@ -81,6 +82,8 @@ pub struct EngineConfig {
     pub hot_pool_max_slots: usize,
     /// Maximum rewind checkpoints retained per hot session (`0` = default 4).
     pub hot_pool_max_checkpoints: usize,
+    /// Maximum concurrent streams decoded in a single continuous batch (`0` = auto by RAM tier).
+    pub max_batch_size: usize,
     /// Process / GPU memory guard enforced before admitting requests.
     pub memory_guard: MemoryGuard,
 }
@@ -110,6 +113,8 @@ pub struct LoadedModelInfo {
     pub ple_backing: ResolvedPleBacking,
     /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
     pub decode_backend: String,
+    /// Resolved maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
+    pub max_batch_size: usize,
     /// Startup load + `Quest` shader warmup duration in seconds.
     pub load_secs: f64,
 }
@@ -132,6 +137,8 @@ pub struct ChatInferenceRequest {
     pub max_tokens: usize,
     /// Sampling and stop-sequence configuration.
     pub sampling: SamplingParams,
+    /// Optional structured output constraint (`json_object`, `json_schema`, or forced `<tool_call>`).
+    pub constraint: Option<StructuredOutputConstraint>,
     /// Cooperative cancellation token triggered on HTTP disconnect.
     pub cancel: CancellationToken,
 }

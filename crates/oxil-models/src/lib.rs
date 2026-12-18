@@ -5,6 +5,7 @@ mod config;
 pub mod fitq;
 mod media;
 mod media_video;
+pub mod mistral5;
 mod mmap_file;
 mod mmap_weights;
 mod pretokenize;
@@ -41,27 +42,40 @@ pub use media::{
     preprocess_media, smart_resize,
 };
 pub use media_video::MediaExpansion;
+pub use mistral5::{
+    M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5CacheMode, M5EncodedImage,
+    M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, M5PoolStats, M5PrefillReport,
+    M5PreparedBatchSlot, M5SlotCheckpoint, M5VisionEncodeStats, M5YieldableOutcome,
+    Mistral5BatchSlotGuard, Mistral5Config, Mistral5DecodeStats, Mistral5ExpertFormat,
+    Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
+    Mistral5SessionManager, Mistral5VisionConfig, Mistral5VisionTower, SplitMix64, TekkenTokenizer,
+    default_m5_hot_pool_bytes, default_m5_max_batch_size, encode_mistral5_chat,
+    encode_mistral5_chat_multimodal, parse_mistral5_completion,
+};
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
-    AttentionLayerCache, COMPACT_VISION_IDLE_TURNS, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel,
-    DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode, GdnLayerCache, HotMtpSnap,
-    HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
-    LayerTrace, LogitOracleMetrics, MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
-    PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode,
-    Qwen4Cache, Qwen4LoadOptions, Qwen4MoeModel, Qwen4VisionTower, ResolvedPleBacking,
-    ResolvedVisionMode, ServingPrefillOutput, VISION_TOWER_EST_BYTES, VisionMode, VisualGrid,
-    VisualSpan, active_direct_metal_tag, build_mrope_positions, compare_layer_traces,
+    AttentionLayerCache, BatchDecodeOut, BatchLogitsMode, COMPACT_VISION_IDLE_TURNS,
+    ChunkedPrefillDone, ChunkedPrefillDriver, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel,
+    DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS,
+    GdnLayerCache, HotMtpSnap, HotMtpState, HotSessionSnapshot, HypicPrefillReport,
+    HypicRecordStats, KvQuantMode, LayerCache, LayerTrace, LogitOracleMetrics, MropePositions,
+    MtpDecodeStats, MtpDraftModel, MtpSampleConfig, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES,
+    PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4Cache, Qwen4LoadOptions, Qwen4MoeModel,
+    Qwen4VisionTower, ResolvedPleBacking, ResolvedVisionMode, ServingPrefillOutput,
+    SpecDecodeOutcome, VISION_TOWER_EST_BYTES, VisionMode, VisualGrid, VisualSpan,
+    active_direct_metal_tag, build_mrope_positions, compare_layer_traces,
     compute_interleaved_mrope_cos_sin, compute_logit_oracle_metrics,
-    decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
+    decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
+    decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;
 pub use tokenizer::Qwen4Tokenizer;
 pub use tool_call::{
-    ChatToolCall, ParsedToolCall, normalize_tool_schema, parse_qwen4_tool_call_body,
-    parse_qwen4_tool_call_body_with_tools,
+    ChatToolCall, ParsedToolCall, has_declared_tool, normalize_tool_schema,
+    parse_qwen4_tool_call_body, parse_qwen4_tool_call_body_with_tools,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
@@ -99,6 +113,10 @@ pub enum ModelError {
     /// Tensor shape or dimension invariant was violated.
     #[error("invalid tensor shape: {0}")]
     InvalidShape(String),
+
+    /// Unified memory pressure exceeded the safe ceiling mid-prefill.
+    #[error("memory pressure exceeded safe limit: {0}")]
+    MemoryPressure(String),
 
     /// Underlying backend error.
     #[error(transparent)]

@@ -11,7 +11,7 @@ use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
-use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
+use crate::qwen4::mtp_decode::{MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats};
 
 /// Stochastic sampling controls for lossless speculative `Lightning MTP` decoding.
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +57,10 @@ impl SplitMixRng {
         Self(s)
     }
 
+    pub(super) const fn state(&self) -> u64 {
+        self.0
+    }
+
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn next_unit(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -69,6 +73,7 @@ impl SplitMixRng {
 }
 
 /// Sparse filtered probability distribution (`(token_id, prob)` sorted descending by prob).
+#[derive(Debug, Clone)]
 pub(super) struct SparseDist {
     entries: Vec<(u32, f64)>,
 }
@@ -81,6 +86,31 @@ impl SparseDist {
             .map(|(&id, &p)| (id, f64::from(p.max(0.0))))
             .collect();
         Self { entries }
+    }
+
+    /// Builds an exact `f64`-normalized [`SparseDist`] from `(ids, weights)`, dropping non-positive
+    /// or non-finite weights and summing duplicate token IDs so `prob()` and `sample()` match 1:1.
+    pub(super) fn from_f64_pairs(ids: &[u32], weights: &[f64]) -> Option<Self> {
+        let mut entries: Vec<(u32, f64)> = Vec::with_capacity(ids.len().min(weights.len()));
+        let mut total = 0.0_f64;
+        for (&id, &w) in ids.iter().zip(weights.iter()) {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            total += w;
+            if let Some(existing) = entries.iter_mut().find(|(eid, _)| *eid == id) {
+                existing.1 += w;
+            } else {
+                entries.push((id, w));
+            }
+        }
+        if !total.is_finite() || total <= 1e-15 || entries.is_empty() {
+            return None;
+        }
+        for (_, p) in &mut entries {
+            *p /= total;
+        }
+        Some(Self { entries })
     }
 
     fn from_candidates(mut kept: Vec<(u32, f32)>, cfg: MtpSampleConfig) -> Self {
@@ -208,11 +238,92 @@ impl SparseDist {
             .collect())
     }
 
-    fn from_logits(logits: &[f32], cfg: MtpSampleConfig) -> Self {
+    /// Arbitrary-tree variant of [`Self::from_tensor_rows_penalized`] where row `u`'s
+    /// `presence_penalty` depends ONLY on `base_seen` plus `u`'s own tree ancestors (`v != 0` on
+    /// path `0 -> ... -> u`), never leaking tokens across unrelated sibling branches.
+    pub(super) fn from_tensor_rows_tree_penalized(
+        backend: &MlxBackend,
+        logits: &Tensor,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cfg: MtpSampleConfig,
+        base_seen: Option<&HashSet<u32>>,
+    ) -> Result<Vec<Self>, ModelError> {
+        let n = tokens.len();
+        let penalty = if cfg.has_presence_penalty() {
+            cfg.presence_penalty
+        } else {
+            0.0
+        };
+        if penalty == 0.0 || (base_seen.map_or(0, HashSet::len) == 0 && n <= 1) {
+            return Self::from_tensor_rows_penalized(backend, logits, n, cfg, None, &[]);
+        }
+        let mut row_ancestors: Vec<Vec<TokenId>> = Vec::with_capacity(n);
+        let mut max_depth = 0usize;
+        for u in 0..n {
+            let mut anc = Vec::new();
+            let mut cur = u;
+            while cur > 0 {
+                anc.push(tokens[cur]);
+                let p = parents.get(cur).copied().unwrap_or(0);
+                let Ok(pu) = usize::try_from(p) else {
+                    break;
+                };
+                if pu >= cur {
+                    break;
+                }
+                cur = pu;
+            }
+            max_depth = max_depth.max(anc.len());
+            row_ancestors.push(anc);
+        }
+        let max_seen_len = base_seen.map_or(0, HashSet::len) + max_depth;
+        let eff_top_k = if cfg.is_greedy() { 1 } else { cfg.top_k };
+        if penalty > 0.0 && eff_top_k > 0 {
+            let padded = eff_top_k.saturating_add(max_seen_len);
+            if padded <= 4096 {
+                let cutoff = if cfg.is_greedy() {
+                    penalty + 1e-3
+                } else {
+                    14.0 * cfg.temperature.max(1e-5) + penalty
+                };
+                let pruned = backend.logits_tail_pruned(logits, cutoff, padded)?;
+                if pruned.len() == n && pruned.iter().all(|r| !r.is_empty()) {
+                    return Ok(pruned
+                        .into_iter()
+                        .zip(row_ancestors.iter())
+                        .map(|(mut row, extra)| {
+                            for (id, v) in &mut row {
+                                if token_seen(*id, base_seen, extra) {
+                                    *v -= penalty;
+                                }
+                            }
+                            Self::from_candidates(row, cfg)
+                        })
+                        .collect());
+                }
+            }
+        }
+        let flat = logits.to_vec_f32()?;
+        let vocab = flat.len() / n.max(1);
+        Ok((0..n)
+            .map(|r| {
+                Self::from_logits_penalized(
+                    &flat[r * vocab..(r + 1) * vocab],
+                    cfg,
+                    penalty,
+                    base_seen,
+                    &row_ancestors[r],
+                )
+            })
+            .collect())
+    }
+
+    pub(super) fn from_logits(logits: &[f32], cfg: MtpSampleConfig) -> Self {
         Self::from_logits_penalized(logits, cfg, 0.0, None, &[])
     }
 
-    fn from_logits_penalized(
+    pub(super) fn from_logits_penalized(
         logits: &[f32],
         cfg: MtpSampleConfig,
         penalty: f32,
@@ -306,6 +417,47 @@ impl SparseDist {
         residuals.first().map_or(0, |&(id, _)| id)
     }
 
+    /// Returns the normalized residual distribution `normalize(max(0, self - draft))`, or `None`
+    /// when `self` has zero residual mass outside `draft` (exact multi-draft Leviathan update).
+    pub(super) fn residual_against(&self, draft: &Self) -> Option<Self> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut total = 0.0_f64;
+        for &(id, p_t) in &self.entries {
+            let diff = (p_t - draft.prob(id)).max(0.0);
+            if diff > 0.0 {
+                total += diff;
+                entries.push((id, diff));
+            }
+        }
+        if total <= 1e-15 {
+            return None;
+        }
+        for (_, w) in &mut entries {
+            *w /= total;
+        }
+        Some(Self { entries })
+    }
+
+    /// Returns `normalize(p(v) * 1_{v != excluded_id})`, or `None` when `excluded_id` carries all
+    /// probability mass (exact multi-draft update after rejecting a deterministic point-mass draft).
+    pub(super) fn excluding_token(&self, excluded_id: u32) -> Option<Self> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut total = 0.0_f64;
+        for &(id, p) in &self.entries {
+            if id != excluded_id && p > 0.0 {
+                total += p;
+                entries.push((id, p));
+            }
+        }
+        if total <= 1e-15 {
+            return None;
+        }
+        for (_, w) in &mut entries {
+            *w /= total;
+        }
+        Some(Self { entries })
+    }
+
     /// Samples from `normalize(p(v) * 1_{v != excluded_id})` with zero heap allocation for exact
     /// Leviathan rejection recovery against a deterministic point-mass draft (`q(excluded_id)=1`).
     pub(super) fn sample_excluding(&self, excluded_id: u32, rng: &mut SplitMixRng) -> u32 {
@@ -337,7 +489,7 @@ impl SparseDist {
 impl MtpDraftModel {
     /// Streams lossless stochastic speculative decoding (`k = 1`, exact Leviathan rejection sampling)
     /// token-by-token via `on_token`, recording exact tokens committed into `target_cache`.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_sampled_streaming<F>(
         &self,
         model: &Qwen4MoeModel,
@@ -349,10 +501,48 @@ impl MtpDraftModel {
         max_new_tokens: usize,
         cfg: MtpSampleConfig,
         committed_tokens: &mut Vec<TokenId>,
-        mut on_token: F,
+        on_token: F,
     ) -> Result<MtpDecodeStats, ModelError>
     where
         F: FnMut(TokenId) -> bool,
+    {
+        Ok(self
+            .decode_sampled_streaming_yieldable(
+                model,
+                backend,
+                target_cache,
+                mtp_state,
+                first_token,
+                first_hidden,
+                max_new_tokens,
+                cfg,
+                committed_tokens,
+                on_token,
+                || false,
+            )?
+            .stats)
+    }
+
+    /// Yieldable variant of [`Self::decode_sampled_streaming`] that checks `should_yield()` after
+    /// committing each verified step so `B == 1` can promote cleanly into continuous batching.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn decode_sampled_streaming_yieldable<F, Y>(
+        &self,
+        model: &Qwen4MoeModel,
+        backend: &MlxBackend,
+        target_cache: &mut Qwen4Cache,
+        mtp_state: &mut HotMtpState,
+        first_token: TokenId,
+        first_hidden: Tensor,
+        max_new_tokens: usize,
+        cfg: MtpSampleConfig,
+        committed_tokens: &mut Vec<TokenId>,
+        mut on_token: F,
+        mut should_yield: Y,
+    ) -> Result<SpecDecodeOutcome, ModelError>
+    where
+        F: FnMut(TokenId) -> bool,
+        Y: FnMut() -> bool,
     {
         let width = to_i32(self.hc_count * self.hidden_size)?;
         mtp_state.reserve(
@@ -368,13 +558,10 @@ impl MtpDraftModel {
         let mut cur_tok = first_token;
         let mut pending_h = first_hidden;
         let mut pending_toks = vec![first_token];
-        let mut verify_steps = 0usize;
-        let mut proposed_drafts = 0usize;
-        let mut accepted_drafts = 0usize;
-        let mut produced = 0usize;
-        let mut draft_secs = 0.0_f64;
-        let mut verify_secs = 0.0_f64;
-        let mut commit_secs = 0.0_f64;
+        let (mut verify_steps, mut proposed_drafts, mut accepted_drafts, mut produced) =
+            (0usize, 0usize, 0usize, 0usize);
+        let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut yielded = false;
         let t_start = Instant::now();
 
         while produced < max_new_tokens {
@@ -408,6 +595,7 @@ impl MtpDraftModel {
                 commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
+                cur_tok = next_tok;
                 let _ = on_token(next_tok);
                 break;
             }
@@ -457,8 +645,6 @@ impl MtpDraftModel {
                 TokenId(p0.sample_residual(&q_dist, &mut rng))
             };
 
-            // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any post-EOS
-            // draft token and keeps `HotSession` + `HotMtpState` aligned for Turn 2 `hot_live`.
             let mut keep_going = true;
             let mut emitted_draft = false;
             if accepted {
@@ -500,9 +686,15 @@ impl MtpDraftModel {
                 mtp_state.materialize_quest(backend)?;
             }
 
+            cur_tok = bonus_or_fix;
             if !keep_going || produced >= max_new_tokens {
                 let acc = if emitted_draft { &[draft_tok][..] } else { &[] };
                 mtp_state.finalize_after_verify(self, model, backend, &target_hiddens, acc)?;
+                commit_secs += tc.elapsed().as_secs_f64();
+                break;
+            }
+            if should_yield() {
+                yielded = true;
                 commit_secs += tc.elapsed().as_secs_f64();
                 break;
             }
@@ -514,112 +706,28 @@ impl MtpDraftModel {
                 pending_toks.push(draft_tok);
             }
             pending_toks.push(bonus_or_fix);
-            cur_tok = bonus_or_fix;
         }
 
         backend.synchronize()?;
-        Ok(build_mtp_stats(
-            1,
-            verify_steps,
-            produced,
-            proposed_drafts,
-            accepted_drafts,
-            t_start.elapsed().as_secs_f64(),
-            draft_secs,
-            verify_secs,
-            commit_secs,
-        ))
+        Ok(SpecDecodeOutcome {
+            stats: build_mtp_stats(
+                1,
+                verify_steps,
+                produced,
+                proposed_drafts,
+                accepted_drafts,
+                t_start.elapsed().as_secs_f64(),
+                draft_secs,
+                verify_secs,
+                commit_secs,
+            ),
+            next_input_token: cur_tok,
+            yielded,
+            prng_state: Some(rng.state()),
+        })
     }
 }
 
 fn token_seen(id: u32, base_seen: Option<&HashSet<u32>>, extra_seen: &[TokenId]) -> bool {
     base_seen.is_some_and(|s| s.contains(&id)) || extra_seen.iter().any(|t| t.0 == id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[allow(clippy::cast_precision_loss)]
-    fn leviathan_rejection_sampling_preserves_exact_target_distribution() {
-        let cfg = MtpSampleConfig {
-            temperature: 0.7,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(12345),
-            presence_penalty: 0.0,
-        };
-        let target_logits = [2.2_f32, 1.5, 0.4, -0.3, 1.1];
-        let draft_logits = [1.4_f32, 2.3, 0.9, 0.2, 0.1];
-        let p = SparseDist::from_logits(&target_logits, cfg);
-        let q = SparseDist::from_logits(&draft_logits, cfg);
-
-        let mut rng = SplitMixRng::from_seed(cfg.seed);
-        let mut counts = [0u64; 5];
-        let draws = 200_000u64;
-        for _ in 0..draws {
-            let d = q.sample(&mut rng);
-            let out = if rng.next_unit() * q.prob(d).max(1e-12) <= p.prob(d) {
-                d
-            } else {
-                p.sample_residual(&q, &mut rng)
-            };
-            counts[usize::try_from(out).unwrap_or(0)] += 1;
-        }
-        let mut tvd = 0.0_f64;
-        for (i, &c) in counts.iter().enumerate() {
-            let emp = (c as f64) / (draws as f64);
-            tvd += (emp - p.prob(u32::try_from(i).unwrap_or(0))).abs();
-        }
-        tvd *= 0.5;
-        assert!(
-            tvd < 0.005,
-            "stochastic MTP marginal diverged from exact target: TVD={tvd:.5}"
-        );
-    }
-
-    #[test]
-    fn presence_penalty_subtracts_once_for_base_and_speculative_prefix_tokens() {
-        let cfg = MtpSampleConfig {
-            temperature: 1.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(7),
-            presence_penalty: 1.5,
-        };
-        let logits = [3.0_f32, 2.5, 2.0];
-        let seen = HashSet::from([0u32]);
-        // Row 0 sees {0}: penalized logits = [1.5, 2.5, 2.0] -> token 1 is strictly highest.
-        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
-        assert!(r0.prob(1) > r0.prob(2) && r0.prob(2) > r0.prob(0));
-        // Row 1 also sees draft token 1 (extra_seen = [1]): penalized logits = [1.5, 1.0, 2.0] -> token 2 wins.
-        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
-        assert!(r1.prob(2) > r1.prob(0) && r1.prob(0) > r1.prob(1));
-        // Duplicate token in both base_seen and extra_seen is penalized only ONCE (presence, not frequency).
-        let dup = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(0)]);
-        assert!((dup.prob(0) - r0.prob(0)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn greedy_presence_penalty_produces_exact_point_mass_penalized_argmax() {
-        let cfg = MtpSampleConfig {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(1),
-            presence_penalty: 1.5,
-        };
-        assert!(cfg.is_greedy());
-        let logits = [3.0_f32, 2.5, 2.5];
-        let seen = HashSet::from([0u32]);
-        // After subtracting 1.5 from token 0 -> [1.5, 2.5, 2.5]; lowest-id tie-break picks token 1!
-        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
-        assert!((r0.prob(1) - 1.0).abs() < 1e-12);
-        assert_eq!(r0.prob(0), 0.0);
-        assert_eq!(r0.prob(2), 0.0);
-        // After speculative draft token 1 is seen -> [1.5, 1.0, 2.5]; token 2 wins deterministically!
-        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
-        assert!((r1.prob(2) - 1.0).abs() < 1e-12);
-    }
 }

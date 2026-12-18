@@ -457,4 +457,12 @@ std::unique_ptr<MlxArray> array_from_raw_bytes(
     rust::Slice<const std::int32_t> shape,
     std::int32_t dtype_code);
 
+// Copies raw row bytes from an already-evaluated contiguous 1D/2D MLX array directly from unified
+// memory (`data<uint8_t>()`) without submitting any Metal 3 GPU command buffer.
+// Returns `RawDType` code (0..4), or -1 if the array is not evaluated/contiguous/supported.
+std::int32_t array_append_rows_raw_bytes(
+    const MlxArray& table,
+    rust::Slice<const std::int32_t> rows,
+    rust::Vec<std::uint8_t>& out);
+
 }  // namespace oxil::bridge

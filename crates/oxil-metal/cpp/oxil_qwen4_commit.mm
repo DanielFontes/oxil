@@ -45,11 +45,12 @@ struct Q4KvCompactParams {
   std::uint32_t NKV;
   std::uint32_t D;
   std::uint32_t kv_cap;
-  std::uint32_t src0;
-  std::uint32_t dst0;
-  std::uint32_t alt_keep;
+  std::uint32_t past_len;
+  std::uint32_t keep;
   std::uint32_t kv_is_tq4;
-  std::uint32_t pad;
+  std::uint32_t pad0;
+  std::uint32_t pad1;
+  std::uint32_t commit_idx[16];
 };
 
 struct Q4GatherTapsParams {
@@ -121,6 +122,10 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
     const std::uint64_t alloc_p =
         ((std::max(private_need, cur_p * 2ULL) + (4ULL << 20) - 1ULL) & ~((4ULL << 20) - 1ULL));
     const std::uint64_t alloc_s = std::max(shared_need, cur_s * 2ULL);
+    if (arena) {
+      transient_res.clear();
+      batch_res.clear();
+    }
     arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
   }
   arena->reset_scratch();
@@ -154,8 +159,15 @@ OxilCommandStream& Qwen4Runtime::ensure_commit_m3() {
   return *commit_m3;
 }
 
+OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
+  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true);
+  return *commit_m4;
+}
+
 void Qwen4Runtime::wait_commit() {
   if (commit_m3) commit_m3->wait_and_check_committed();
+  if (commit_m4) commit_m4->wait_and_check_committed();
+  transient_res.clear_step();
 }
 
 void oxil_metal_qwen4_sync() {
@@ -166,10 +178,35 @@ void oxil_metal_qwen4_sync() {
   }
 }
 
-bool qwen4_pending_commit_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) noexcept {
+void qwen4_begin_after_commit(OxilCommandStream& stream) {
   auto& rt = qwen4_runtime();
   std::lock_guard<std::mutex> lock(rt.mu);
-  return rt.commit_m3 && rt.commit_m3->pending_m3_event(ev_out, val_out);
+  id<MTLEvent> m3_ev = nil;
+  std::uint64_t m3_val = 0ULL;
+  if (!stream.using_metal4()) {
+    if (rt.commit_m4) rt.commit_m4->wait_and_check_committed();
+    if (rt.commit_m3) rt.commit_m3->pending_m3_event(&m3_ev, &m3_val);
+  } else if (rt.commit_m3) {
+    rt.commit_m3->wait_and_check_committed();
+  }
+  stream.begin(false, m3_ev, m3_val);
+}
+
+void qwen4_wait_before_m4_commit(OxilCommandStream& stream) {
+#if OXIL_HAS_METAL4_SDK
+  if (!stream.using_metal4()) return;
+  if (@available(macOS 26.0, *)) {
+    auto& rt = qwen4_runtime();
+    std::lock_guard<std::mutex> lock(rt.mu);
+    id<MTLSharedEvent> ev = nil;
+    std::uint64_t val = 0ULL;
+    if (rt.commit_m4 && rt.commit_m4->pending_m4_event(&ev, &val)) {
+      stream.wait_for_m4_event(ev, val);
+    }
+  }
+#else
+  (void)stream;
+#endif
 }
 
 void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
@@ -228,66 +265,46 @@ void Qwen4Runtime::attach_transient_residency(
     std::uint64_t extra1,
     std::uint64_t extra2,
     std::uint64_t extra3) {
-#if OXIL_HAS_METAL32_SDK
   if (!s0.using_metal4()) return;
-  if (@available(macOS 15.0, *)) {
-    if (!transient_res) {
-      MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-      desc.label = @"oxil.metal.qwen4.transient";
-      desc.initialCapacity = 256;
-      NSError* err = nil;
-      transient_res = [OxilContext::instance().device()
-          newResidencySetWithDescriptor:desc error:&err];
-    }
-    if (!transient_res) {
-      throw std::runtime_error("oxil-metal: failed to create Metal 4 transient residency set");
-    }
-    [transient_res removeAllAllocations];
-    auto add_buf = [&](id<MTLBuffer> buf) {
-      if (!buf) return;
-      id<MTLAllocation> alloc = (buf.heap != nil)
-          ? static_cast<id<MTLAllocation>>(buf.heap)
-          : static_cast<id<MTLAllocation>>(buf);
-      [transient_res addAllocation:alloc];
-    };
-    auto add_raw = [&](std::uint64_t raw) {
-      if (raw == 0) return;
-      add_buf((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
-    };
-    if (arena) {
-      add_buf(arena->private_buf());
-      add_buf(arena->shared_buf());
-    }
-    s0.add_internal_residency(transient_res);
-    if (s1) s1->add_internal_residency(transient_res);
-    add_raw(extra0); add_raw(extra1); add_raw(extra2); add_raw(extra3);
-    for (const auto& lc : caches) {
-      add_raw(lc.gdn_state_buf);
-      add_raw(lc.gdn_conv_buf);
-      add_raw(lc.ple_conv_buf);
-      add_raw(lc.k_main_buf);
-      add_raw(lc.k_sc_buf);
-      add_raw(lc.v_main_buf);
-      add_raw(lc.v_sc_buf);
-      add_raw(lc.raw_tail_buf);
-      add_raw(lc.pooled_buf);
-      add_raw(lc.quest_buf);
-    }
-    [transient_res commit];
-    s0.use_residency_set(transient_res);
-    if (s1) s1->use_residency_set(transient_res);
+  std::vector<id<MTLBuffer>> stable;
+  std::vector<id<MTLBuffer>> step;
+  stable.reserve(caches.size() * 10u + 10u);
+  step.reserve(4u);
+  auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
+    if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
+  };
+  if (arena) {
+    if (arena->private_buf()) stable.push_back(arena->private_buf());
+    if (arena->shared_buf()) stable.push_back(arena->shared_buf());
   }
-#else
-  (void)s0; (void)s1; (void)caches; (void)extra0; (void)extra1; (void)extra2; (void)extra3;
-#endif
+  // Collect internal uniform rings from all Metal 4 Qwen4 streams so `stable_res` never churns
+  // between `verify_step` (kick/body) and `commit_step` (commit_m4).
+  if (kick_m4) kick_m4->collect_internal_buffers(stable);
+  if (body_m4) body_m4->collect_internal_buffers(stable);
+  if (commit_m4) commit_m4->collect_internal_buffers(stable);
+  for (const auto& lc : caches) {
+    push_raw(stable, lc.gdn_state_buf);
+    push_raw(stable, lc.gdn_conv_buf);
+    push_raw(stable, lc.ple_conv_buf);
+    push_raw(stable, lc.k_main_buf);
+    push_raw(stable, lc.k_sc_buf);
+    push_raw(stable, lc.v_main_buf);
+    push_raw(stable, lc.v_sc_buf);
+    push_raw(stable, lc.raw_tail_buf);
+    push_raw(stable, lc.pooled_buf);
+    push_raw(stable, lc.quest_buf);
+  }
+  push_raw(step, extra0);
+  push_raw(step, extra1);
+  push_raw(step, extra2);
+  push_raw(step, extra3);
+  transient_res.attach(s0, s1, stable, step, "oxil.metal.qwen4");
 }
 
 Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> commit_indices,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
@@ -309,33 +326,37 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       throw std::runtime_error(
           "oxil_metal_qwen4_commit_step called with stale or missing forward snapshot generation");
     }
-    if (trunk_len == 0u || trunk_len > rt.snap.L || (trunk_len < rt.snap.L && fork_idx >= trunk_len)) {
-      throw std::invalid_argument("oxil_metal_qwen4_commit_step invalid tree fork geometry");
-    }
+    bool needs_compact = false;
     for (std::uint32_t i = 0; i < keep; ++i) {
-      if (commit_indices[i] >= rt.snap.L) {
-        throw std::invalid_argument("oxil_metal_qwen4_commit_step commit_index >= snapshot L");
+      const std::uint32_t idx = commit_indices[i];
+      if (idx >= rt.snap.L ||
+          (i == 0u && idx != 0u) ||
+          (i > 0u && (idx <= commit_indices[i - 1u] ||
+                      rt.snap.parents[idx] != static_cast<std::int8_t>(commit_indices[i - 1u])))) {
+        throw std::invalid_argument("oxil_metal_qwen4_commit_step invalid or non-path commit_indices");
       }
+      if (idx != i) needs_compact = true;
     }
     // Consume the snapshot generation up front so double-commit or partial failure cannot reuse it.
     rt.snap.gen = 0ULL;
     rt.ensure_plan_pinned(plan);
 
     const bool f16 = rt.snap.act_is_f16;
-    const bool used_alt = (trunk_len < rt.snap.L) && (keep > fork_idx + 1u)
-        && (commit_indices[fork_idx + 1u] == trunk_len);
+    const bool used_alt = needs_compact;
 
     const auto& ctx = OxilContext::instance();
     const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
         && !ctx.weight_residency_capped();
-    const bool async_m3 = (!use_m4) && (!sync_wait);
-    OxilCommandStream& stream = async_m3 ? rt.ensure_commit_m3() : rt.ensure_body(use_m4);
+    const bool async_commit = !sync_wait;
+    OxilCommandStream& stream = async_commit
+        ? (use_m4 ? rt.ensure_commit_m4() : rt.ensure_commit_m3())
+        : rt.ensure_body(use_m4);
     struct StreamGuard {
       OxilCommandStream* s;
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
     } stream_guard{&stream};
-    stream.begin(async_m3);
+    stream.begin(async_commit && !stream.using_metal4());
     rt.attach_transient_residency(stream, nullptr, caches, taps_out_buf, 0ULL, 0ULL, 0ULL);
 
     // Dispatch ALL 30 GDN state/conv commits + PLE commit + 10 QSA compact/pool CONCURRENTLY in 1 CB!
@@ -378,11 +399,10 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       } else {
         const auto& qa = ly.qsa;
         if (used_alt) {
-          const std::uint32_t alt_keep = keep - (fork_idx + 1u);
           Q4KvCompactParams cp{
-              qa.num_kv_heads, qa.head_dim, lc.kv_cap,
-              lc.kv_offset + trunk_len, lc.kv_offset + fork_idx + 1u, alt_keep,
-              lc.kv_is_tq4 ? 1u : 0u, 0u};
+              qa.num_kv_heads, qa.head_dim, lc.kv_cap, lc.kv_offset, keep,
+              lc.kv_is_tq4 ? 1u : 0u, 0u, 0u, {}};
+          for (std::uint32_t i = 0u; i < keep; ++i) cp.commit_idx[i] = commit_indices[i];
           stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_compact_alt", f16));
           stream.set_buffer(BufRef{lc.k_main_buf, lc.k_main_off, 0}, 0);
           stream.set_buffer(BufRef{lc.kv_is_tq4 ? lc.k_sc_buf : lc.k_main_buf, lc.kv_is_tq4 ? lc.k_sc_off : lc.k_main_off, 0}, 1);
@@ -426,10 +446,15 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       final_taps = dst_taps;
     }
 
-    if (async_m3 && !stream.using_metal4()) {
-      stream.commit_signal_m3();
+    if (async_commit) {
+      if (stream.using_metal4()) {
+        stream.commit();
+      } else {
+        stream.commit_signal_m3();
+      }
     } else {
       stream.commit_and_wait();
+      rt.transient_res.clear_step();
     }
     stream_guard.armed = false;
 

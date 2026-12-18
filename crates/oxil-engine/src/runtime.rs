@@ -11,14 +11,14 @@ use std::time::Instant;
 use oxil_backend::{ComputeBackend, MlxBackend};
 use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
 use oxil_models::{
-    DFlash2DraftModel, DFlashTapMode, KvQuantMode, MediaConfig, ModelConfig, MtpDraftModel,
-    Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer, ResolvedPleBacking, ResolvedVisionMode,
-    TurnTokenCache, VisionConfig,
+    DFlash2DraftModel, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, KvQuantMode, MediaConfig,
+    ModelConfig, MtpDraftModel, Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer,
+    ResolvedPleBacking, ResolvedVisionMode, TurnTokenCache, VisionConfig,
 };
 
 use crate::hot_pool::HotSessionPool;
 use crate::media_cache::MediaCache;
-use crate::memory::{MemoryGuard, physical_memory_bytes};
+use crate::memory::{MemoryGuard, default_max_batch_size, physical_memory_bytes};
 use crate::reclaim::COMPACT_CEILING_IDLE_THRESHOLD_BYTES;
 use crate::telemetry::TelemetrySink;
 use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
@@ -26,7 +26,9 @@ use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
 pub(crate) struct WorkerShared {
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) queued_chats: Arc<AtomicUsize>,
+    pub(crate) inflight_chats: Arc<AtomicUsize>,
+    pub(crate) pending_chats: Arc<AtomicUsize>,
+    pub(crate) active_requests: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
     pub(crate) cached_visual_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
@@ -50,13 +52,18 @@ pub(crate) struct WorkerRuntime {
     pub(crate) max_context_tokens: usize,
     pub(crate) kv_mode: KvQuantMode,
     pub(crate) chunk_tokens: usize,
+    pub(crate) max_batch_size: usize,
+    pub(crate) next_stream_id: u64,
+    pub(crate) base_gpu_bytes: u64,
     pub(crate) memory_guard: MemoryGuard,
     pub(crate) vision_mode: Option<ResolvedVisionMode>,
     pub(crate) vision_idle_turns: Option<usize>,
     pub(crate) text_turns_since_vision: usize,
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) queued_chats: Arc<AtomicUsize>,
+    pub(crate) inflight_chats: Arc<AtomicUsize>,
+    pub(crate) pending_chats: Arc<AtomicUsize>,
+    pub(crate) active_requests: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
 }
 
@@ -77,6 +84,15 @@ pub(crate) struct InitResult {
     pub(crate) vision_cfg: Option<VisionConfig>,
 }
 
+/// Unified RAM threshold (`<= 28 GiB`) at or below which loading `MTP` alongside `DFlash2`
+/// is skipped by default to save ~530 MiB of wired GPU memory on 24 GB Macs.
+const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+
+#[must_use]
+const fn should_skip_redundant_mtp(phys_ram: u64, has_dflash: bool, force_mtp: bool) -> bool {
+    phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES && has_dflash && !force_mtp
+}
+
 pub(crate) fn init_runtime(
     cfg: &EngineConfig,
     shared: WorkerShared,
@@ -95,21 +111,6 @@ pub(crate) fn init_runtime(
     let phys_ram = physical_memory_bytes();
     let ple_backing = cfg.ple_offload.resolve_for_model(phys_ram, default_bits);
     let requested_vision = cfg.vision_mode.resolve();
-    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
-        &cfg.model_dir,
-        Qwen4LoadOptions {
-            ple_backing,
-            ple_row_cache_bytes: cfg.ple_row_cache_bytes,
-            vision_mode: requested_vision,
-        },
-        cfg.enable_mtp,
-    )?;
-    let max_context_tokens = model.config().max_position_embeddings;
-    // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
-    // even before lazy on-demand `Qwen4VisionTower` loading.
-    let vision_cfg = model.vision_config().cloned();
-    let vision_mode = model.vision_mode();
-    let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
     let dflash = match cfg.dflash_dir.as_deref() {
         Some(d) => match DFlash2DraftModel::load(d, cfg.dflash_q8, DFlashTapMode::PostNextHcMix) {
             Ok(df) => Some(df),
@@ -125,6 +126,32 @@ pub(crate) fn init_runtime(
         },
         None => None,
     };
+    let force_mtp = std::env::var("OXIL_FORCE_MTP")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let skip_mtp =
+        cfg.enable_mtp && should_skip_redundant_mtp(phys_ram, dflash.is_some(), force_mtp);
+    if skip_mtp {
+        tracing::info!(
+            system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+            "skipping redundant MTP head on <=28 GiB Mac while DFlash2 is active (~530 MiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep both)"
+        );
+    }
+    let effective_enable_mtp = cfg.enable_mtp && !skip_mtp;
+    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
+        &cfg.model_dir,
+        Qwen4LoadOptions {
+            ple_backing,
+            ple_row_cache_bytes: cfg.ple_row_cache_bytes,
+            vision_mode: requested_vision,
+        },
+        effective_enable_mtp,
+    )?;
+    let max_context_tokens = model.config().max_position_embeddings;
+    // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
+    // even before lazy on-demand `Qwen4VisionTower` loading.
+    let vision_cfg = model.vision_config().cloned();
+    let vision_mode = model.vision_mode();
+    let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
 
     let warmup_secs =
         model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
@@ -153,9 +180,10 @@ pub(crate) fn init_runtime(
         None => HypicStore::new(planner, drift),
     };
     let telemetry = TelemetrySink::new(cfg.ssd_cache_dir.as_deref());
+    let base_gpu_bytes = backend.memory_stats().active.as_bytes();
     shared
         .gpu_active_bytes
-        .store(backend.memory_stats().active.as_bytes(), Ordering::Relaxed);
+        .store(base_gpu_bytes, Ordering::Relaxed);
     shared
         .vision_resident
         .store(model.vision_resident(), Ordering::Release);
@@ -181,6 +209,20 @@ pub(crate) fn init_runtime(
         (false, _, _) => "libmlx".to_owned(),
     };
 
+    let requested_batch = if cfg.max_batch_size == 0 {
+        default_max_batch_size(phys_ram)
+    } else {
+        cfg.max_batch_size
+    };
+    let max_batch_size = requested_batch.clamp(1, DIRECT_BATCH_MAX_STREAMS);
+    if cfg.max_batch_size > DIRECT_BATCH_MAX_STREAMS {
+        tracing::warn!(
+            requested = cfg.max_batch_size,
+            clamped = max_batch_size,
+            "requested max_batch_size exceeds Direct Metal batch limit; clamped"
+        );
+    }
+
     let info = LoadedModelInfo {
         model_id: model_id.clone(),
         architecture: "qwen4_moe".to_owned(),
@@ -197,6 +239,7 @@ pub(crate) fn init_runtime(
             ResolvedPleBacking::Ram
         },
         decode_backend,
+        max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
     };
     let runtime = WorkerRuntime {
@@ -222,14 +265,32 @@ pub(crate) fn init_runtime(
         cache_namespace,
         max_context_tokens,
         kv_mode: cfg.kv_mode,
-        chunk_tokens: cfg.chunk_tokens.max(512),
+        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES {
+            let clamped = cfg.chunk_tokens.clamp(512, 2_048);
+            if clamped != cfg.chunk_tokens {
+                tracing::info!(
+                    requested = cfg.chunk_tokens,
+                    clamped,
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    "clamped prefill chunk_tokens on <=28 GiB Mac to bound peak transient RAM"
+                );
+            }
+            clamped
+        } else {
+            cfg.chunk_tokens.max(512)
+        },
+        max_batch_size,
+        next_stream_id: 1,
+        base_gpu_bytes,
         memory_guard: cfg.memory_guard,
         vision_mode,
         vision_idle_turns,
         text_turns_since_vision: 0,
         gpu_active_bytes: shared.gpu_active_bytes,
         vision_resident: shared.vision_resident,
-        queued_chats: shared.queued_chats,
+        inflight_chats: shared.inflight_chats,
+        pending_chats: shared.pending_chats,
+        active_requests: shared.active_requests,
         reclaim_pending: shared.reclaim_pending,
     };
     Ok((runtime, InitResult { info, vision_cfg }))
@@ -445,5 +506,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&single_dir);
         Ok(())
+    }
+
+    #[test]
+    fn compact_mac_skips_redundant_mtp_only_when_dflash_is_loaded() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(should_skip_redundant_mtp(24 * GIB, true, false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, false, false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, true, true));
+        assert!(!should_skip_redundant_mtp(32 * GIB, true, false));
+        assert!(!should_skip_redundant_mtp(64 * GIB, true, false));
     }
 }

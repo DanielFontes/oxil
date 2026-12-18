@@ -131,11 +131,11 @@ impl Qwen4MoeModel {
         tokens: &[TokenId],
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        let lin_parents = crate::qwen4::spec_tree::linear_parents(tokens.len());
         if let Some(dir) = self.try_forward_verify_direct(
             backend,
             tokens,
-            tokens.len(),
-            0,
+            &lin_parents,
             cache,
             &[],
             DFlashTapMode::LayerOutputMean,

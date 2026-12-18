@@ -38,4 +38,8 @@ DFlashStepOut oxil_metal_dflash_step(
     std::uint32_t vocab_sub_n,
     bool prefer_metal4);
 
+// Acquires DFlashRuntime's mutex, clears its cached transient residency set, and runs `fn`
+// (preserving strict lock order `df_runtime().mu -> qwen4_runtime().mu -> ctx.res_mu_`).
+void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_epoch);
+
 }  // namespace oxil::metal

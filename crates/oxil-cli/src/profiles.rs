@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use crate::discover::{
-    list_dflash_checkpoints, list_qwen4_checkpoints, sysctl_string, unified_ram_bytes,
+    list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints, sysctl_string,
+    unified_ram_bytes,
 };
 use crate::models;
 use crate::server::ServerConfig;
@@ -138,8 +139,20 @@ const STUDIO_OPTIONS: &[ProfileOption] = &[
         no_dflash: None,
         pull_dflash: true,
         est_ram: "32.1-39 GiB",
-        trade_off: "Peak decode (89.6% HE, 141 tok/s), 606K+ exact TQ4",
+        trade_off: "Peak decode (89.6% HE, 111+ tok/s), 606K+ exact TQ4",
         action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 4,
+        title: "Mistral 5 95B Native MXFP4+ViT (KL=0)",
+        model_preset: Some("mistral5-native"),
+        ple_offload: "auto",
+        no_dflash: None,
+        pull_dflash: false,
+        est_ram: "58.9-63 GiB",
+        trade_off: "Pure Metal 4, 1M TQ4, 30-block ViT + MTP depth=3",
+        action_hint: "oxil models pull mistral5-native && oxil start",
         selectable: true,
     },
 ];
@@ -179,6 +192,18 @@ const FULL_OPTIONS: &[ProfileOption] = &[
         est_ram: "~37-43 GiB",
         trade_off: "8-bit Swift + MTP, 256K-512K exact TQ4 (-21 GiB)",
         action_hint: "oxil models pull swift-qwen4-8bit && oxil config set ple_offload mmap",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 4,
+        title: "Mistral 5 95B OXIL Q3-MTP (reasoning)",
+        model_preset: Some("mistral5-q3"),
+        ple_offload: "auto",
+        no_dflash: None,
+        pull_dflash: false,
+        est_ram: "44.2-46 GiB",
+        trade_off: "Pure Metal 4, 52 t/s B=1, 83.7 B=8, MTP-d3 KL=3e-7",
+        action_hint: "oxil models pull mistral5-q3 && oxil start",
         selectable: true,
     },
 ];
@@ -505,11 +530,14 @@ pub fn cmd_setup(
             models::cmd_pull(preset, None, false, false, !needs_dflash_pull)?;
         } else {
             let (_, folder) = models::resolve_pull_spec(preset)?;
-            let already_local = list_qwen4_checkpoints().iter().any(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&folder))
-            });
+            let already_local = list_qwen4_checkpoints()
+                .into_iter()
+                .chain(list_mistral5_checkpoints())
+                .any(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&folder))
+                });
             let dflash_hint = if needs_dflash_pull {
                 " && oxil models pull dflash2"
             } else {

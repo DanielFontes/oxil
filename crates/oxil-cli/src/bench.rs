@@ -3,14 +3,17 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
 
+use crate::bench_helpers::{
+    chat_req, collect_bench_warnings, format_ctx_k_precise, format_swap_warning, read_swap_used_mb,
+    resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
+};
 use crate::client;
 use crate::discover::{list_dflash_checkpoints, macos_version, sysctl_string, unified_ram_bytes};
-use crate::profiles::{PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB};
 use crate::server::{self, ServerConfig};
 use crate::sse::{self, StreamResult};
 
@@ -21,6 +24,8 @@ struct BenchReport {
     ram_gb: u64,
     macos: String,
     loaded_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
     decode_backend: String,
     kv_mode: String,
     ple_offload: String,
@@ -34,6 +39,10 @@ struct BenchReport {
     prefill_tokens: usize,
     prefill_tok_s: f64,
     hot_live_ttft_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hot_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_cache_mib: Option<f64>,
     hypic_edit_tokens: Option<usize>,
     hypic_edit_ttft_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,20 +67,28 @@ pub fn cmd_bench(
         .kv_mode
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
+    let is_m5 = health.is_mistral5();
     let ple_offload = health
         .ple_offload
         .clone()
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| if is_m5 { "n/a" } else { "unknown" }.to_owned());
     let decode_backend = health
         .decode_backend
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
 
     eprintln!("Target: {chip} {ram_gb} GB ({model_hw}, macOS {macos})");
-    eprintln!(
-        "Server: model={} backend={decode_backend} kv={kv_mode} ple={ple_offload} dflash={} mtp={}",
-        ep.model_id, health.dflash_loaded, health.mtp_loaded
-    );
+    if is_m5 {
+        eprintln!(
+            "Server: model={} backend={decode_backend} kv={kv_mode} mtp={}",
+            ep.model_id, health.mtp_loaded
+        );
+    } else {
+        eprintln!(
+            "Server: model={} backend={decode_backend} kv={kv_mode} ple={ple_offload} dflash={} mtp={}",
+            ep.model_id, health.dflash_loaded, health.mtp_loaded
+        );
+    }
     let dflash_local = !list_dflash_checkpoints().is_empty() || cfg.dflash_dir.is_some();
     let warnings = collect_bench_warnings(&health, ram_gb, dflash_local);
     if !warnings.is_empty() {
@@ -87,12 +104,10 @@ pub fn cmd_bench(
 
     let swap_before_mb = read_swap_used_mb();
     let total_steps = if quick { 4 } else { 6 };
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (r1, r2, coding_temp06_tok_s) = run_decode_gates(cfg, &ep.model_id, quick, total_steps)?;
-    let (prefill_tokens, prefill_tok_s, hot_live_ttft_ms) =
-        run_prefill_and_hot_gates(cfg, &ep.model_id, quick, total_steps, nonce)?;
+    let nonce = unix_nonce();
+    let (r1, r2, coding_temp06_tok_s) =
+        run_decode_gates(cfg, &ep.model_id, quick, total_steps, nonce)?;
+    let ph = run_prefill_and_hot_gates(cfg, &ep.model_id, quick, total_steps, nonce)?;
     let (hypic_edit_tokens, hypic_edit_ttft_ms) = if quick {
         (None, None)
     } else {
@@ -111,6 +126,7 @@ pub fn cmd_bench(
         ram_gb,
         macos,
         loaded_model: ep.model_id,
+        architecture: health.architecture.clone(),
         decode_backend,
         kv_mode,
         ple_offload,
@@ -121,9 +137,11 @@ pub fn cmd_bench(
         coding_greedy_tok_s: round1(r2.tok_s),
         coding_greedy_ttft_ms: round1(r2.ttft_ms),
         coding_temp06_tok_s,
-        prefill_tokens,
-        prefill_tok_s,
-        hot_live_ttft_ms,
+        prefill_tokens: ph.prefill_tokens,
+        prefill_tok_s: ph.prefill_tok_s,
+        hot_live_ttft_ms: ph.hot_live_ttft_ms,
+        hot_decode_tok_s: ph.hot_decode_tok_s,
+        kv_cache_mib: ph.kv_cache_mib,
         hypic_edit_tokens,
         hypic_edit_ttft_ms,
         swap_delta_mb,
@@ -131,11 +149,18 @@ pub fn cmd_bench(
 
     println!();
     print!("{}", format_tui_card(&report));
+    eprintln!("Tip: run 'oxil bench --long' for 64K-256K TQ4 long-context + NIAH card.");
     if let Some(delta) = swap_delta_mb
         && delta > 128.0
     {
         eprintln!(
-            "\n[!] macOS swapped +{delta:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
+            "\n[!] {}",
+            format_swap_warning(
+                delta,
+                &report.ple_offload,
+                report.ram_gb,
+                report.dflash_loaded && report.mtp_loaded
+            )
         );
     }
     if markdown {
@@ -151,27 +176,14 @@ pub fn cmd_bench(
     Ok(())
 }
 
-fn chat_req(
-    model: &str,
-    messages: &serde_json::Value,
-    temp: f64,
-    max_tokens: usize,
-) -> serde_json::Value {
-    json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temp,
-        "max_tokens": max_tokens,
-        "enable_thinking": false
-    })
-}
-
 fn run_decode_gates(
     cfg: &ServerConfig,
     model: &str,
     quick: bool,
     total_steps: usize,
+    nonce: u64,
 ) -> Result<(StreamResult, StreamResult, Option<f64>), String> {
+    let tag = format!("{:08x}", nonce & 0xFFFF_FFFF);
     let r1 = run_gate(
         cfg,
         1,
@@ -179,13 +191,15 @@ fn run_decode_gates(
         "Cold Short Request",
         &chat_req(
             model,
-            &json!([{"role": "user", "content": "Reply with exactly: OK."}]),
+            &json!([{"role": "user", "content": format!("[r:{tag}] Reply with exactly: OK.")}]),
             0.0,
             16,
         ),
     )?;
     let greedy_max = if quick { 200 } else { 450 };
-    let lru_prompt = "Write a complete, clean Python LRU cache class using a doubly linked list and dict with O(1) get and put methods, type hints, and tests.";
+    let lru_prompt = format!(
+        "[r:{tag}] Write a complete, clean Python LRU cache class using a doubly linked list and dict with O(1) get and put methods, type hints, and tests."
+    );
     let r2 = run_gate(
         cfg,
         2,
@@ -203,7 +217,7 @@ fn run_decode_gates(
     } else {
         let mut req3 = chat_req(
             model,
-            &json!([{"role": "user", "content": "Write a clean Rust ring buffer struct with push, pop, and len methods."}]),
+            &json!([{"role": "user", "content": format!("[r:{tag}] Write a clean Rust ring buffer struct with push, pop, and len methods.")}]),
             0.6,
             300,
         );
@@ -214,6 +228,14 @@ fn run_decode_gates(
     Ok((r1, r2, t06))
 }
 
+struct PrefillHotMetrics {
+    prefill_tokens: usize,
+    prefill_tok_s: f64,
+    hot_live_ttft_ms: f64,
+    hot_decode_tok_s: Option<f64>,
+    kv_cache_mib: Option<f64>,
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn run_prefill_and_hot_gates(
     cfg: &ServerConfig,
@@ -221,13 +243,15 @@ fn run_prefill_and_hot_gates(
     quick: bool,
     total_steps: usize,
     nonce: u64,
-) -> Result<(usize, f64, f64), String> {
+) -> Result<PrefillHotMetrics, String> {
+    let prefill_start_ms = unix_now_ms();
     let (n_funcs, prefill_step, label) = if quick {
         (40, 3, "Cold Prefill (~2K)")
     } else {
         (290, 4, "Cold Prefill (~16K)")
     };
-    let ctx_text = make_code_blocks(n_funcs, "metric", &format!("run{nonce}"));
+    let tag = format!("r{:08x}", nonce & 0xFFFF_FFFF);
+    let ctx_text = make_code_blocks(n_funcs, "metric", &tag);
     let m_ctx = json!({
         "role": "user",
         "content": format!("{ctx_text}\nWhat does metric_0 compute? One sentence.")
@@ -252,7 +276,22 @@ fn run_prefill_and_hot_gates(
         "Turn 2 HotSession",
         &chat_req(model, &msgs_hot, 0.0, 48),
     )?;
-    Ok((r_pre.prompt_tokens, prefill_tok_s, round1(r_hot.ttft_ms)))
+    let hot_decode_tok_s = (r_hot.tok_s > 0.0).then(|| round1(r_hot.tok_s));
+    let health_after = client::get_health(&cfg.host, cfg.port).ok();
+    let kv_bytes = resolve_kv_cache_bytes(
+        cfg,
+        health_after.as_ref(),
+        prefill_start_ms,
+        r_hot.prompt_tokens.max(r_pre.prompt_tokens),
+    );
+    let kv_cache_mib = (kv_bytes > 0).then(|| round1(kv_bytes as f64 / (1024.0 * 1024.0)));
+    Ok(PrefillHotMetrics {
+        prefill_tokens: r_pre.prompt_tokens,
+        prefill_tok_s,
+        hot_live_ttft_ms: round1(r_hot.ttft_ms),
+        hot_decode_tok_s,
+        kv_cache_mib,
+    })
 }
 
 fn run_hypic_gate(
@@ -261,10 +300,11 @@ fn run_hypic_gate(
     total_steps: usize,
     nonce: u64,
 ) -> Result<StreamResult, String> {
-    let f1_a = make_code_blocks(50, "alpha", &format!("revA_{nonce}"));
+    let tag = format!("{:08x}", nonce & 0xFFFF_FFFF);
+    let f1_a = make_code_blocks(50, "alpha", &format!("revA_{tag}"));
     let f1_b = f1_a.replacen("pub fn alpha_0", "pub fn alpha_0 /* revB_patch */", 1);
-    let f2 = make_code_blocks(50, "beta", &format!("stable_{nonce}"));
-    let f3 = make_code_blocks(50, "gamma", &format!("stable_{nonce}"));
+    let f2 = make_code_blocks(50, "beta", &format!("stable_{tag}"));
+    let f3 = make_code_blocks(50, "gamma", &format!("stable_{tag}"));
     let warm_msgs = json!([
         {"role": "user", "content": f1_a},
         {"role": "user", "content": f2},
@@ -329,108 +369,25 @@ fn make_code_blocks(n_funcs: usize, prefix: &str, tag: &str) -> String {
     out
 }
 
-/// Parses `used = <N>M` (or `G` / `K`) from macOS `sysctl -n vm.swapusage` output into MiB.
-fn parse_swap_used_mb(raw: &str) -> Option<f64> {
-    let after = raw.split("used =").nth(1)?;
-    let token = after.split_whitespace().next()?;
-    if let Some(num) = token.strip_suffix('M') {
-        num.parse::<f64>().ok()
-    } else if let Some(num) = token.strip_suffix('G') {
-        num.parse::<f64>().ok().map(|g| g * 1024.0)
-    } else if let Some(num) = token.strip_suffix('K') {
-        num.parse::<f64>().ok().map(|k| k / 1024.0)
-    } else {
-        token.parse::<f64>().ok()
-    }
-}
-
-fn read_swap_used_mb() -> Option<f64> {
-    sysctl_string("vm.swapusage").and_then(|s| parse_swap_used_mb(&s))
-}
-
-fn model_looks_high_precision(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    ["6bit", "6-bit", "oq6e", "8bit", "8-bit", "oq8e"]
-        .into_iter()
-        .any(|needle| {
-            let mut pos = 0;
-            while let Some(rel) = lower[pos..].find(needle) {
-                let idx = pos + rel;
-                let prev_digit = lower[..idx]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_digit());
-                if !prev_digit {
-                    return true;
-                }
-                pos = idx + needle.len();
-            }
-            false
-        })
-}
-
-/// Inspects live server health before running `oxil bench` and flags sub-optimal settings
-/// (missing `DFlash2`, swap-prone PLE RAM on `<= 52 GB` Macs or 6/8-bit on `<= 80 GB`,
-/// disabled Direct Metal, or memory pressure) so users never unknowingly publish a degraded card.
-fn collect_bench_warnings(h: &client::HealthInfo, ram_gb: u64, dflash_local: bool) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if !h.dflash_loaded {
-        let fix = if dflash_local {
-            "oxil config unset no_dflash && oxil restart"
-        } else {
-            "oxil models pull dflash2 && oxil restart"
-        };
-        warnings.push(format!(
-            "DFlash2 is NOT loaded (~1.7-2x slower decode). Fix: `{fix}`"
-        ));
-    }
-    let ple_ram = h.ple_offload.as_deref() == Some("ram");
-    let high_prec_tight = ram_gb > 0
-        && ram_gb <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
-        && h.loaded_model
-            .as_deref()
-            .is_some_and(model_looks_high_precision);
-    if ple_ram && ((ram_gb > 0 && ram_gb <= PLE_AUTO_MMAP_THRESHOLD_GIB) || high_prec_tight) {
-        warnings.push(format!(
-            "PLE table is in RAM on a {ram_gb} GB Mac (swap risk). Fix: `oxil config set ple_offload mmap && oxil restart`"
-        ));
-    }
-    if let Some(ref b) = h.decode_backend
-        && b.contains("libmlx")
-    {
-        warnings.push(format!(
-            "Direct Metal decode is not fully active (`{b}`). Unset `OXIL_NO_DIRECT_QWEN4` / `OXIL_NO_DIRECT_DFLASH` for peak v0.1.8 speed."
-        ));
-    }
-    if let Some(ref p) = h.memory_pressure
-        && !p.eq_ignore_ascii_case("ok")
-        && !p.eq_ignore_ascii_case("normal")
-    {
-        warnings.push(format!(
-            "Memory pressure is `{p}`; close heavy apps or run `oxil config set ple_offload mmap && oxil restart`."
-        ));
-    }
-    if h.kv_mode.as_deref() == Some("bf16") && ram_gb > 0 && ram_gb <= 64 {
-        warnings.push(
-            "KV cache is `bf16` (6x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
-                .to_owned(),
-        );
-    }
-    warnings
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
 fn format_tui_card(r: &BenchReport) -> String {
     let chip_short: String = r.chip.chars().take(16).collect();
     let ram_hdr = format!("{} GB · macOS {}", r.ram_gb, r.macos);
     let ram_hdr_short: String = ram_hdr.chars().take(24).collect();
-    let cfg_raw = format!(
-        "backend={} · ple={} · kv={} · dflash={}",
-        r.decode_backend, r.ple_offload, r.kv_mode, r.dflash_loaded
-    );
+    let is_m5 = r
+        .architecture
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"));
+    let cfg_raw = if is_m5 {
+        format!(
+            "backend={} · kv={} · mtp={} (mistral5)",
+            r.decode_backend, r.kv_mode, r.mtp_loaded
+        )
+    } else {
+        format!(
+            "backend={} · ple={} · kv={} · dflash={}",
+            r.decode_backend, r.ple_offload, r.kv_mode, r.dflash_loaded
+        )
+    };
     let cfg_short: String = cfg_raw.chars().take(64).collect();
     let greedy_tok = if r.quick_mode { 200 } else { 450 };
     let mut s = format!(
@@ -441,7 +398,9 @@ fn format_tui_card(r: &BenchReport) -> String {
          ├───────────────────────────────────────┬──────────────────────────┤\n",
     );
     let mut row = |k: &str, v: String| {
-        let _ = writeln!(s, "│ {k:<37} │ {v:>23}  │");
+        let k_trim: String = k.chars().take(37).collect();
+        let v_trim: String = v.chars().take(23).collect();
+        let _ = writeln!(s, "│ {k_trim:<37} │ {v_trim:>23}  │");
     };
     row(
         "Cold Short Request TTFT",
@@ -465,6 +424,22 @@ fn format_tui_card(r: &BenchReport) -> String {
         "Turn 2 HotSession TTFT",
         format!("{:.1} ms", r.hot_live_ttft_ms),
     );
+    if let Some(ts) = r.hot_decode_tok_s
+        && ts > 0.0
+    {
+        row(
+            &format!("Decode @ {}", format_ctx_k_precise(r.prefill_tokens)),
+            format!("{ts:.1} tok/s"),
+        );
+    }
+    if let Some(mib) = r.kv_cache_mib
+        && mib > 0.0
+    {
+        row(
+            &format!("KV Cache Footprint ({})", r.kv_mode),
+            format!("{mib:.1} MiB"),
+        );
+    }
     if let (Some(tok), Some(ms)) = (r.hypic_edit_tokens, r.hypic_edit_ttft_ms) {
         row(
             &format!("HYPIC Mid-Edit TTFT ({tok} tok)"),
@@ -476,9 +451,30 @@ fn format_tui_card(r: &BenchReport) -> String {
 }
 
 fn format_markdown_card(r: &BenchReport) -> String {
+    let is_m5 = r
+        .architecture
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"));
+    let meta_line = if is_m5 {
+        format!(
+            "`backend={be}`, `kv={kv}`, `mtp={mtp}`",
+            be = r.decode_backend,
+            kv = r.kv_mode,
+            mtp = r.mtp_loaded
+        )
+    } else {
+        format!(
+            "`backend={be}`, `kv={kv}`, `ple={ple}`, `dflash={df}`, `mtp={mtp}`",
+            be = r.decode_backend,
+            kv = r.kv_mode,
+            ple = r.ple_offload,
+            df = r.dflash_loaded,
+            mtp = r.mtp_loaded
+        )
+    };
     let mut s = format!(
         "### OXIL Hardware Benchmark (`{c}` · {ram} GB · macOS {os})\n\n\
-         - **Model**: `{m}` (`backend={be}`, `kv={kv}`, `ple={ple}`, `dflash={df}`, `mtp={mtp}`)\n\n\
+         - **Model**: `{m}` ({meta_line})\n\n\
          | Gate | Result |\n| :--- | :---: |\n\
          | Cold Short Request TTFT | `{c1:.1} ms` |\n\
          | Coding Greedy | `{g:.1} tok/s` |\n",
@@ -486,11 +482,6 @@ fn format_markdown_card(r: &BenchReport) -> String {
         ram = r.ram_gb,
         os = r.macos,
         m = r.loaded_model,
-        be = r.decode_backend,
-        kv = r.kv_mode,
-        ple = r.ple_offload,
-        df = r.dflash_loaded,
-        mtp = r.mtp_loaded,
         c1 = r.cold_short_ttft_ms,
         g = r.coding_greedy_tok_s
     );
@@ -507,6 +498,24 @@ fn format_markdown_card(r: &BenchReport) -> String {
         "| Turn 2 `HotSession` TTFT | `{:.1} ms` |",
         r.hot_live_ttft_ms
     );
+    if let Some(ts) = r.hot_decode_tok_s
+        && ts > 0.0
+    {
+        let _ = writeln!(
+            s,
+            "| Decode @ `{}` | `{ts:.1} tok/s` |",
+            format_ctx_k_precise(r.prefill_tokens)
+        );
+    }
+    if let Some(mib) = r.kv_cache_mib
+        && mib > 0.0
+    {
+        let _ = writeln!(
+            s,
+            "| KV Cache Footprint (`{}`) | `{mib:.1} MiB` |",
+            r.kv_mode
+        );
+    }
     if let (Some(tok), Some(ms)) = (r.hypic_edit_tokens, r.hypic_edit_ttft_ms) {
         let _ = writeln!(s, "| `HYPIC` Mid-Edit TTFT (`{tok}` tok) | `{ms:.1} ms` |");
     }
@@ -534,12 +543,15 @@ mod tests {
             prefill_tokens: 16100,
             prefill_tok_s: 710.0,
             hot_live_ttft_ms: 112.4,
+            hot_decode_tok_s: Some(88.2),
+            kv_cache_mib: Some(98.5),
             hypic_edit_tokens: Some(8512),
             hypic_edit_ttft_ms: Some(1820.0),
             ..BenchReport::default()
         };
         let card = format_tui_card(&r);
         assert!(card.contains("103.9 tok/s"));
+        assert!(card.contains("88.2 tok/s") && card.contains("98.5 MiB"));
         assert!(card.contains("backend=direct-metal3 · ple=mmap"));
         let expected_w = card.lines().next().map_or(0, |l| l.chars().count());
         for line in card.lines() {
@@ -570,9 +582,10 @@ mod tests {
     #[test]
     fn bench_preflight_flags_missing_dflash_ple_ram_swap_and_libmlx_fallback() {
         let optimal = client::HealthInfo {
-            version: Some("0.1.8".to_owned()),
+            version: Some("0.1.9".to_owned()),
             mlx_version: Some("0.32.5".to_owned()),
             loaded_model: Some("Swift-Qwen4-35B-A3B-MLX-4bit".to_owned()),
+            architecture: None,
             mtp_loaded: true,
             dflash_loaded: true,
             vision_loaded: true,
@@ -584,6 +597,7 @@ mod tests {
             max_context_tokens: Some(1_048_576),
             phys_footprint_bytes: 22_000_000_000,
             gpu_active_bytes: 21_500_000_000,
+            kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
         };
         assert_eq!(
@@ -621,12 +635,72 @@ mod tests {
 
         // Swap parser handles M, G, and K suffixes from macOS `sysctl -n vm.swapusage`.
         assert_eq!(
-            parse_swap_used_mb("total = 10240.00M  used = 8833.06M  free = 1406.94M  (encrypted)"),
+            crate::bench_helpers::parse_swap_used_mb(
+                "total = 10240.00M  used = 8833.06M  free = 1406.94M  (encrypted)"
+            ),
             Some(8833.06)
         );
         assert_eq!(
-            parse_swap_used_mb("total = 4.00G  used = 1.50G  free = 2.50G"),
+            crate::bench_helpers::parse_swap_used_mb("total = 4.00G  used = 1.50G  free = 2.50G"),
             Some(1536.0)
         );
+        let w_ram = format_swap_warning(1200.0, "ram", 32, true);
+        assert!(w_ram.contains("ple_offload mmap"));
+        let w_mmap = format_swap_warning(2936.8, "mmap", 24, true);
+        assert!(w_mmap.contains("already active"));
+        assert!(!w_mmap.contains("config set ple_offload mmap"));
+        assert!(w_mmap.contains("--no-mtp"));
+
+        // Mistral 5 optimal health produces zero false DFlash2/PLE warnings and clean aligned card.
+        let m5_ok = client::HealthInfo {
+            version: Some("0.1.9".to_owned()),
+            mlx_version: None,
+            loaded_model: Some("NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned()),
+            architecture: Some("mistral5_nemochonk".to_owned()),
+            mtp_loaded: true,
+            dflash_loaded: false,
+            vision_loaded: false,
+            vision_mode: Some("off".to_owned()),
+            vision_resident: Some(false),
+            kv_mode: Some("tq4".to_owned()),
+            ple_offload: None,
+            decode_backend: Some("direct-metal4".to_owned()),
+            max_context_tokens: Some(1_048_576),
+            phys_footprint_bytes: 1_000_000_000,
+            gpu_active_bytes: 0,
+            kv_cache_bytes: 0,
+            memory_pressure: Some("ok".to_owned()),
+        };
+        assert_eq!(
+            collect_bench_warnings(&m5_ok, 64, false),
+            Vec::<String>::new()
+        );
+        let m5_no_mtp = client::HealthInfo {
+            mtp_loaded: false,
+            ..m5_ok
+        };
+        assert!(
+            collect_bench_warnings(&m5_no_mtp, 64, false)
+                .iter()
+                .any(|w| w.contains("MTP depth=3"))
+        );
+        let m5_card = format_tui_card(&BenchReport {
+            chip: "Apple M1 Max".to_owned(),
+            ram_gb: 64,
+            macos: "27.0.1".to_owned(),
+            loaded_model: "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned(),
+            architecture: Some("mistral5_nemochonk".to_owned()),
+            decode_backend: "direct-metal4".to_owned(),
+            kv_mode: "tq4".to_owned(),
+            ple_offload: "n/a".to_owned(),
+            mtp_loaded: true,
+            coding_greedy_tok_s: 46.5,
+            ..BenchReport::default()
+        });
+        assert!(m5_card.contains("(mistral5)"));
+        let m5_w = m5_card.lines().next().map_or(0, |l| l.chars().count());
+        for line in m5_card.lines() {
+            assert_eq!(line.chars().count(), m5_w, "misaligned m5 row: {line}");
+        }
     }
 }

@@ -394,9 +394,12 @@ pub(crate) fn push_turn_chunks(
     chunk_cap: usize,
     chunks: &mut Vec<Vec<TokenId>>,
 ) {
-    // Scale chunk width on oversized messages (`>= 16K` -> `8K`, `>= 64K` -> `16K`) to cut
-    // `HYPIC` GDN affine extraction and SSD bytes by 2x-3x without hurting short-turn granularity.
-    let eff_cap = if turn_ids.len() >= 65_536 {
+    // Scale chunk width on oversized messages (`>= 16K` -> `8K`, `>= 64K` -> `16K`) ONLY when the
+    // caller uses the standard `>= 4096` chunk cap (48+ GB Macs). Explicit smaller caps (e.g.
+    // `--chunk-tokens 512` or the 24 GB Mac `<= 2048` tier cap) are strictly respected.
+    let eff_cap = if chunk_cap < 4_096 {
+        chunk_cap
+    } else if turn_ids.len() >= 65_536 {
         chunk_cap.max(16_384)
     } else if turn_ids.len() >= 16_384 {
         chunk_cap.max(8_192)
@@ -434,4 +437,28 @@ pub fn chunk_raw_tokens(tokens: &[TokenId], max_chunk_tokens: usize) -> Vec<Vec<
         return Vec::new();
     }
     tokens.chunks(chunk_cap).map(<[TokenId]>::to_vec).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_turn_chunks_honors_explicit_small_caps_on_32k_and_64k() {
+        let toks_32k = vec![TokenId(42); 32_600];
+        let mut chunks_512 = Vec::new();
+        push_turn_chunks(&toks_32k, 512, &mut chunks_512);
+        assert!(chunks_512.iter().all(|c| c.len() <= 640));
+        assert!(chunks_512.len() >= 60);
+
+        let toks_68k = vec![TokenId(42); 68_000];
+        let mut chunks_2k = Vec::new();
+        push_turn_chunks(&toks_68k, 2_048, &mut chunks_2k);
+        assert!(chunks_2k.iter().all(|c| c.len() <= 2_560));
+
+        // Standard >= 4096 cap keeps 8K/16K mega-context scaling on 48-512 GB Macs.
+        let mut chunks_4k = Vec::new();
+        push_turn_chunks(&toks_68k, 4_096, &mut chunks_4k);
+        assert_eq!(chunks_4k[0].len(), 16_384);
+    }
 }

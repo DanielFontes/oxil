@@ -26,13 +26,16 @@ impl OqhConfig {
         let Some(oqh_val) = root.get("omlx_oqh") else {
             return Ok(None);
         };
+        Self::parse_from_object(oqh_val).map(Some)
+    }
+
+    /// Parses an `omlx_oqh` JSON object directly (supports standalone `omlx_oqh.json` files).
+    pub fn parse_from_object(oqh_val: &Value) -> Result<Self, ModelError> {
         let obj = oqh_val.as_object().ok_or_else(|| {
-            ModelError::UnsupportedFormat("config.json[\"omlx_oqh\"] must be a JSON object".into())
+            ModelError::UnsupportedFormat("omlx_oqh metadata must be a JSON object".into())
         })?;
         let version_u64 = obj.get("version").and_then(Value::as_u64).ok_or_else(|| {
-            ModelError::UnsupportedFormat(
-                "config.json[\"omlx_oqh\"].version missing or invalid".into(),
-            )
+            ModelError::UnsupportedFormat("omlx_oqh.version missing or invalid".into())
         })?;
         if version_u64 != 2 {
             return Err(ModelError::UnsupportedFormat(format!(
@@ -43,9 +46,7 @@ impl OqhConfig {
         let mut tensors = HashMap::new();
         if let Some(tensors_val) = obj.get("tensors") {
             let tmap = tensors_val.as_object().ok_or_else(|| {
-                ModelError::UnsupportedFormat(
-                    "config.json[\"omlx_oqh\"].tensors must be a JSON object".into(),
-                )
+                ModelError::UnsupportedFormat("omlx_oqh.tensors must be a JSON object".into())
             })?;
             for (prefix, entry) in tmap {
                 let code_str = entry.get("code").and_then(Value::as_str).ok_or_else(|| {
@@ -61,10 +62,10 @@ impl OqhConfig {
                 tensors.insert(prefix.clone(), code);
             }
         }
-        Ok(Some(Self {
+        Ok(Self {
             version: 2,
             tensors,
-        }))
+        })
     }
 
     /// Resolves the declared trellis code for `prefix`, trying raw and `language_model.` variants.

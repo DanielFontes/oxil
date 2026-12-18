@@ -423,7 +423,7 @@ fn build_affine_param(
 }
 
 #[inline]
-fn f32_to_bf16_rne(v: f32) -> u16 {
+pub(crate) fn f32_to_bf16_rne(v: f32) -> u16 {
     if v.is_nan() {
         return 0x7FC0;
     }
@@ -449,7 +449,7 @@ fn f32_to_f16_rne(v: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7C00;
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign;
     }
     if unbiased < -14 {
@@ -510,9 +510,23 @@ fn load_param_f32(bytes: &[u8], idx: usize, dt: RawDType, preserve_f16: bool) ->
     }
 }
 
-fn try_dequantize_affine_cpu_act(
+/// Parameters describing an affine quantized row table for zero-GPU small-batch CPU dequantization.
+pub(crate) struct CpuAffineSpec<'a> {
+    pub(crate) mode: &'a str,
+    pub(crate) bits: i32,
+    pub(crate) group_size: i32,
+    pub(crate) s_dt: RawDType,
+    pub(crate) b_dt: Option<RawDType>,
+    pub(crate) w_row_bytes: usize,
+    pub(crate) n_groups: usize,
+    pub(crate) preserve_f16: bool,
+}
+
+/// Dequantizes `1..=256` affine quantized rows on CPU directly into a BF16/F16 MLX tensor
+/// (zero `libmlx` Metal 3 compute launch during Direct Metal decode).
+pub(crate) fn try_dequantize_affine_cpu_raw(
     backend: &MlxBackend,
-    table: &MmapQuantizedTable,
+    spec: &CpuAffineSpec<'_>,
     n_rows: usize,
     w_buf: &[u8],
     s_buf: &[u8],
@@ -520,26 +534,31 @@ fn try_dequantize_affine_cpu_act(
     out_shape: Option<&[i32]>,
 ) -> Result<Option<Tensor>, ModelError> {
     if n_rows == 0
-        || n_rows > 256
-        || table.mode != "affine"
-        || !matches!(table.bits, 2 | 3 | 4 | 5 | 6 | 8)
-        || !matches!(table.group_size, 32 | 64 | 128)
-        || !matches!(table.scales.dtype(), RawDType::Bf16 | RawDType::F16)
+        || n_rows > 512
+        || spec.mode != "affine"
+        || !matches!(spec.bits, 2 | 3 | 4 | 5 | 6 | 8)
+        || !matches!(spec.group_size, 32 | 64 | 128)
+        || !matches!(spec.s_dt, RawDType::Bf16 | RawDType::F16)
     {
         return Ok(None);
     }
-    let b_dt = table.biases.as_ref().map(MmapTensor2D::dtype);
-    if let Some(dt) = b_dt
+    if let Some(dt) = spec.b_dt
         && !matches!(dt, RawDType::Bf16 | RawDType::F16)
     {
         return Ok(None);
     }
-    let gs = usize::try_from(table.group_size).unwrap_or(0);
-    let bits = usize::try_from(table.bits).unwrap_or(0);
-    let n_groups = table.scales.cols();
+    let gs = usize::try_from(spec.group_size).unwrap_or(0);
+    let bits = usize::try_from(spec.bits).unwrap_or(0);
+    let n_groups = spec.n_groups;
     let cols = n_groups.saturating_mul(gs);
-    let w_row_bytes = table.weight.row_bytes();
-    if cols == 0 || w_row_bytes * 8 != cols * bits {
+    let w_row_bytes = spec.w_row_bytes;
+    let sb_row_bytes = n_groups.saturating_mul(2);
+    if cols == 0
+        || w_row_bytes * 8 != cols * bits
+        || w_buf.len() != n_rows.saturating_mul(w_row_bytes)
+        || s_buf.len() != n_rows.saturating_mul(sb_row_bytes)
+        || (spec.b_dt.is_some() && b_buf.len() != n_rows.saturating_mul(sb_row_bytes))
+    {
         return Ok(None);
     }
     let total_elems = n_rows.saturating_mul(cols);
@@ -560,8 +579,9 @@ fn try_dequantize_affine_cpu_act(
         &target_shape_owned
     };
 
-    let s_dt = table.scales.dtype();
-    let emit_f16 = table.preserve_f16 && s_dt == RawDType::F16;
+    let s_dt = spec.s_dt;
+    let b_dt = spec.b_dt;
+    let emit_f16 = spec.preserve_f16 && s_dt == RawDType::F16;
     let pack = |v: f32| -> u16 {
         if emit_f16 {
             f32_to_f16_rne(v)
@@ -572,8 +592,8 @@ fn try_dequantize_affine_cpu_act(
     let mut out = vec![0u16; total_elems];
     for r in 0..n_rows {
         let wr = &w_buf[r * w_row_bytes..(r + 1) * w_row_bytes];
-        let sr = &s_buf[r * n_groups * 2..(r + 1) * n_groups * 2];
-        let br = b_dt.map(|_| &b_buf[r * n_groups * 2..(r + 1) * n_groups * 2]);
+        let sr = &s_buf[r * sb_row_bytes..(r + 1) * sb_row_bytes];
+        let br = b_dt.map(|_| &b_buf[r * sb_row_bytes..(r + 1) * sb_row_bytes]);
         let dst = &mut out[r * cols..(r + 1) * cols];
         if bits == 4 {
             for g in 0..n_groups {
@@ -620,6 +640,75 @@ fn try_dequantize_affine_cpu_act(
         final_shape,
         emit_f16,
     )?))
+}
+
+/// Decodes small-batch RAM-resident affine rows via zero-GPU CPU dequantization when eligible,
+/// falling back to `libmlx` `dequantize_affine` for unsupported layouts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_affine_ram_rows(
+    backend: &MlxBackend,
+    spec: &CpuAffineSpec<'_>,
+    n_rows: usize,
+    w_cols: usize,
+    w_dt: RawDType,
+    w_buf: &[u8],
+    s_buf: &[u8],
+    b_buf: &[u8],
+    out_shape: &[i32],
+) -> Result<Tensor, ModelError> {
+    if let Some(fast) =
+        try_dequantize_affine_cpu_raw(backend, spec, n_rows, w_buf, s_buf, b_buf, Some(out_shape))?
+    {
+        return Ok(fast);
+    }
+    let w_cat =
+        backend.tensor_from_raw_bytes(w_buf, &TensorShape::new(vec![n_rows, w_cols]), w_dt)?;
+    let s_cat = backend.tensor_from_raw_bytes(
+        s_buf,
+        &TensorShape::new(vec![n_rows, spec.n_groups]),
+        spec.s_dt,
+    )?;
+    let b_cat = match spec.b_dt {
+        Some(dt) => Some(backend.tensor_from_raw_bytes(
+            b_buf,
+            &TensorShape::new(vec![n_rows, spec.n_groups]),
+            dt,
+        )?),
+        None => None,
+    };
+    let flat = backend.dequantize_affine(
+        &w_cat,
+        &s_cat,
+        b_cat.as_ref(),
+        QuantArgs {
+            group_size: spec.group_size,
+            bits: spec.bits,
+            mode: spec.mode,
+        },
+    )?;
+    Ok(backend.reshape(&flat, out_shape)?)
+}
+
+fn try_dequantize_affine_cpu_act(
+    backend: &MlxBackend,
+    table: &MmapQuantizedTable,
+    n_rows: usize,
+    w_buf: &[u8],
+    s_buf: &[u8],
+    b_buf: &[u8],
+    out_shape: Option<&[i32]>,
+) -> Result<Option<Tensor>, ModelError> {
+    let spec = CpuAffineSpec {
+        mode: table.mode.as_str(),
+        bits: table.bits,
+        group_size: table.group_size,
+        s_dt: table.scales.dtype(),
+        b_dt: table.biases.as_ref().map(MmapTensor2D::dtype),
+        w_row_bytes: table.weight.row_bytes(),
+        n_groups: table.scales.cols(),
+        preserve_f16: table.preserve_f16,
+    };
+    try_dequantize_affine_cpu_raw(backend, &spec, n_rows, w_buf, s_buf, b_buf, out_shape)
 }
 
 fn dequantize_gathered(

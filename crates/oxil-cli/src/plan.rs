@@ -139,6 +139,7 @@ fn push_claude_env(
             ep.context_length.to_string(),
         ),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()),
+        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".to_owned()),
         ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_owned()),
         ("API_TIMEOUT_MS", "3600000".to_owned()),
     ] {

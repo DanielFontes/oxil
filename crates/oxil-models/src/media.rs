@@ -121,17 +121,42 @@ impl ProcessedMedia {
 
 /// Computes a deterministic BLAKE3 fingerprint for a [`MediaInput`] (used by `MediaCache`).
 ///
-/// For local file paths, also mixes file byte length and modification timestamp so overwritten
-/// files never serve stale cached visual embeddings.
+/// For local file paths, also mixes file byte length, modification timestamp, and Unix inode/ctime
+/// so overwritten files never serve stale cached visual embeddings.
 #[must_use]
 pub fn media_input_key(input: &MediaInput) -> [u8; 32] {
+    media_input_key_inner(input, true)
+}
+
+/// Validates local-path security policy BEFORE computing a deterministic BLAKE3 fingerprint so
+/// disabled local paths can never bypass policy via cache hits or probe local file existence.
+pub fn media_input_key_checked(
+    input: &MediaInput,
+    allow_local_paths: bool,
+) -> Result<[u8; 32], ModelError> {
+    let trimmed = input.source.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(ModelError::InvalidShape(
+            "remote HTTP(S) media URLs are disabled for local security; pass a base64 data URI or local file path".into(),
+        ));
+    }
+    if !allow_local_paths && crate::media_video::looks_like_local_path(trimmed) {
+        return Err(ModelError::InvalidShape(
+            "local media paths are disabled on non-loopback binds; pass a base64 data URI or start oxil-server with --allow-local-media".into(),
+        ));
+    }
+    Ok(media_input_key_inner(input, allow_local_paths))
+}
+
+fn media_input_key_inner(input: &MediaInput, allow_local_paths: bool) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(match input.kind {
         MediaKind::Image => b"oxil-media-v1:image:",
         MediaKind::Video => b"oxil-media-v1:video:",
     });
     hasher.update(input.source.as_bytes());
-    if let Some(path) = crate::media_video::resolve_local_path(&input.source)
+    if allow_local_paths
+        && let Some(path) = crate::media_video::resolve_local_path(&input.source)
         && let Ok(meta) = fs::metadata(&path)
     {
         hasher.update(&meta.len().to_le_bytes());
@@ -140,6 +165,13 @@ pub fn media_input_key(input: &MediaInput) -> [u8; 32] {
         {
             hasher.update(&dur.as_secs().to_le_bytes());
             hasher.update(&dur.subsec_nanos().to_le_bytes());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hasher.update(&meta.ino().to_le_bytes());
+            hasher.update(&meta.ctime().to_le_bytes());
+            hasher.update(&meta.ctime_nsec().to_le_bytes());
         }
     }
     *hasher.finalize().as_bytes()

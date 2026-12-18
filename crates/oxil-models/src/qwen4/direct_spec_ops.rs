@@ -19,7 +19,10 @@ use crate::qwen4::dflash_decode::{
 use crate::qwen4::dflash_selector::SelectedDraftPath;
 use crate::qwen4::direct_target::DirectVerifyState;
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
+use crate::qwen4::spec_calibrator::EdgeObs;
 use crate::qwen4::spec_tree::{SpecTreePlan, gather_tree_seq_3d, verify_greedy_tree};
+use crate::qwen4::spec_tree_builder::AdaptiveSpecTree;
+use crate::qwen4::spec_tree_stochastic::{verify_greedy_tree_observed, verify_stochastic_tree};
 use crate::qwen4::spec_verify::VerifyState;
 
 /// Owned tap buffer carried between verify/commit and the next `DFlash2` draft step.
@@ -96,6 +99,8 @@ pub(super) struct VerifiedBlock {
     pub(super) bonus_or_fix: TokenId,
     pub(super) target_hiddens: Option<Tensor>,
     pub(super) v_state: VerifyBackendState,
+    pub(super) edge_obs: Vec<EdgeObs>,
+    pub(super) verified_len: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +241,7 @@ pub(super) fn verify_block_direct_or_mlx(
     dflash: &DFlash2DraftModel,
     backend: &MlxBackend,
     tree_plan: &SpecTreePlan,
+    adaptive_tree: Option<&AdaptiveSpecTree>,
     draft_tokens: &[TokenId],
     draft_path: Option<&SelectedDraftPath>,
     target_cache: &mut Qwen4Cache,
@@ -250,74 +256,110 @@ pub(super) fn verify_block_direct_or_mlx(
     if let Some(dir) = model.try_forward_verify_direct(
         backend,
         &tree_plan.tokens,
-        tree_plan.trunk_len,
-        tree_plan.fork_idx,
+        &tree_plan.parents,
         target_cache,
         tap_layers,
         dflash.tap_mode(),
         need_logits,
         need_hidden,
     )? {
-        let (acc_t, n_idx, b_fix) =
+        let (acc_t, n_idx, b_fix, edge_obs) = if let Some(at) = adaptive_tree {
             if let (Some(cfg), Some(r), Some(logits)) = (sample_cfg, prng, dir.logits.as_ref()) {
-                let target_dists = SparseDist::from_tensor_rows_penalized(
+                let target_dists = SparseDist::from_tensor_rows_tree_penalized(
                     backend,
                     logits,
-                    tree_plan.tokens.len(),
+                    &at.plan.tokens,
+                    &at.plan.parents,
                     cfg,
                     seen_tokens,
-                    draft_tokens,
                 )?;
-                let (acc, fix) = if !cfg.is_greedy()
-                    && let Some(path) = draft_path
-                {
-                    verify_stochastic_chain(
-                        draft_tokens,
-                        &path.candidate_ids[..active_props],
-                        &path.q_rows[..active_props],
-                        &target_dists,
-                        r,
-                    )
-                } else {
-                    verify_stochastic_deterministic_chain(draft_tokens, &target_dists, r)
-                };
-                (
-                    draft_tokens[..acc].to_vec(),
-                    (0..=acc).collect::<Vec<usize>>(),
-                    fix,
-                )
+                let (out, obs) = verify_stochastic_tree(at, &target_dists, r)?;
+                (out.accepted_tokens, out.node_indices, out.bonus_or_fix, obs)
             } else {
                 let raw_ids: Vec<i32> = dir
                     .argmax_tokens
                     .iter()
                     .map(|&id| i32::try_from(id).unwrap_or(0))
                     .collect();
-                if tree_plan.has_fork() {
-                    let out = verify_greedy_tree(tree_plan, &raw_ids)?;
-                    (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
-                } else {
-                    let (acc, fix) = verify_greedy_chain(draft_tokens, &raw_ids)?;
-                    (
-                        draft_tokens[..acc].to_vec(),
-                        (0..=acc).collect::<Vec<usize>>(),
-                        fix,
-                    )
-                }
+                let (out, obs) = verify_greedy_tree_observed(at, &raw_ids)?;
+                (out.accepted_tokens, out.node_indices, out.bonus_or_fix, obs)
+            }
+        } else if let (Some(cfg), Some(r), Some(logits)) = (sample_cfg, prng, dir.logits.as_ref()) {
+            let target_dists = SparseDist::from_tensor_rows_penalized(
+                backend,
+                logits,
+                tree_plan.tokens.len(),
+                cfg,
+                seen_tokens,
+                draft_tokens,
+            )?;
+            let (acc, fix) = if !cfg.is_greedy()
+                && let Some(path) = draft_path
+            {
+                verify_stochastic_chain(
+                    draft_tokens,
+                    &path.candidate_ids[..active_props],
+                    &path.q_rows[..active_props],
+                    &target_dists,
+                    r,
+                )
+            } else {
+                verify_stochastic_deterministic_chain(draft_tokens, &target_dists, r)
             };
+            (
+                draft_tokens[..acc].to_vec(),
+                (0..=acc).collect::<Vec<usize>>(),
+                fix,
+                Vec::new(),
+            )
+        } else {
+            let raw_ids: Vec<i32> = dir
+                .argmax_tokens
+                .iter()
+                .map(|&id| i32::try_from(id).unwrap_or(0))
+                .collect();
+            if tree_plan.has_fork() {
+                let out = verify_greedy_tree(tree_plan, &raw_ids)?;
+                (
+                    out.accepted_tokens,
+                    out.node_indices,
+                    out.bonus_or_fix,
+                    Vec::new(),
+                )
+            } else {
+                let (acc, fix) = verify_greedy_chain(draft_tokens, &raw_ids)?;
+                (
+                    draft_tokens[..acc].to_vec(),
+                    (0..=acc).collect::<Vec<usize>>(),
+                    fix,
+                    Vec::new(),
+                )
+            }
+        };
         return Ok(VerifiedBlock {
             accepted_toks: acc_t,
             node_indices: n_idx,
             bonus_or_fix: b_fix,
             target_hiddens: dir.target_hiddens,
             v_state: VerifyBackendState::Direct(Box::new(dir.state)),
+            edge_obs,
+            verified_len: tree_plan.tokens.len(),
         });
     }
     sync_direct_qwen4()?;
-    let mlx_len = tree_plan.tokens.len().min(8);
-    let mlx_tokens = &tree_plan.tokens[..mlx_len];
-    let mlx_props = active_props.min(mlx_len.saturating_sub(1));
+    let use_tree = tree_plan.is_mlx_tree_compat() && model.can_verify_tree(target_cache);
+    let linear_fallback;
+    let mlx_props = active_props.min(7);
     let mlx_drafts = &draft_tokens[..mlx_props];
-    let use_tree = tree_plan.has_fork() && tree_plan.tokens.len() <= 8;
+    let mlx_tokens: &[TokenId] = if use_tree {
+        &tree_plan.tokens
+    } else {
+        let mut buf = Vec::with_capacity(1 + mlx_props);
+        buf.push(tree_plan.tokens[0]);
+        buf.extend_from_slice(mlx_drafts);
+        linear_fallback = buf;
+        &linear_fallback
+    };
     let (logits, target_hiddens, verify_state, maybe_taps) = if use_tree {
         model.forward_verify_tree_tapped(
             backend,
@@ -335,7 +377,24 @@ pub(super) fn verify_block_direct_or_mlx(
             dflash.tap_mode(),
         )?
     };
-    let (acc_t, n_idx, b_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng) {
+    let (acc_t, n_idx, b_fix, edge_obs) = if use_tree && let Some(at) = adaptive_tree {
+        if let (Some(cfg), Some(r)) = (sample_cfg, prng) {
+            let target_dists = SparseDist::from_tensor_rows_tree_penalized(
+                backend,
+                &logits,
+                &at.plan.tokens,
+                &at.plan.parents,
+                cfg,
+                seen_tokens,
+            )?;
+            let (out, obs) = verify_stochastic_tree(at, &target_dists, r)?;
+            (out.accepted_tokens, out.node_indices, out.bonus_or_fix, obs)
+        } else {
+            let raw_ids = backend.argmax_tokens(&logits)?;
+            let (out, obs) = verify_greedy_tree_observed(at, &raw_ids)?;
+            (out.accepted_tokens, out.node_indices, out.bonus_or_fix, obs)
+        }
+    } else if let (Some(cfg), Some(r)) = (sample_cfg, prng) {
         let target_dists = SparseDist::from_tensor_rows_penalized(
             backend,
             &logits,
@@ -361,11 +420,17 @@ pub(super) fn verify_block_direct_or_mlx(
             mlx_drafts[..acc].to_vec(),
             (0..=acc).collect::<Vec<usize>>(),
             fix,
+            Vec::new(),
         )
     } else if use_tree {
         let raw_ids = backend.argmax_tokens(&logits)?;
         let out = verify_greedy_tree(tree_plan, &raw_ids)?;
-        (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
+        (
+            out.accepted_tokens,
+            out.node_indices,
+            out.bonus_or_fix,
+            Vec::new(),
+        )
     } else {
         let raw_ids = backend.argmax_tokens(&logits)?;
         let (acc, fix) = verify_greedy_chain(mlx_drafts, &raw_ids)?;
@@ -373,6 +438,7 @@ pub(super) fn verify_block_direct_or_mlx(
             mlx_drafts[..acc].to_vec(),
             (0..=acc).collect::<Vec<usize>>(),
             fix,
+            Vec::new(),
         )
     };
     Ok(VerifiedBlock {
@@ -385,6 +451,8 @@ pub(super) fn verify_block_direct_or_mlx(
             taps: maybe_taps,
             used_tree: use_tree,
         },
+        edge_obs,
+        verified_len: mlx_tokens.len(),
     })
 }
 
@@ -393,7 +461,7 @@ pub(super) fn commit_block_direct_or_mlx(
     model: &Qwen4MoeModel,
     backend: &MlxBackend,
     target_cache: &mut Qwen4Cache,
-    tree_plan: &SpecTreePlan,
+    _tree_plan: &SpecTreePlan,
     v_state: VerifyBackendState,
     commit_indices: &[usize],
     tap_width_usize: usize,
@@ -438,8 +506,7 @@ pub(super) fn commit_block_direct_or_mlx(
                 )?;
             }
             if let Some(taps) = maybe_taps {
-                let kept_taps =
-                    gather_tree_seq_3d(backend, &taps, tree_plan, commit_indices, tap_width_i32)?;
+                let kept_taps = gather_tree_seq_3d(backend, &taps, commit_indices, tap_width_i32)?;
                 Ok(Some(PendingTaps::Tensor(kept_taps)))
             } else {
                 Ok(None)
@@ -466,8 +533,7 @@ pub(super) fn verify_single_direct_or_mlx(
     if let Some(dir) = model.try_forward_verify_direct(
         backend,
         &[cur_tok],
-        1,
-        0,
+        &[-1],
         target_cache,
         tap_layers,
         dflash.tap_mode(),

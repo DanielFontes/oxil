@@ -6,8 +6,7 @@ use crate::ModelError;
 use crate::qwen4::dflash_config::DFlashConfig;
 use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::spec_tree::{
-    DEPTH_DISCOUNT, SpecTreePlan, additive_spec_tree_enabled, build_additive_greedy_tree,
-    build_best_greedy_tree, choose_dynamic_k,
+    DEPTH_DISCOUNT, SpecTreePlan, build_best_greedy_tree, choose_dynamic_k,
 };
 use crate::weights::{LinearWeights, WeightStore};
 
@@ -18,12 +17,14 @@ pub(super) struct SelectedDraftPath {
     pub(super) tokens: Vec<TokenId>,
     /// Sorted unary top-`K` candidate IDs per proposal slot `[num_proposals][top_k]`.
     pub(super) candidate_ids: Vec<Vec<u32>>,
+    /// Raw unary logits aligned with `candidate_ids` `[num_proposals][top_k]`.
+    pub(super) unary_logits: Vec<Vec<f32>>,
+    /// Flattened `[num_proposals * top_k * top_k]` bilinear predecessor->successor transition matrix.
+    pub(super) pair_scores: Vec<f32>,
     /// Proposal probability distribution over `candidate_ids[slot]` (`one-hot` in greedy mode).
     pub(super) q_rows: Vec<Vec<f32>>,
     /// Optional 100% lossless adaptive 2-branch greedy verification tree (`L <= 8`).
     pub(super) greedy_tree: Option<SpecTreePlan>,
-    /// Optional non-truncating additive 2-branch greedy tree (`L = 9..=12`, full 7-token trunk).
-    pub(super) additive_tree: Option<SpecTreePlan>,
     /// MoE-aware lossless dynamic draft depth `k* in 2..=num_proposals`.
     pub(super) dynamic_k: usize,
 }
@@ -323,11 +324,6 @@ pub(super) fn walk_lattice(
 
     let greedy_tree =
         greedy.then(|| build_best_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots));
-    let additive_tree = if greedy && additive_spec_tree_enabled() {
-        build_additive_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots, 4)
-    } else {
-        None
-    };
     // At `temperature > 0.0`, `probs[chosen]` is a single sampled token's probability under a
     // flat distribution (e.g. 0.05..0.20 even when `p(x) == q(x)` and Leviathan acceptance is 100%).
     // Never pass sampled probabilities into `choose_dynamic_k`, or high-temp decode throttles to k=2!
@@ -340,9 +336,10 @@ pub(super) fn walk_lattice(
     SelectedDraftPath {
         tokens,
         candidate_ids: cand_ids.to_vec(),
+        unary_logits: unary_logits.to_vec(),
+        pair_scores: pair_scores.to_vec(),
         q_rows,
         greedy_tree,
-        additive_tree,
         dynamic_k,
     }
 }

@@ -371,4 +371,52 @@ std::unique_ptr<MlxArray> array_from_raw_bytes(
   }
 }
 
+std::int32_t array_append_rows_raw_bytes(
+    const MlxArray& table,
+    rust::Slice<const std::int32_t> rows,
+    rust::Vec<std::uint8_t>& out) {
+  const mx::array& a = table.inner;
+  if (!a.is_available() || !a.flags().row_contiguous) {
+    return -1;
+  }
+  const std::size_t nd = a.ndim();
+  if (nd != 1u && nd != 2u) {
+    return -1;
+  }
+  std::int32_t code = -1;
+  if (a.dtype() == mx::float32) {
+    code = 0;
+  } else if (a.dtype() == mx::bfloat16) {
+    code = 1;
+  } else if (a.dtype() == mx::float16) {
+    code = 2;
+  } else if (a.dtype() == mx::uint8) {
+    code = 3;
+  } else if (a.dtype() == mx::uint32) {
+    code = 4;
+  } else {
+    return -1;
+  }
+  const std::size_t n_rows = static_cast<std::size_t>(a.shape(0));
+  const std::size_t cols = (nd == 2u) ? static_cast<std::size_t>(a.shape(1)) : 1u;
+  const std::size_t row_bytes = cols * a.itemsize();
+  const auto* base = a.data<std::uint8_t>();
+  if (!base && row_bytes > 0u && !rows.empty()) {
+    return -1;
+  }
+  const std::size_t old_sz = out.size();
+  const std::size_t add_bytes = rows.size() * row_bytes;
+  out.reserve(old_sz + add_bytes);
+  for (std::int32_t r : rows) {
+    if (r < 0 || static_cast<std::size_t>(r) >= n_rows) {
+      throw std::out_of_range("row index out of bounds in array_append_rows_raw_bytes");
+    }
+    const auto* src = base + static_cast<std::size_t>(r) * row_bytes;
+    for (std::size_t i = 0; i < row_bytes; ++i) {
+      out.push_back(src[i]);
+    }
+  }
+  return code;
+}
+
 }  // namespace oxil::bridge

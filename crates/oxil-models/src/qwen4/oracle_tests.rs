@@ -697,11 +697,8 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
         let _ = model.forward(&backend, &prompt, &mut c_tree)?;
 
         let lin_logits = model.forward_verify_batch_oracle(&backend, &decode_toks, &mut c_lin)?;
-        let tree_plan = crate::qwen4::spec_tree::SpecTreePlan {
-            tokens: decode_toks.clone(),
-            trunk_len: 5,
-            fork_idx: 0,
-        };
+        let tree_plan =
+            crate::qwen4::spec_tree::SpecTreePlan::two_branch(decode_toks.clone(), 5, 0);
         let (tree_logits, _, _, _) = model.forward_verify_tree_tapped(
             &backend,
             &tree_plan,
@@ -735,8 +732,7 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
             .try_forward_verify_direct(
                 &backend,
                 &tree_plan.tokens,
-                tree_plan.trunk_len,
-                tree_plan.fork_idx,
+                &tree_plan.parents,
                 &mut c_dir_tree,
                 &[],
                 crate::qwen4::DFlashTapMode::LayerOutputMean,

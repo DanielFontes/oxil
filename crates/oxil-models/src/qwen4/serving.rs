@@ -81,9 +81,46 @@ impl Qwen4MoeModel {
         mtp: Option<&MtpDraftModel>,
         dflash: Option<&DFlash2DraftModel>,
     ) -> Result<ServingPrefillOutput, ModelError> {
+        self.prefill_for_serving_checked(
+            backend,
+            model_id,
+            chunks,
+            store,
+            kv_mode,
+            mtp,
+            dflash,
+            |_| Ok(()),
+        )
+    }
+
+    /// Adaptive serving prefill with an optional per-chunk memory-pressure callback invoked after
+    /// each recorded chunk (allowing the engine to evict RAM or cleanly abort prefill before
+    /// crossing Metal's working-set ceiling on compact 24 GB Macs).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn prefill_for_serving_checked<F>(
+        &self,
+        backend: &MlxBackend,
+        model_id: &str,
+        chunks: &[&[TokenId]],
+        store: &mut HypicStore,
+        kv_mode: KvQuantMode,
+        mtp: Option<&MtpDraftModel>,
+        dflash: Option<&DFlash2DraftModel>,
+        mut on_chunk_done: F,
+    ) -> Result<ServingPrefillOutput, ModelError>
+    where
+        F: FnMut(&mut HypicStore) -> Result<(), ModelError>,
+    {
         if chunks.is_empty() {
             return Err(ModelError::InvalidShape("chunks must not be empty".into()));
         }
+        let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+        let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+        let hypic_ram_budget = if tight_ws {
+            64 * 1024 * 1024
+        } else {
+            256 * 1024 * 1024
+        };
         let mut plan = store.plan(model_id, chunks);
         if let Some(last) = plan.last_mut()
             && last.mode != ChunkReuseMode::FullPrefill
@@ -116,9 +153,10 @@ impl Qwen4MoeModel {
                 ring.materialize(backend)?;
             }
             if store.has_ssd_tier() {
-                let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                let _ = store.evict_ram_to_budget(hypic_ram_budget);
             }
             backend.clear_cache();
+            on_chunk_done(store)?;
             let mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
             return self.finish_serving_prefill(
                 backend,
@@ -154,7 +192,16 @@ impl Qwen4MoeModel {
         });
         let mut report = empty_report(planned_tokens);
         let prefix_end = if prefix_count > 0 {
-            self.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?
+            let end =
+                self.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?;
+            if end > 0 {
+                cache.materialize(backend)?;
+                if store.has_ssd_tier() && hydrated > 0 {
+                    let _ = store.evict_ram_to_budget(hypic_ram_budget);
+                }
+                backend.clear_cache();
+            }
+            end
         } else {
             0
         };
@@ -176,7 +223,15 @@ impl Qwen4MoeModel {
             let chunk_tokens = chunks[idx];
             let (content_hash, chain_hash) = hashes[idx];
             let is_last = idx + 1 == chunks.len();
-            let is_prefix_only = idx == 0
+            // Decide BEFORE running `record_chunk_streamed` whether this chunk will be persisted
+            // so tight 24 GB Macs running `--no-ssd-cache` beyond 4K skip QSA/GDN capture entirely.
+            let allow_ram_only = store.has_ssd_tier()
+                || !tight_ws
+                || running_tokens.saturating_add(chunk_tokens.len()) <= 4_096;
+            let should_cache =
+                allow_ram_only && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
+            let is_prefix_only = !should_cache
+                || idx == 0
                 || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
                 || (is_last && chunk_tokens.len() <= cfg.seam_tokens * 2);
 
@@ -187,6 +242,7 @@ impl Qwen4MoeModel {
                 StreamRecordOpts {
                     seam_tokens: cfg.seam_tokens,
                     is_prefix_only,
+                    capture_qsa: should_cache,
                     decay_threshold: cfg.decay_threshold,
                     kv_mode,
                     chunk_start_global: running_tokens,
@@ -200,8 +256,6 @@ impl Qwen4MoeModel {
             running_tokens += chunk_tokens.len();
             report.recomputed_tokens += chunk_tokens.len();
 
-            // Skip persisting tiny trailing generation prompts (e.g. `<|im_start|>assistant\n<think>`).
-            let should_cache = !is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS;
             if should_cache {
                 let (ple_conv_state_end, ple_token_history_end) =
                     extract_ple_state(&cache, self.ple_layer_index());
@@ -228,12 +282,13 @@ impl Qwen4MoeModel {
                 store.insert_chunk_checked(entry, Some(boundary))?;
                 recorded_chunks += 1;
                 if store.has_ssd_tier() {
-                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                    let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 }
             }
             if is_last {
                 last_hidden = Some(hidden);
-            } else if running_tokens > 0
+            } else if !tight_ws
+                && running_tokens > 0
                 && (idx + 2 == chunks.len() || (idx + 3 == chunks.len() && running_tokens >= 4_096))
             {
                 cache.materialize(backend)?;
@@ -250,6 +305,12 @@ impl Qwen4MoeModel {
                     dflash_snap: dflash_ring.as_ref().map(DFlashKvRing::snapshot),
                 });
             }
+            if tight_ws {
+                backend.clear_cache();
+            }
+            if !is_last {
+                on_chunk_done(store)?;
+            }
         }
         cache.materialize(backend)?;
         if let Some(ms) = mtp_state.as_ref() {
@@ -259,7 +320,7 @@ impl Qwen4MoeModel {
             ring.materialize(backend)?;
         }
         if store.has_ssd_tier() {
-            let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+            let _ = store.evict_ram_to_budget(hypic_ram_budget);
         }
         backend.clear_cache();
         prof.dump(running_tokens);

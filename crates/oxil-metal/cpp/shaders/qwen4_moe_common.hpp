@@ -30,7 +30,7 @@ struct Q4MoeParams {
   uint norm_topk_prob;
   uint gu_q4_fast;
   uint dn_q4_fast;
-  uint pad2;
+  uint skip_shared;
 };
 
 inline OxilActT q4_moe_swiglu_val(float g_s, float u_s) {
@@ -52,16 +52,17 @@ kernel void oxil_q4_moe_route_pack_256(
     device OxilActT* sh_gate_out [[buffer(6)]],
     device uint* indirect_args [[buffer(7)]],
     constant Q4MoeParams& p [[buffer(8)]],
+    device uint* meta_big16 [[buffer(9)]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint tid = sg * 32u + lane;
   const uint total = p.L * p.TOPK;
   const uint rl_stride = p.NE + p.has_packed_sg;
 
-  threadgroup uint raw_exp[128];
-  threadgroup float raw_w[128];
-  threadgroup uint sorted_exp[128];
-  threadgroup uint sorted_orig[128];
+  threadgroup uint raw_exp[256];
+  threadgroup float raw_w[256];
+  threadgroup uint sorted_exp[256];
+  threadgroup uint sorted_orig[256];
 
   for (uint tok = sg; tok < p.L; tok += 8u) {
     const device OxilActT* row = router_logits + size_t(tok) * size_t(rl_stride);
@@ -118,7 +119,17 @@ kernel void oxil_q4_moe_route_pack_256(
       }
       if (lane == 0u) {
         const float sp = (gb > -1e29f) ? gb : 0.0f;
-        const uint si = (gb > -1e29f) ? gbi : 0u;
+        uint si = gbi;
+        if (!(gb > -1e29f)) {
+          si = j;
+          for (uint cand = 0u; cand < p.TOPK; ++cand) {
+            bool used = false;
+            for (uint prev = 0u; prev < j; ++prev) {
+              if (raw_exp[tok * p.TOPK + prev] == cand) { used = true; break; }
+            }
+            if (!used) { si = cand; break; }
+          }
+        }
         raw_exp[tok * p.TOPK + j] = si;
         raw_w[tok * p.TOPK + j] = sp;
         w_sum += sp;
@@ -152,43 +163,52 @@ kernel void oxil_q4_moe_route_pack_256(
     const uint k_slot = orig % p.TOPK;
     slot_info[tid * 2u] = tok;
     slot_info[tid * 2u + 1u] = k_slot;
-    slot_info[256u + tok * p.TOPK + k_slot] = tid;
-    slot_info[384u + tok * p.TOPK + k_slot] = sorted_exp[tid];
+    slot_info[512u + tok * p.TOPK + k_slot] = tid;
+    slot_info[768u + tok * p.TOPK + k_slot] = sorted_exp[tid];
     slot_w[tid] = raw_w[orig];
   }
   if (tid == 0u) {
-    uint u_s = 0u, u_b = 0u, s = 0u;
-    if (p.L <= 2u) {
-      meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
-    } else if (p.L <= 8u) {
-      meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
-    } else {
-      const uint c0 = p.L / 2u, c1 = p.L - c0;
-      meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u;      meta_big[2] = c0;
-      meta_big[3] = 0xFFFFFFFFu; meta_big[4] = 128u + c0; meta_big[5] = c1;
-      u_b = 2u;
+    constexpr uint MAX_BIG = OXIL_Q4_BF16_MMA ? 16u : 8u;
+    uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
+    if (p.skip_shared == 0u) {
+      for (uint off = 0u; off < p.L; ) {
+        const uint c = min(p.L - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = 0xFFFFFFFFu; meta_small[u_s * 3u + 1u] = 256u + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = 0xFFFFFFFFu; meta_big[u_b * 3u + 1u] = 256u + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = 0xFFFFFFFFu; meta_big16[u_b16 * 3u + 1u] = 256u + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
+      }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
       uint cnt = 1u;
       while (s + cnt < total && sorted_exp[s + cnt] == e) cnt += 1u;
-      if (cnt <= 2u) {
-        meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s; meta_small[u_s * 3u + 2u] = cnt; u_s += 1u;
-      } else if (cnt <= 8u) {
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s; meta_big[u_b * 3u + 2u] = cnt; u_b += 1u;
-      } else {
-        const uint c0 = cnt / 2u, c1 = cnt - c0;
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s;      meta_big[u_b * 3u + 2u] = c0; u_b += 1u;
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + c0; meta_big[u_b * 3u + 2u] = c1; u_b += 1u;
+      for (uint off = 0u; off < cnt; ) {
+        const uint c = min(cnt - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
       s += cnt;
     }
-    meta_small[128u * 3u] = u_s;
-    meta_big[47u * 3u] = u_b;
+    meta_small[257u * 3u] = u_s;
+    meta_big[95u * 3u] = u_b;
+    meta_big16[35u * 3u] = u_b16;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
-    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 7u) / 8u; indirect_args[5] = u_b;
+    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
     indirect_args[9] = 1u; indirect_args[10] = (p.H + 31u) / 32u; indirect_args[11] = u_b;
+    indirect_args[12] = 1u; indirect_args[13] = (p.NI + 15u) / 16u; indirect_args[14] = u_b16;
+    indirect_args[15] = 1u; indirect_args[16] = (p.H + 31u) / 32u; indirect_args[17] = u_b16;
   }
 }
 
@@ -204,6 +224,7 @@ kernel void oxil_q4_moe_route_pack(
     device OxilActT* sh_gate_out [[buffer(6)]],
     device uint* indirect_args [[buffer(7)]],
     constant Q4MoeParams& p [[buffer(8)]],
+    device uint* meta_big16 [[buffer(9)]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint tid = sg * 32u + lane;
@@ -211,10 +232,10 @@ kernel void oxil_q4_moe_route_pack(
   const uint rl_stride = p.NE + p.has_packed_sg;
 
   threadgroup float tg_vals[8 * 512];
-  threadgroup uint raw_exp[128];
-  threadgroup float raw_w[128];
-  threadgroup uint sorted_exp[128];
-  threadgroup uint sorted_orig[128];
+  threadgroup uint raw_exp[256];
+  threadgroup float raw_w[256];
+  threadgroup uint sorted_exp[256];
+  threadgroup uint sorted_orig[256];
 
   for (uint tok = sg; tok < p.L; tok += 8u) {
     const device OxilActT* row = router_logits + size_t(tok) * size_t(rl_stride);
@@ -252,7 +273,17 @@ kernel void oxil_q4_moe_route_pack(
       const uint gbi = simd_max((has && bv == gb) ? bi : 0u);
       if (lane == 0u) {
         const float sp = (gb > -1e29f) ? gb : 0.0f;
-        const uint si = (gb > -1e29f) ? gbi : 0u;
+        uint si = gbi;
+        if (!(gb > -1e29f)) {
+          si = j;
+          for (uint cand = 0u; cand < p.TOPK; ++cand) {
+            bool used = false;
+            for (uint prev = 0u; prev < j; ++prev) {
+              if (raw_exp[tok * p.TOPK + prev] == cand) { used = true; break; }
+            }
+            if (!used) { si = cand; break; }
+          }
+        }
         if (gb > -1e29f) sv[gbi] = -1e30f;
         raw_exp[tok * p.TOPK + j] = si;
         raw_w[tok * p.TOPK + j] = sp;
@@ -288,63 +319,58 @@ kernel void oxil_q4_moe_route_pack(
     const uint k_slot = orig % p.TOPK;
     slot_info[tid * 2u] = tok;
     slot_info[tid * 2u + 1u] = k_slot;
-    slot_info[256u + tok * p.TOPK + k_slot] = tid;
-    slot_info[384u + tok * p.TOPK + k_slot] = sorted_exp[tid];
+    slot_info[512u + tok * p.TOPK + k_slot] = tid;
+    slot_info[768u + tok * p.TOPK + k_slot] = sorted_exp[tid];
     slot_w[tid] = raw_w[orig];
   }
   if (tid == 0u) {
-    uint u_s = 0u, u_b = 0u, s = 0u;
-    if (p.L <= 2u) {
-      meta_small[0] = 0xFFFFFFFFu;
-      meta_small[1] = 128u;
-      meta_small[2] = p.L;
-      u_s = 1u;
-    } else if (p.L <= 8u) {
-      meta_big[0] = 0xFFFFFFFFu;
-      meta_big[1] = 128u;
-      meta_big[2] = p.L;
-      u_b = 1u;
-    } else {
-      const uint c0 = p.L / 2u;
-      const uint c1 = p.L - c0;
-      meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u;      meta_big[2] = c0;
-      meta_big[3] = 0xFFFFFFFFu; meta_big[4] = 128u + c0; meta_big[5] = c1;
-      u_b = 2u;
+    constexpr uint MAX_BIG = OXIL_Q4_BF16_MMA ? 16u : 8u;
+    uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
+    if (p.skip_shared == 0u) {
+      for (uint off = 0u; off < p.L; ) {
+        const uint c = min(p.L - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = 0xFFFFFFFFu; meta_small[u_s * 3u + 1u] = 256u + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = 0xFFFFFFFFu; meta_big[u_b * 3u + 1u] = 256u + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = 0xFFFFFFFFu; meta_big16[u_b16 * 3u + 1u] = 256u + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
+      }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
       uint cnt = 1u;
       while (s + cnt < total && sorted_exp[s + cnt] == e) cnt += 1u;
-      if (cnt <= 2u) {
-        meta_small[u_s * 3u + 0u] = e;
-        meta_small[u_s * 3u + 1u] = s;
-        meta_small[u_s * 3u + 2u] = cnt;
-        u_s += 1u;
-      } else if (cnt <= 8u) {
-        meta_big[u_b * 3u + 0u] = e;
-        meta_big[u_b * 3u + 1u] = s;
-        meta_big[u_b * 3u + 2u] = cnt;
-        u_b += 1u;
-      } else {
-        const uint c0 = cnt / 2u;
-        const uint c1 = cnt - c0;
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s;      meta_big[u_b * 3u + 2u] = c0; u_b += 1u;
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + c0; meta_big[u_b * 3u + 2u] = c1; u_b += 1u;
+      for (uint off = 0u; off < cnt; ) {
+        const uint c = min(cnt - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
       s += cnt;
     }
-    meta_small[128u * 3u] = u_s;
-    meta_big[47u * 3u] = u_b;
+    meta_small[257u * 3u] = u_s;
+    meta_big[95u * 3u] = u_b;
+    meta_big16[35u * 3u] = u_b16;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
-    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 7u) / 8u; indirect_args[5] = u_b;
+    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
     indirect_args[9] = 1u; indirect_args[10] = (p.H + 31u) / 32u; indirect_args[11] = u_b;
+    indirect_args[12] = 1u; indirect_args[13] = (p.NI + 15u) / 16u; indirect_args[14] = u_b16;
+    indirect_args[15] = 1u; indirect_args[16] = (p.H + 31u) / 32u; indirect_args[17] = u_b16;
   }
 }
 
-// Launch 3b (Indirect, L >= 3): ZERO-TG-barrier SG-private BM=8 BN=32 (16 rows/SG, 2 accs/SG) MMA down_proj!
-// 4.6 KB SRAM -> 7 TGs/core, 2x fewer TGs, 2x act reuse, ZERO `threadgroup_barrier`!
-// Grid: {1, ceil(H/32), u_b}, TG: {64, 1, 1}.
+// Launch 3b (Indirect, L >= 3): High-occupancy WN=4 1-acc/SG BM=8 BN=32 MMA down_proj (`cnt = 3..=8`).
+// 6.9 KB SRAM, cooperative 128-thread `act` max-scan, double-buffered shared `x_s`, ZERO Apple7 2-acc spill!
+// Grid: {1, ceil(H/32), u_b}, TG: {128, 1, 1}.
 kernel void oxil_q4_moe_down_big(
     const device OxilActT* act [[buffer(0)]],
     const device uint8_t* rt_w [[buffer(1)]],
@@ -361,144 +387,111 @@ kernel void oxil_q4_moe_down_big(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u;
   const uint u = tgp.z;
-  if (u >= meta_big[47u * 3u]) return;
+  if (u >= meta_big[95u * 3u]) return;
   const uint expert = meta_big[u * 3u + 0u];
   const bool is_shared = (expert == 0xFFFFFFFFu);
   const uint start = meta_big[u * 3u + 1u];
   const uint count = meta_big[u * 3u + 2u];
-  const uint h_base = tgp.y * 32u + sg * 16u;
+  const uint tid = sg * 32u + lane;
+  const uint h_sg = tgp.y * 32u + sg * 8u;
   const uint wr_loc = lane >> 2u, wc16 = lane & 3u;
-  const uint out_col0 = h_base + wr_loc;
-  const uint out_col1 = h_base + 8u + wr_loc;
-  const bool col_ok0 = (out_col0 < p.H);
-  const bool col_ok1 = (out_col1 < p.H);
+  const uint out_col = h_sg + wr_loc;
+  const bool col_ok = (out_col < p.H);
   const size_t e_base = is_shared ? 0u : size_t(expert) * size_t(p.H);
-  const size_t row0 = e_base + size_t(col_ok0 ? out_col0 : 0u);
-  const size_t row1 = e_base + size_t(col_ok1 ? out_col1 : 0u);
+  const size_t row = e_base + size_t(col_ok ? out_col : 0u);
+  const uint xr = tid >> 4u, xc4 = (tid & 15u) * 4u;
 
   alignas(16) threadgroup OxilQ4MmaT x_s[2 * 8 * X_STRIDE];
-  alignas(16) threadgroup OxilQ4MmaT w_s[2 * 8 * W_STRIDE];
-  threadgroup OxilQ4MmaT* my_xs = x_s + sg * (8u * X_STRIDE);
+  alignas(16) threadgroup OxilQ4MmaT w_s[4 * 8 * W_STRIDE];
   threadgroup OxilQ4MmaT* my_ws = w_s + sg * (8u * W_STRIDE);
-  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-  const uint xr = wr_loc, xc16 = wc16 * 16u;
 #if !OXIL_Q4_BF16_MMA
-  float my_x_inv = 0.0f, my_x_unscale = 0.0f;
+  threadgroup float x_inv[8], x_unscale[8];
   {
     float mx = 0.0f;
     if (xr < count) {
-      const device OxilActT* ap = act + size_t(start + xr) * size_t(p.NI) + size_t(xc16);
+      const device OxilActT* ap = act + size_t(start + xr) * size_t(p.NI) + size_t(xc4);
       for (uint k_base = 0u; k_base < p.NI; k_base += BK) {
-        const float4 m0 = metal::max(metal::abs(q4_act_ld4(ap + k_base)), metal::abs(q4_act_ld4(ap + k_base + 4u)));
-        const float4 m1 = metal::max(metal::abs(q4_act_ld4(ap + k_base + 8u)), metal::abs(q4_act_ld4(ap + k_base + 12u)));
-        const float4 fm = metal::max(m0, m1);
-        mx = metal::max(mx, metal::max(metal::max(fm.x, fm.y), metal::max(fm.z, fm.w)));
+        const float4 fv = metal::abs(q4_act_ld4(ap + size_t(k_base)));
+        mx = metal::max(mx, metal::max(metal::max(fv.x, fv.y), metal::max(fv.z, fv.w)));
       }
     }
-    mx = metal::max(mx, simd_shuffle_xor(mx, 1));
-    mx = metal::max(mx, simd_shuffle_xor(mx, 2));
-    my_x_inv = (xr < count && mx > 1e-30f) ? (1024.0f / mx) : 0.0f;
-    my_x_unscale = (xr < count && mx > 1e-30f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    mx = q4_half_simd_max(mx);
+    if ((tid & 15u) == 0u) {
+      x_inv[xr] = (xr < count && mx > 1e-30f) ? (1024.0f / mx) : 0.0f;
+      x_unscale[xr] = (xr < count && mx > 1e-30f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
 
   const bool wf16 = (is_shared ? p.sh_f16 : p.rt_f16) != 0u;
-  threadgroup vec<OxilQ4MmaT, 4>* xd =
-      reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_xs + xr * X_STRIDE + xc16);
   threadgroup vec<OxilQ4MmaT, 4>* wd =
-      reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + xc16);
+      reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + wc16 * 16u);
+  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+  uint buf = 0u;
   for (uint k_base = 0u; k_base < p.NI; k_base += BK) {
+    threadgroup OxilQ4MmaT* cur_xs = x_s + buf * (8u * X_STRIDE);
+    threadgroup vec<OxilQ4MmaT, 4>* xd =
+        reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4);
     if (xr < count) {
-      const device OxilActT* ap = act + size_t(start + xr) * size_t(p.NI) + size_t(k_base + xc16);
-      const float4 f0 = q4_act_ld4(ap), f1 = q4_act_ld4(ap + 4u);
-      const float4 f2 = q4_act_ld4(ap + 8u), f3 = q4_act_ld4(ap + 12u);
+      const device OxilActT* ap = act + size_t(start + xr) * size_t(p.NI) + size_t(k_base + xc4);
 #if !OXIL_Q4_BF16_MMA
-      xd[0] = half4(f0 * my_x_inv); xd[1] = half4(f1 * my_x_inv);
-      xd[2] = half4(f2 * my_x_inv); xd[3] = half4(f3 * my_x_inv);
+      xd[0] = half4(q4_act_ld4(ap) * x_inv[xr]);
+#elif !OXIL_ACT_F16
+      xd[0] = reinterpret_cast<const device bfloat4*>(ap)[0];
 #else
-      xd[0] = bfloat4(f0); xd[1] = bfloat4(f1); xd[2] = bfloat4(f2); xd[3] = bfloat4(f3);
+      xd[0] = bfloat4(q4_act_ld4(ap));
 #endif
     } else {
-      xd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); xd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
-      xd[2] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); xd[3] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+      xd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
     }
-
-    #define LOAD_W_ROW(ROW, OK) \
-      if (OK) { \
-        if (is_shared) { \
-          const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_S) / 8u, ng = size_t(p.NI / uint(OXIL_GS_S)); \
-          const uint g = (k_base + xc16) / uint(OXIL_GS_S); \
-          q4_dequant16_sram<OXIL_BITS_S>( \
-              sh_w + (ROW) * rb + size_t(k_base + xc16) * size_t(OXIL_BITS_S) / 8u, \
-              w16_ld(sh_s[(ROW) * ng + size_t(g)], wf16), w16_ld(sh_b[(ROW) * ng + size_t(g)], wf16), wd); \
-        } else { \
-          const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_R) / 8u, ng = size_t(p.NI / uint(OXIL_GS_R)); \
-          const uint g = (k_base + xc16) / uint(OXIL_GS_R); \
-          q4_dequant16_sram<OXIL_BITS_R>( \
-              rt_w + (ROW) * rb + size_t(k_base + xc16) * size_t(OXIL_BITS_R) / 8u, \
-              w16_ld(rt_s[(ROW) * ng + size_t(g)], wf16), w16_ld(rt_b[(ROW) * ng + size_t(g)], wf16), wd); \
-        } \
-      } else { \
-        wd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); \
-        wd[2] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[3] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); \
+    if (col_ok) {
+      const uint k0 = k_base + wc16 * 16u;
+      if (is_shared) {
+        const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_S) / 8u, ng = size_t(p.NI / uint(OXIL_GS_S));
+        const uint g = k0 / uint(OXIL_GS_S);
+        q4_dequant16_sram<OXIL_BITS_S>(
+            sh_w + row * rb + size_t(k0) * size_t(OXIL_BITS_S) / 8u,
+            w16_ld(sh_s[row * ng + size_t(g)], wf16), w16_ld(sh_b[row * ng + size_t(g)], wf16), wd);
+      } else {
+#if OXIL_BITS_R == 0
+        q4_dequant16_sram<0>(
+            rt_w + (row * size_t(p.NI) + size_t(k0)) * 2u, 0.0f, 0.0f, wd, wf16);
+#else
+        const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_R) / 8u, ng = size_t(p.NI / uint(OXIL_GS_R));
+        const uint g = k0 / uint(OXIL_GS_R);
+        q4_dequant16_sram<OXIL_BITS_R>(
+            rt_w + row * rb + size_t(k0) * size_t(OXIL_BITS_R) / 8u,
+            w16_ld(rt_s[row * ng + size_t(g)], wf16), w16_ld(rt_b[row * ng + size_t(g)], wf16), wd);
+#endif
       }
-
-    LOAD_W_ROW(row0, col_ok0);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      wd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+      wd[2] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[3] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
       OxilQ4Sgm xm, wm;
-      simdgroup_load(xm, my_xs + uint(c) * 8u, X_STRIDE);
+      simdgroup_load(xm, cur_xs + uint(c) * 8u, X_STRIDE);
       simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc0, xm, wm, acc0);
+      simdgroup_multiply_accumulate(acc, xm, wm, acc);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    LOAD_W_ROW(row1, col_ok1);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      OxilQ4Sgm xm, wm;
-      simdgroup_load(xm, my_xs + uint(c) * 8u, X_STRIDE);
-      simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc1, xm, wm, acc1);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    #undef LOAD_W_ROW
+    buf ^= 1u;
   }
 
   threadgroup float* my_o = reinterpret_cast<threadgroup float*>(my_ws);
-  simdgroup_store(acc0, my_o, 8u);
+  simdgroup_store(acc, my_o, 8u);
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint m = e >> 3u;
-    const uint col = h_base + (e & 7u);
-#if !OXIL_Q4_BF16_MMA
-    const float sc_m = simd_shuffle(my_x_unscale, ushort(m * 4u));
-#endif
+    const uint col = h_sg + (e & 7u);
     if (m < count && col < p.H) {
 #if !OXIL_Q4_BF16_MMA
-      out_slots[size_t(start + m) * size_t(p.H) + size_t(col)] = act_st(my_o[e] * sc_m);
-#else
-      out_slots[size_t(start + m) * size_t(p.H) + size_t(col)] = act_st(my_o[e]);
-#endif
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  simdgroup_store(acc1, my_o, 8u);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = lane; e < 64u; e += 32u) {
-    const uint m = e >> 3u;
-    const uint col = h_base + 8u + (e & 7u);
-#if !OXIL_Q4_BF16_MMA
-    const float sc_m = simd_shuffle(my_x_unscale, ushort(m * 4u));
-#endif
-    if (m < count && col < p.H) {
-#if !OXIL_Q4_BF16_MMA
-      out_slots[size_t(start + m) * size_t(p.H) + size_t(col)] = act_st(my_o[e] * sc_m);
+      out_slots[size_t(start + m) * size_t(p.H) + size_t(col)] = act_st(my_o[e] * x_unscale[m]);
 #else
       out_slots[size_t(start + m) * size_t(p.H) + size_t(col)] = act_st(my_o[e]);
 #endif
@@ -519,13 +512,13 @@ kernel void oxil_q4_moe_combine(
     uint tid [[thread_index_in_threadgroup]]) {
   const uint tok = tgp.y, h = tgp.x * 256u + tid;
   if (tok >= p.L || h >= p.H) return;
-  const device uint* my_slots = slot_info + 256u + tok * p.TOPK;
+  const device uint* my_slots = slot_info + 512u + tok * p.TOPK;
   float acc = 0.0f;
   for (uint k = 0u; k < p.TOPK; ++k) {
     const uint s = my_slots[k];
     acc += act_ld(act_st(act_ld(out_slots[size_t(s) * size_t(p.H) + size_t(h)]) * slot_w[s]));
   }
-  const float sh_v = act_ld(out_slots[size_t(128u + tok) * size_t(p.H) + size_t(h)]);
+  const float sh_v = act_ld(out_slots[size_t(256u + tok) * size_t(p.H) + size_t(h)]);
   const float g = act_ld(sh_gate[tok]);
   const float gate = act_ld(act_st(oxil_sigmoid(g)));
   mlp_out[size_t(tok) * size_t(p.H) + size_t(h)] = act_st(act_ld(act_st(acc)) + act_ld(act_st(gate * sh_v)));

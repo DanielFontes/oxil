@@ -117,6 +117,13 @@ impl MlxBackend {
         ffi::raw::reset_peak_memory();
     }
 
+    /// Thread-safe live read of `libmlx`'s active GPU allocation bytes (callable from `/health`
+    /// while the Metal worker is mid-prefill or mid-decode).
+    #[must_use]
+    pub fn live_active_memory_bytes() -> ByteBudget {
+        ByteBudget(ffi::raw::active_memory_bytes())
+    }
+
     /// Initializes the Metal `libmlx` backend after verifying C++ ABI compatibility and GPU availability.
     pub fn new() -> Result<Self, BackendError> {
         let _ = mlx_abi::enforce_mlx_abi()?;

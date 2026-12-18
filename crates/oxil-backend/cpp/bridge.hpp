@@ -258,5 +258,9 @@ std::unique_ptr<MlxArray> op_rel_l2_diff_tensor(const MlxArray& approx, const Ml
 double op_kl_divergence_last_token(const MlxArray& approx_logits, const MlxArray& ref_logits);
 rust::Vec<std::uint64_t> op_logits_tail_pruned(
     const MlxArray& logits, float cutoff_delta, std::int32_t top_k);
+rust::Vec<std::uint64_t> op_logits_tail_pruned_per_row(
+    const MlxArray& logits,
+    rust::Slice<const float> cutoffs,
+    rust::Slice<const std::int32_t> top_ks);
 
 }  // namespace oxil::bridge

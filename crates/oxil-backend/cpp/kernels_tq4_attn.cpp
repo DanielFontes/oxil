@@ -77,7 +77,7 @@ const std::string kTq4AttnP1Src = R"(
 
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = (HAS_SPARSE == 1) ? top_blocks[blk_base + size_t(bi)] : bi;
-    if (blk < 0 || (has_fork && blk >= complete_blks)) continue;
+    if (blk < 0 || blk >= complete_blks) continue;
     for (uint u = tid; u < U32_PER_BLK; u += 256u) {
       const size_t idx_u32 = size_t(blk) * size_t(U32_PER_BLK) + size_t(u);
       ((threadgroup uint32_t*)kc)[u] = ((const device uint32_t*)kc_head)[idx_u32];
