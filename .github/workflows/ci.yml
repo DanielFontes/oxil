@@ -20,7 +20,14 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install MLX C++ library
-        run: brew install mlx
+        run: |
+          brew update
+          if brew list --formula mlx >/dev/null 2>&1; then
+            brew upgrade mlx || true
+          else
+            brew install mlx
+          fi
+          brew list --versions mlx
 
       - name: Check formatting
         run: cargo fmt --all -- --check

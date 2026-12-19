@@ -36,7 +36,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install MLX C++ library
-        run: brew install mlx
+        run: |
+          brew update
+          if brew list --formula mlx >/dev/null 2>&1; then
+            brew upgrade mlx || true
+          else
+            brew install mlx
+          fi
+          brew list --versions mlx
 
       - name: Build release binaries
         run: cargo build --release --bin oxil --bin oxil-server
@@ -62,6 +69,7 @@ jobs:
           set -euo pipefail
           ./target/release/oxil --version
           ./target/release/oxil-server --help >/dev/null
+          ./target/release/oxil-server --check-mlx
           ./target/release/oxil-server --no-load --host 127.0.0.1 --port 18080 &
           PID=$!
           trap 'kill $PID 2>/dev/null || true' EXIT
