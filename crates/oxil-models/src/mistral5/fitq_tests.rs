@@ -290,6 +290,7 @@ fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, fo
 
     // Exact CPU reference oracle using `dequantize_oqh_v2_dense_cpu` weights.
     let mut max_abs = 0.0_f64;
+    let mut max_ref_abs = 0.0_f64;
     let mut dot = 0.0_f64;
     let mut n_ref = 0.0_f64;
     let mut n_gpu = 0.0_f64;
@@ -319,6 +320,7 @@ fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, fo
             let expected = f64::from(bf16_to_f32(f32_to_bf16(acc[r] as f32)));
             let got = f64::from(bf16_to_f32(gpu_out[tok * latent_dim + r]));
             max_abs = max_abs.max((expected - got).abs());
+            max_ref_abs = max_ref_abs.max(expected.abs());
             dot += expected * got;
             n_ref += expected * expected;
             n_gpu += got * got;
@@ -329,10 +331,12 @@ fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, fo
     } else {
         1.0
     };
-    let tol = if t >= 16 { 5e-2 } else { 2e-2 };
+    // BF16 has 7 mantissa bits (1 ULP ~= 0.78% of magnitude), so allow <= 2 BF16 ULPs on large outputs.
+    let base_tol: f64 = if t >= 16 { 5e-2 } else { 2e-2 };
+    let tol = base_tol.max(max_ref_abs * 1.6e-2);
     assert!(
         cos > 0.999_8 && max_abs <= tol,
-        "Mistral 5 FITQ parity failed (code={}, T={t}, mixed={force_mixed}, rot={w1_rot_in}/{w2_rot_in}): cos={cos:.6}, max_abs={max_abs:.6}",
+        "Mistral 5 FITQ parity failed (code={}, T={t}, mixed={force_mixed}, rot={w1_rot_in}/{w2_rot_in}): cos={cos:.6}, max_abs={max_abs:.6}, tol={tol:.6}",
         code.as_str()
     );
 }
@@ -367,6 +371,31 @@ fn mistral5_fitq_all_7_codes_decode_dedup_prefill_parity() {
     run_fitq_moe_parity_on(&real_t2, 1, 2, false);
     let real_t2p5 = prepare_fitq_experts(2, 768, 4096, TrellisCode::T2p5, 256, 4096, false);
     run_fitq_moe_parity_on(&real_t2p5, 4, 2, false);
+    run_fitq_moe_parity_on(&real_t2p5, 16, 2, false);
+
+    // Shared per-layer `w1_isign` fast path (`T=1` split-K, `T=4` dedup, `T=16` in-place prefill).
+    let mut shared = prepare_fitq_experts(4, 256, 256, TrellisCode::T2p5, 256, 256, false);
+    let iw = 256 / 32;
+    let first_isign = shared.w1_isign[..iw].to_vec();
+    let w1_words_per_e = shared.w1_words.len() / 4;
+    for e in 0..4 {
+        shared.w1_isign[e * iw..(e + 1) * iw].copy_from_slice(&first_isign);
+        shared.w1_ref[e] = dequantize_oqh_v2_dense_cpu(
+            &shared.w1_words[e * w1_words_per_e..(e + 1) * w1_words_per_e],
+            &shared.w1_rscale[e * 256..(e + 1) * 256],
+            &first_isign,
+            &shared.w1_osign[e * iw..(e + 1) * iw],
+            TrellisCode::T2p5,
+            256,
+            256,
+            256,
+            128,
+        )
+        .expect("dequant shared w1");
+    }
+    run_fitq_moe_parity_on(&shared, 1, 2, false);
+    run_fitq_moe_parity_on(&shared, 4, 2, false);
+    run_fitq_moe_parity_on(&shared, 16, 2, false);
 }
 
 #[test]

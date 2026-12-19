@@ -136,18 +136,42 @@ pub fn unrotate_f64_to_f32(
                 sout.len()
             )));
         }
-        let mut col_buf = vec![0.0_f64; rows];
-        for c in 0..cols {
+        let mut col_buf = vec![0.0_f64; 8 * rows];
+        let mut c = 0usize;
+        while c + 8 <= cols {
             for r in 0..rows {
-                col_buf[r] = work[r * cols + c];
+                let row_off = r * cols + c;
+                for k in 0..8 {
+                    col_buf[k * rows + r] = work[row_off + k];
+                }
             }
-            fwht_f64_in_place(&mut col_buf, rot_out)?;
+            for k in 0..8 {
+                fwht_f64_in_place(&mut col_buf[k * rows..(k + 1) * rows], rot_out)?;
+            }
+            for r in 0..rows {
+                let neg = sout[r] != 0;
+                let row_off = r * cols + c;
+                for k in 0..8 {
+                    let mut val = col_buf[k * rows + r];
+                    if neg {
+                        val = -val;
+                    }
+                    work[row_off + k] = val;
+                }
+            }
+            c += 8;
+        }
+        for c_rem in c..cols {
+            for r in 0..rows {
+                col_buf[r] = work[r * cols + c_rem];
+            }
+            fwht_f64_in_place(&mut col_buf[..rows], rot_out)?;
             for r in 0..rows {
                 let mut val = col_buf[r];
                 if sout[r] != 0 {
                     val = -val;
                 }
-                work[r * cols + c] = val;
+                work[r * cols + c_rem] = val;
             }
         }
     }
@@ -272,19 +296,40 @@ pub fn rotate_f64_to_f32(
                 sout.len()
             )));
         }
-        let mut col_buf = vec![0.0_f64; rot_out];
+        let mut col_buf = vec![0.0_f64; 8 * rot_out];
         for rb in (0..rows).step_by(rot_out) {
-            for c in 0..cols {
+            let mut c = 0usize;
+            while c + 8 <= cols {
                 for lr in 0..rot_out {
-                    let mut val = work[(rb + lr) * cols + c];
+                    let neg = sout[rb + lr] != 0;
+                    let row_off = (rb + lr) * cols + c;
+                    for k in 0..8 {
+                        let v = work[row_off + k];
+                        col_buf[k * rot_out + lr] = if neg { -v } else { v };
+                    }
+                }
+                for k in 0..8 {
+                    fwht_f64_in_place(&mut col_buf[k * rot_out..(k + 1) * rot_out], rot_out)?;
+                }
+                for lr in 0..rot_out {
+                    let row_off = (rb + lr) * cols + c;
+                    for k in 0..8 {
+                        work[row_off + k] = col_buf[k * rot_out + lr];
+                    }
+                }
+                c += 8;
+            }
+            for c_rem in c..cols {
+                for lr in 0..rot_out {
+                    let mut val = work[(rb + lr) * cols + c_rem];
                     if sout[rb + lr] != 0 {
                         val = -val;
                     }
                     col_buf[lr] = val;
                 }
-                fwht_f64_in_place(&mut col_buf, rot_out)?;
+                fwht_f64_in_place(&mut col_buf[..rot_out], rot_out)?;
                 for lr in 0..rot_out {
-                    work[(rb + lr) * cols + c] = col_buf[lr];
+                    work[(rb + lr) * cols + c_rem] = col_buf[lr];
                 }
             }
         }

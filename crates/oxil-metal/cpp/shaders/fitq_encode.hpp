@@ -42,29 +42,30 @@ struct FitqCodeSpec {
   uint seam_w;
 };
 
-inline FitqCodeSpec load_spec(uint code_id, uint effort_id) {
+template <uint CODE_ID>
+inline FitqCodeSpec load_spec_static(uint effort_id) {
   FitqCodeSpec s;
-  s.is_split = (code_id >= 3u);
-  s.is_q2 = (code_id == 3u);
-  s.win_bits = (code_id == 3u) ? 24u : 32u;
-  s.win_mask = (code_id == 3u) ? 0x00FFFFFFu : 0xFFFFFFFFu;
-  s.ks_c = (code_id == 1u) ? 10u : ((code_id == 2u) ? 12u : ((code_id == 3u) ? 6u : 8u));
+  s.is_split = (CODE_ID >= 3u);
+  s.is_q2 = (CODE_ID == 3u);
+  s.win_bits = (CODE_ID == 3u) ? 24u : 32u;
+  s.win_mask = (CODE_ID == 3u) ? 0x00FFFFFFu : 0xFFFFFFFFu;
+  s.ks_c = (CODE_ID == 1u) ? 10u : ((CODE_ID == 2u) ? 12u : ((CODE_ID == 3u) ? 6u : 8u));
   s.m_bits = s.win_bits - s.ks_c;
   s.state_mask = (1u << s.m_bits) - 1u;
   s.n_free = 1u << s.ks_c;
-  s.coarse_words = (code_id == 1u) ? 20u : ((code_id == 2u) ? 24u : ((code_id == 3u) ? 12u : 16u));
-  s.fine_bits = (code_id < 3u) ? 0u : ((code_id <= 4u) ? 2u : ((code_id == 5u) ? 3u : 4u));
+  s.coarse_words = (CODE_ID == 1u) ? 20u : ((CODE_ID == 2u) ? 24u : ((CODE_ID == 3u) ? 12u : 16u));
+  s.fine_bits = (CODE_ID < 3u) ? 0u : ((CODE_ID <= 4u) ? 2u : ((CODE_ID == 5u) ? 3u : 4u));
   s.tile_words = s.coarse_words + (s.fine_bits * 8u);
-  s.split_sc = (code_id <= 4u) ? 1u : 4u;
-  s.split_delta = (code_id <= 4u) ? 4u : ((code_id == 5u) ? 7u : 3u);
+  s.split_sc = (CODE_ID <= 4u) ? 1u : 4u;
+  s.split_delta = (CODE_ID <= 4u) ? 4u : ((CODE_ID == 5u) ? 7u : 3u);
   s.n_coarse = s.is_q2 ? 31u : 46u;
 
   if (effort_id == 0u) {
-    s.beam_w = (code_id == 2u) ? 4u : ((code_id == 1u) ? 8u : 16u);
+    s.beam_w = (CODE_ID == 2u) ? 4u : ((CODE_ID == 1u) ? 8u : 16u);
   } else if (effort_id == 1u) {
-    s.beam_w = (code_id == 2u) ? 8u : ((code_id == 1u) ? 16u : 32u);
+    s.beam_w = (CODE_ID == 2u) ? 8u : ((CODE_ID == 1u) ? 16u : 32u);
   } else {
-    s.beam_w = (code_id == 2u) ? 16u : 64u;
+    s.beam_w = (CODE_ID == 2u) ? 16u : 64u;
   }
   s.seam_w = min(s.beam_w * 4u, 128u);
   return s;
@@ -183,7 +184,7 @@ inline void bitonic_sort_256_warp(ulong a, ulong b, threadgroup ulong* keys, uin
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <uint MAX_PARENTS>
+template <uint CODE_ID, uint MAX_PARENTS>
 inline uint expand_step_gpu(
     FitqCodeSpec s,
     uint t,
@@ -199,10 +200,18 @@ inline uint expand_step_gpu(
     threadgroup uint* next_states,
     threadgroup float* next_costs,
     threadgroup ulong* sort_keys,
-    threadgroup float split_lut[4][46],
+    threadgroup float* split_lut_flat,
     threadgroup uchar* parent_idx,
     threadgroup ushort* parent_sym,
     threadgroup uint* out_len_slot) {
+  constexpr bool IS_SPLIT = (CODE_ID >= 3u);
+  constexpr bool IS_Q2 = (CODE_ID == 3u);
+  constexpr uint KS_C = (CODE_ID == 1u) ? 10u : ((CODE_ID == 2u) ? 12u : ((CODE_ID == 3u) ? 6u : 8u));
+  constexpr uint N_FREE = 1u << KS_C;
+  constexpr uint WIN_MASK = IS_Q2 ? 0x00FFFFFFu : 0xFFFFFFFFu;
+  constexpr uint STATE_MASK = (1u << ((IS_Q2 ? 24u : 32u) - KS_C)) - 1u;
+  constexpr uint N_COARSE = IS_Q2 ? 31u : 46u;
+
   uint phase = t & 3u;
   uint base = t * 4u;
   float y0 = clamp(tgts[base + 0u], -1e6f, 1e6f);
@@ -211,64 +220,164 @@ inline uint expand_step_gpu(
   float y3 = clamp(tgts[base + 3u], -1e6f, 1e6f);
   float w = w_norm[t];
 
-  if (s.is_split) {
+  if constexpr (IS_SPLIT) {
     float inv_d = 1.0f / float(s.split_delta);
     float f_max = float((1u << s.fine_bits) - 1u);
     float sc_f = float(s.split_sc);
     float d_f = float(s.split_delta);
-    uint total_l = 4u * s.n_coarse;
+    uint total_l = 4u * N_COARSE;
     for (uint idx = tid; idx < total_l; idx += 128u) {
-      uint j = idx / s.n_coarse;
-      uint c = idx - j * s.n_coarse;
+      uint j = idx / N_COARSE;
+      uint c = idx - j * N_COARSE;
       float y = (j == 0u) ? y0 : ((j == 1u) ? y1 : ((j == 2u) ? y2 : y3));
       float cb = sc_f * float(c);
       float f = clamp(round((y - cb) * inv_d), 0.0f, f_max);
       float e = y - (cb + d_f * f);
-      split_lut[j][c] = min(w * e * e, 1e12f);
+      split_lut_flat[j * 46u + c] = min(w * e * e, 1e12f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  uint total_cands = cur_len << s.ks_c;
-  uint u_mask = s.n_free - 1u;
   ulong best0 = 0xFFFFFFFFFFFFFFFFul;
   ulong best1 = 0xFFFFFFFFFFFFFFFFul;
+  float best1_f = 1e35f;
 
-  for (uint idx = tid; idx < total_cands; idx += 128u) {
-    uint b = idx >> s.ks_c;
-    uint u = idx & u_mask;
-    uint win = ((cur_states[b] << s.ks_c) | u) & s.win_mask;
-    float scost;
-    if (!s.is_split) {
-      uint prod = win * SYAV_K[phase];
-      uint masked = prod & 0x87878787u;
-      uint q = masked + (masked << 4) + prod;
-      float d0 = y0 - float(q & 0xFFu);
-      float d1 = y1 - float((q >> 8) & 0xFFu);
-      float d2 = y2 - float((q >> 16) & 0xFFu);
-      float d3 = y3 - float((q >> 24) & 0xFFu);
-      scost = min(w * d0 * d0, 1e12f) + min(w * d1 * d1, 1e12f)
-            + min(w * d2 * d2, 1e12f) + min(w * d3 * d3, 1e12f);
-    } else {
-      uint primary = win * STEP_K0[phase];
-      uint q = (primary & 0x0F0F0F0Fu) + ((primary >> 4) & 0x0F0F0F0Fu);
-      if (!s.is_q2) {
-        uint secondary = win * STEP_K1[phase];
-        q += (secondary & 0x0F0F0F0Fu);
+  if constexpr (!IS_SPLIT) {
+    constexpr uint ITERS_PER_B = N_FREE >> 7u;
+    const uint k_ph = SYAV_K[phase];
+    const uint step128 = 128u * k_ph;
+    const float4 yv = float4(y0, y1, y2, y3);
+    const bool fast_sq = (w > 1e-12f && fabs(y0) < 1e5f && fabs(y1) < 1e5f && fabs(y2) < 1e5f && fabs(y3) < 1e5f);
+    if (fast_sq) {
+      const float inv_w = 1.0f / w;
+      for (uint b = 0u; b < cur_len; ++b) {
+        const float base_c = cur_costs[b];
+        if (base_c > best1_f && best1_f < 1e30f) break;
+        float max_d2 = (best1_f < 1e20f) ? (max(best1_f - base_c, 0.0f) * inv_w * 1.00001f + 1e-4f) : 1e35f;
+        const uint st_sh = cur_states[b] << KS_C;
+        uint prod = (st_sh | tid) * k_ph;
+        const ulong b_tag = ulong(b) << 16;
+        for (uint it = 0u; it < ITERS_PER_B; ++it) {
+          const uint masked = prod & 0x87878787u;
+          const uint q = masked + (masked << 4) + prod;
+          prod += step128;
+          const float4 d = yv - float4(as_type<uchar4>(q));
+          const float d2 = dot(d, d);
+          if (d2 <= max_d2) {
+            const float total = fma(w, d2, base_c);
+            const uint u = tid + (it << 7u);
+            const uint total_bits = (total <= 0.0f) ? 0u : (as_type<uint>(min(total, 1e30f)) & 0x7FFFFFFFu);
+            const ulong key = (ulong(total_bits) << 32) | b_tag | ulong(u);
+            if (key < best0) {
+              best1 = best0;
+              best0 = key;
+              best1_f = (best1 == 0xFFFFFFFFFFFFFFFFul) ? 1e35f : as_type<float>(uint(best1 >> 32));
+              max_d2 = (best1_f < 1e20f) ? (max(best1_f - base_c, 0.0f) * inv_w * 1.00001f + 1e-4f) : 1e35f;
+            } else if (key < best1) {
+              best1 = key;
+              best1_f = as_type<float>(uint(best1 >> 32));
+              max_d2 = (best1_f < 1e20f) ? (max(best1_f - base_c, 0.0f) * inv_w * 1.00001f + 1e-4f) : 1e35f;
+            }
+          }
+        }
       }
-      scost = split_lut[0][q & 0xFFu]
-            + split_lut[1][(q >> 8) & 0xFFu]
-            + split_lut[2][(q >> 16) & 0xFFu]
-            + split_lut[3][(q >> 24) & 0xFFu];
+    } else {
+      for (uint b = 0u; b < cur_len; ++b) {
+        const float base_c = cur_costs[b];
+        if (base_c > best1_f && best1_f < 1e30f) break;
+        const uint st_sh = cur_states[b] << KS_C;
+        uint prod = (st_sh | tid) * k_ph;
+        const ulong b_tag = ulong(b) << 16;
+        for (uint it = 0u; it < ITERS_PER_B; ++it) {
+          const uint masked = prod & 0x87878787u;
+          const uint q = masked + (masked << 4) + prod;
+          prod += step128;
+          const float4 d = yv - float4(as_type<uchar4>(q));
+          const float total = base_c
+              + min(w * d.x * d.x, 1e12f) + min(w * d.y * d.y, 1e12f)
+              + min(w * d.z * d.z, 1e12f) + min(w * d.w * d.w, 1e12f);
+          if (total <= best1_f || best1_f >= 1e30f) {
+            const uint u = tid + (it << 7u);
+            const uint total_bits = (total <= 0.0f) ? 0u : (as_type<uint>(min(total, 1e30f)) & 0x7FFFFFFFu);
+            const ulong key = (ulong(total_bits) << 32) | b_tag | ulong(u);
+            if (key < best0) {
+              best1 = best0;
+              best0 = key;
+              best1_f = (best1 == 0xFFFFFFFFFFFFFFFFul) ? 1e35f : as_type<float>(uint(best1 >> 32));
+            } else if (key < best1) {
+              best1 = key;
+              best1_f = as_type<float>(uint(best1 >> 32));
+            }
+          }
+        }
+      }
     }
-    float total = cur_costs[b] + scost;
-    uint total_bits = (total <= 0.0f) ? 0u : (as_type<uint>(min(total, 1e30f)) & 0x7FFFFFFFu);
-    ulong key = (ulong(total_bits) << 32) | (ulong(b) << 16) | ulong(u);
-    if (key < best0) {
-      best1 = best0;
-      best0 = key;
-    } else if (key < best1) {
-      best1 = key;
+  } else if constexpr (!IS_Q2) {
+    // t4, t5, t6: KS_C = 8, N_FREE = 256 (2 iterations per beam entry).
+    const uint k0_ph = STEP_K0[phase];
+    const uint k1_ph = STEP_K1[phase];
+    const uint step0 = 128u * k0_ph;
+    const uint step1 = 128u * k1_ph;
+    for (uint b = 0u; b < cur_len; ++b) {
+      const float base_c = cur_costs[b];
+      if (base_c > best1_f && best1_f < 1e30f) break;
+      const uint win0 = (cur_states[b] << 8u) | tid;
+      uint p0 = win0 * k0_ph;
+      uint p1 = win0 * k1_ph;
+      const ulong b_tag = ulong(b) << 16;
+      for (uint it = 0u; it < 2u; ++it) {
+        const uint q = (p0 & 0x0F0F0F0Fu) + ((p0 >> 4) & 0x0F0F0F0Fu) + (p1 & 0x0F0F0F0Fu);
+        p0 += step0;
+        p1 += step1;
+        const float total = base_c
+            + split_lut_flat[0u * 46u + (q & 0xFFu)]
+            + split_lut_flat[1u * 46u + ((q >> 8) & 0xFFu)]
+            + split_lut_flat[2u * 46u + ((q >> 16) & 0xFFu)]
+            + split_lut_flat[3u * 46u + ((q >> 24) & 0xFFu)];
+        if (total <= best1_f || best1_f >= 1e30f) {
+          const uint u = tid + (it << 7u);
+          const uint total_bits = (total <= 0.0f) ? 0u : (as_type<uint>(min(total, 1e30f)) & 0x7FFFFFFFu);
+          const ulong key = (ulong(total_bits) << 32) | b_tag | ulong(u);
+          if (key < best0) {
+            best1 = best0;
+            best0 = key;
+            best1_f = (best1 == 0xFFFFFFFFFFFFFFFFul) ? 1e35f : as_type<float>(uint(best1 >> 32));
+          } else if (key < best1) {
+            best1 = key;
+            best1_f = as_type<float>(uint(best1 >> 32));
+          }
+        }
+      }
+    }
+  } else {
+    // t3p5: KS_C = 6, N_FREE = 64, 24-bit window.
+    const uint total_cands = cur_len << 6u;
+    const uint k0_ph = STEP_K0[phase];
+    for (uint idx = tid; idx < total_cands; idx += 128u) {
+      const uint b = idx >> 6u;
+      const float base_c = cur_costs[b];
+      if (base_c > best1_f && best1_f < 1e30f) break;
+      const uint u = idx & 63u;
+      const uint win = ((cur_states[b] << 6u) | u) & WIN_MASK;
+      const uint primary = win * k0_ph;
+      const uint q = (primary & 0x0F0F0F0Fu) + ((primary >> 4) & 0x0F0F0F0Fu);
+      const float total = base_c
+          + split_lut_flat[0u * 46u + (q & 0xFFu)]
+          + split_lut_flat[1u * 46u + ((q >> 8) & 0xFFu)]
+          + split_lut_flat[2u * 46u + ((q >> 16) & 0xFFu)]
+          + split_lut_flat[3u * 46u + ((q >> 24) & 0xFFu)];
+      if (total <= best1_f || best1_f >= 1e30f) {
+        const uint total_bits = (total <= 0.0f) ? 0u : (as_type<uint>(min(total, 1e30f)) & 0x7FFFFFFFu);
+        const ulong key = (ulong(total_bits) << 32) | (ulong(b) << 16) | ulong(u);
+        if (key < best0) {
+          best1 = best0;
+          best0 = key;
+          best1_f = (best1 == 0xFFFFFFFFFFFFFFFFul) ? 1e35f : as_type<float>(uint(best1 >> 32));
+        } else if (key < best1) {
+          best1 = key;
+          best1_f = as_type<float>(uint(best1 >> 32));
+        }
+      }
     }
   }
 
@@ -286,7 +395,7 @@ inline uint expand_step_gpu(
       if (key == 0xFFFFFFFFFFFFFFFFul) break;
       uint b = uint((key >> 16) & 0xFFFFul);
       uint u = uint(key & 0xFFFFul);
-      uint nst = ((cur_states[b] << s.ks_c) | u) & s.state_mask;
+      uint nst = ((cur_states[b] << KS_C) | u) & STATE_MASK;
       bool dup = ((tid < kept) && (st0 == nst))
               || ((tid + 32u < kept) && (st1 == nst))
               || ((tid + 64u < kept) && (st2 == nst))
@@ -321,7 +430,7 @@ inline uint expand_step_gpu(
   return new_len;
 }
 
-template <uint MAX_PARENTS>
+template <uint CODE_ID, uint MAX_PARENTS>
 kernel void oxil_fitq_encode_impl(
     device const float* all_targets [[buffer(0)]],
     device const float* all_weights [[buffer(1)]],
@@ -331,7 +440,8 @@ kernel void oxil_fitq_encode_impl(
     uint tid [[thread_index_in_threadgroup]]) {
   if (tg_id >= p.n_tiles) return;
 
-  FitqCodeSpec s = load_spec(p.code_id, p.effort_id);
+  constexpr uint SPLIT_LUT_SZ = (CODE_ID >= 3u) ? (4u * 46u) : 1u;
+  FitqCodeSpec s = load_spec_static<CODE_ID>(p.effort_id);
   device const float* tgts = all_targets + ulong(tg_id) * 256ul;
   device const float* wgts = all_weights + ulong(tg_id) * 64ul;
   device uint* out_w = all_out + ulong(tg_id) * ulong(s.tile_words);
@@ -341,7 +451,7 @@ kernel void oxil_fitq_encode_impl(
   threadgroup uint next_states[128];
   threadgroup float next_costs[128];
   threadgroup ulong sort_keys[256];
-  threadgroup float split_lut[4][46];
+  threadgroup float split_lut[SPLIT_LUT_SZ];
   threadgroup uchar parent_idx[MAX_PARENTS];
   threadgroup ushort parent_sym[MAX_PARENTS];
   threadgroup ushort step_off[64];
@@ -362,7 +472,7 @@ kernel void oxil_fitq_encode_impl(
     for (uint i = 0u; i < 64u; ++i) max_w = max(max_w, w_norm[i]);
     if (max_w > 0.0f) {
       for (uint i = 0u; i < 64u; ++i) {
-        w_norm[i] = w_norm[i] / max_w;
+        w_norm[i] = metal::precise::divide(w_norm[i], max_w);
       }
     } else {
       for (uint i = 0u; i < 64u; ++i) w_norm[i] = 1.0f;
@@ -375,7 +485,7 @@ kernel void oxil_fitq_encode_impl(
   // PASS 1: Bidirectional seam anchor discovery (steps 52..64 + head steps 0..4).
   uint cur_len = 1u;
   for (uint t = 52u; t < 64u; ++t) {
-    cur_len = expand_step_gpu<MAX_PARENTS>(
+    cur_len = expand_step_gpu<CODE_ID, MAX_PARENTS>(
         s, t, s.beam_w, cur_len, 0u, false, tid, tgts, w_norm,
         cur_states, cur_costs, next_states, next_costs, sort_keys, split_lut,
         parent_idx, parent_sym, &out_len_slot);
@@ -387,7 +497,7 @@ kernel void oxil_fitq_encode_impl(
 
   uint head_len = cur_len;
   for (uint t = 0u; t < 4u; ++t) {
-    head_len = expand_step_gpu<MAX_PARENTS>(
+    head_len = expand_step_gpu<CODE_ID, MAX_PARENTS>(
         s, t, s.beam_w, head_len, t * 64u, true, tid, tgts, w_norm,
         cur_states, cur_costs, next_states, next_costs, sort_keys, split_lut,
         parent_idx, parent_sym, &out_len_slot);
@@ -420,7 +530,7 @@ kernel void oxil_fitq_encode_impl(
   for (uint t = 0u; t < last_free_t; ++t) {
     uint keep_w = (t + 2u >= last_free_t) ? s.seam_w : s.beam_w;
     if (tid == 0u) step_off[t] = ushort(row_cursor);
-    cur_len = expand_step_gpu<MAX_PARENTS>(
+    cur_len = expand_step_gpu<CODE_ID, MAX_PARENTS>(
         s, t, keep_w, cur_len, row_cursor, true, tid, tgts, w_norm,
         cur_states, cur_costs, next_states, next_costs, sort_keys, split_lut,
         parent_idx, parent_sym, &out_len_slot);
@@ -574,15 +684,23 @@ kernel void oxil_fitq_encode_impl(
   }
 }
 
-template [[host_name("oxil_fitq_encode_std")]]
-kernel void oxil_fitq_encode_impl<2304u>(
-    device const float*, device const float*, device uint*,
-    constant FitqEncodeParams&, uint, uint);
+#define OXIL_FITQ_INST(C, MP_STD, MP_HIGH, N_STD, N_HIGH) \
+  template [[host_name(N_STD)]] \
+  kernel void oxil_fitq_encode_impl<C, MP_STD>( \
+      device const float*, device const float*, device uint*, \
+      constant FitqEncodeParams&, uint, uint); \
+  template [[host_name(N_HIGH)]] \
+  kernel void oxil_fitq_encode_impl<C, MP_HIGH>( \
+      device const float*, device const float*, device uint*, \
+      constant FitqEncodeParams&, uint, uint);
 
-template [[host_name("oxil_fitq_encode_high")]]
-kernel void oxil_fitq_encode_impl<4224u>(
-    device const float*, device const float*, device uint*,
-    constant FitqEncodeParams&, uint, uint);
+OXIL_FITQ_INST(0u, 2304u, 4224u, "oxil_fitq_encode_c0_std", "oxil_fitq_encode_c0_high")
+OXIL_FITQ_INST(1u, 1280u, 4224u, "oxil_fitq_encode_c1_std", "oxil_fitq_encode_c1_high")
+OXIL_FITQ_INST(2u,  640u, 1280u, "oxil_fitq_encode_c2_std", "oxil_fitq_encode_c2_high")
+OXIL_FITQ_INST(3u, 2304u, 4224u, "oxil_fitq_encode_c3_std", "oxil_fitq_encode_c3_high")
+OXIL_FITQ_INST(4u, 2304u, 4224u, "oxil_fitq_encode_c4_std", "oxil_fitq_encode_c4_high")
+OXIL_FITQ_INST(5u, 2304u, 4224u, "oxil_fitq_encode_c5_std", "oxil_fitq_encode_c5_high")
+OXIL_FITQ_INST(6u, 2304u, 4224u, "oxil_fitq_encode_c6_std", "oxil_fitq_encode_c6_high")
 )MSL";
 
 }  // namespace oxil::metal::shaders

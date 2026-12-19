@@ -7,10 +7,12 @@ pub mod code;
 pub mod container;
 mod container_checks;
 mod container_validate;
+pub mod encode_batch;
 pub mod encode_bits;
 pub mod encode_matrix;
 pub mod encode_trellis;
 pub mod json_scan;
+pub mod ldlq;
 pub mod loader;
 mod loader_moe;
 pub mod mmap_table;
@@ -31,6 +33,7 @@ pub use container::{
     DecodedFitqTensor, FITQ_CONTAINER_VERSION, FITQ_MAGIC, FitqDrafterMeta, FitqFile, FitqHeader,
     FitqNames, FitqPartSpan, FitqSourceFile, FitqTensorKind, FitqTensorRecord,
 };
+pub use encode_batch::encode_batch_packed_matrices;
 pub use encode_bits::{
     EncodedU8Rows, FITQ_MAX_SCALE_F16, FITQ_MIN_SCALE_F16, best_f16_ls_scale, encode_plain8_matrix,
     encode_u8_rows, f32_to_f16_rne, f32_to_fitq_scale_f16, pack_coarse_syms, pack_fine_quads,
@@ -40,6 +43,10 @@ pub use encode_matrix::{
     MetalTrellisBackend, encode_packed_matrix, encode_packedrow_table,
 };
 pub use encode_trellis::{FitqEffort, TrellisScratch, encode_ring, encode_tile};
+pub use ldlq::{
+    Block16LdlqPlan, compute_block16_ldlt, encode_batch_packed_ldlq, eval_hessian_sqnr_db,
+    rotate_hessian_in,
+};
 pub use loader::FitqWeightSource;
 pub(crate) use mmap_table::decode_fitq_ram_rows;
 pub use mmap_table::{
@@ -50,6 +57,7 @@ pub use oqh::{
     validate_no_oqh_v1_keys,
 };
 pub use oqh_writer::OqhV2ShardWriter;
+pub use oxil_metal::blas_sgemm_f32;
 pub use rotation::{
     FitqExactDType, f8_e4m3_to_f32, f8_e5m2_to_f32, fwht_f64_in_place, generate_signs, pack_signs,
     rotate_f64_to_f32, rowwise_ok, unpack_signs, unrotate_f64_to_f32,

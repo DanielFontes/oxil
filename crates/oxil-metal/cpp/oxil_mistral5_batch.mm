@@ -466,6 +466,7 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
               b.moe_down, b.moe_up, b.moe_latent_norm,
               b.shared_w1, b.shared_w2,
               b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
+              b.fitq_shared_w1_isign,
               sc, L.norm1, sc, L.norm2, sc, L.upd1, sc, L.upd2, L, B);
         } else {
           m5_encode_moe_router_and_shared(
@@ -519,7 +520,7 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
           eng->sync_residency_and_attach_stage_slots(s, si, slot_ids.data(), B);
           m5_encode_moe_routed_tail(
               s, psos, *eng, b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1, sc, L.upd1, L, B);
+              eng->staged_eptrs_buf, 0u, -1, -1, false, sc, L.upd1, L, B);
         }
 
         m5_encode_wide_write_read_next(

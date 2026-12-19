@@ -491,6 +491,28 @@ pub fn fitq_encode_tiles(
     )?)
 }
 
+/// Row-major Apple Silicon AMX-accelerated FP32 GEMM (`C = alpha * op(A) * op(B) + beta * C`).
+#[allow(clippy::too_many_arguments)]
+pub fn blas_sgemm_f32(
+    trans_a: bool,
+    trans_b: bool,
+    rows: u32,
+    cols: u32,
+    inner: u32,
+    alpha: f32,
+    mat_a: &[f32],
+    lda: u32,
+    mat_b: &[f32],
+    ldb: u32,
+    beta: f32,
+    mat_c: &mut [f32],
+    ldc: u32,
+) -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_blas_sgemm_f32(
+        trans_a, trans_b, rows, cols, inner, alpha, mat_a, lda, mat_b, ldb, beta, mat_c, ldc,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

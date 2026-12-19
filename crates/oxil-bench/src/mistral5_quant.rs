@@ -251,7 +251,7 @@ fn quantize_mxfp4_to_q3_gs64(
     (qweight, scales_bf16, biases_bf16)
 }
 
-fn quantize_bf16_qscale_to_fp8(
+pub(crate) fn quantize_bf16_qscale_to_fp8(
     w_bf16: &[u8],
     qscale_f32: &[u8],
     rows: usize,
@@ -283,7 +283,11 @@ fn quantize_bf16_qscale_to_fp8(
     (out_w, out_s)
 }
 
-fn quantize_bf16_auto_fp8(w_bf16: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn quantize_bf16_auto_fp8(
+    w_bf16: &[u8],
+    rows: usize,
+    cols: usize,
+) -> (Vec<u8>, Vec<u8>) {
     let n_blks = cols / 32;
     let mut out_w = vec![0u8; rows * cols];
     let mut out_s = vec![0u8; rows * n_blks];

@@ -8,7 +8,7 @@
 //!   `oQh` v2 trellis shards (`t2..t6`) with `"omlx_oqh"` v2 metadata injected into `config.json`,
 //!   preserving norms, embeddings, `lm_head`, routers, `conv1d`, `mtp`, `vision`, and `ple`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,12 +19,8 @@ use oxil_models::fitq::{
     CpuTrellisBackend, FitqEffort, FitqTileBackend, MetalTrellisBackend, OqhV2ShardWriter,
     TrellisCode, encode_packed_matrix, f16_to_f32, generate_signs,
 };
-use oxil_models::mistral5::{M5DType, Mistral5ShardSet};
 use serde::Serialize;
 
-const FP4_LUT: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
 const SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 /// CLI options for `oxil-bench fitq-quant`.
@@ -45,36 +41,29 @@ pub struct FitqQuantOpts {
     pub dry_run: bool,
     /// Optional cap on number of trellis-quantized matrices (for fast end-to-end smoke validation).
     pub max_tensors: Option<usize>,
+    /// Optional sensitivity-driven per-layer `(w1_code, w2_code)` JSON profile (from `fitq-probe`).
+    pub profile_path: Option<PathBuf>,
+    /// Optional calibration Hessian dump (`m5_cal.bin`) enabling QTIP Block-16 LDLQ on `w1`.
+    pub cal_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
-struct FitqQuantSummary {
-    arch: String,
-    backend: String,
-    code: String,
-    bpw: f32,
-    effort: String,
-    dry_run: bool,
-    trellis_tensors: usize,
-    passthrough_tensors: usize,
-    total_tiles: usize,
-    mean_sqnr_db: Option<f64>,
-    estimated_output_gib: f64,
-    actual_output_gib: Option<f64>,
-    shards: Option<usize>,
-    elapsed_secs: f64,
-    tiles_per_sec: Option<f64>,
-}
-
-fn m5_dtype_str(dt: M5DType) -> &'static str {
-    match dt {
-        M5DType::Bf16 => "BF16",
-        M5DType::F16 => "F16",
-        M5DType::F32 => "F32",
-        M5DType::U8 => "U8",
-        M5DType::U32 => "U32",
-        M5DType::F8E4M3 => "F8_E4M3",
-    }
+pub(crate) struct FitqQuantSummary {
+    pub arch: String,
+    pub backend: String,
+    pub code: String,
+    pub bpw: f32,
+    pub effort: String,
+    pub dry_run: bool,
+    pub trellis_tensors: usize,
+    pub passthrough_tensors: usize,
+    pub total_tiles: usize,
+    pub mean_sqnr_db: Option<f64>,
+    pub estimated_output_gib: f64,
+    pub actual_output_gib: Option<f64>,
+    pub shards: Option<usize>,
+    pub elapsed_secs: f64,
+    pub tiles_per_sec: Option<f64>,
 }
 
 fn canonical_dtype(d: &str) -> Result<&'static str, Box<dyn Error>> {
@@ -131,30 +120,6 @@ fn decode_dense_to_f32(dtype: &str, raw: &[u8]) -> Result<Vec<f32>, Box<dyn Erro
     }
 }
 
-fn decode_mxfp4_pair(w_raw: &[u8], s_raw: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let n_blks = cols / 32;
-    let row_b = cols / 2;
-    let mut out = vec![0.0_f32; rows * cols];
-    for r in 0..rows {
-        let wr = &w_raw[r * row_b..(r + 1) * row_b];
-        let sr = &s_raw[r * n_blks..(r + 1) * n_blks];
-        for b in 0..n_blks {
-            let e = sr[b];
-            let sc = if e == 0 {
-                0.0
-            } else {
-                f32::from_bits(u32::from(e) << 23)
-            };
-            for i in 0..16 {
-                let byte = wr[b * 16 + i];
-                out[r * cols + b * 32 + i * 2] = FP4_LUT[(byte & 15) as usize] * sc;
-                out[r * cols + b * 32 + i * 2 + 1] = FP4_LUT[(byte >> 4) as usize] * sc;
-            }
-        }
-    }
-    out
-}
-
 fn is_qwen4_trellis_candidate(name: &str, dtype: &str, shape: &[usize]) -> bool {
     if !matches!(dtype, "BF16" | "F16" | "F32") {
         return false;
@@ -184,18 +149,6 @@ fn is_qwen4_trellis_candidate(name: &str, dtype: &str, shape: &[usize]) -> bool 
         "dt_bias",
     ];
     !excluded.iter().any(|p| stem.contains(p))
-}
-
-fn is_mistral5_trunk_expert(name: &str) -> Option<&str> {
-    let prefix = name.strip_suffix(".weight")?;
-    if !prefix.starts_with("layers.") || !prefix.contains(".experts.") {
-        return None;
-    }
-    if matches!(prefix.rsplit('.').next(), Some("w1" | "w2" | "w3")) {
-        Some(prefix)
-    } else {
-        None
-    }
 }
 
 fn copy_companion_files(src: &Path, dst: &Path, names: &[&str]) -> Result<(), Box<dyn Error>> {
@@ -231,7 +184,9 @@ pub fn run_fitq_quant(opts: &FitqQuantOpts) -> Result<(), Box<dyn Error>> {
     }
 
     let summary = match opts.arch.as_str() {
-        "mistral5" => run_mistral5_fitq(opts, code, effort, backend, t0)?,
+        "mistral5" => {
+            crate::fitq_quant_m5::run_mistral5_fitq_production(opts, code, effort, backend, t0)?
+        }
         "qwen4" => run_qwen4_fitq(opts, code, effort, backend, t0)?,
         other => {
             return Err(
@@ -241,123 +196,6 @@ pub fn run_fitq_quant(opts: &FitqQuantOpts) -> Result<(), Box<dyn Error>> {
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn run_mistral5_fitq(
-    opts: &FitqQuantOpts,
-    code: TrellisCode,
-    effort: FitqEffort,
-    backend: &dyn FitqTileBackend,
-    t0: Instant,
-) -> Result<FitqQuantSummary, Box<dyn Error>> {
-    let shards = Mistral5ShardSet::open(&opts.input_dir)?;
-    let mut keys: Vec<String> = shards.tensors.keys().cloned().collect();
-    keys.sort();
-
-    let mut trellis_n = 0usize;
-    let mut pass_n = 0usize;
-    let mut total_tiles = 0usize;
-    let mut est_bytes = 0usize;
-    let mut sqnr_sum = 0.0_f64;
-
-    let mut writer = if opts.dry_run {
-        None
-    } else {
-        fs::create_dir_all(&opts.output_dir)?;
-        Some(OqhV2ShardWriter::new(&opts.output_dir, SHARD_BYTES)?)
-    };
-
-    let mut skip_scales = HashSet::new();
-    for key in &keys {
-        if skip_scales.contains(key) {
-            continue;
-        }
-        let loc = shards.require(key)?;
-        if let Some(prefix) = is_mistral5_trunk_expert(key)
-            && opts.max_tensors.is_none_or(|cap| trellis_n < cap)
-        {
-            skip_scales.insert(format!("{prefix}.weight_scale"));
-            let &[rows, half_cols] = loc.shape.as_slice() else {
-                return Err(format!("{key}: expected 2D MXFP4 expert").into());
-            };
-            let cols = half_cols * 2;
-            let tiles = (rows / 16) * (cols / 16);
-            total_tiles += tiles;
-            est_bytes += tiles * code.tile_words() * 4 + rows * 4 + (cols / 32 + rows / 32) * 4;
-            if let Some(w) = writer.as_mut() {
-                let s_key = format!("{prefix}.weight_scale");
-                let w_f32 = decode_mxfp4_pair(
-                    shards.tensor_bytes(key)?,
-                    shards.tensor_bytes(&s_key)?,
-                    rows,
-                    cols,
-                );
-                let rot_in = choose_rot_in(cols);
-                let (sin_f, sin_w) = generate_signs(cols, 2026, &format!("{prefix}.in"))?;
-                let (sout_f, _) = generate_signs(rows, 2026, &format!("{prefix}.out"))?;
-                let enc = encode_packed_matrix(
-                    &w_f32,
-                    rows,
-                    cols,
-                    code,
-                    rot_in,
-                    128,
-                    Some(&sin_f),
-                    Some(&sout_f),
-                    effort,
-                    backend,
-                )?;
-                sqnr_sum += enc.sqnr_db;
-                w.push_oqh_dense_2d(prefix, code, rows, cols, rot_in, &sin_w, &enc)?;
-            }
-            trellis_n += 1;
-        } else {
-            let bytes = shards.tensor_bytes(key)?;
-            est_bytes += bytes.len();
-            if let Some(w) = writer.as_mut() {
-                let dt = m5_dtype_str(loc.dtype);
-                w.push_raw(key.clone(), dt, loc.shape.clone(), bytes.to_vec())?;
-            }
-            pass_n += 1;
-        }
-    }
-
-    let (shards_out, actual_gib) = if let Some(w) = writer {
-        let (n_s, total_b, omlx_oqh) = w.finish()?;
-        copy_companion_files(
-            &opts.input_dir,
-            &opts.output_dir,
-            &["params.json", "tekken.json", "LICENSE.md", "LICENSE"],
-        )?;
-        let oqh_meta = opts.output_dir.join("omlx_oqh.json");
-        fs::write(&oqh_meta, serde_json::to_vec_pretty(&omlx_oqh)?)?;
-        (Some(n_s), Some(total_b as f64 / (1024.0 * 1024.0 * 1024.0)))
-    } else {
-        (None, None)
-    };
-    let elapsed = t0.elapsed().as_secs_f64();
-    Ok(FitqQuantSummary {
-        arch: "mistral5".into(),
-        backend: if opts.use_metal {
-            "metal-gpu".into()
-        } else {
-            "cpu".into()
-        },
-        code: code.as_str().into(),
-        bpw: code.bits_per_weight(),
-        effort: effort.as_str().into(),
-        dry_run: opts.dry_run,
-        trellis_tensors: trellis_n,
-        passthrough_tensors: pass_n,
-        total_tiles,
-        mean_sqnr_db: (!opts.dry_run && trellis_n > 0).then_some(sqnr_sum / trellis_n as f64),
-        estimated_output_gib: est_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        actual_output_gib: actual_gib,
-        shards: shards_out,
-        elapsed_secs: elapsed,
-        tiles_per_sec: (!opts.dry_run && elapsed > 0.0).then_some(total_tiles as f64 / elapsed),
-    })
 }
 
 #[allow(clippy::cast_precision_loss)]

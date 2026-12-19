@@ -186,6 +186,8 @@ pub struct EncodedPackedMatrix {
     pub streams: Vec<u32>,
     /// Positive finite IEEE-754 binary16 row scales (`[rows]`, §11.1-compliant).
     pub s_row_f16: Vec<u16>,
+    /// Exact positive finite FP32 least-squares row scales (`[rows]`, used by `oQh` v2 `tq_rscale`).
+    pub s_row_f32: Vec<f32>,
     /// Packed output sign words when `rot_out > 1`, else `None`.
     pub out_signs: Option<Vec<u32>>,
     /// Exact `f32` per-tensor unit scalar (`code.default_unit()`).
@@ -221,7 +223,12 @@ const fn overload_span_sigma(code: TrellisCode) -> f64 {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn init_row_scales(vals: &[f32], rows: usize, cols: usize, code: TrellisCode) -> Vec<u16> {
+pub(super) fn init_row_scales(
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+    code: TrellisCode,
+) -> Vec<u16> {
     let max_span = overload_span_sigma(code);
     let mut scales = Vec::with_capacity(rows);
     for r in 0..rows {
@@ -286,46 +293,20 @@ fn repolish_ring_fine(
     pack_fine_quads(&fine_quads, code.fine_bits(), &mut words[w_c..])
 }
 
-/// Encodes a `[rows, cols]` weight matrix (`rows, cols % 16 == 0`) into canonical FITQ v1.0 `packed`
-/// trellis streams with Hadamard rotation, LS `s_row` polish, and split fine refinement.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_packed_matrix(
-    weights: &[f32],
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn pack_rotated_tiles(
+    rotated: &[f32],
+    s_row_f16: &[u16],
     rows: usize,
     cols: usize,
     code: TrellisCode,
-    rot_in: usize,
-    rot_out: usize,
-    sig_in: Option<&[u8]>,
-    sig_out: Option<&[u8]>,
-    effort: FitqEffort,
-    backend: &dyn FitqTileBackend,
-) -> Result<EncodedPackedMatrix, ModelError> {
-    if rows == 0 || cols == 0 || !rows.is_multiple_of(16) || !cols.is_multiple_of(16) {
-        return Err(ModelError::InvalidShape(format!(
-            "encode_packed_matrix shape [{rows}, {cols}] must be positive multiples of 16"
-        )));
-    }
-    let rotated = rotate_f64_to_f32(weights, rows, cols, sig_in, rot_in, sig_out, rot_out)?;
-    let out_signs = if rot_out > 1 {
-        let sout = sig_out.ok_or_else(|| {
-            ModelError::InvalidShape("rot_out > 1 requires output sign flags".into())
-        })?;
-        Some(pack_signs(sout)?)
-    } else {
-        None
-    };
-
+    tile_targets: &mut [[f32; TRELLIS_TILE_VALUES]],
+    tile_weights: &mut [[f32; TRELLIS_TILE_STEPS]],
+) {
     let unit = code.default_unit();
     let centre = code.centre();
-    let mut s_row_f16 = init_row_scales(&rotated, rows, cols, code);
     let r_tiles = rows / 16;
     let c_tiles = cols / 16;
-    let n_tiles = r_tiles * c_tiles;
-    let w_tile = code.tile_words();
-
-    let mut tile_targets = vec![[0.0_f32; TRELLIS_TILE_VALUES]; n_tiles];
-    let mut tile_weights = vec![[1.0_f32; TRELLIS_TILE_STEPS]; n_tiles];
     for tr in 0..r_tiles {
         for tc in 0..c_tiles {
             let tidx = tr * c_tiles + tc;
@@ -358,12 +339,24 @@ pub fn encode_packed_matrix(
             }
         }
     }
+}
 
-    let mut streams = vec![0u32; n_tiles * w_tile];
-    backend.encode_tiles_batch(&tile_targets, &tile_weights, code, effort, &mut streams)?;
-
-    // Closed-form LS s_row + 1-ULP f16 polish (plus 1 fine-digit repolish + 2nd LS pass for split codes).
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn polish_packed_streams(
+    rotated: &[f32],
+    rows: usize,
+    cols: usize,
+    code: TrellisCode,
+    streams: &mut [u32],
+    s_row_f16: &mut [u16],
+) -> Result<(Vec<f32>, f64), ModelError> {
+    let unit = code.default_unit();
+    let centre = code.centre();
+    let r_tiles = rows / 16;
+    let c_tiles = cols / 16;
+    let w_tile = code.tile_words();
     let polish_iters = if code.is_split() { 2 } else { 1 };
+    let mut s_row_f32 = vec![0.0_f32; rows];
     let mut decoded_q = vec![0u8; rows * cols];
     let mut tile_buf = [0u8; TRELLIS_TILE_VALUES];
     for iter in 0..polish_iters {
@@ -397,6 +390,13 @@ pub fn encode_packed_matrix(
                 denom += d_c * d_c;
             }
             s_row_f16[r] = best_f16_ls_scale(numer, denom);
+            let exact_f32 = if numer.is_finite() && denom.is_finite() && denom > 0.0 && numer > 0.0
+            {
+                ((numer / denom) as f32).clamp(f16_to_f32(FITQ_MIN_SCALE_F16), f32::MAX / 2.0)
+            } else {
+                f16_to_f32(FITQ_MIN_SCALE_F16)
+            };
+            s_row_f32[r] = exact_f32;
         }
         if code.is_split() && iter + 1 < polish_iters {
             let mut t_tgt = [0.0_f32; TRELLIS_TILE_VALUES];
@@ -426,11 +426,10 @@ pub fn encode_packed_matrix(
         }
     }
 
-    // Final exact SQNR measurement after polish.
     let mut sig_pow = 0.0_f64;
     let mut err_pow = 0.0_f64;
     for r in 0..rows {
-        let s_r = f64::from(f16_to_f32(s_row_f16[r]));
+        let s_r = f64::from(s_row_f32[r]);
         let row_w = &rotated[r * cols..(r + 1) * cols];
         let row_q = &decoded_q[r * cols..(r + 1) * cols];
         for c in 0..cols {
@@ -452,10 +451,63 @@ pub fn encode_packed_matrix(
     } else {
         10.0 * (sig_pow / err_pow).log10()
     };
+    Ok((s_row_f32, sqnr_db))
+}
+
+/// Encodes a `[rows, cols]` weight matrix (`rows, cols % 16 == 0`) into canonical FITQ v1.0 `packed`
+/// trellis streams with Hadamard rotation, LS `s_row` polish, and split fine refinement.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_packed_matrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    code: TrellisCode,
+    rot_in: usize,
+    rot_out: usize,
+    sig_in: Option<&[u8]>,
+    sig_out: Option<&[u8]>,
+    effort: FitqEffort,
+    backend: &dyn FitqTileBackend,
+) -> Result<EncodedPackedMatrix, ModelError> {
+    if rows == 0 || cols == 0 || !rows.is_multiple_of(16) || !cols.is_multiple_of(16) {
+        return Err(ModelError::InvalidShape(format!(
+            "encode_packed_matrix shape [{rows}, {cols}] must be positive multiples of 16"
+        )));
+    }
+    let rotated = rotate_f64_to_f32(weights, rows, cols, sig_in, rot_in, sig_out, rot_out)?;
+    let out_signs = if rot_out > 1 {
+        let sout = sig_out.ok_or_else(|| {
+            ModelError::InvalidShape("rot_out > 1 requires output sign flags".into())
+        })?;
+        Some(pack_signs(sout)?)
+    } else {
+        None
+    };
+
+    let unit = code.default_unit();
+    let mut s_row_f16 = init_row_scales(&rotated, rows, cols, code);
+    let n_tiles = (rows / 16) * (cols / 16);
+    let mut tile_targets = vec![[0.0_f32; TRELLIS_TILE_VALUES]; n_tiles];
+    let mut tile_weights = vec![[1.0_f32; TRELLIS_TILE_STEPS]; n_tiles];
+    pack_rotated_tiles(
+        &rotated,
+        &s_row_f16,
+        rows,
+        cols,
+        code,
+        &mut tile_targets,
+        &mut tile_weights,
+    );
+
+    let mut streams = vec![0u32; n_tiles * code.tile_words()];
+    backend.encode_tiles_batch(&tile_targets, &tile_weights, code, effort, &mut streams)?;
+    let (s_row_f32, sqnr_db) =
+        polish_packed_streams(&rotated, rows, cols, code, &mut streams, &mut s_row_f16)?;
 
     Ok(EncodedPackedMatrix {
         streams,
         s_row_f16,
+        s_row_f32,
         out_signs,
         unit,
         sqnr_db,

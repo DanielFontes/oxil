@@ -447,9 +447,10 @@ void m5_build_stages(
     const std::vector<std::vector<id<MTLBuffer>>>& expert_block_bufs,
     const std::vector<id<MTLBuffer>>& head_bufs) {
   const std::uint64_t ws = OxilContext::instance().caps().recommended_working_set_bytes;
-  // Single-CB budget = 90% of recommended working set (~46.6 GiB on 64 GB Mac -> Q3-Mixed is 1 CB!).
-  // Stream budget = 72% (~37.3 GiB -> leaves ~14.5 GiB free for OS + warm RAM file cache for overflow MXFP4!).
-  const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws) * 0.90);
+  // Single-CB budget = 92% of recommended working set (~33.12 GiB on 48 GB Mac -> 32.75 GiB FITQ
+  // pack runs in 1 single CB with 14.8 GiB OS headroom; ~44.2 GiB on 64 GB Mac -> Q3-Mixed is 1 CB!).
+  // Stream budget = 72% (~34.6 GiB -> leaves ~14.5 GiB free for OS + warm RAM file cache for overflow MXFP4!).
+  const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws) * 0.92);
   const std::uint64_t stream_budget = static_cast<std::uint64_t>(double(ws) * 0.72);
   const std::uint64_t stage_budget = static_cast<std::uint64_t>(double(ws) * 0.55);
   const std::uint32_t n_blocks = static_cast<std::uint32_t>(dense_block_bufs.size());
@@ -703,21 +704,27 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
         }
         populate_weights_residency(mtp_weight_bufs, mtp_res_set);
       }
-      // Keep single-stage weights + MTP resident across CB transitions (prevents IOGPU from
-      // unwiring stages[0] when mtp_res_set runs solo during sync_mtp_prefill / draft / commit).
+      // Keep single-stage weights (+ MTP when deduplicated union leaves >= 2 GiB headroom for
+      // scratch + KV under recommendedMaxWorkingSetSize) resident across CB transitions.
       if (stages.size() == 1u) {
         const std::uint64_t ws_lim = OxilContext::instance().caps().recommended_working_set_bytes;
+        const std::uint64_t kv_scratch_reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
+        const std::uint64_t pin_budget = (ws_lim > kv_scratch_reserve) ? (ws_lim - kv_scratch_reserve) : ws_lim;
         const std::uint64_t st0_sz =
             stages[0].res_set ? static_cast<std::uint64_t>(stages[0].res_set.allocatedSize) : 0ULL;
-        const std::uint64_t mtp_sz =
-            mtp_res_set ? static_cast<std::uint64_t>(mtp_res_set.allocatedSize) : 0ULL;
-        if (stages[0].res_set && !stage0_res_requested && st0_sz <= ws_lim) {
+        if (stages[0].res_set && !stage0_res_requested && st0_sz <= pin_budget) {
           [stages[0].res_set requestResidency];
           stage0_res_requested = true;
         }
-        if (mtp_res_set && !mtp_res_requested && (st0_sz + mtp_sz) <= ws_lim) {
-          [mtp_res_set requestResidency];
-          mtp_res_requested = true;
+        if (mtp_res_set && !mtp_res_requested) {
+          std::vector<id<MTLBuffer>> union_bufs = stages[0].weight_bufs;
+          union_bufs.insert(union_bufs.end(), mtp_weight_bufs.begin(), mtp_weight_bufs.end());
+          m5_dedup_bufs(union_bufs);
+          const std::uint64_t union_sz = sum_buf_bytes(union_bufs);
+          if (union_sz <= pin_budget) {
+            [mtp_res_set requestResidency];
+            mtp_res_requested = true;
+          }
         }
       }
       weights_res_dirty = false;

@@ -41,6 +41,7 @@ fn main() {
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_concurrent.mm",
         "cpp/oxil_mistral5_fitq.mm",
+        "cpp/oxil_mistral5_cal.mm",
         "cpp/oxil_mistral5_exec.mm",
         "cpp/oxil_fitq_encode.hpp",
         "cpp/oxil_fitq_encode.mm",
@@ -55,6 +56,7 @@ fn main() {
         "cpp/shaders/mistral5_dsa.hpp",
         "cpp/shaders/mistral5_moe.hpp",
         "cpp/shaders/mistral5_moe_dedup.hpp",
+        "cpp/shaders/mistral5_fitq_mma.hpp",
         "cpp/shaders/mistral5_fitq_moe.hpp",
         "cpp/shaders/mistral5_moe_grouped.hpp",
         "cpp/shaders/qgemm_m3.hpp",
@@ -111,6 +113,7 @@ fn main() {
         .file("cpp/oxil_mistral5_ops.mm")
         .file("cpp/oxil_mistral5_concurrent.mm")
         .file("cpp/oxil_mistral5_fitq.mm")
+        .file("cpp/oxil_mistral5_cal.mm")
         .file("cpp/oxil_mistral5_exec.mm")
         .file("cpp/oxil_fitq_encode.mm")
         .include("cpp")
@@ -122,5 +125,6 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=framework=Accelerate");
     println!("cargo:rustc-link-lib=framework=IOKit");
 }

@@ -151,6 +151,7 @@ M5StepOut m5_forward_core(
 
     const auto t0 = std::chrono::steady_clock::now();
     auto& s = *eng->stream;
+    const char* cal_dir = (T >= 16u && !save_spec_snapshots) ? m5_cal_dump_dir() : nullptr;
     const bool prof = []() {
       const char* p = std::getenv("OXIL_M5_PROFILE");
       return p && p[0] != '0' && p[0] != '\0';
@@ -203,9 +204,14 @@ M5StepOut m5_forward_core(
         const bool hypic_active_here =
             eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;
         if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
-            b.expert_format != 2u && !hypic_active_here) {
-          m5_encode_gdp_and_moe_concurrent(
-              s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+            !hypic_active_here) {
+          if (b.expert_format == 2u) {
+            m5_encode_gdp_and_fitq_moe_concurrent(
+                s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+          } else {
+            m5_encode_gdp_and_moe_concurrent(
+                s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+          }
           m5_encode_wide_write_read_next(
               s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
           continue;
@@ -261,19 +267,34 @@ M5StepOut m5_forward_core(
           s.barrier();
           prof_sync(prof_dense, si);
         } else if (!b.stream_experts_ondemand) {
-          if (prof) {
+          if (prof || cal_dir) {
             m5_encode_moe_router_and_shared(
                 s, psos, *eng,
                 b.moe_gate, b.moe_router_bias_f32, b.moe_down,
                 b.shared_w1, b.shared_w2,
                 sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
-            prof_sync(prof_moe_rs, si);
+            if (cal_dir) {
+              s.commit_and_wait();
+              m5_cal_record_pre_moe(b.block_idx, *eng, L, T);
+              s.begin();
+              eng->sync_residency_and_attach_stage(s, si);
+            } else {
+              prof_sync(prof_moe_rs, si);
+            }
             m5_encode_moe_routed_tail(
                 s, psos, *eng,
                 b.moe_up, b.moe_latent_norm,
                 b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
+                b.fitq_shared_w1_isign,
                 sc, L.upd1, L, T);
-            prof_sync(prof_moe_rt, si);
+            if (cal_dir) {
+              s.commit_and_wait();
+              m5_cal_record_post_moe(b.block_idx, *eng, L, T);
+              s.begin();
+              eng->sync_residency_and_attach_stage(s, si);
+            } else {
+              prof_sync(prof_moe_rt, si);
+            }
           } else {
             m5_encode_moe_core(
                 s, psos, *eng,
@@ -281,6 +302,7 @@ M5StepOut m5_forward_core(
                 b.moe_down, b.moe_up, b.moe_latent_norm,
                 b.shared_w1, b.shared_w2,
                 b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
+                b.fitq_shared_w1_isign,
                 sc, L.norm1, sc, L.norm2,
                 sc, L.upd1, sc, L.upd2,
                 L, T);
@@ -295,6 +317,7 @@ M5StepOut m5_forward_core(
               b.shared_w1, b.shared_w2,
               sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
           s.commit_and_wait();
+          if (cal_dir) m5_cal_record_pre_moe(b.block_idx, *eng, L, T);
 
           const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
               static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
@@ -345,8 +368,14 @@ M5StepOut m5_forward_core(
           m5_encode_moe_routed_tail(
               s, psos, *eng,
               b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1,
+              eng->staged_eptrs_buf, 0u, -1, -1, false,
               sc, L.upd1, L, T);
+          if (cal_dir) {
+            s.commit_and_wait();
+            m5_cal_record_post_moe(b.block_idx, *eng, L, T);
+            s.begin();
+            eng->sync_residency_and_attach_stage(s, si);
+          }
         }
 
         m5_encode_wide_write_read_next(
@@ -392,6 +421,7 @@ M5StepOut m5_forward_core(
         prof_t = now;
       }
     }
+    if (cal_dir) m5_cal_flush_to_disk(cal_dir);
     if (prof) {
       std::fprintf(stderr,
           "[M5_PROF] T=%u gdp=%.2f dsa=%.2f dense=%.2f moe_rs=%.2f moe_rt=%.2f head=%.2f sum=%.2fms\n",

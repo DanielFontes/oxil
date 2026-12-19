@@ -335,7 +335,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           gb.expert_format = bd.expert_format;
           if (bd.expert_format == 2u) {
             gb.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
-                *eng, dev, bd.fitq_experts, ebufs, gb.fitq_w1_code, gb.fitq_w2_code);
+                *eng, dev, bd.fitq_experts, ebufs,
+                gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
           } else {
             gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(
                 *eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
@@ -396,7 +397,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       m.expert_format = init.mtp.expert_format;
       if (init.mtp.expert_format == 2u) {
         m.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
-            *eng, dev, init.mtp.fitq_experts, mb, m.fitq_w1_code, m.fitq_w2_code);
+            *eng, dev, init.mtp.fitq_experts, mb,
+            m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign);
       } else {
         m.expert_ptrs_buf = m5_build_expert_ptrs_buf(
             *eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);

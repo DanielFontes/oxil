@@ -109,6 +109,7 @@ struct M5GpuBlock {
   std::uint8_t expert_format = 0;       // 0 = MXFP4, 1 = Q3, 2 = FITQ (oQh v2)
   int fitq_w1_code = -1;                // 0..6 homogeneous, -1 mixed
   int fitq_w2_code = -1;
+  bool fitq_shared_w1_isign = false;
   bool stream_experts_ondemand = false;
   std::vector<M5HostExpertLoc> host_mxfp4_experts;
 };
@@ -134,6 +135,7 @@ struct M5GpuMtp {
   std::uint8_t expert_format = 0;
   int fitq_w1_code = -1;
   int fitq_w2_code = -1;
+  bool fitq_shared_w1_isign = false;
 };
 
 struct M5GdpLayerState {
@@ -403,17 +405,28 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     const rust::Vec<M5FitqExpertDesc>& experts,
     std::vector<id<MTLBuffer>>& used_bufs,
     int& out_w1_code,
-    int& out_w2_code);
+    int& out_w2_code,
+    bool& out_shared_w1_isign);
 
 void m5_encode_fitq_moe_routed_tail(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
     const Mistral5EngineImpl& e,
     const M5GpuLinear& up, const M5BufRef& latent_norm,
-    id<MTLBuffer> expert_ptrs_buf, int w1_code, int w2_code,
+    id<MTLBuffer> expert_ptrs_buf, int w1_code, int w2_code, bool shared_w1_isign,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T);
+
+void m5_encode_gdp_and_fitq_moe_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    const M5GdpLayerState& st,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    bool save_snaps);
 
 M5GpuLinear m5_resolve_linear(
     Mistral5EngineImpl& eng,
@@ -578,6 +591,7 @@ void m5_encode_moe_routed_tail(
     const Mistral5EngineImpl& e,
     const M5GpuLinear& up, const M5BufRef& latent_norm,
     id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
+    bool fitq_shared_w1_isign,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T);
@@ -590,6 +604,7 @@ void m5_encode_moe_core(
     const M5GpuLinear& down, const M5GpuLinear& up, const M5BufRef& latent_norm,
     const M5GpuLinear& shared_w1, const M5GpuLinear& shared_w2,
     id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
+    bool fitq_shared_w1_isign,
     id<MTLBuffer> ffn_in_buf, std::size_t ffn_in_off,
     id<MTLBuffer> shortcut_in_buf, std::size_t shortcut_in_off,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
@@ -607,6 +622,14 @@ void m5_encode_mtp_layer(
     const M5ScratchLayout& L,
     std::uint32_t T,
     std::uint32_t mtp_pos_start);
+
+// Optional calibration Hessian & residual sensitivity collector (`OXIL_M5_CAL_DUMP_DIR`).
+const char* m5_cal_dump_dir();
+void m5_cal_record_pre_moe(
+    std::uint32_t block_idx, const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
+void m5_cal_record_post_moe(
+    std::uint32_t block_idx, const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
+void m5_cal_flush_to_disk(const char* dir);
 
 #endif
 

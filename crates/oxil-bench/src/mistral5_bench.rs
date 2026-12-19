@@ -147,6 +147,9 @@ pub(crate) fn compute_kl_f32(p_ref: &[f32], q_cand: &[f32]) -> (f64, bool) {
     if n == 0 {
         return (f64::NAN, false);
     }
+    if !p_ref[..n].iter().all(|v| v.is_finite()) || !q_cand[..n].iter().all(|v| v.is_finite()) {
+        return (f64::NAN, false);
+    }
     let mut max_p = f32::NEG_INFINITY;
     let mut max_q = f32::NEG_INFINITY;
     let mut arg_p = 0usize;
@@ -177,6 +180,9 @@ pub(crate) fn compute_kl_f32(p_ref: &[f32], q_cand: &[f32]) -> (f64, bool) {
         if p > 1e-12 {
             kl += p * (lp - lq);
         }
+    }
+    if !kl.is_finite() {
+        return (f64::NAN, false);
     }
     (kl.max(0.0), arg_p == arg_q)
 }
@@ -257,8 +263,10 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
             &std::sync::Arc::new(model),
             opts,
         ),
+        "calibrate" => crate::mistral5_cal_eval::run_mistral5_calibrate(&model, opts),
+        "ppl-kl" => crate::mistral5_cal_eval::run_mistral5_ppl_kl(&model, opts),
         other => Err(format!(
-            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|vision|batch|oracle-cpu)"
+            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|vision|batch|calibrate|ppl-kl|oracle-cpu)"
         )
         .into()),
     }

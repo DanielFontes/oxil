@@ -3,11 +3,16 @@
 mod batch_bench;
 mod dflash_compare;
 mod fitq_bench;
+mod fitq_probe;
 mod fitq_quant;
+mod fitq_quant_m5;
+mod fitq_shard_io;
 mod hypic_bench;
 mod metrics;
 mod mistral5_batch_bench;
 mod mistral5_bench;
+mod mistral5_cal_corpus;
+mod mistral5_cal_eval;
 mod mistral5_oracle;
 mod mistral5_oracle_math;
 mod mistral5_quant;
@@ -23,6 +28,7 @@ use std::time::Instant;
 use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
 use fitq_bench::run_fitq_bench;
+use fitq_probe::run_fitq_probe;
 use fitq_quant::{FitqQuantOpts, run_fitq_quant};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
@@ -287,6 +293,27 @@ enum Command {
         /// Optional cap on number of trellis-quantized matrices (for fast end-to-end smoke checks).
         #[arg(long)]
         max_tensors: Option<usize>,
+        /// Optional sensitivity-driven per-layer JSON profile from `fitq-probe`.
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Optional calibration Hessian dump (`m5_cal.bin`) for Block-16 LDLQ on Mistral 5 `w1`.
+        #[arg(long)]
+        cal_file: Option<PathBuf>,
+    },
+    /// Runs empirical LDLQ A/B & 28-layer Mistral 5 sensitivity allocation probe.
+    FitqProbe {
+        /// Native Mistral 5 checkpoint directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Calibration Hessian dump (`m5_cal.bin` from `OXIL_M5_CAL_DUMP_DIR`).
+        #[arg(long)]
+        cal_file: PathBuf,
+        /// Optional JSON output path for the optimal per-layer `(w1_code, w2_code)` profile.
+        #[arg(long)]
+        out_profile: Option<PathBuf>,
+        /// Target trunk weight budget in GiB (default `31.8` for 48 GB Mac single-CB residency).
+        #[arg(long, default_value_t = 31.8)]
+        target_trunk_gib: f64,
     },
 }
 
@@ -498,6 +525,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             cpu,
             dry_run,
             max_tensors,
+            profile,
+            cal_file,
         }) => {
             run_fitq_quant(&FitqQuantOpts {
                 arch,
@@ -508,7 +537,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 use_metal: !cpu,
                 dry_run,
                 max_tensors,
+                profile_path: profile,
+                cal_file,
             })?;
+        }
+        Some(Command::FitqProbe {
+            model_dir,
+            cal_file,
+            out_profile,
+            target_trunk_gib,
+        }) => {
+            run_fitq_probe(
+                &model_dir,
+                &cal_file,
+                out_profile.as_deref(),
+                target_trunk_gib,
+            )?;
         }
         None => run_smoke(cli.dim, cli.iters)?,
     }

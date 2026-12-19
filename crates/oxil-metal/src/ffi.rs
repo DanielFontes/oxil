@@ -722,5 +722,22 @@ pub(crate) mod raw {
             weights: &[f32],
             out_words: &mut [u32],
         ) -> Result<()>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn oxil_blas_sgemm_f32(
+            trans_a: bool,
+            trans_b: bool,
+            rows: u32,
+            cols: u32,
+            inner: u32,
+            alpha: f32,
+            mat_a: &[f32],
+            lda: u32,
+            mat_b: &[f32],
+            ldb: u32,
+            beta: f32,
+            mat_c: &mut [f32],
+            ldc: u32,
+        ) -> Result<()>;
     }
 }

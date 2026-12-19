@@ -1,9 +1,12 @@
 #include "oxil_mistral5_runtime.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
+#include "shaders/mistral5_fitq_mma.hpp"
 #include "shaders/mistral5_fitq_moe.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -39,16 +42,33 @@ struct M5MoeDedupParamsHost {
 };
 
 struct M5FitqRotParamsHost {
-  std::uint32_t M, K, top_k_div, is_w2, out_is_f32, pad0;
+  std::uint32_t M, K, top_k_div, is_w2, out_is_f32, shared_isign;
 };
 
 struct M5FitqExecParamsHost {
   std::uint32_t K, N, split_k, x_is_f32;
   float clamp_scale, inv_clamp;
+  std::uint32_t x_slot_div, pad0;
 };
 
 struct M5FitqEpilogueParamsHost {
   std::uint32_t latent_dim, top_k, split_k, pad0;
+};
+
+struct M5FitqGdpParamsHost {
+  std::uint32_t T, n_heads, qk_dim, v_dim, num_householder, write_state, has_lower_bound;
+  float lower_bound, eps;
+  std::uint32_t save_step_states, pad0, pad1;
+};
+
+struct M5FitqRouterParamsHost {
+  std::uint32_t T, num_experts, top_k, bias_on_score;
+  float routed_scale, pad0;
+};
+
+struct M5FitqWideFusedParamsHost {
+  std::uint32_t T, D, num_streams, has_extra, has_read2, pad0;
+  float max_forget, eps;
 };
 
 inline std::size_t fitq_tile_words_host(std::uint32_t code) {
@@ -77,38 +97,59 @@ struct M5FitqExecPsos {
 
 std::mutex g_m5_fitq_pso_mu;
 M5FitqBasePsos g_m5_fitq_base;
-// Index [0..6] = homogeneous codes t2..t6, [7] = mixed; [0] = decode (chunk=2), [1] = prefill (chunk=4).
+// Index [0..6] = homogeneous codes t2..t6, [7] = mixed;
+// mode 0 = T<=15 lean decode/batch (chunk=1, maxT=832), mode 1 = T>=16 MMA grouped prefill (BM=16, BN=128, BK=64).
 M5FitqExecPsos g_m5_fitq_exec[8][2];
 
 const M5FitqBasePsos& get_fitq_base_psos() {
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
-  if (!g_m5_fitq_base.rot_pairs) {
+  if (!g_m5_fitq_base.rot_pairs || !g_m5_fitq_base.w2_splitk_epilogue) {
     auto& ctx = OxilContext::instance();
     const std::string src = build_mistral5_fitq_rot_source();
-    g_m5_fitq_base.rot_pairs =
-        ctx.get_pipeline("m5_fitq_rot_pairs_v1", src.c_str(), "oxil_m5_fitq_rot_pairs", 31u);
-    g_m5_fitq_base.w2_splitk_epilogue = ctx.get_pipeline(
-        "m5_fitq_w2_splitk_epilogue_v2", src.c_str(), "oxil_m5_fitq_w2_splitk_epilogue", 31u);
+    id<MTLComputePipelineState> rot =
+        ctx.get_pipeline("m5_fitq_rot_pairs_v5", src.c_str(), "oxil_m5_fitq_rot_pairs", 31u);
+    id<MTLComputePipelineState> epi = ctx.get_pipeline(
+        "m5_fitq_w2_splitk_epilogue_v5", src.c_str(), "oxil_m5_fitq_w2_splitk_epilogue", 31u);
+    g_m5_fitq_base.rot_pairs = rot;
+    g_m5_fitq_base.w2_splitk_epilogue = epi;
     ctx.flush_binary_archive();
   }
   return g_m5_fitq_base;
 }
 
-const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, bool prefill) {
+const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, bool use_mma) {
   const int slot = (code_or_mixed >= 0 && code_or_mixed < 7) ? code_or_mixed : 7;
-  const int mode = prefill ? 1 : 0;
+  const int m = use_mma ? 1 : 0;
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
-  auto& entry = g_m5_fitq_exec[slot][mode];
-  if (!entry.w1) {
+  auto& entry = g_m5_fitq_exec[slot][m];
+  if (!entry.w1 || !entry.w2) {
     auto& ctx = OxilContext::instance();
     const bool is_mixed = (slot == 7);
     const int code = is_mixed ? 0 : slot;
-    const int max_chunk = prefill ? 4 : 2;
-    const std::string src = build_mistral5_fitq_moe_exec_source(is_mixed, code, max_chunk);
-    const std::string tag = (is_mixed ? "mix" : ("c" + std::to_string(code))) +
-                            (prefill ? "_p4_v1" : "_d2_v1");
-    entry.w1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1", 31u);
-    entry.w2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2", 31u);
+    id<MTLComputePipelineState> p1 = nil;
+    id<MTLComputePipelineState> p2 = nil;
+    const std::size_t req_tg = use_mma ? 128u : 256u;
+    if (use_mma) {
+      const std::string src = build_mistral5_fitq_mma_source(is_mixed, code);
+      const std::string tag = (is_mixed ? "mix" : ("c" + std::to_string(code))) + "_mma_v5";
+      p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_mma", 31u);
+      p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_mma", 31u);
+    } else {
+      const std::string src = build_mistral5_fitq_moe_exec_source(is_mixed, code, 1);
+      const std::string tag = (is_mixed ? "mix" : ("c" + std::to_string(code))) + "_d1_v5";
+      p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1", 31u);
+      p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2", 31u);
+    }
+    if (p1.maxTotalThreadsPerThreadgroup < req_tg || p2.maxTotalThreadsPerThreadgroup < req_tg) {
+      throw std::runtime_error("oxil-metal m5 fitq: PSO maxTotalThreadsPerThreadgroup below dispatch TG size");
+    }
+    if (const char* dbg = std::getenv("OXIL_M5_DEBUG"); dbg && dbg[0] == '1') {
+      std::fprintf(stderr, "[M5_FITQ_PSO] slot=%d mma=%d w1_maxT=%lu w2_maxT=%lu\n",
+                   slot, m, (unsigned long)p1.maxTotalThreadsPerThreadgroup,
+                   (unsigned long)p2.maxTotalThreadsPerThreadgroup);
+    }
+    entry.w1 = p1;
+    entry.w2 = p2;
     ctx.flush_binary_archive();
   }
   return entry;
@@ -122,16 +163,18 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     const rust::Vec<M5FitqExpertDesc>& experts,
     std::vector<id<MTLBuffer>>& used_bufs,
     int& out_w1_code,
-    int& out_w2_code) {
+    int& out_w2_code,
+    bool& out_shared_w1_isign) {
   const std::size_t n = experts.size();
   const std::size_t lat = eng.moe_latent_dim;
   const std::size_t inter = eng.moe_inter_dim;
-  if (n == 0u || eng.moe_top_k == 0u || eng.moe_top_k > 16u ||
-      (lat % 128u) != 0u || (inter % 128u) != 0u) {
-    throw std::runtime_error("oxil-metal m5 fitq: invalid MoE dimensions or empty expert list");
+  if (n == 0u || n != eng.moe_num_experts || eng.moe_top_k == 0u || eng.moe_top_k > 16u ||
+      lat == 0u || inter == 0u || (lat % 128u) != 0u || (inter % 128u) != 0u) {
+    throw std::runtime_error("oxil-metal m5 fitq: invalid MoE dimensions or expert count mismatch");
   }
   const std::size_t w1_tiles = (inter / 16u) * (lat / 16u);
   const std::size_t w2_tiles = (lat / 16u) * (inter / 16u);
+  const std::size_t w1_isign_b = (lat / 32u) * 4u;
   const std::size_t bytes = n * sizeof(M5FitqExpertPtrsHost);
   id<MTLBuffer> tbl = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
   if (!tbl) throw std::runtime_error("oxil-metal m5 fitq: expert ptrs alloc failed");
@@ -139,8 +182,18 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
   used_bufs.push_back(tbl);
 
   auto* dst = static_cast<M5FitqExpertPtrsHost*>(tbl.contents);
-  int c1_homog = (n > 0u) ? static_cast<int>(experts[0].w1_code) : -1;
-  int c2_homog = (n > 0u) ? static_cast<int>(experts[0].w2_code) : -1;
+  int c1_homog = static_cast<int>(experts[0].w1_code);
+  int c2_homog = static_cast<int>(experts[0].w2_code);
+  const std::uint32_t rot0 = experts[0].w1_rot_in;
+  const std::uint8_t* isign0_ptr = nullptr;
+  bool shared_w1_isign = (rot0 == 1u);
+  if (!shared_w1_isign && experts[0].w1_isign_shard < eng.shards.size()) {
+    const auto& sh0 = eng.shards[experts[0].w1_isign_shard];
+    if (experts[0].w1_isign_off <= sh0.mmap_len && w1_isign_b <= sh0.mmap_len - experts[0].w1_isign_off) {
+      isign0_ptr = static_cast<const std::uint8_t*>(sh0.mmap_ptr) + experts[0].w1_isign_off;
+      shared_w1_isign = true;
+    }
+  }
 
   for (std::size_t i = 0u; i < n; ++i) {
     const auto& ex = experts[i];
@@ -150,13 +203,37 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     const std::size_t w2_wb = w2_tiles * fitq_tile_words_host(ex.w2_code) * sizeof(std::uint32_t);
     if (static_cast<int>(ex.w1_code) != c1_homog) c1_homog = -1;
     if (static_cast<int>(ex.w2_code) != c2_homog) c2_homog = -1;
+    if (shared_w1_isign && i > 0u) {
+      if (ex.w1_rot_in != rot0) {
+        shared_w1_isign = false;
+      } else if (rot0 > 1u) {
+        if (ex.w1_isign_shard >= eng.shards.size()) {
+          shared_w1_isign = false;
+        } else {
+          const auto& shi = eng.shards[ex.w1_isign_shard];
+          if (ex.w1_isign_off > shi.mmap_len || w1_isign_b > shi.mmap_len - ex.w1_isign_off) {
+            shared_w1_isign = false;
+          } else {
+            const auto* pi = static_cast<const std::uint8_t*>(shi.mmap_ptr) + ex.w1_isign_off;
+            if (std::memcmp(isign0_ptr, pi, w1_isign_b) != 0) shared_w1_isign = false;
+          }
+        }
+      }
+    }
 
+    const std::uint64_t w1_w_addr =
+        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_words_shard, ex.w1_words_off, w1_wb, used_bufs);
+    const std::uint64_t w2_w_addr =
+        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w2_words_shard, ex.w2_words_off, w2_wb, used_bufs);
+    if ((w1_w_addr & 15ULL) != 0ULL || (w2_w_addr & 15ULL) != 0ULL) {
+      throw std::runtime_error("oxil-metal m5 fitq: tq_words GPU address must be 16-byte aligned");
+    }
     dst[i] = M5FitqExpertPtrsHost{
-        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_words_shard, ex.w1_words_off, w1_wb, used_bufs),
+        w1_w_addr,
         m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_rscale_shard, ex.w1_rscale_off, inter * 4u, used_bufs),
-        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_isign_shard, ex.w1_isign_off, (lat / 32u) * 4u, used_bufs),
+        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_isign_shard, ex.w1_isign_off, w1_isign_b, used_bufs),
         m5_resolve_nocopy_gpu_addr(eng, dev, ex.w1_osign_shard, ex.w1_osign_off, (inter / 32u) * 4u, used_bufs),
-        m5_resolve_nocopy_gpu_addr(eng, dev, ex.w2_words_shard, ex.w2_words_off, w2_wb, used_bufs),
+        w2_w_addr,
         m5_resolve_nocopy_gpu_addr(eng, dev, ex.w2_rscale_shard, ex.w2_rscale_off, lat * 4u, used_bufs),
         m5_resolve_nocopy_gpu_addr(eng, dev, ex.w2_isign_shard, ex.w2_isign_off, (inter / 32u) * 4u, used_bufs),
         m5_resolve_nocopy_gpu_addr(eng, dev, ex.w2_osign_shard, ex.w2_osign_off, (lat / 32u) * 4u, used_bufs),
@@ -168,6 +245,15 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
   }
   out_w1_code = c1_homog;
   out_w2_code = c2_homog;
+  out_shared_w1_isign = shared_w1_isign;
+  // Pre-warm ALL used decode (`false`) & MMA prefill (`true`) PSOs during model load (binary-archive cached!).
+  (void)get_fitq_base_psos();
+  (void)get_fitq_exec_psos(c1_homog, false);
+  (void)get_fitq_exec_psos(c1_homog, true);
+  if (c2_homog != c1_homog) {
+    (void)get_fitq_exec_psos(c2_homog, false);
+    (void)get_fitq_exec_psos(c2_homog, true);
+  }
   return tbl;
 }
 
@@ -176,21 +262,24 @@ void m5_encode_fitq_moe_routed_tail(
     const Mistral5PsoTable& psos,
     const Mistral5EngineImpl& e,
     const M5GpuLinear& up, const M5BufRef& latent_norm,
-    id<MTLBuffer> expert_ptrs_buf, int w1_code, int w2_code,
+    id<MTLBuffer> expert_ptrs_buf, int w1_code, int w2_code, bool shared_w1_isign,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T) {
   id<MTLBuffer> sc = e.scratch_buf;
-  const bool use_f32_rot = (T <= 15u);
-  const bool prefill_chunk = (T >= 5u);
-  const std::uint32_t split_k = (T == 1u) ? 4u : 1u;
+  const bool use_scratch_rot = (T <= 15u);
+  const bool use_mma = (T >= 16u && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u);
+  const std::uint32_t exec_tg = use_mma ? 128u : 256u;
+  const std::uint32_t split_k = 1u;
   const std::uint32_t M = T * e.moe_top_k;
+  const std::uint32_t w1_rot_m = shared_w1_isign ? T : M;
+  const std::uint32_t w1_slot_div = shared_w1_isign ? e.moe_top_k : 1u;
 
   const auto& base_psos = get_fitq_base_psos();
-  const auto& w1_psos = get_fitq_exec_psos(w1_code, prefill_chunk);
-  const auto& w2_psos = (w2_code == w1_code) ? w1_psos : get_fitq_exec_psos(w2_code, prefill_chunk);
+  const auto& w1_psos = get_fitq_exec_psos(w1_code, use_mma);
+  const auto& w2_psos = (w2_code == w1_code) ? w1_psos : get_fitq_exec_psos(w2_code, use_mma);
 
-  // Wave 1: Bucket unique active experts + rotate w1 inputs in parallel!
+  // Wave 1: Bucket unique active experts + rotate w1 inputs (`half4`) in parallel!
   const M5MoeDedupParamsHost dp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, split_k};
@@ -203,21 +292,23 @@ void m5_encode_fitq_moe_routed_tail(
   s.set_bytes(&dp, sizeof(dp), 5u);
   s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
 
-  const std::size_t w1_rot_off = use_f32_rot ? L.fitq_rot : L.ws1;
-  const M5FitqRotParamsHost rp1{M, e.moe_latent_dim, e.moe_top_k, 0u, use_f32_rot ? 1u : 0u, 0u};
+  const std::size_t w1_rot_off = use_scratch_rot ? L.fitq_rot : L.ws1;
+  const M5FitqRotParamsHost rp1{
+      w1_rot_m, e.moe_latent_dim, shared_w1_isign ? 0u : e.moe_top_k, 0u,
+      0u, shared_w1_isign ? 1u : 0u};
   s.set_pipeline(base_psos.rot_pairs);
   s.set_buffer(mk_buf(sc, L.ws0), 0u);
   s.set_buffer(mk_buf(sc, L.ws9), 1u);
   s.set_buffer(mk_buf(expert_ptrs_buf), 2u);
   s.set_buffer(mk_buf(sc, w1_rot_off), 3u);
   s.set_bytes(&rp1, sizeof(rp1), 4u);
-  s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.dispatch(MTLSizeMake(1u, w1_rot_m, 1u), MTLSizeMake(256u, 1u, 1u));
   s.barrier();
 
-  // Wave 2: FITQ Dedup W1 (`768 -> 4096`) + FWHT-128 + osign + clamped_relu2(16.0) -> `L.ws2`.
+  // Wave 2: FITQ W1 (`768 -> 4096`) + FWHT-128 + osign + clamped_relu2(16.0) -> `L.ws2`.
   const M5FitqExecParamsHost ep1{
-      e.moe_latent_dim, e.moe_inter_dim, 1u, use_f32_rot ? 1u : 0u,
-      e.relu2_clamp, 1.0f / e.relu2_clamp};
+      e.moe_latent_dim, e.moe_inter_dim, 1u, 0u,
+      e.relu2_clamp, 1.0f / e.relu2_clamp, w1_slot_div, 0u};
   s.set_pipeline(w1_psos.w1);
   s.set_buffer(mk_buf(sc, w1_rot_off), 0u);
   s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
@@ -226,12 +317,12 @@ void m5_encode_fitq_moe_routed_tail(
   s.set_buffer(mk_buf(expert_ptrs_buf), 4u);
   s.set_buffer(mk_buf(sc, L.ws2), 5u);
   s.set_bytes(&ep1, sizeof(ep1), 6u);
-  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 32u), MTLSizeMake(256u, 1u, 1u));
+  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 32u), MTLSizeMake(exec_tg, 1u, 1u));
   s.barrier();
 
-  // Wave 3: Rotate W2 inputs (`4096`, FP32 into `L.fitq_rot` for T<=15, IN-PLACE BF16 `L.ws2` for T>=16!).
-  const std::size_t w2_rot_off = use_f32_rot ? L.fitq_rot : L.ws2;
-  const M5FitqRotParamsHost rp2{M, e.moe_inter_dim, 0u, 1u, use_f32_rot ? 1u : 0u, 0u};
+  // Wave 3: Rotate W2 inputs (`4096`, `half4` into `L.fitq_rot` for T<=15 or IN-PLACE `L.ws2` for T>=16!).
+  const std::size_t w2_rot_off = use_scratch_rot ? L.fitq_rot : L.ws2;
+  const M5FitqRotParamsHost rp2{M, e.moe_inter_dim, 0u, 1u, 0u, 0u};
   s.set_pipeline(base_psos.rot_pairs);
   s.set_buffer(mk_buf(sc, L.ws2), 0u);
   s.set_buffer(mk_buf(sc, L.ws9), 1u);
@@ -241,11 +332,10 @@ void m5_encode_fitq_moe_routed_tail(
   s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
   s.barrier();
 
-  // Wave 4: FITQ Dedup W2 (`4096 -> 768`) with split-K=4 at T=1 or direct weighted slot_out at T>=2.
-  const std::size_t w2_out_off = (split_k > 1u) ? L.fitq_splitk : L.ws1;
+  // Wave 4: FITQ W2 (`4096 -> 768`) -> weighted BF16 `L.ws1` (unified split_k=1 for 0-ULP parity!).
   const M5FitqExecParamsHost ep2{
-      e.moe_inter_dim, e.moe_latent_dim, split_k, use_f32_rot ? 1u : 0u,
-      e.relu2_clamp, 1.0f / e.relu2_clamp};
+      e.moe_inter_dim, e.moe_latent_dim, split_k, 0u,
+      e.relu2_clamp, 1.0f / e.relu2_clamp, 1u, 0u};
   s.set_pipeline(w2_psos.w2);
   s.set_buffer(mk_buf(sc, w2_rot_off), 0u);
   s.set_buffer(mk_buf(sc, L.ws10), 1u);
@@ -253,34 +343,187 @@ void m5_encode_fitq_moe_routed_tail(
   s.set_buffer(mk_buf(sc, L.dedup_offs), 3u);
   s.set_buffer(mk_buf(sc, L.dedup_slots), 4u);
   s.set_buffer(mk_buf(expert_ptrs_buf), 5u);
-  s.set_buffer(mk_buf(sc, w2_out_off), 6u);
+  s.set_buffer(mk_buf(sc, L.ws1), 6u);
   s.set_bytes(&ep2, sizeof(ep2), 7u);
-  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 48u), MTLSizeMake(256u, 1u, 1u));
+  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 48u), MTLSizeMake(exec_tg, 1u, 1u));
   s.barrier();
 
   // Wave 5: Deterministic 0..9 reduction into `L.ws6 [T, 768]`.
-  if (split_k > 1u) {
-    const M5FitqEpilogueParamsHost epp{e.moe_latent_dim, e.moe_top_k, split_k, 0u};
-    s.set_pipeline(base_psos.w2_splitk_epilogue);
-    s.set_buffer(mk_buf(sc, L.fitq_splitk), 0u);
-    s.set_buffer(mk_buf(sc, L.ws9), 1u);
-    s.set_buffer(mk_buf(sc, L.ws10), 2u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
-    s.set_buffer(mk_buf(sc, L.ws6), 4u);
-    s.set_bytes(&epp, sizeof(epp), 5u);
-    s.dispatch(MTLSizeMake(e.moe_latent_dim / 128u, 1u, 1u), MTLSizeMake(e.moe_top_k * 32u, 1u, 1u));
-  } else {
-    s.set_pipeline(psos.moe_w2_reduce);
-    s.set_buffer(mk_buf(sc, L.ws1), 0u);
-    s.set_buffer(mk_buf(sc, L.ws6), 1u);
-    s.set_bytes(&dp, sizeof(dp), 2u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
-  }
+  s.set_pipeline(psos.moe_w2_reduce);
+  s.set_buffer(mk_buf(sc, L.ws1), 0u);
+  s.set_buffer(mk_buf(sc, L.ws6), 1u);
+  s.set_bytes(&dp, sizeof(dp), 2u);
+  s.dispatch(MTLSizeMake((e.moe_latent_dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
   s.barrier();
 
   m5_encode_rmsnorm(s, psos, sc, L.ws6, sc, L.ws6, latent_norm, sc, L.ws0, T, e.moe_latent_dim, false, e.norm_eps);
   s.barrier();
   m5_encode_linear(s, psos, sc, L.ws0, up, routed_out_buf, routed_out_off, T, false, false, e.relu2_clamp);
+  s.barrier();
+}
+
+// Concurrent GDP || FITQ Shortcut MoE execution for `T <= 4` (`!b.is_dsa && b.ffn_kind == 2 &&
+// b.expert_format == 2 && !b.stream_experts_ondemand`). Overlaps ALL GDP mixer stages with FITQ
+// MoE stages (cutting barriers from 15 -> 9 per block with 0-ULP bit-identical math!).
+void m5_encode_gdp_and_fitq_moe_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    const M5GdpLayerState& st,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    bool save_snaps) {
+  id<MTLBuffer> sc = e.scratch_buf;
+  const std::uint32_t split_k = 1u;
+  const std::uint32_t M = T * e.moe_top_k;
+  const bool shared_w1 = b.fitq_shared_w1_isign;
+  const std::uint32_t w1_rot_m = shared_w1 ? T : M;
+  const std::uint32_t w1_slot_div = shared_w1 ? e.moe_top_k : 1u;
+
+  const auto& base_psos = get_fitq_base_psos();
+  const auto& w1_psos = get_fitq_exec_psos(b.fitq_w1_code, false);
+  const auto& w2_psos = (b.fitq_w2_code == b.fitq_w1_code) ? w1_psos : get_fitq_exec_psos(b.fitq_w2_code, false);
+  const M5MoeDedupParamsHost dp{
+      T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
+      e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, split_k};
+  const M5FitqRouterParamsHost rp{
+      T, e.moe_num_experts, e.moe_top_k, e.moe_bias_on_score ? 1u : 0u, e.moe_routed_scale, 0u};
+
+  // Wave 1: 6 GDP projections + MoE gate + MoE down.
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wq, sc, L.ws0, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wk, sc, L.ws1, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wv, sc, L.ws2, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wo_gate, sc, L.ws3, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_w_decay, sc, L.ws4, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_w_beta, sc, L.ws5, T, false, false, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm2, b.moe_gate, sc, L.mws_gate, T, false, true, e.relu2_clamp);
+  m5_encode_linear(s, psos, sc, L.norm2, b.moe_down, sc, L.mws_lat, T, false, false, e.relu2_clamp);
+  s.barrier();
+
+  // Wave 2: GDP prep + MoE router.
+  const M5FitqGdpParamsHost gp_prep{
+      T, e.gdp_heads, 128u, 64u, e.gdp_hh, save_snaps ? 0u : 1u,
+      e.has_gdp_lower_bound ? 1u : 0u, e.gdp_lower_bound, e.norm_eps,
+      save_snaps ? 1u : 0u, 0u, 0u};
+  const std::uint32_t prep_tgs =
+      e.gdp_heads + e.gdp_heads * e.gdp_hh + (e.gdp_heads * e.gdp_hh) / 2u + 1u;
+  const BufRef k_ref = save_snaps ? mk_buf(st.spec_k_buf) : mk_buf(sc, L.ws7);
+  const BufRef v_ref = save_snaps ? mk_buf(st.spec_v_buf) : mk_buf(sc, L.ws8);
+  const BufRef g_ref = save_snaps ? mk_buf(st.spec_g_buf) : mk_buf(sc, L.ws9);
+  const BufRef b_ref = save_snaps ? mk_buf(st.spec_beta_buf) : mk_buf(sc, L.ws10);
+  auto mk_ref = [](const M5BufRef& r) { return mk_buf(r.buf, r.off); };
+
+  s.set_pipeline(psos.gdp_prep);
+  s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws1), 1u);
+  s.set_buffer(mk_buf(sc, L.ws2), 2u); s.set_buffer(mk_buf(sc, L.ws4), 3u);
+  s.set_buffer(mk_buf(sc, L.ws5), 4u); s.set_buffer(mk_ref(b.gdp_q_conv), 5u);
+  s.set_buffer(mk_ref(b.gdp_k_conv), 6u); s.set_buffer(mk_ref(b.gdp_v_conv), 7u);
+  s.set_buffer(mk_ref(b.gdp_a_log), 8u); s.set_buffer(mk_ref(b.gdp_dt_bias), 9u);
+  s.set_buffer(mk_buf(st.conv_state), 10u); s.set_buffer(mk_buf(sc, L.ws6), 11u);
+  s.set_buffer(k_ref, 12u); s.set_buffer(v_ref, 13u); s.set_buffer(g_ref, 14u);
+  s.set_buffer(b_ref, 15u); s.set_buffer(mk_buf(st.step_conv_snap), 16u);
+  s.set_bytes(&gp_prep, sizeof(gp_prep), 17u);
+  s.dispatch(MTLSizeMake(1u, prep_tgs, 1u), MTLSizeMake(32u, 1u, 1u));
+
+  s.set_pipeline(psos.moe_router);
+  s.set_buffer(mk_buf(sc, L.mws_gate), 0u); s.set_buffer(mk_ref(b.moe_router_bias_f32), 1u);
+  s.set_buffer(mk_buf(sc, L.mws_ids), 2u); s.set_buffer(mk_buf(sc, L.mws_w), 3u);
+  s.set_bytes(&rp, sizeof(rp), 4u);
+  s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 3: GDP recurrence H=3 + MoE bucket_compact + FITQ w1 input rotation!
+  M5FitqGdpParamsHost gp_rec = gp_prep;
+  gp_rec.save_step_states = 0u;
+  s.set_pipeline(psos.gdp_recur_h3);
+  s.set_buffer(mk_buf(sc, L.ws6), 0u); s.set_buffer(k_ref, 1u); s.set_buffer(v_ref, 2u);
+  s.set_buffer(g_ref, 3u); s.set_buffer(b_ref, 4u); s.set_buffer(mk_buf(st.ssm_state), 5u);
+  s.set_buffer(mk_buf(sc, L.ws11), 6u); s.set_buffer(mk_buf(st.ssm_state), 7u);
+  s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
+  s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
+
+  s.set_pipeline(psos.moe_bucket_compact);
+  s.set_buffer(mk_buf(sc, L.mws_ids), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
+  s.set_buffer(mk_buf(sc, L.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
+  s.set_buffer(mk_buf(sc, L.dedup_ind), 4u); s.set_bytes(&dp, sizeof(dp), 5u);
+  s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+
+  const M5FitqRotParamsHost rp1{
+      w1_rot_m, e.moe_latent_dim, shared_w1 ? 0u : e.moe_top_k, 0u, 0u, shared_w1 ? 1u : 0u};
+  s.set_pipeline(base_psos.rot_pairs);
+  s.set_buffer(mk_buf(sc, L.mws_lat), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
+  s.set_buffer(mk_buf(b.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.fitq_rot), 3u);
+  s.set_bytes(&rp1, sizeof(rp1), 4u);
+  s.dispatch(MTLSizeMake(1u, w1_rot_m, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 4: GDP gated RMSNorm + FITQ W1 dedup!
+  s.set_pipeline(psos.gdp_gated_rmsnorm);
+  s.set_buffer(mk_buf(sc, L.ws11), 0u); s.set_buffer(mk_buf(sc, L.ws3), 1u);
+  s.set_buffer(mk_ref(b.gdp_o_norm), 2u); s.set_buffer(mk_buf(sc, L.ws12), 3u);
+  s.set_bytes(&gp_rec, sizeof(gp_rec), 4u);
+  s.dispatch(MTLSizeMake(e.gdp_heads, T, 1u), MTLSizeMake(64u, 1u, 1u));
+
+  const M5FitqExecParamsHost ep1{
+      e.moe_latent_dim, e.moe_inter_dim, 1u, 0u, e.relu2_clamp, 1.0f / e.relu2_clamp, w1_slot_div, 0u};
+  s.set_pipeline(w1_psos.w1);
+  s.set_buffer(mk_buf(sc, L.fitq_rot), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
+  s.set_buffer(mk_buf(sc, L.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
+  s.set_buffer(mk_buf(b.expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.mws_mid), 5u);
+  s.set_bytes(&ep1, sizeof(ep1), 6u);
+  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 32u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 5: GDP output projection + FITQ w2 input rotation (`half4`)!
+  m5_encode_linear(s, psos, sc, L.ws12, b.gdp_wo, sc, L.upd1, T, false, false, e.relu2_clamp);
+  const M5FitqRotParamsHost rp2{M, e.moe_inter_dim, 0u, 1u, 0u, 0u};
+  s.set_pipeline(base_psos.rot_pairs);
+  s.set_buffer(mk_buf(sc, L.mws_mid), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
+  s.set_buffer(mk_buf(b.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.fitq_rot), 3u);
+  s.set_bytes(&rp2, sizeof(rp2), 4u);
+  s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 6: Mixer wide_write_read_norm + FITQ W2 dedup!
+  const M5FitqWideFusedParamsHost wfp{
+      T, e.dim, e.num_residuals, 0u, 0u, 0u, e.wide_max_forget, e.norm_eps};
+  s.set_pipeline(psos.wide_write_read_norm);
+  s.set_buffer(mk_buf(sc, L.streams), 0u); s.set_buffer(mk_buf(sc, L.upd1), 1u);
+  s.set_buffer(mk_buf(sc, L.upd1), 2u); s.set_buffer(mk_ref(b.attn_write_logit), 3u);
+  s.set_buffer(mk_ref(b.attn_ret_logit), 4u); s.set_buffer(mk_ref(b.ffn_read_logit), 5u);
+  s.set_buffer(mk_ref(b.ffn_norm), 6u); s.set_buffer(mk_buf(sc, L.norm1), 7u);
+  s.set_buffer(mk_ref(b.ffn_read_logit), 8u); s.set_buffer(mk_ref(b.ffn_norm), 9u);
+  s.set_buffer(mk_buf(sc, L.upd2), 10u); s.set_bytes(&wfp, sizeof(wfp), 11u);
+  s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+
+  const M5FitqExecParamsHost ep2{
+      e.moe_inter_dim, e.moe_latent_dim, split_k, 0u, e.relu2_clamp, 1.0f / e.relu2_clamp, 1u, 0u};
+  s.set_pipeline(w2_psos.w2);
+  s.set_buffer(mk_buf(sc, L.fitq_rot), 0u); s.set_buffer(mk_buf(sc, L.mws_w), 1u);
+  s.set_buffer(mk_buf(sc, L.dedup_eids), 2u); s.set_buffer(mk_buf(sc, L.dedup_offs), 3u);
+  s.set_buffer(mk_buf(sc, L.dedup_slots), 4u); s.set_buffer(mk_buf(b.expert_ptrs_buf), 5u);
+  s.set_buffer(mk_buf(sc, L.mws_slot_out), 6u); s.set_bytes(&ep2, sizeof(ep2), 7u);
+  s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 48u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 7: shared_w1 + deterministic 0..9 FITQ W2 reduction (unified across T=1..4!).
+  m5_encode_linear(s, psos, sc, L.norm1, b.shared_w1, sc, L.ws1, T, true, false, e.relu2_clamp);
+  s.set_pipeline(psos.moe_w2_reduce);
+  s.set_buffer(mk_buf(sc, L.mws_slot_out), 0u); s.set_buffer(mk_buf(sc, L.mws_routed), 1u);
+  s.set_bytes(&dp, sizeof(dp), 2u);
+  s.dispatch(MTLSizeMake((e.moe_latent_dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
+
+  // Wave 8: shared_w2 (-> L.upd2) + routed latent RMSNorm (-> L.mws_routed_norm).
+  m5_encode_linear(s, psos, sc, L.ws1, b.shared_w2, sc, L.upd2, T, false, false, e.relu2_clamp);
+  m5_encode_rmsnorm(
+      s, psos, sc, L.mws_routed, sc, L.mws_routed, b.moe_latent_norm,
+      sc, L.mws_routed_norm, T, e.moe_latent_dim, false, e.norm_eps);
+  s.barrier();
+
+  // Wave 9: moe_up (-> L.upd1).
+  m5_encode_linear(s, psos, sc, L.mws_routed_norm, b.moe_up, sc, L.upd1, T, false, false, e.relu2_clamp);
   s.barrier();
 }
 
@@ -309,13 +552,36 @@ void oxil_metal_m5_verify_fitq_moe(
     rust::Slice<const std::uint32_t> w2_osign,
     rust::Slice<std::uint16_t> out_bf16) {
   @autoreleasepool {
-    if (t == 0u || num_experts == 0u || top_k == 0u || top_k > 16u ||
+    if (t == 0u || num_experts == 0u || num_experts > 512u || top_k == 0u || top_k > 16u ||
+        latent_dim == 0u || inter_dim == 0u ||
         (latent_dim % 128u) != 0u || (inter_dim % 128u) != 0u ||
+        !(clamp_scale > 0.0f && std::isfinite(clamp_scale)) ||
         out_bf16.size() < std::size_t(t) * latent_dim) {
       throw std::runtime_error("oxil-metal m5 fitq verify: invalid dimensions or output slice");
     }
     validate_fitq_rot_in(w1_rot_in, latent_dim);
     validate_fitq_rot_in(w2_rot_in, inter_dim);
+    const std::size_t M_sz = std::size_t(t) * std::size_t(top_k);
+    const std::size_t tiles_e = std::size_t(inter_dim / 16u) * std::size_t(latent_dim / 16u);
+    const std::size_t w1_wu = tiles_e * fitq_tile_words_host(w1_code);
+    const std::size_t w2_wu = tiles_e * fitq_tile_words_host(w2_code);
+    if (x_bf16.size() < std::size_t(t) * latent_dim ||
+        topk_ids.size() < M_sz || topk_weights.size() < M_sz ||
+        w1_words.size() < std::size_t(num_experts) * w1_wu ||
+        w1_rscale.size() < std::size_t(num_experts) * inter_dim ||
+        w1_isign.size() < std::size_t(num_experts) * (latent_dim / 32u) ||
+        w1_osign.size() < std::size_t(num_experts) * (inter_dim / 32u) ||
+        w2_words.size() < std::size_t(num_experts) * w2_wu ||
+        w2_rscale.size() < std::size_t(num_experts) * latent_dim ||
+        w2_isign.size() < std::size_t(num_experts) * (inter_dim / 32u) ||
+        w2_osign.size() < std::size_t(num_experts) * (latent_dim / 32u)) {
+      throw std::runtime_error("oxil-metal m5 fitq verify: input weight/activation slice too short");
+    }
+    for (std::size_t i = 0u; i < M_sz; ++i) {
+      if (topk_ids[i] >= num_experts) {
+        throw std::runtime_error("oxil-metal m5 fitq verify: topk_ids out of range");
+      }
+    }
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
     auto mk_shared = [&](const void* src, std::size_t bytes) -> id<MTLBuffer> {
@@ -327,9 +593,10 @@ void oxil_metal_m5_verify_fitq_moe(
     };
 
     const std::uint32_t M = t * top_k;
-    const bool use_f32_rot = (t <= 15u);
-    const bool prefill_chunk = (t >= 5u);
-    const std::uint32_t split_k = (t == 1u) ? 4u : 1u;
+    const bool use_scratch_rot = (t <= 15u);
+    const bool use_mma = (t >= 16u && (latent_dim % 64u) == 0u && (inter_dim % 64u) == 0u);
+    const std::uint32_t exec_tg = use_mma ? 128u : 256u;
+    const std::uint32_t split_k = 1u;
 
     id<MTLBuffer> x_buf = mk_shared(x_bf16.data(), x_bf16.size() * sizeof(std::uint16_t));
     id<MTLBuffer> ids_buf = mk_shared(topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
@@ -343,8 +610,8 @@ void oxil_metal_m5_verify_fitq_moe(
     id<MTLBuffer> w2i_buf = mk_shared(w2_isign.data(), w2_isign.size() * sizeof(std::uint32_t));
     id<MTLBuffer> w2o_buf = mk_shared(w2_osign.data(), w2_osign.size() * sizeof(std::uint32_t));
 
-    const std::size_t w1_we = (inter_dim / 16u) * (latent_dim / 16u) * fitq_tile_words_host(w1_code) * 4u;
-    const std::size_t w2_we = (latent_dim / 16u) * (inter_dim / 16u) * fitq_tile_words_host(w2_code) * 4u;
+    const std::size_t w1_we = w1_wu * 4u;
+    const std::size_t w2_we = w2_wu * 4u;
     id<MTLBuffer> eptrs_buf = mk_shared(nullptr, std::size_t(num_experts) * sizeof(M5FitqExpertPtrsHost));
     auto* ep = static_cast<M5FitqExpertPtrsHost*>(eptrs_buf.contents);
     for (std::uint32_t e = 0u; e < num_experts; ++e) {
@@ -365,20 +632,19 @@ void oxil_metal_m5_verify_fitq_moe(
     id<MTLBuffer> offs_buf = mk_shared(nullptr, (std::size_t(num_experts) + 1u) * 4u);
     id<MTLBuffer> slots_buf = mk_shared(nullptr, std::size_t(M) * 4u);
     id<MTLBuffer> ind_buf = mk_shared(nullptr, 64u);
-    const std::size_t rot1_bytes = std::size_t(M) * latent_dim * (use_f32_rot ? 4u : 2u);
+    const std::size_t rot1_bytes = std::size_t(M) * latent_dim * 2u;
     const std::size_t mid_bytes = std::size_t(M) * inter_dim * 2u;
-    const std::size_t rot2_bytes = use_f32_rot ? (std::size_t(M) * inter_dim * 4u) : 16u;
+    const std::size_t rot2_bytes = use_scratch_rot ? (std::size_t(M) * inter_dim * 2u) : 16u;
     id<MTLBuffer> rot1_buf = mk_shared(nullptr, rot1_bytes);
     id<MTLBuffer> mid_buf = mk_shared(nullptr, mid_bytes);
     id<MTLBuffer> rot2_buf = mk_shared(nullptr, rot2_bytes);
-    id<MTLBuffer> w2out_buf = mk_shared(
-        nullptr, (split_k > 1u) ? (std::size_t(M) * split_k * latent_dim * 4u) : (std::size_t(M) * latent_dim * 2u));
+    id<MTLBuffer> w2out_buf = mk_shared(nullptr, std::size_t(M) * latent_dim * 2u);
     id<MTLBuffer> out_buf = mk_shared(nullptr, std::size_t(t) * latent_dim * 2u);
 
     const auto& psos = mistral5_psos();
     const auto& base_psos = get_fitq_base_psos();
-    const auto& w1_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w1_code), prefill_chunk);
-    const auto& w2_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w2_code), prefill_chunk);
+    const auto& w1_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w1_code), use_mma);
+    const auto& w2_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w2_code), use_mma);
 
     const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
     OxilCommandStream s(prefer_m4, false);
@@ -422,17 +688,31 @@ void oxil_metal_m5_verify_fitq_moe(
     s.set_bytes(&dp, sizeof(dp), 5u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
 
-    const M5FitqRotParamsHost rp1{M, latent_dim, top_k, 0u, use_f32_rot ? 1u : 0u, 0u};
+    const std::size_t w1_iw = latent_dim / 32u;
+    bool shared_w1_isign = (num_experts >= 1u && w1_isign.size() >= std::size_t(num_experts) * w1_iw);
+    for (std::uint32_t e = 1u; shared_w1_isign && e < num_experts; ++e) {
+      if (std::memcmp(w1_isign.data(), w1_isign.data() + std::size_t(e) * w1_iw, w1_iw * 4u) != 0) {
+        shared_w1_isign = false;
+      }
+    }
+    const std::uint32_t w1_rot_m = shared_w1_isign ? t : M;
+    const std::uint32_t w1_slot_div = shared_w1_isign ? top_k : 1u;
+
+    const M5FitqRotParamsHost rp1{
+        w1_rot_m, latent_dim, shared_w1_isign ? 0u : top_k, 0u,
+        0u, shared_w1_isign ? 1u : 0u};
     s.set_pipeline(base_psos.rot_pairs);
     s.set_buffer(mk_buf(x_buf), 0u);
     s.set_buffer(mk_buf(ids_buf), 1u);
     s.set_buffer(mk_buf(eptrs_buf), 2u);
     s.set_buffer(mk_buf(rot1_buf), 3u);
     s.set_bytes(&rp1, sizeof(rp1), 4u);
-    s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
+    s.dispatch(MTLSizeMake(1u, w1_rot_m, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
-    const M5FitqExecParamsHost ep1{latent_dim, inter_dim, 1u, use_f32_rot ? 1u : 0u, clamp_scale, 1.0f / clamp_scale};
+    const M5FitqExecParamsHost ep1{
+        latent_dim, inter_dim, 1u, 0u,
+        clamp_scale, 1.0f / clamp_scale, w1_slot_div, 0u};
     s.set_pipeline(w1_psos.w1);
     s.set_buffer(mk_buf(rot1_buf), 0u);
     s.set_buffer(mk_buf(eids_buf), 1u);
@@ -441,11 +721,11 @@ void oxil_metal_m5_verify_fitq_moe(
     s.set_buffer(mk_buf(eptrs_buf), 4u);
     s.set_buffer(mk_buf(mid_buf), 5u);
     s.set_bytes(&ep1, sizeof(ep1), 6u);
-    s.dispatch_indirect(mk_buf(ind_buf, 32u), MTLSizeMake(256u, 1u, 1u));
+    s.dispatch_indirect(mk_buf(ind_buf, 32u), MTLSizeMake(exec_tg, 1u, 1u));
     s.barrier();
 
-    id<MTLBuffer> w2_in_buf = use_f32_rot ? rot2_buf : mid_buf;
-    const M5FitqRotParamsHost rp2{M, inter_dim, 0u, 1u, use_f32_rot ? 1u : 0u, 0u};
+    id<MTLBuffer> w2_in_buf = use_scratch_rot ? rot2_buf : mid_buf;
+    const M5FitqRotParamsHost rp2{M, inter_dim, 0u, 1u, 0u, 0u};
     s.set_pipeline(base_psos.rot_pairs);
     s.set_buffer(mk_buf(mid_buf), 0u);
     s.set_buffer(mk_buf(ids_buf), 1u);
@@ -455,7 +735,9 @@ void oxil_metal_m5_verify_fitq_moe(
     s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
-    const M5FitqExecParamsHost ep2{inter_dim, latent_dim, split_k, use_f32_rot ? 1u : 0u, clamp_scale, 1.0f / clamp_scale};
+    const M5FitqExecParamsHost ep2{
+        inter_dim, latent_dim, split_k, 0u,
+        clamp_scale, 1.0f / clamp_scale, 1u, 0u};
     s.set_pipeline(w2_psos.w2);
     s.set_buffer(mk_buf(w2_in_buf), 0u);
     s.set_buffer(mk_buf(w_buf), 1u);
@@ -465,26 +747,14 @@ void oxil_metal_m5_verify_fitq_moe(
     s.set_buffer(mk_buf(eptrs_buf), 5u);
     s.set_buffer(mk_buf(w2out_buf), 6u);
     s.set_bytes(&ep2, sizeof(ep2), 7u);
-    s.dispatch_indirect(mk_buf(ind_buf, 48u), MTLSizeMake(256u, 1u, 1u));
+    s.dispatch_indirect(mk_buf(ind_buf, 48u), MTLSizeMake(exec_tg, 1u, 1u));
     s.barrier();
 
-    if (split_k > 1u) {
-      const M5FitqEpilogueParamsHost epp{latent_dim, top_k, split_k, 0u};
-      s.set_pipeline(base_psos.w2_splitk_epilogue);
-      s.set_buffer(mk_buf(w2out_buf), 0u);
-      s.set_buffer(mk_buf(ids_buf), 1u);
-      s.set_buffer(mk_buf(w_buf), 2u);
-      s.set_buffer(mk_buf(eptrs_buf), 3u);
-      s.set_buffer(mk_buf(out_buf), 4u);
-      s.set_bytes(&epp, sizeof(epp), 5u);
-      s.dispatch(MTLSizeMake(latent_dim / 128u, 1u, 1u), MTLSizeMake(top_k * 32u, 1u, 1u));
-    } else {
-      s.set_pipeline(psos.moe_w2_reduce);
-      s.set_buffer(mk_buf(w2out_buf), 0u);
-      s.set_buffer(mk_buf(out_buf), 1u);
-      s.set_bytes(&dp, sizeof(dp), 2u);
-      s.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
-    }
+    s.set_pipeline(psos.moe_w2_reduce);
+    s.set_buffer(mk_buf(w2out_buf), 0u);
+    s.set_buffer(mk_buf(out_buf), 1u);
+    s.set_bytes(&dp, sizeof(dp), 2u);
+    s.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
     s.commit_and_wait();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {

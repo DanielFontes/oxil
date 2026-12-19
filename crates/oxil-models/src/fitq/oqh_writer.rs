@@ -174,11 +174,29 @@ impl OqhV2ShardWriter {
             .map(|v| v / 256)
             .ok_or_else(|| ModelError::InvalidShape(format!("{prefix}: wcols overflow")))?;
         let words_bytes: Vec<u8> = repacked.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let rscale_bytes: Vec<u8> = encoded
-            .s_row_f16
-            .iter()
-            .flat_map(|&bits| (f16_to_f32(bits) * encoded.unit).to_le_bytes())
-            .collect();
+        let rscale_bytes: Vec<u8> = if encoded.s_row_f32.is_empty() {
+            encoded
+                .s_row_f16
+                .iter()
+                .flat_map(|&bits| (f16_to_f32(bits) * encoded.unit).to_le_bytes())
+                .collect()
+        } else {
+            if encoded.s_row_f32.len() != n_rows
+                || encoded.s_row_f32.iter().any(|&s| {
+                    let prod = s * encoded.unit;
+                    !prod.is_finite() || prod <= 0.0
+                })
+            {
+                return Err(ModelError::InvalidShape(format!(
+                    "{prefix}: invalid s_row_f32 len/values for N={n_rows}"
+                )));
+            }
+            encoded
+                .s_row_f32
+                .iter()
+                .flat_map(|&s| (s * encoded.unit).to_le_bytes())
+                .collect()
+        };
         let isign_bytes: Vec<u8> = isign_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let osign_bytes: Vec<u8> = osign_words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
@@ -280,8 +298,24 @@ impl OqhV2ShardWriter {
             for w in repacked {
                 words_bytes.extend_from_slice(&w.to_le_bytes());
             }
-            for &bits in &enc.s_row_f16 {
-                rscale_bytes.extend_from_slice(&(f16_to_f32(bits) * enc.unit).to_le_bytes());
+            if enc.s_row_f32.is_empty() {
+                for &bits in &enc.s_row_f16 {
+                    rscale_bytes.extend_from_slice(&(f16_to_f32(bits) * enc.unit).to_le_bytes());
+                }
+            } else {
+                if enc.s_row_f32.len() != n_rows
+                    || enc.s_row_f32.iter().any(|&s| {
+                        let prod = s * enc.unit;
+                        !prod.is_finite() || prod <= 0.0
+                    })
+                {
+                    return Err(ModelError::InvalidShape(format!(
+                        "{prefix}[{e}]: invalid s_row_f32 len/values for N={n_rows}"
+                    )));
+                }
+                for &s in &enc.s_row_f32 {
+                    rscale_bytes.extend_from_slice(&(s * enc.unit).to_le_bytes());
+                }
             }
             for &w in osign {
                 osign_bytes.extend_from_slice(&w.to_le_bytes());
