@@ -8,11 +8,21 @@ use serde::Deserialize;
 
 use crate::ModelError;
 
+/// Detected pre-tokenizer regex dialect from `tokenizer.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PretokenizerKind {
+    /// Qwen2 / Qwen3 / Qwen4 (`\p{N}` single-digit split + standalone contractions).
+    Qwen4,
+    /// Meta Muse Glimmer 1.5 / Llama 3 / GPT-4o (`o200k_base`: `\p{N}{1,3}` + attached contractions).
+    O200k,
+}
+
 /// Parsed base vocabulary (`encoder`, `decoder`) plus special tokens from `tokenizer.json`.
 pub(crate) struct HfTokenizerVocab {
     pub(crate) encoder: HashMap<Vec<u8>, u32>,
     pub(crate) decoder: Vec<Vec<u8>>,
     pub(crate) added_tokens: HashMap<usize, String>,
+    pub(crate) pretokenizer: PretokenizerKind,
 }
 
 #[derive(Debug, Deserialize)]
@@ -20,6 +30,8 @@ struct HfTokenizerFile {
     model: HfModelSection,
     #[serde(default)]
     added_tokens: Vec<HfAddedToken>,
+    #[serde(default)]
+    pre_tokenizer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,10 +115,22 @@ pub(crate) fn load_hf_tokenizer_json(path: &Path) -> Result<HfTokenizerVocab, Mo
         added_tokens.insert(entry.id, entry.content);
     }
 
+    let pretok_str = parsed
+        .pre_tokenizer
+        .as_ref()
+        .map(serde_json::Value::to_string)
+        .unwrap_or_default();
+    let pretokenizer = if pretok_str.contains("p{N}{1,3}") {
+        PretokenizerKind::O200k
+    } else {
+        PretokenizerKind::Qwen4
+    };
+
     Ok(HfTokenizerVocab {
         encoder,
         decoder,
         added_tokens,
+        pretokenizer,
     })
 }
 

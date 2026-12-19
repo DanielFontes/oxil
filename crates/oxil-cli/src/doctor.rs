@@ -585,7 +585,8 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             | CheckpointFormat::FitqV1
             | CheckpointFormat::Mistral5Mxfp4
             | CheckpointFormat::Mistral5Q3Mixed
-            | CheckpointFormat::Mistral5Fitq => {}
+            | CheckpointFormat::Mistral5Fitq
+            | CheckpointFormat::UniversalAffine => {}
         }
         if probe.has_unquantized_ple {
             let hint = "unquantized ~41 GB BF16 PLE table (`-ngram-mtp`) cannot use PLE mmap; switch to `swift-qwen4` / `qwen4-oq3h` / `qwen4-oq2.5h` or pass `ple_offload ram` on 96+ GB Macs";

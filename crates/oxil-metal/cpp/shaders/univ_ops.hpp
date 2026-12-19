@@ -1,0 +1,429 @@
+#pragma once
+
+#include <string>
+
+namespace oxil::metal {
+
+// Pure Metal 3.1/3.2/4.0 elementwise, RMSNorm, QK-Norm/RoPE/KV-write, SwiGLU/GeGLU, and
+// softcap kernels for OXIL's Universal Direct Metal 4 Transformer engine (zero libmlx).
+inline std::string build_univ_common_header(bool use_bf16_hw) {
+  std::string hdr = "#include <metal_stdlib>\nusing namespace metal;\n";
+  if (use_bf16_hw) {
+    hdr += R"(
+#define OXIL_USE_BF16_HW 1
+using OxilBfT = bfloat;
+inline float bf_ld(bfloat v) { return float(v); }
+inline bfloat bf_st(float v) { return bfloat(v); }
+)";
+  } else {
+    hdr += R"(
+#define OXIL_USE_BF16_HW 0
+using OxilBfT = ushort;
+inline float bf_ld(ushort v) { return as_type<float>(uint32_t(v) << 16u); }
+inline ushort bf_st(float v) {
+  if (isnan(v)) return 0x7FC0u;
+  uint32_t u = as_type<uint32_t>(v);
+  u += 0x7FFFu + ((u >> 16u) & 1u);
+  return ushort(u >> 16u);
+}
+)";
+  }
+  hdr += R"(
+inline float oxil_sigmoid(float x) {
+  const float e = metal::precise::exp(-metal::abs(x));
+  return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+}
+inline float bf_or_f16_ld(ushort bits, bool is_f16) {
+#if OXIL_USE_BF16_HW
+  return is_f16 ? float(as_type<half>(bits)) : float(as_type<bfloat>(bits));
+#else
+  return is_f16 ? float(as_type<half>(bits)) : bf_ld(bits);
+#endif
+}
+inline uint unpack_q_elem(const device uint8_t* row, uint k, uint bits) {
+  const uint bit_pos = k * bits;
+  const uint byte_pos = bit_pos >> 3u;
+  const uint shift = bit_pos & 7u;
+  const uint mask = (1u << bits) - 1u;
+  uint w = uint(row[byte_pos]);
+  if (shift + bits > 8u) w |= uint(row[byte_pos + 1u]) << 8u;
+  return (w >> shift) & mask;
+}
+)";
+  return hdr;
+}
+
+inline std::string build_univ_ops_source(bool use_bf16_hw) {
+  std::string src = build_univ_common_header(use_bf16_hw);
+  src += R"(
+struct UnivEmbedParams {
+  uint M;
+  uint H;
+  uint bits;            // 0 = dense 16-bit, else {2,3,4,5,6,8} affine
+  uint gs;
+  uint is_f16;          // 0 = BF16, 1 = F16
+  uint weightless_norm; // 1 for Muse Glimmer target (MuseGlimmerTextNormedEmbedding), 0 for DFlash/others
+  float eps;
+  float embed_scale;    // 1.0f (or sqrt(H) for Gemma)
+};
+
+// Grid: {1, M, 1}, TG: {256, 1, 1}.
+kernel void univ_embed_tokens(
+    const device uint* tok_ids [[buffer(0)]],
+    const device uint8_t* w [[buffer(1)]],
+    const device ushort* scales [[buffer(2)]],
+    const device ushort* biases [[buffer(3)]],
+    device OxilBfT* out [[buffer(4)]],
+    constant UnivEmbedParams& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tgp.y;
+  if (row >= p.M) return;
+  const uint tok_id = tok_ids[row];
+  const bool f16 = (p.is_f16 != 0u);
+  device OxilBfT* dst = out + size_t(row) * size_t(p.H);
+
+  float ss = 0.0f;
+  if (p.bits == 0u) {
+    const device ushort* src = reinterpret_cast<const device ushort*>(w) + size_t(tok_id) * size_t(p.H);
+    for (uint c = tid; c < p.H; c += 256u) {
+      const float v = bf_or_f16_ld(src[c], f16) * p.embed_scale;
+      dst[c] = bf_st(v);
+      ss = fma(v, v, ss);
+    }
+  } else {
+    const size_t row_bytes = size_t(p.H) * size_t(p.bits) / 8u;
+    const size_t n_groups = size_t(p.H / p.gs);
+    const device uint8_t* wr = w + size_t(tok_id) * row_bytes;
+    const device ushort* sr = scales + size_t(tok_id) * n_groups;
+    const device ushort* br = biases + size_t(tok_id) * n_groups;
+    for (uint c = tid; c < p.H; c += 256u) {
+      const uint g = c / p.gs;
+      const float q = float(unpack_q_elem(wr, c, p.bits));
+      const float v = fma(q, bf_or_f16_ld(sr[g], f16), bf_or_f16_ld(br[g], f16)) * p.embed_scale;
+      dst[c] = bf_st(v);
+      ss = fma(v, v, ss);
+    }
+  }
+  if (p.weightless_norm == 0u) return;
+
+  threadgroup float sm[8];
+  ss = simd_sum(ss);
+  if (lane == 0u) sm[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) tot += sm[i];
+  const float inv = metal::rsqrt(tot / float(p.H) + p.eps);
+  for (uint c = tid; c < p.H; c += 256u) {
+    dst[c] = bf_st(bf_ld(dst[c]) * inv);
+  }
+}
+
+struct UnivRmsParams {
+  uint M;
+  uint H;
+  float eps;
+  uint zero_centered; // 0: w[c], 1: 1.0f + w[c]
+  uint weightless;    // 1: ignore w
+  uint is_f16;
+  uint has_residual;  // 1: y = residual + rmsnorm(x)
+  uint skip_norm;     // 1: y = residual + x (when no post_norm exists)
+};
+
+// Grid: {1, M, 1}, TG: {256, 1, 1}.
+kernel void univ_rmsnorm_or_res(
+    const device OxilBfT* x [[buffer(0)]],
+    const device ushort* w [[buffer(1)]],
+    const device OxilBfT* residual [[buffer(2)]],
+    device OxilBfT* y [[buffer(3)]],
+    constant UnivRmsParams& p [[buffer(4)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tgp.y;
+  if (row >= p.M) return;
+  const size_t base = size_t(row) * size_t(p.H);
+  const device OxilBfT* xr = x + base;
+  device OxilBfT* yr = y + base;
+
+  if (p.skip_norm != 0u) {
+    const device OxilBfT* rr = residual + base;
+    for (uint c = tid; c < p.H; c += 256u) {
+      yr[c] = bf_st(bf_ld(rr[c]) + bf_ld(xr[c]));
+    }
+    return;
+  }
+
+  float ss = 0.0f;
+  for (uint c = tid; c < p.H; c += 256u) {
+    const float v = bf_ld(xr[c]);
+    ss = fma(v, v, ss);
+  }
+  threadgroup float sm[8];
+  ss = simd_sum(ss);
+  if (lane == 0u) sm[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) tot += sm[i];
+  const float inv = metal::rsqrt(tot / float(p.H) + p.eps);
+  const bool f16 = (p.is_f16 != 0u);
+  const float add_w = (p.zero_centered != 0u) ? 1.0f : 0.0f;
+
+  if (p.has_residual != 0u) {
+    const device OxilBfT* rr = residual + base;
+    for (uint c = tid; c < p.H; c += 256u) {
+      const float wt = (p.weightless != 0u) ? 1.0f : (add_w + bf_or_f16_ld(w[c], f16));
+      const float nv = bf_ld(bf_st(bf_ld(xr[c]) * inv * wt));
+      yr[c] = bf_st(bf_ld(rr[c]) + nv);
+    }
+  } else {
+    for (uint c = tid; c < p.H; c += 256u) {
+      const float wt = (p.weightless != 0u) ? 1.0f : (add_w + bf_or_f16_ld(w[c], f16));
+      yr[c] = bf_st(bf_ld(xr[c]) * inv * wt);
+    }
+  }
+}
+
+struct UnivQkPrepParams {
+  uint M;
+  uint n_q;
+  uint n_kv;
+  uint head_dim;
+  uint pos_base;
+  uint kv_cap;          // total allocated slots in KV cache
+  uint is_sliding;      // 1 -> slot = pos % kv_cap, 0 -> slot = pos
+  uint has_rope;        // 1 -> split-half rotate_half RoPE, 0 -> NoPE
+  float neg_log2_step;  // -2.0 * log2(rope_theta) / head_dim
+  float rms_eps;
+  float qk_scale_factor; // 3.87 for Muse Glimmer, 1.0 otherwise
+  uint qk_norm_mode;    // 0 = none, 1 = weightless, 2 = weighted w, 3 = weighted (1+w)
+  uint qk_norm_is_f16;
+  uint kv_mode;         // 0 = BF16, 1 = TQ4 (4-bit symmetric per-32-dim block)
+  uint pad0;
+  uint pad1;
+};
+
+inline void quantize_tq4_head(
+    const thread float* vals,
+    device uint8_t* dst,
+    uint head_dim,
+    uint lane) {
+  // Each block of 32 dims -> 16 packed bytes (2 nibbles/byte) + 2-byte half scale = 18 bytes.
+  // Layout per head: [head_dim/2 packed bytes][head_dim/32 half scales].
+  const uint n_blks = head_dim >> 5u;
+  device uint8_t* q_out = dst;
+  device half* sc_out = reinterpret_cast<device half*>(dst + (head_dim >> 1u));
+  for (uint b = 0u; b < n_blks; ++b) {
+    const float v = vals[b];
+    const float amax = simd_max(metal::abs(v));
+    const float sc = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (lane == 0u) sc_out[b] = half(sc);
+    const int qi = int(metal::clamp(metal::rint(v * inv_sc), -7.0f, 7.0f)) + 8;
+    const uint lo = uint(qi) & 0xFu;
+    const uint hi = simd_shuffle_down(lo, 1u);
+    if ((lane & 1u) == 0u) {
+      q_out[b * 16u + (lane >> 1u)] = uint8_t(lo | (hi << 4u));
+    }
+  }
+}
+
+// Fused Q/K RMSNorm + qk_scale_factor + split-half RoPE + BF16/TQ4 KV cache write.
+// Grid: {1, n_q + 2*n_kv, M}, TG: {32, 1, 1}. Supports head_dim in {64, 128, 256}.
+kernel void univ_qk_prep_and_kv_write(
+    device OxilBfT* q_buf [[buffer(0)]],
+    const device OxilBfT* k_in [[buffer(1)]],
+    const device OxilBfT* v_in [[buffer(2)]],
+    const device ushort* q_norm_w [[buffer(3)]],
+    const device ushort* k_norm_w [[buffer(4)]],
+    device uint8_t* k_cache [[buffer(5)]],
+    device uint8_t* v_cache [[buffer(6)]],
+    constant UnivQkPrepParams& p [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint tg = tgp.y;
+  const uint tok = tgp.z;
+  const uint D = p.head_dim;
+  const uint n_blks = D >> 5u; // 2, 4, or 8
+  const uint half_blks = n_blks >> 1u;
+  const uint pos = p.pos_base + tok;
+  const uint slot = (p.is_sliding != 0u) ? (pos % p.kv_cap) : pos;
+  const size_t kv_head_bytes = (p.kv_mode == 0u) ? size_t(D * 2u) : size_t((D >> 1u) + n_blks * 2u);
+  const bool nf16 = (p.qk_norm_is_f16 != 0u);
+
+  if (tg < p.n_q) {
+    const uint h = tg;
+    device OxilBfT* qh = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(h)) * size_t(D);
+    float vals[8];
+    float ss = 0.0f;
+    for (uint b = 0u; b < n_blks; ++b) {
+      const float v = bf_ld(qh[b * 32u + lane]);
+      vals[b] = v;
+      ss = fma(v, v, ss);
+    }
+    if (p.qk_norm_mode != 0u) {
+      const float inv = metal::rsqrt(simd_sum(ss) / float(D) + p.rms_eps);
+      for (uint b = 0u; b < n_blks; ++b) {
+        const uint d = b * 32u + lane;
+        float wt = 1.0f;
+        if (p.qk_norm_mode == 2u) wt = bf_or_f16_ld(q_norm_w[d], nf16);
+        else if (p.qk_norm_mode == 3u) wt = 1.0f + bf_or_f16_ld(q_norm_w[d], nf16);
+        vals[b] = bf_ld(bf_st(vals[b] * inv * wt)) * p.qk_scale_factor;
+      }
+    } else if (p.qk_scale_factor != 1.0f) {
+      for (uint b = 0u; b < n_blks; ++b) vals[b] *= p.qk_scale_factor;
+    }
+    if (p.has_rope != 0u) {
+      for (uint b = 0u; b < half_blks; ++b) {
+        const uint idx = b * 32u + lane;
+        const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
+        const float ca = metal::precise::cos(ang);
+        const float sa = metal::precise::sin(ang);
+        const float x0 = vals[b];
+        const float x1 = vals[b + half_blks];
+        vals[b] = x0 * ca - x1 * sa;
+        vals[b + half_blks] = x1 * ca + x0 * sa;
+      }
+    }
+    for (uint b = 0u; b < n_blks; ++b) {
+      qh[b * 32u + lane] = bf_st(vals[b]);
+    }
+  } else if (tg < p.n_q + p.n_kv) {
+    const uint h = tg - p.n_q;
+    const device OxilBfT* kh = k_in + (size_t(tok) * size_t(p.n_kv) + size_t(h)) * size_t(D);
+    float vals[8];
+    float ss = 0.0f;
+    for (uint b = 0u; b < n_blks; ++b) {
+      const float v = bf_ld(kh[b * 32u + lane]);
+      vals[b] = v;
+      ss = fma(v, v, ss);
+    }
+    if (p.qk_norm_mode != 0u) {
+      const float inv = metal::rsqrt(simd_sum(ss) / float(D) + p.rms_eps);
+      for (uint b = 0u; b < n_blks; ++b) {
+        const uint d = b * 32u + lane;
+        float wt = 1.0f;
+        if (p.qk_norm_mode == 2u) wt = bf_or_f16_ld(k_norm_w[d], nf16);
+        else if (p.qk_norm_mode == 3u) wt = 1.0f + bf_or_f16_ld(k_norm_w[d], nf16);
+        vals[b] = bf_ld(bf_st(vals[b] * inv * wt));
+      }
+    }
+    if (p.has_rope != 0u) {
+      for (uint b = 0u; b < half_blks; ++b) {
+        const uint idx = b * 32u + lane;
+        const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
+        const float ca = metal::precise::cos(ang);
+        const float sa = metal::precise::sin(ang);
+        const float x0 = vals[b];
+        const float x1 = vals[b + half_blks];
+        vals[b] = x0 * ca - x1 * sa;
+        vals[b + half_blks] = x1 * ca + x0 * sa;
+      }
+    }
+    device uint8_t* dst = k_cache + (size_t(h) * size_t(p.kv_cap) + size_t(slot)) * kv_head_bytes;
+    if (p.kv_mode == 0u) {
+      device OxilBfT* dst_bf = reinterpret_cast<device OxilBfT*>(dst);
+      for (uint b = 0u; b < n_blks; ++b) dst_bf[b * 32u + lane] = bf_st(vals[b]);
+    } else {
+      quantize_tq4_head(vals, dst, D, lane);
+    }
+  } else {
+    const uint h = tg - p.n_q - p.n_kv;
+    const device OxilBfT* vh = v_in + (size_t(tok) * size_t(p.n_kv) + size_t(h)) * size_t(D);
+    float vals[8];
+    for (uint b = 0u; b < n_blks; ++b) vals[b] = bf_ld(vh[b * 32u + lane]);
+    device uint8_t* dst = v_cache + (size_t(h) * size_t(p.kv_cap) + size_t(slot)) * kv_head_bytes;
+    if (p.kv_mode == 0u) {
+      device OxilBfT* dst_bf = reinterpret_cast<device OxilBfT*>(dst);
+      for (uint b = 0u; b < n_blks; ++b) dst_bf[b * 32u + lane] = bf_st(vals[b]);
+    } else {
+      quantize_tq4_head(vals, dst, D, lane);
+    }
+  }
+}
+
+struct UnivElemParams {
+  uint rows;
+  uint cols;
+  uint mode; // 0 = attn *= sigmoid(gate), 1 = silu(a) * b, 2 = gelu_tanh(a) * b
+  uint pad0;
+};
+
+// Grid: {1, rows, 1}, TG: {256, 1, 1}.
+kernel void univ_gated_elem(
+    device OxilBfT* a [[buffer(0)]],
+    const device OxilBfT* b [[buffer(1)]],
+    device OxilBfT* out [[buffer(2)]],
+    constant UnivElemParams& p [[buffer(3)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = tgp.y;
+  if (row >= p.rows) return;
+  const size_t base = size_t(row) * size_t(p.cols);
+  for (uint c = tid; c < p.cols; c += 256u) {
+    const float av = bf_ld(a[base + c]);
+    const float bv = bf_ld(b[base + c]);
+    float r = 0.0f;
+    if (p.mode == 0u) {
+      r = av * oxil_sigmoid(bv);
+    } else if (p.mode == 1u) {
+      r = (av * oxil_sigmoid(av)) * bv;
+    } else {
+      const float c0 = 0.7978845608f * (av + 0.044715f * av * av * av);
+      const float gelu = 0.5f * av * (1.0f + metal::precise::tanh(c0));
+      r = gelu * bv;
+    }
+    out[base + c] = bf_st(r);
+  }
+}
+
+struct UnivTapCopyParams {
+  uint M;
+  uint H;
+  uint num_taps;
+  uint tap_idx;
+};
+
+// Grid: {1, M, 1}, TG: {256, 1, 1}. Copies hidden `[M, H]` into `[M, num_taps * H]` at `tap_idx * H`.
+kernel void univ_tap_copy(
+    const device OxilBfT* src [[buffer(0)]],
+    device OxilBfT* dst [[buffer(1)]],
+    constant UnivTapCopyParams& p [[buffer(2)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = tgp.y;
+  if (row >= p.M) return;
+  const device OxilBfT* sr = src + size_t(row) * size_t(p.H);
+  device OxilBfT* dr = dst + size_t(row) * size_t(p.num_taps) * size_t(p.H) + size_t(p.tap_idx) * size_t(p.H);
+  for (uint c = tid; c < p.H; c += 256u) dr[c] = sr[c];
+}
+
+struct UnivLogitsParams {
+  uint count;
+  float mult;
+  float softcap;
+  uint pad0;
+};
+
+// Converts BF16 logits `[count]` to FP32 with optional `mult` + `softcap * tanh(x * mult / softcap)`.
+// Grid: {(count + 255) / 256, 1, 1}, TG: {256, 1, 1}.
+kernel void univ_logits_to_f32(
+    const device OxilBfT* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant UnivLogitsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= p.count) return;
+  float v = bf_ld(src[gid]) * p.mult;
+  if (p.softcap > 0.0f) {
+    v = p.softcap * metal::precise::tanh(v / p.softcap);
+  }
+  dst[gid] = v;
+}
+)";
+  return src;
+}
+
+}  // namespace oxil::metal

@@ -7,7 +7,8 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use oxil_engine::{ChatInferenceRequest, EngineError, FinishReason, GenerationEvent, UsageStats};
 use oxil_models::{
-    ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind, ReasoningEffort,
+    AudioEnrichOptions, ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind,
+    ReasoningEffort,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +34,11 @@ pub(crate) async fn messages_handler(
         )));
     }
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let messages = crate::openai::enrich_messages_async(
+        messages,
+        AudioEnrichOptions::qwen4(state.allow_local_media),
+    )
+    .await?;
     let (tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),
@@ -212,15 +218,15 @@ fn extract_anthropic_media(
     kind: &str,
     src: &crate::schema_anthropic::AnthropicMediaSource,
 ) -> Option<MediaInput> {
-    if kind != "image" && kind != "video" {
+    if kind != "image" && kind != "video" && kind != "audio" {
         return None;
     }
     let raw = if src.kind == "base64" {
         src.data.as_deref().map(|d| {
-            let default_mime = if kind == "video" {
-                "video/mp4"
-            } else {
-                "image/png"
+            let default_mime = match kind {
+                "video" => "video/mp4",
+                "audio" => "audio/wav",
+                _ => "image/png",
             };
             let mime = src.media_type.as_deref().unwrap_or(default_mime);
             format!("data:{mime};base64,{d}")
@@ -228,10 +234,10 @@ fn extract_anthropic_media(
     } else {
         src.url.clone().or_else(|| src.data.clone())
     }?;
-    let media_kind = if kind == "video" {
-        MediaKind::Video
-    } else {
-        MediaKind::Image
+    let media_kind = match kind {
+        "video" => MediaKind::Video,
+        "audio" => MediaKind::Audio,
+        _ => MediaKind::Image,
     };
     Some(MediaInput {
         kind: media_kind,

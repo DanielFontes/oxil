@@ -468,15 +468,48 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
         quick,
         long,
         context,
+        eval,
+        share,
+        dry_run,
+        yes,
+        leaderboard_url,
         markdown,
         out_json,
     } = parsed.command
     else {
         return Err("expected Bench command".to_owned());
     };
-    assert!(!quick && long && markdown);
+    assert!(!quick && long && markdown && !eval && !share && !dry_run && !yes);
+    assert!(leaderboard_url.is_none());
     assert_eq!(context.as_deref(), Some("128k"));
     assert_eq!(out_json.as_deref(), Some(Path::new("/tmp/long.json")));
+
+    let q_cli = Cli::try_parse_from([
+        "oxil",
+        "quantize",
+        "/tmp/in",
+        "/tmp/out",
+        "--preset",
+        "48gb",
+        "--dry-run",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        q_cli.command,
+        Commands::Quantize { dry_run: true, .. }
+    ));
+
+    let eval_share = Cli::try_parse_from(["oxil", "bench", "--eval", "--share", "--dry-run"])
+        .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        eval_share.command,
+        Commands::Bench {
+            eval: true,
+            share: true,
+            dry_run: true,
+            ..
+        }
+    ));
 
     let conflict =
         Cli::try_parse_from(["oxil", "bench", "--quick", "--long"]).map_err(|e| e.to_string())?;

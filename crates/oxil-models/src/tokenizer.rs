@@ -8,8 +8,8 @@ use oxil_backend::TokenId;
 use serde::Deserialize;
 
 use crate::ModelError;
-use crate::pretokenize::{decode_base64, pretokenize_qwen4};
-use crate::tokenizer_hf::load_hf_tokenizer_json;
+use crate::pretokenize::{decode_base64, pretokenize_o200k, pretokenize_qwen4};
+use crate::tokenizer_hf::{PretokenizerKind, load_hf_tokenizer_json};
 
 /// Number of reserved special token slots appended after the `tiktoken.model` base ranks.
 const QWEN4_RESERVED_SPECIALS: usize = 276;
@@ -21,6 +21,7 @@ pub struct Qwen4Tokenizer {
     num_base_tokens: usize,
     special_by_len_desc: Vec<(String, u32)>,
     special_min_byte_mask: [bool; 256],
+    pretokenizer: PretokenizerKind,
     eos_ids: Vec<TokenId>,
     im_end_id: Option<TokenId>,
     endoftext_id: Option<TokenId>,
@@ -53,12 +54,12 @@ impl Qwen4Tokenizer {
         let (dir, _) = crate::split_fitq_file_path(model_dir);
         let tiktoken_path = dir.join("tiktoken.model");
         let hf_path = dir.join("tokenizer.json");
-        let (encoder, mut decoder, mut known_specials) = if tiktoken_path.is_file() {
+        let (encoder, mut decoder, mut known_specials, pretokenizer) = if tiktoken_path.is_file() {
             let (enc, dec) = load_tiktoken_vocab(&tiktoken_path)?;
-            (enc, dec, HashMap::new())
+            (enc, dec, HashMap::new(), PretokenizerKind::Qwen4)
         } else if hf_path.is_file() {
             let hf = load_hf_tokenizer_json(&hf_path)?;
-            (hf.encoder, hf.decoder, hf.added_tokens)
+            (hf.encoder, hf.decoder, hf.added_tokens, hf.pretokenizer)
         } else {
             return Err(ModelError::ConfigIo {
                 path: tiktoken_path,
@@ -152,6 +153,7 @@ impl Qwen4Tokenizer {
             num_base_tokens: num_base,
             special_by_len_desc,
             special_min_byte_mask,
+            pretokenizer,
             eos_ids,
             im_end_id,
             endoftext_id,
@@ -299,7 +301,10 @@ impl Qwen4Tokenizer {
 
     fn encode_ordinary_into(&self, text: &str, out: &mut Vec<TokenId>) {
         let mut pieces = Vec::new();
-        pretokenize_qwen4(text, &mut pieces);
+        match self.pretokenizer {
+            PretokenizerKind::Qwen4 => pretokenize_qwen4(text, &mut pieces),
+            PretokenizerKind::O200k => pretokenize_o200k(text, &mut pieces),
+        }
         for piece in pieces {
             let b = piece.as_bytes();
             if let Some(&rank) = self.encoder.get(b) {

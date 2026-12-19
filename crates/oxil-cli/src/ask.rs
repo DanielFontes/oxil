@@ -20,6 +20,8 @@ pub struct AskOpts {
     pub images: Vec<PathBuf>,
     /// Optional local video paths attached as `video_url`.
     pub videos: Vec<PathBuf>,
+    /// Optional local audio paths attached as `audio_url`.
+    pub audios: Vec<PathBuf>,
     /// Optional system prompt prepended to the request.
     pub system: Option<String>,
     /// Optional reasoning effort (`off`, `low`, `high`, `xhigh`).
@@ -35,10 +37,14 @@ pub struct AskOpts {
 /// Ensures `oxil-server` is running and streams a completion directly to the terminal.
 pub fn cmd_ask(cfg: &ServerConfig, opts: &AskOpts) -> Result<(), String> {
     let prompt = build_prompt_text(&opts.prompt)?;
-    if prompt.is_empty() && opts.images.is_empty() && opts.videos.is_empty() {
+    if prompt.is_empty()
+        && opts.images.is_empty()
+        && opts.videos.is_empty()
+        && opts.audios.is_empty()
+    {
         return Err(
             "empty prompt. Pass text (`oxil ask \"...\"`), pipe stdin (`git diff | oxil ask \"...\"`), \
-             or attach `--image <file>`."
+             or attach `--image`, `--video`, or `--audio`."
                 .to_owned(),
         );
     }
@@ -133,7 +139,8 @@ fn build_payload(model_id: &str, prompt: &str, opts: &AskOpts) -> Result<Value, 
         messages.push(json!({ "role": "system", "content": sys }));
     }
 
-    let user_content = if opts.images.is_empty() && opts.videos.is_empty() {
+    let user_content = if opts.images.is_empty() && opts.videos.is_empty() && opts.audios.is_empty()
+    {
         Value::String(prompt.to_owned())
     } else {
         let mut parts = Vec::new();
@@ -149,6 +156,16 @@ fn build_payload(model_id: &str, prompt: &str, opts: &AskOpts) -> Result<Value, 
             let abs = fs::canonicalize(&resolved).unwrap_or(resolved);
             parts.push(
                 json!({ "type": "video_url", "video_url": { "url": abs.display().to_string() } }),
+            );
+        }
+        for aud in &opts.audios {
+            let resolved = expand_tilde(&aud.display().to_string());
+            if !resolved.is_file() {
+                return Err(format!("audio file not found: {}", resolved.display()));
+            }
+            let abs = fs::canonicalize(&resolved).unwrap_or(resolved);
+            parts.push(
+                json!({ "type": "audio_url", "audio_url": { "url": abs.display().to_string() } }),
             );
         }
         if !prompt.is_empty() {
@@ -232,6 +249,7 @@ mod tests {
             prompt: vec!["hello".to_owned()],
             images: Vec::new(),
             videos: Vec::new(),
+            audios: Vec::new(),
             system: Some("be brief".to_owned()),
             reasoning: Some("high".to_owned()),
             temperature: Some(0.0),

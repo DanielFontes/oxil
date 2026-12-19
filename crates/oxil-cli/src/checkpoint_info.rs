@@ -28,6 +28,8 @@ pub enum CheckpointFormat {
     Mistral5Q3Mixed,
     /// OXIL Mistral 5 `FITQ` / `oQh v2` trellis-quantized checkpoint.
     Mistral5Fitq,
+    /// Universal Direct Metal 4 Transformer checkpoint (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
+    UniversalAffine,
 }
 
 impl CheckpointFormat {
@@ -44,6 +46,7 @@ impl CheckpointFormat {
             Self::Mistral5Mxfp4 => "M5 MXFP4+FP8",
             Self::Mistral5Q3Mixed => "M5 Q3-Mixed",
             Self::Mistral5Fitq => "M5 FITQ",
+            Self::UniversalAffine => "universal",
         }
     }
 
@@ -159,7 +162,11 @@ fn inspect_mistral5_dir(dir: &Path, folder_name: &str) -> CheckpointProbe {
     let bits_label = Some(match format {
         CheckpointFormat::Mistral5Q3Mixed => "3-bit".to_owned(),
         CheckpointFormat::Mistral5Fitq => {
-            extract_bpw_token(&lower).unwrap_or_else(|| "FITQ".to_owned())
+            if lower.contains("q2.5") || lower.contains("2.5") {
+                "2.5-bit".to_owned()
+            } else {
+                extract_bpw_token(&lower).unwrap_or_else(|| "FITQ".to_owned())
+            }
         }
         _ => "4-bit".to_owned(),
     });
@@ -232,7 +239,38 @@ fn detect_format(
         }
         return inspect_fitq_preamble(&fitq_files[0]);
     }
+    if is_universal_model_config(config) {
+        return CheckpointFormat::UniversalAffine;
+    }
     CheckpointFormat::StandardAffine
+}
+
+fn is_universal_model_config(config: Option<&Value>) -> bool {
+    let Some(v) = config else {
+        return false;
+    };
+    let mt = v
+        .get("model_type")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            v.get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        mt.as_str(),
+        "muse_glimmer"
+            | "muse_glimmer_text"
+            | "llama"
+            | "qwen2"
+            | "qwen3"
+            | "gemma2"
+            | "gemma3"
+            | "gemma3_text"
+            | "mistral"
+    )
 }
 
 /// Validates a `.fitq` file's 16-byte FITQ §3.1 preamble (`"FITQ"`, version 1, 64-byte aligned `16 + H <= len`).

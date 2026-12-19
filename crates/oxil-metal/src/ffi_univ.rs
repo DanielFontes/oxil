@@ -1,0 +1,180 @@
+//! `cxx` FFI bridge for OXIL's Universal Direct Metal 4 Transformer + DFlash-2 engine.
+//!
+//! Completely isolated from Qwen4 (`ffi.rs`) and Mistral 5 (`ffi_m5.rs`) — zero edits to
+//! existing engines, zero `libmlx` dependencies.
+
+#[allow(
+    unsafe_code,
+    missing_docs,
+    clippy::clone_on_copy,
+    clippy::similar_names,
+    clippy::too_many_arguments
+)]
+#[cxx::bridge(namespace = "oxil::metal")]
+pub(crate) mod raw_univ {
+    /// Affine quantized (`bits in {2,3,4,5,6,8}`) or dense 16-bit (`bits == 0`) linear weight.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivLinearDesc {
+        w_shard: u32,
+        w_off: u64,
+        s_shard: u32,
+        s_off: u64,
+        b_shard: u32,
+        b_off: u64,
+        rows: u32,
+        cols: u32,
+        bits: u32,
+        gs: u32,
+        is_f16: bool,
+        present: bool,
+    }
+
+    /// 1D weight vector (RMSNorm scale or conv base kernel) mapped from a safetensors shard.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivBufDesc {
+        shard: u32,
+        off: u64,
+        is_f16: bool,
+        present: bool,
+    }
+
+    /// Single Transformer decoder layer weight & attention configuration.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivLayerDesc {
+        input_norm: UnivBufDesc,
+        post_attn_norm: UnivBufDesc,
+        pre_ffn_norm: UnivBufDesc,
+        post_ffn_norm: UnivBufDesc,
+        q_proj: UnivLinearDesc,
+        k_proj: UnivLinearDesc,
+        v_proj: UnivLinearDesc,
+        o_proj: UnivLinearDesc,
+        attn_gate_proj: UnivLinearDesc,
+        q_norm: UnivBufDesc,
+        k_norm: UnivBufDesc,
+        gate_proj: UnivLinearDesc,
+        up_proj: UnivLinearDesc,
+        down_proj: UnivLinearDesc,
+        rope_theta: f32,
+        sliding_window: u32,
+        is_sliding: bool,
+        has_rope: bool,
+    }
+
+    /// Single `DFlash2` companion draft layer (with optional dynamic grouped convolutions).
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivDFlashLayerDesc {
+        input_norm: UnivBufDesc,
+        post_attn_norm: UnivBufDesc,
+        q_proj: UnivLinearDesc,
+        k_proj: UnivLinearDesc,
+        v_proj: UnivLinearDesc,
+        o_proj: UnivLinearDesc,
+        q_norm: UnivBufDesc,
+        k_norm: UnivBufDesc,
+        gate_proj: UnivLinearDesc,
+        up_proj: UnivLinearDesc,
+        down_proj: UnivLinearDesc,
+        attn_conv_base: UnivBufDesc,
+        attn_conv_proj: UnivLinearDesc,
+        mlp_conv_base: UnivBufDesc,
+        mlp_conv_proj: UnivLinearDesc,
+    }
+
+    /// Optional `DFlash2` companion block-diffusion drafter (`block_size <= 16`).
+    #[derive(Debug, Clone, Default)]
+    struct UnivDFlashDesc {
+        enabled: bool,
+        num_layers: u32,
+        n_q: u32,
+        n_kv: u32,
+        head_dim: u32,
+        hidden_size: u32,
+        inter_size: u32,
+        block_size: u32,
+        mask_token_id: u32,
+        max_ctx: u32,
+        conv_taps: u32,
+        conv_group_size: u32,
+        rope_theta: f32,
+        rms_eps: f32,
+        target_layer_ids: Vec<u32>,
+        fc: UnivLinearDesc,
+        hidden_norm: UnivBufDesc,
+        final_norm: UnivBufDesc,
+        selector_rank: u32,
+        selector_top_k: u32,
+        selector_hidden_proj: UnivLinearDesc,
+        selector_pred_cb: UnivBufDesc,
+        selector_succ_cb: UnivBufDesc,
+        layers: Vec<UnivDFlashLayerDesc>,
+    }
+
+    /// Complete zero-copy initialization descriptor for a Universal Direct Metal 4 model.
+    #[derive(Debug, Clone, Default)]
+    struct UnivInitDesc {
+        shard_paths: Vec<String>,
+        hidden_size: u32,
+        intermediate_size: u32,
+        vocab_size: u32,
+        num_layers: u32,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        rms_norm_eps: f32,
+        post_norm_eps: f32,
+        attn_scale: f32,
+        qk_scale_factor: f32,
+        embed_scale: f32,
+        output_multiplier: f32,
+        final_logit_softcap: f32,
+        norm_embed_weightless: bool,
+        layer_norms_zero_centered: bool,
+        final_norm_zero_centered: bool,
+        qk_norm_mode: u32,
+        use_gelu_tanh: bool,
+        kv_mode: u32,
+        embed_tokens: UnivLinearDesc,
+        final_norm: UnivBufDesc,
+        lm_head: UnivLinearDesc,
+        layers: Vec<UnivLayerDesc>,
+        dflash: UnivDFlashDesc,
+    }
+
+    unsafe extern "C++" {
+        include!("oxil_univ.hpp");
+
+        fn oxil_metal_univ_create(desc: &UnivInitDesc) -> Result<u64>;
+        fn oxil_metal_univ_destroy(handle: u64);
+        fn oxil_metal_univ_reset(handle: u64) -> Result<()>;
+        fn oxil_metal_univ_truncate(handle: u64, keep_pos: u32) -> Result<()>;
+        fn oxil_metal_univ_kv_pos(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_kv_bytes(handle: u64) -> Result<u64>;
+        fn oxil_metal_univ_prefill(
+            handle: u64,
+            token_ids: &[u32],
+            return_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<u32>;
+        fn oxil_metal_univ_decode_step(
+            handle: u64,
+            token_ids: &[u32],
+            return_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_dflash_draft(
+            handle: u64,
+            anchor_id: u32,
+            block_size: u32,
+        ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_dflash_commit_and_draft(
+            handle: u64,
+            n_accepted: u32,
+            anchor_id: u32,
+            block_size: u32,
+        ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_optimal_dflash_block(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_dflash_commit(handle: u64, n_accepted: u32) -> Result<()>;
+        fn oxil_metal_univ_selftest() -> bool;
+    }
+}

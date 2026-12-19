@@ -186,7 +186,7 @@ pub fn is_mistral5_dir(dir: &Path) -> bool {
     dir.join("params.json").is_file() && dir.join("tekken.json").is_file()
 }
 
-/// Resolves the target base checkpoint (`Qwen4` or `Mistral 5`) from CLI flag, env, or standard roots.
+/// Resolves the target base checkpoint (`Qwen4`, `Mistral 5`, or `Universal`) from CLI flag, env, or standard roots.
 pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
     if let Some(dir) = &cfg.model_dir {
         return normalize_checkpoint_path(dir);
@@ -195,10 +195,11 @@ pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
         .into_iter()
         .next()
         .or_else(|| list_mistral5_checkpoints().into_iter().next())
+        .or_else(|| list_universal_checkpoints().into_iter().next())
         .ok_or_else(|| {
-            "no supported Qwen4 or Mistral 5 checkpoint found in ~/models or ~/.lmstudio/models.\n\
+            "no supported Qwen4, Mistral 5, or Muse Glimmer checkpoint found in ~/models or ~/.lmstudio/models.\n\
              Pick one for your Mac with:\n  oxil setup\n\
-             or download directly with `oxil models pull swift-qwen4` / `oxil models pull mistral5-q3`."
+             or download directly with `oxil models pull swift-qwen4` / `oxil models pull mistral5-q2.5` / `oxil models pull glimmer-1.5`."
                 .to_owned()
         })
 }
@@ -374,12 +375,23 @@ pub fn list_mistral5_checkpoints() -> Vec<PathBuf> {
         let probe = inspect_checkpoint_dir(p);
         let rank = match (ram_gib, probe.format) {
             (Some(g), CheckpointFormat::Mistral5Mxfp4) if g >= 96 => 0u8,
+            (Some(g), CheckpointFormat::Mistral5Fitq) if g > 0 && g < 64 => 0u8,
             (_, CheckpointFormat::Mistral5Q3Mixed) => 1u8,
             (_, CheckpointFormat::Mistral5Fitq) => 2u8,
             _ => 3u8,
         };
         (rank, p.to_string_lossy().to_ascii_lowercase())
     });
+    dedup_paths(found)
+}
+
+/// Scans standard checkpoint roots for Universal Direct Metal 4 models (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
+pub fn list_universal_checkpoints() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in checkpoint_roots() {
+        collect_checkpoints(&root, 3, &mut found, is_universal_checkpoint);
+    }
+    found.sort();
     dedup_paths(found)
 }
 
@@ -482,6 +494,34 @@ fn is_qwen4_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
         })
         .unwrap_or("");
     mt.to_ascii_lowercase().contains("qwen4")
+}
+
+fn is_universal_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
+    if looks_like_dflash(dir, val) {
+        return false;
+    }
+    let mt = val
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            val.get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        mt.as_str(),
+        "muse_glimmer"
+            | "muse_glimmer_text"
+            | "llama"
+            | "qwen2"
+            | "qwen3"
+            | "gemma2"
+            | "gemma3"
+            | "gemma3_text"
+            | "mistral"
+    )
 }
 
 fn looks_like_dflash(dir: &Path, val: &serde_json::Value) -> bool {
@@ -722,68 +762,5 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ranks_qwen4_checkpoints_by_mac_ram_tier_while_keeping_trellis_opt_in() {
-        let mk = |format: CheckpointFormat, bits: Option<&str>, unq_ple: bool| CheckpointProbe {
-            format,
-            bits_label: bits.map(str::to_owned),
-            has_vision: false,
-            has_mtp: false,
-            has_unquantized_ple: unq_ple,
-        };
-        let p4 = mk(CheckpointFormat::StandardAffine, Some("4-bit"), false);
-        let p25 = mk(CheckpointFormat::StandardAffine, Some("2.5-bit"), false);
-        let p8 = mk(CheckpointFormat::StandardAffine, Some("8-bit"), false);
-        let p16 = mk(CheckpointFormat::StandardAffine, None, false);
-        let p_unq = mk(CheckpointFormat::StandardAffine, Some("4-bit"), true);
-        let p_oqh = mk(CheckpointFormat::OqhV2, Some("2.5-bit"), false);
-        let p_fitq = mk(CheckpointFormat::FitqV1, Some("4.00bpw"), false);
-
-        let q4 = "swift-qwen4-35b-a3b-mlx-4bit";
-        let q25 = "qwen4-35b-a3b-oq2.5e-mtp";
-        let q8 = "swift-qwen4-35b-a3b-oq8e-mtp";
-
-        // 16 GB & 24 GB Macs prefer 2.5-bit affine over 4-bit; trellis stays opt-in.
-        assert!(
-            rank_qwen4_checkpoint(q25, &p25, Some(16)) < rank_qwen4_checkpoint(q4, &p4, Some(16))
-        );
-        assert!(
-            rank_qwen4_checkpoint(q25, &p25, Some(24)) < rank_qwen4_checkpoint(q4, &p4, Some(24))
-        );
-        assert!(
-            rank_qwen4_checkpoint(q4, &p4, Some(24))
-                < rank_qwen4_checkpoint("qwen4-oq2.5h", &p_oqh, Some(24))
-        );
-
-        // 64 GB Mac prefers 4-bit Swift over 8-bit, 2.5-bit, and unquantized BF16 PLE.
-        assert!(
-            rank_qwen4_checkpoint(q4, &p4, Some(64)) < rank_qwen4_checkpoint(q8, &p8, Some(64))
-        );
-        assert!(
-            rank_qwen4_checkpoint(q4, &p4, Some(64)) < rank_qwen4_checkpoint(q25, &p25, Some(64))
-        );
-        assert!(
-            rank_qwen4_checkpoint(q4, &p4, Some(64))
-                < rank_qwen4_checkpoint("qwen4-ngram-mtp", &p_unq, Some(64))
-        );
-
-        // 128 GB Studio prefers 8-bit over 4-bit, while trellis stays opt-in.
-        assert!(
-            rank_qwen4_checkpoint(q8, &p8, Some(128)) < rank_qwen4_checkpoint(q4, &p4, Some(128))
-        );
-        assert!(
-            rank_qwen4_checkpoint(q4, &p4, Some(128))
-                < rank_qwen4_checkpoint("qwen4-fitq", &p_fitq, Some(128))
-        );
-
-        // Numeric prefix collision checks: 16bit / 12bit / 18bit must NOT match 6bit / 2bit / 8bit.
-        assert_eq!(rank_qwen4_checkpoint("qwen4-bf16bit", &p16, Some(128)), 6);
-        assert_eq!(rank_qwen4_checkpoint("qwen4-12bit", &p16, Some(24)), 6);
-        assert_eq!(rank_qwen4_checkpoint("qwen4-18bit", &p16, Some(128)), 6);
-        // Config-derived `bits_label` works even when the folder was renamed cleanly.
-        assert_eq!(rank_qwen4_checkpoint("my-custom-model", &p8, Some(128)), 0);
-    }
-}
+#[path = "discover_tests.rs"]
+mod tests;

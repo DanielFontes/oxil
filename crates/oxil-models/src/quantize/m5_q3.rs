@@ -15,7 +15,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use oxil_models::mistral5::Mistral5ShardSet;
+use crate::mistral5::Mistral5ShardSet;
 use serde::Serialize;
 
 const FP4_LUT: [f32; 16] = [
@@ -504,12 +504,12 @@ pub fn run_mistral5_quant_q3(input_dir: &Path, output_dir: &Path) -> Result<(), 
             let loc = shards.require(key)?;
             let bytes = shards.tensor_bytes(key)?;
             let dtype_str = match loc.dtype {
-                oxil_models::mistral5::M5DType::Bf16 => "BF16",
-                oxil_models::mistral5::M5DType::F16 => "F16",
-                oxil_models::mistral5::M5DType::F32 => "F32",
-                oxil_models::mistral5::M5DType::U8 => "U8",
-                oxil_models::mistral5::M5DType::U32 => "U32",
-                oxil_models::mistral5::M5DType::F8E4M3 => "F8_E4M3",
+                crate::mistral5::M5DType::Bf16 => "BF16",
+                crate::mistral5::M5DType::F16 => "F16",
+                crate::mistral5::M5DType::F32 => "F32",
+                crate::mistral5::M5DType::U8 => "U8",
+                crate::mistral5::M5DType::U32 => "U32",
+                crate::mistral5::M5DType::F8E4M3 => "F8_E4M3",
             };
             *pending_bytes += bytes.len();
             pending.push(OutTensor {

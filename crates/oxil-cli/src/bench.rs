@@ -2,18 +2,23 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
 
+use crate::bench_eval::{self, EvalReport};
 use crate::bench_helpers::{
-    chat_req, collect_bench_warnings, format_ctx_k_precise, format_swap_warning, read_swap_used_mb,
-    resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
+    BenchRunOpts, chat_req, collect_bench_warnings, format_ctx_k_precise, format_swap_warning,
+    read_swap_used_mb, resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
+};
+use crate::bench_share::{
+    self, ShareOpts, base_submission, eval_summary_from, fingerprint_checkpoint_dir,
 };
 use crate::client;
-use crate::discover::{list_dflash_checkpoints, macos_version, sysctl_string, unified_ram_bytes};
+use crate::discover::{
+    list_dflash_checkpoints, macos_version, resolve_model_dir, sysctl_string, unified_ram_bytes,
+};
 use crate::server::{self, ServerConfig};
 use crate::sse::{self, StreamResult};
 
@@ -47,15 +52,12 @@ struct BenchReport {
     hypic_edit_ttft_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     swap_delta_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eval: Option<EvalReport>,
 }
 
 /// Runs the standardized Apple Silicon benchmark against `oxil-server` and prints a shareable card.
-pub fn cmd_bench(
-    cfg: &ServerConfig,
-    quick: bool,
-    markdown: bool,
-    out_json: Option<&Path>,
-) -> Result<(), String> {
+pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Result<(), String> {
     let ep = server::ensure_running(cfg)?;
     let health = client::get_health(&cfg.host, cfg.port)?;
     let chip =
@@ -68,10 +70,11 @@ pub fn cmd_bench(
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
     let is_m5 = health.is_mistral5();
+    let is_univ = health.is_universal();
     let ple_offload = health
         .ple_offload
         .clone()
-        .unwrap_or_else(|| if is_m5 { "n/a" } else { "unknown" }.to_owned());
+        .unwrap_or_else(|| if is_m5 || is_univ { "n/a" } else { "unknown" }.to_owned());
     let decode_backend = health
         .decode_backend
         .clone()
@@ -119,6 +122,11 @@ pub fn cmd_bench(
         (Some(b), Some(a)) => Some(round1((a - b).max(0.0))),
         _ => None,
     };
+    let eval_report = if opts.eval {
+        Some(bench_eval::run_eval_gates(cfg, &ep.model_id)?)
+    } else {
+        None
+    };
 
     let report = BenchReport {
         chip,
@@ -145,11 +153,17 @@ pub fn cmd_bench(
         hypic_edit_tokens,
         hypic_edit_ttft_ms,
         swap_delta_mb,
+        eval: eval_report,
     };
 
     println!();
     print!("{}", format_tui_card(&report));
-    eprintln!("Tip: run 'oxil bench --long' for 64K-256K TQ4 long-context + NIAH card.");
+    if let Some(ref ev) = report.eval {
+        print!("{}", bench_eval::format_eval_tui(ev));
+    }
+    eprintln!(
+        "Tip: run 'oxil bench --long' for 64K-256K TQ4 long-context + NIAH, or '--eval --share' for the Mac leaderboard."
+    );
     if let Some(delta) = swap_delta_mb
         && delta > 128.0
     {
@@ -163,15 +177,58 @@ pub fn cmd_bench(
             )
         );
     }
-    if markdown {
+    if opts.markdown {
         println!("\n{}", format_markdown_card(&report));
+        if let Some(ref ev) = report.eval {
+            println!("{}", bench_eval::format_eval_markdown(ev));
+        }
     }
-    if let Some(path) = out_json {
+    if let Some(path) = opts.out_json {
         let body = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize benchmark JSON: {e}"))?
             + "\n";
         fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         eprintln!("Saved JSON report to {}", path.display());
+    }
+    if opts.share {
+        let ckpt_dir = resolve_model_dir(cfg).ok();
+        let mut sub = base_submission(
+            if quick { "quick" } else { "standard" },
+            report.chip.clone(),
+            report.model_hw.clone(),
+            report.ram_gb,
+            report.macos.clone(),
+            report.loaded_model.clone(),
+        );
+        sub.architecture.clone_from(&report.architecture);
+        sub.model_fingerprint_sha256 = ckpt_dir.as_deref().and_then(fingerprint_checkpoint_dir);
+        sub.decode_backend.clone_from(&report.decode_backend);
+        sub.kv_mode.clone_from(&report.kv_mode);
+        sub.ple_offload.clone_from(&report.ple_offload);
+        sub.dflash_loaded = report.dflash_loaded;
+        sub.mtp_loaded = report.mtp_loaded;
+        sub.coding_greedy_tok_s = Some(report.coding_greedy_tok_s);
+        sub.coding_temp06_tok_s = report.coding_temp06_tok_s;
+        sub.prefill_tokens = report.prefill_tokens;
+        sub.prefill_tok_s = report.prefill_tok_s;
+        sub.cold_short_ttft_ms = Some(report.cold_short_ttft_ms);
+        sub.hot_live_ttft_ms = report.hot_live_ttft_ms;
+        sub.hot_decode_tok_s = report.hot_decode_tok_s;
+        sub.kv_cache_mib = report.kv_cache_mib;
+        sub.swap_delta_mb = report.swap_delta_mb;
+        sub.zero_swap_verified = report.swap_delta_mb.is_some_and(|d| d <= 16.0);
+        if let Some(ref ev) = report.eval {
+            sub.quality_verified = ev.quality_verified;
+            sub.eval = Some(eval_summary_from(ev));
+        }
+        bench_share::submit_to_leaderboard(
+            sub,
+            &ShareOpts {
+                dry_run: opts.dry_run,
+                yes: opts.yes,
+                endpoint_url: opts.leaderboard_url,
+            },
+        )?;
     }
     Ok(())
 }

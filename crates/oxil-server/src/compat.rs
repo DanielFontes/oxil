@@ -276,6 +276,7 @@ mod tests {
             mlx_version: "0.32.5".to_owned(),
             engine: None,
             defaults: ServerDefaults::default(),
+            allow_local_media: true,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

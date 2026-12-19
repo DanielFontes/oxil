@@ -27,6 +27,8 @@ pub enum MediaKind {
     Image,
     /// Video clip (`MP4`, `MOV`, `WebM`, `MKV` decoded via `ffmpeg`).
     Video,
+    /// Audio clip (`WAV`, `MP3`, `M4A`, `FLAC`, `OGG`, `AAC` decoded via `ffmpeg` + local ASR).
+    Audio,
 }
 
 /// Raw multimodal input reference parsed from `OpenAI` or Anthropic JSON requests.
@@ -153,6 +155,7 @@ fn media_input_key_inner(input: &MediaInput, allow_local_paths: bool) -> [u8; 32
     hasher.update(match input.kind {
         MediaKind::Image => b"oxil-media-v1:image:",
         MediaKind::Video => b"oxil-media-v1:video:",
+        MediaKind::Audio => b"oxil-media-v1:audio:",
     });
     hasher.update(input.source.as_bytes());
     if allow_local_paths
@@ -225,6 +228,9 @@ pub fn preprocess_media(
     match input.kind {
         MediaKind::Image => preprocess_image(&input.source, vcfg, mcfg),
         MediaKind::Video => preprocess_video(&input.source, vcfg, mcfg),
+        MediaKind::Audio => Err(ModelError::InvalidShape(
+            "audio attachments are expanded via media_audio prior to visual encoding".into(),
+        )),
     }
 }
 

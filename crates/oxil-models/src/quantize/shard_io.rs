@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use oxil_models::fitq::{EncodedPackedMatrix, TrellisCode, f16_to_f32, repack_tile_words};
-use oxil_models::mistral5::{M5DType, Mistral5ShardSet};
+use crate::fitq::{EncodedPackedMatrix, TrellisCode, f16_to_f32, repack_tile_words};
+use crate::mistral5::{M5DType, Mistral5ShardSet};
 use serde::Serialize;
 
 const FP4_LUT: [f32; 16] = [
@@ -60,7 +60,9 @@ pub(crate) fn choose_rot_in(cols: usize) -> usize {
     128
 }
 
-pub(crate) fn decode_mxfp4_pair(w_raw: &[u8], s_raw: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+/// Decodes a packed MXFP4 tensor + UE8M0 block scale pair into row-major `f32`.
+#[must_use]
+pub fn decode_mxfp4_pair(w_raw: &[u8], s_raw: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let n_blks = cols / 32;
     let row_b = cols / 2;
     let mut out = vec![0.0_f32; rows * cols];

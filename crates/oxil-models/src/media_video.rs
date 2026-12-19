@@ -70,6 +70,7 @@ pub(crate) fn append_msg_body(
                     (MediaKind::Video, None) => segs.push(EncodeSegment::special(format!(
                         "{VISION_START}{VIDEO_PAD}{VISION_END}"
                     ))),
+                    (MediaKind::Audio, _) => {}
                 }
             }
         }

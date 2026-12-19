@@ -104,6 +104,8 @@ pub struct AppState {
     pub engine: Option<InferenceEngine>,
     /// Default sampling & reasoning settings applied when requests omit fields.
     pub defaults: ServerDefaults,
+    /// Whether local filesystem / `file://` media paths are permitted for image/video/audio inputs.
+    pub allow_local_media: bool,
 }
 
 /// JSON payload returned by `GET /health`.

@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use oxil_models::SafetensorsMmap;
-use oxil_models::fitq::{
+use crate::SafetensorsMmap;
+use crate::fitq::{
     CpuTrellisBackend, FitqEffort, FitqTileBackend, MetalTrellisBackend, OqhV2ShardWriter,
     TrellisCode, encode_packed_matrix, f16_to_f32, generate_signs,
 };
@@ -47,22 +47,38 @@ pub struct FitqQuantOpts {
     pub cal_file: Option<PathBuf>,
 }
 
+/// Summary JSON report emitted by `run_fitq_quant`.
 #[derive(Debug, Serialize)]
-pub(crate) struct FitqQuantSummary {
+pub struct FitqQuantSummary {
+    /// Quantized architecture (`"mistral5"`, `"qwen4"`, or `"universal"`).
     pub arch: String,
+    /// Encoding backend (`"metal-gpu"` or `"cpu"`).
     pub backend: String,
+    /// Primary trellis code name.
     pub code: String,
+    /// Primary trellis bits per weight.
     pub bpw: f32,
+    /// Search effort label.
     pub effort: String,
+    /// Whether this run was dry-run plan only.
     pub dry_run: bool,
+    /// Number of trellis-quantized tensors.
     pub trellis_tensors: usize,
+    /// Number of pass-through tensors.
     pub passthrough_tensors: usize,
+    /// Total 16x16 trellis tiles encoded.
     pub total_tiles: usize,
+    /// Mean encoding SQNR in dB (when not dry-run).
     pub mean_sqnr_db: Option<f64>,
+    /// Estimated total output size in GiB.
     pub estimated_output_gib: f64,
+    /// Actual written size in GiB (when not dry-run).
     pub actual_output_gib: Option<f64>,
+    /// Number of output safetensors shards written.
     pub shards: Option<usize>,
+    /// Total wall elapsed seconds.
     pub elapsed_secs: f64,
+    /// Sustained tile encoding throughput.
     pub tiles_per_sec: Option<f64>,
 }
 
@@ -185,13 +201,14 @@ pub fn run_fitq_quant(opts: &FitqQuantOpts) -> Result<(), Box<dyn Error>> {
 
     let summary = match opts.arch.as_str() {
         "mistral5" => {
-            crate::fitq_quant_m5::run_mistral5_fitq_production(opts, code, effort, backend, t0)?
+            super::m5_fitq::run_mistral5_fitq_production(opts, code, effort, backend, t0)?
         }
-        "qwen4" => run_qwen4_fitq(opts, code, effort, backend, t0)?,
+        "qwen4" | "muse_glimmer" | "universal" => run_qwen4_fitq(opts, code, effort, backend, t0)?,
         other => {
-            return Err(
-                format!("unsupported --arch {other:?} (expected mistral5 or qwen4)").into(),
-            );
+            return Err(format!(
+                "unsupported --arch {other:?} (expected mistral5, qwen4, muse_glimmer, or universal)"
+            )
+            .into());
         }
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);

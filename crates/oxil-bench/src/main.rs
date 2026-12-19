@@ -4,9 +4,6 @@ mod batch_bench;
 mod dflash_compare;
 mod fitq_bench;
 mod fitq_probe;
-mod fitq_quant;
-mod fitq_quant_m5;
-mod fitq_shard_io;
 mod hypic_bench;
 mod metrics;
 mod mistral5_batch_bench;
@@ -15,7 +12,6 @@ mod mistral5_cal_corpus;
 mod mistral5_cal_eval;
 mod mistral5_oracle;
 mod mistral5_oracle_math;
-mod mistral5_quant;
 mod mistral5_session_bench;
 mod mistral5_vision_bench;
 mod oracle;
@@ -29,14 +25,13 @@ use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
 use fitq_bench::run_fitq_bench;
 use fitq_probe::run_fitq_probe;
-use fitq_quant::{FitqQuantOpts, run_fitq_quant};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
 use mistral5_bench::{Mistral5BenchOpts, run_mistral5_bench};
-use mistral5_quant::run_mistral5_quant_q3;
 use oracle::{OracleOpts, run_oracle};
 use oxil_backend::{ComputeBackend, MlxBackend, TensorShape};
 use oxil_engine::current_phys_footprint;
+use oxil_models::quantize::{FitqQuantOpts, run_fitq_quant, run_mistral5_quant_q3};
 use oxil_models::{
     DEFAULT_PLE_ROW_CACHE_BYTES, DFlashTapMode, KvQuantMode, PleOffloadMode, Qwen4LoadOptions,
     ResolvedVisionMode,

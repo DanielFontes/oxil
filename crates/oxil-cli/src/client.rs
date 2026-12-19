@@ -67,6 +67,29 @@ impl HealthInfo {
             .as_deref()
             .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"))
     }
+
+    /// Returns `true` when the live server is serving a Universal Direct Metal 4 model
+    /// (e.g. `muse_glimmer`, `llama`, `qwen3`, `gemma3`).
+    #[must_use]
+    pub fn is_universal(&self) -> bool {
+        self.architecture.as_deref().is_some_and(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("muse_glimmer")
+                || l.contains("universal")
+                || l.contains("glimmer")
+                || l.contains("llama")
+                || l.contains("qwen3")
+                || l.contains("gemma")
+        })
+    }
+
+    /// Returns `true` when the live server is serving Meta Muse Glimmer (`1.0` or `1.5`).
+    #[must_use]
+    pub fn is_glimmer(&self) -> bool {
+        self.architecture
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("glimmer"))
+    }
 }
 
 /// Single model entry returned by `GET /v1/models`.

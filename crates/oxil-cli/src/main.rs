@@ -4,8 +4,10 @@ mod agent_kind;
 mod agents;
 mod ask;
 mod bench;
+mod bench_eval;
 mod bench_helpers;
 mod bench_long;
+mod bench_share;
 mod cache;
 mod checkpoint_info;
 mod client;
@@ -16,6 +18,7 @@ mod doctor;
 mod models;
 mod plan;
 mod profiles;
+mod quantize;
 mod server;
 mod sse;
 mod stats;
@@ -33,6 +36,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use crate::ask::AskOpts;
+use crate::bench_helpers::BenchRunOpts;
+use crate::quantize::QuantizeOpts;
 use crate::server::ServerConfig;
 
 /// Unified CLI for managing `oxil-server` and launching coding agents against it.
@@ -159,9 +164,12 @@ enum Commands {
         /// Local image file(s) attached as base64 `image_url`.
         #[arg(long = "image", short = 'i')]
         images: Vec<PathBuf>,
-        /// Local video file(s) attached as `video_url`.
+        /// Local video file(s) attached as `video_url` (frames + audio track).
         #[arg(long = "video")]
         videos: Vec<PathBuf>,
+        /// Local audio file(s) attached as `audio_url` (WAV, MP3, M4A, FLAC, OGG).
+        #[arg(long = "audio", short = 'a')]
+        audios: Vec<PathBuf>,
         /// Optional system instruction.
         #[arg(long, short = 's')]
         system: Option<String>,
@@ -192,12 +200,56 @@ enum Commands {
         /// Target context size for `--long` (e.g. `32k`, `64k`, `128k`, `256k`, `512k`; implies `--long`).
         #[arg(long, value_name = "SIZE")]
         context: Option<String>,
+        /// Run 4 deterministic speed+quality verification gates (`code`, `math`, `tool JSON`, `mini-NIAH`).
+        #[arg(long)]
+        eval: bool,
+        /// Opt-in transparent submission to the OXIL Shareable Mac Leaderboard (`oxil.dev/leaderboard`).
+        #[arg(long)]
+        share: bool,
+        /// Preview the exact `--share` JSON payload without sending any network request.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive `[y/N]` confirmation prompt when publishing with `--share`.
+        #[arg(long)]
+        yes: bool,
+        /// Custom leaderboard submission URL override (defaults to `https://oxil.dev/api/leaderboard`).
+        #[arg(long, value_name = "URL")]
+        leaderboard_url: Option<String>,
         /// Also print a ready-to-paste Markdown table for GitHub Hardware Benchmark issues.
         #[arg(long)]
         markdown: bool,
         /// Optional path to save structured JSON results.
         #[arg(long)]
         out_json: Option<PathBuf>,
+    },
+    /// Quantize a local checkpoint on Apple Silicon Metal 4 GPU (`FITQ+LDLQ` or `Q3-Mixed`).
+    #[command(about = "Quantize a local model checkpoint using Metal 4 FITQ+LDLQ or Q3-Mixed")]
+    Quantize {
+        /// Source checkpoint directory (e.g. `~/models/NemoChonk-Nano-95B-A7B-Preview`).
+        input: PathBuf,
+        /// Destination directory for the quantized pack.
+        output: PathBuf,
+        /// Quantization preset (`48gb` FITQ+LDLQ ~35 GiB, `q3` Q3-Mixed ~44 GiB, or `fitq` custom).
+        #[arg(long, default_value = "48gb")]
+        preset: String,
+        /// Explicit trellis code when `--preset fitq` (`t2`, `t2p5`, `t3`, `t4`).
+        #[arg(long, default_value = "t2p5")]
+        code: String,
+        /// Trellis search effort (`balanced` or `high`).
+        #[arg(long, default_value = "balanced")]
+        effort: String,
+        /// Force CPU encoder instead of Metal 4 GPU.
+        #[arg(long)]
+        cpu: bool,
+        /// Optional Hessian calibration JSON directory for LDLQ error feedback.
+        #[arg(long)]
+        cal_dir: Option<PathBuf>,
+        /// Print resolved command and plan without quantizing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip auto-generating a Hugging Face Model Card (`README.md`).
+        #[arg(long)]
+        no_model_card: bool,
     },
     /// Start `oxil-server` (if stopped) and launch a coding agent or desktop app wired to it.
     #[command(
@@ -355,15 +407,12 @@ fn main() -> ExitCode {
 
 fn is_update_notice_eligible(command: &Commands) -> bool {
     match command {
-        Commands::Start { .. }
-        | Commands::Restart { .. }
-        | Commands::Doctor
-        | Commands::Bench { .. } => true,
+        Commands::Start { .. } | Commands::Restart { .. } | Commands::Doctor => true,
+        Commands::Bench { dry_run, .. } | Commands::Setup { dry_run, .. } => !*dry_run,
         Commands::Models { action } => {
             !matches!(action, Some(ModelsAction::Pull { dry_run: true, .. }))
         }
         Commands::Status { watch, once, .. } => !*watch && !*once,
-        Commands::Setup { dry_run, .. } => !*dry_run,
         // `launch list` and `launch editor` return to `main()` without calling `exec()`;
         // all other `launch` tools and `code` replace the process image via `exec()`, so
         // spawning a child would leak a `<defunct>` zombie into the launched agent.
@@ -382,6 +431,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         | Commands::Ask { .. }
         | Commands::Disconnect { .. }
         | Commands::Config { .. }
+        | Commands::Quantize { .. }
         | Commands::Upgrade { .. } => false,
     }
 }
@@ -447,6 +497,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         Commands::Ask {
             images,
             videos,
+            audios,
             system,
             reasoning,
             temperature,
@@ -459,6 +510,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 prompt,
                 images,
                 videos,
+                audios,
                 system,
                 reasoning,
                 temperature,
@@ -470,6 +522,11 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             quick,
             long,
             context,
+            eval,
+            share,
+            dry_run,
+            yes,
+            leaderboard_url,
             markdown,
             out_json,
         } => {
@@ -479,12 +536,45 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                         .to_owned(),
                 );
             }
+            if dry_run && !share {
+                return Err("`--dry-run` is only valid with `--share`".to_owned());
+            }
+            let opts = BenchRunOpts {
+                markdown,
+                out_json: out_json.as_deref(),
+                eval,
+                share,
+                dry_run,
+                yes,
+                leaderboard_url: leaderboard_url.as_deref(),
+            };
             if long || context.is_some() {
-                bench_long::cmd_bench_long(cfg, context.as_deref(), markdown, out_json.as_deref())
+                bench_long::cmd_bench_long(cfg, context.as_deref(), &opts)
             } else {
-                bench::cmd_bench(cfg, quick, markdown, out_json.as_deref())
+                bench::cmd_bench(cfg, quick, &opts)
             }
         }
+        Commands::Quantize {
+            input,
+            output,
+            preset,
+            code,
+            effort,
+            cpu,
+            cal_dir,
+            dry_run,
+            no_model_card,
+        } => quantize::cmd_quantize(&QuantizeOpts {
+            input,
+            output,
+            preset,
+            code,
+            effort,
+            cpu,
+            cal_dir,
+            dry_run,
+            no_model_card,
+        }),
         Commands::Launch {
             dry_run,
             tool,

@@ -245,6 +245,18 @@ const HIGH_OPTIONS: &[ProfileOption] = &[
         action_hint: "oxil models pull swift-qwen4 && oxil config set ple_offload ram",
         selectable: true,
     },
+    ProfileOption {
+        id: 4,
+        title: "Mistral 5 95B FITQ 48GB (reasoning)",
+        model_preset: Some("mistral5-q2.5"),
+        ple_offload: "auto",
+        no_dflash: None,
+        pull_dflash: false,
+        est_ram: "34.9-38 GiB",
+        trade_off: "Pure Metal 4, 2.6bpw FITQ+MTP, 0 swap, 512K TQ4",
+        action_hint: "oxil models pull mistral5-q2.5 && oxil start",
+        selectable: true,
+    },
 ];
 
 const BALANCED_OPTIONS: &[ProfileOption] = &[
@@ -282,6 +294,18 @@ const BALANCED_OPTIONS: &[ProfileOption] = &[
         est_ram: "14.5-18 GiB",
         trade_off: "90.9% HE, 136 tok/s, >14 GiB free for IDE/Docker",
         action_hint: "oxil models pull qwen4-oq2.5e && oxil models pull dflash2 && oxil start",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 4,
+        title: "Muse Glimmer 1.5 30B + DFlash2 (Meta)",
+        model_preset: Some("glimmer-1.5"),
+        ple_offload: "auto",
+        no_dflash: None,
+        pull_dflash: false,
+        est_ram: "~18-21 GiB",
+        trade_off: "Pure Metal 4 + DFlash2 (L=16), Apache 2.0, 256K TQ4",
+        action_hint: "oxil models pull glimmer-1.5 && oxil start",
         selectable: true,
     },
 ];

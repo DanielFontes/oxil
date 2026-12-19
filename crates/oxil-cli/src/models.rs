@@ -10,7 +10,8 @@ use crate::configs;
 use crate::discover::{
     dir_size_bytes, expand_tilde, find_in_path, format_bytes, home_dir, is_dflash_dir,
     is_mistral5_dir, list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints,
-    normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir, same_path, unified_ram_bytes,
+    list_universal_checkpoints, normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir,
+    same_path, unified_ram_bytes,
 };
 use crate::server::{self, ServerConfig};
 use crate::user_config;
@@ -42,6 +43,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
         list_mistral5_checkpoints(),
         pinned_is_m5.then_some(cfg.model_dir.as_ref()).flatten(),
     );
+    let univ_paths = list_universal_checkpoints();
     let draft_paths = collect_with_pinned(list_dflash_checkpoints(), cfg.dflash_dir.as_ref());
     let live_model = client::get_health(&cfg.host, cfg.port)
         .ok()
@@ -97,9 +99,34 @@ pub fn cmd_list(cfg: &ServerConfig) {
         }
     }
 
-    println!("\n  Draft models (DFlash2 for Qwen4):");
+    println!("\n  Base models (Universal Metal 4 — Muse Glimmer / Llama / Qwen3 / Gemma3):");
+    if univ_paths.is_empty() {
+        println!(
+            "    (none found — 32+ GB: `oxil models pull glimmer-1.5` for Meta Muse Glimmer 1.5 30B + DFlash2)"
+        );
+    } else {
+        println!(
+            "    {:<2} {:<38} {:<10} {:<w$} {:<18} PATH",
+            "",
+            "NAME",
+            "SIZE",
+            "FORMAT",
+            "CAPS",
+            w = FORMAT_COL_WIDTH
+        );
+        for p in &univ_paths {
+            let meta = inspect_checkpoint(p, false);
+            let active = live_model.as_deref() == Some(meta.name.as_str())
+                || (live_model.is_none() && same_path(active_base.as_deref(), Some(p.as_path())));
+            print_row(&meta, active);
+        }
+    }
+
+    println!("\n  Draft models (DFlash2 for Qwen4 & Muse Glimmer):");
     if draft_paths.is_empty() {
-        println!("    (none found — optional ~2x decode: `oxil models pull dflash2`)");
+        println!(
+            "    (none found — optional ~2x decode: `oxil models pull dflash2` or `glimmer-dflash2`)"
+        );
     } else {
         for p in &draft_paths {
             let meta = inspect_checkpoint(p, true);
@@ -111,7 +138,10 @@ pub fn cmd_list(cfg: &ServerConfig) {
         "\nSwitch: `oxil models use <name>` | Qwen4: `swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
     println!(
-        "Mistral 5 (95B, Metal 4 + MTP-d3): `oxil models pull mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
+        "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
+    );
+    println!(
+        "Universal Metal 4: `glimmer-1.5` (Meta Muse Glimmer 1.5 30B + DFlash2, 32+ GB) | `glimmer-dflash2`"
     );
     println!(
         "Opt-in trellis (oQh v2 / FITQ v1.0): `oxil models pull qwen4-oq3h|qwen4-oq2.5h|qwen4-oq4h|qwen4-fitq-4bpw`"
@@ -183,8 +213,46 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
-/// Returns `true` when `oxil models pull` should auto-bundle `DFlash2` (`~790 MB`) alongside
-/// a `Qwen4-35B` base model so users get full speculative decode out of the box.
+/// Companion `DFlash2` drafter specification auto-bundled for matching base models.
+pub(crate) fn companion_dflash_spec(
+    repo: &str,
+    folder: &str,
+) -> Option<(&'static str, &'static str, &'static str, u64, &'static str)> {
+    let rl = repo.to_ascii_lowercase();
+    let fl = folder.to_ascii_lowercase();
+    if rl.contains("dflash") || fl.contains("dflash") {
+        return None;
+    }
+    if rl.contains("qwen4-35b")
+        || rl.contains("qwen4_35b")
+        || fl.contains("qwen4-35b")
+        || fl.contains("qwen4_35b")
+    {
+        return Some((
+            "dflash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "Qwen4-35B-A3B-Dflash2",
+            24,
+            "~790 MB",
+        ));
+    }
+    if rl.contains("muse-glimmer-1.5")
+        || rl.contains("muse_glimmer_1.5")
+        || fl.contains("muse-glimmer-1.5")
+    {
+        return Some((
+            "glimmer-dflash2",
+            "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+            "Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+            32,
+            "~1.6 GB",
+        ));
+    }
+    None
+}
+
+/// Returns `true` when `oxil models pull` should auto-bundle a companion `DFlash2` drafter
+/// alongside a base model so users get full speculative decode out of the box.
 pub(crate) fn should_bundle_dflash(
     repo: &str,
     folder: &str,
@@ -195,18 +263,10 @@ pub(crate) fn should_bundle_dflash(
     if no_dflash || has_local_dflash {
         return false;
     }
-    if ram_gib.is_some_and(|g| g > 0 && g < 24) {
+    let Some((_, _, _, min_ram, _)) = companion_dflash_spec(repo, folder) else {
         return false;
-    }
-    let rl = repo.to_ascii_lowercase();
-    let fl = folder.to_ascii_lowercase();
-    if rl.contains("dflash") || fl.contains("dflash") {
-        return false;
-    }
-    rl.contains("qwen4-35b")
-        || rl.contains("qwen4_35b")
-        || fl.contains("qwen4-35b")
-        || fl.contains("qwen4_35b")
+    };
+    !ram_gib.is_some_and(|g| g > 0 && g < min_ram)
 }
 
 /// Downloads a verified preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
@@ -225,6 +285,8 @@ pub fn cmd_pull(
         || home_dir().join("models").join(&folder),
         |d| expand_tilde(&d.display().to_string()),
     );
+    let companion = companion_dflash_spec(&repo, &folder);
+    let dflash_folder = companion.map_or("Qwen4-35B-A3B-Dflash2", |(_, _, f, _, _)| f);
     let dflash_dest = dir
         .map_or_else(
             || home_dir().join("models"),
@@ -236,15 +298,25 @@ pub fn cmd_pull(
                     .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
             },
         )
-        .join("Qwen4-35B-A3B-Dflash2");
+        .join(dflash_folder);
+    let want_glimmer = dflash_folder.to_ascii_lowercase().contains("glimmer");
+    let matches_family = |p: &Path| {
+        let name = p.to_string_lossy().to_ascii_lowercase();
+        if want_glimmer {
+            name.contains("glimmer")
+        } else {
+            !name.contains("glimmer")
+        }
+    };
     let saved_initial = user_config::load();
-    let has_configured_dflash = saved_initial
-        .dflash_dir
-        .as_deref()
-        .is_some_and(|p| is_dflash_dir(&expand_tilde(p)))
-        || std::env::var("OXIL_DFLASH_DIR")
-            .is_ok_and(|p| !p.trim().is_empty() && is_dflash_dir(&expand_tilde(p.trim())));
-    let has_local_dflash = !list_dflash_checkpoints().is_empty()
+    let has_configured_dflash = saved_initial.dflash_dir.as_deref().is_some_and(|p| {
+        let e = expand_tilde(p);
+        is_dflash_dir(&e) && matches_family(&e)
+    }) || std::env::var("OXIL_DFLASH_DIR").is_ok_and(|p| {
+        let e = expand_tilde(p.trim());
+        !p.trim().is_empty() && is_dflash_dir(&e) && matches_family(&e)
+    });
+    let has_local_dflash = list_dflash_checkpoints().iter().any(|p| matches_family(p))
         || is_dflash_dir(&dflash_dest)
         || has_configured_dflash;
     let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
@@ -269,9 +341,9 @@ pub fn cmd_pull(
         println!("Repo : {repo}");
         println!("Dest : {}", dest.display());
         println!("Cmd  : {bin_label} {}", args.join(" "));
-        if bundle_dflash {
+        if bundle_dflash && let Some((_, df_repo, _, _, df_sz)) = companion {
             println!(
-                "Comp : RadixArk/Qwen4-35B-A3B-Dflash2 -> {} (auto-bundled ~790 MB for ~2x decode; pass --no-dflash to skip)",
+                "Comp : {df_repo} -> {} (auto-bundled {df_sz} for ~2x decode; pass --no-dflash to skip)",
                 dflash_dest.display()
             );
         }
@@ -314,6 +386,12 @@ pub fn cmd_pull(
         return Err(format!("{bin_label} download exited with {status}"));
     }
     println!("\nDownloaded {repo} to {}.", dest.display());
+    if repo.to_ascii_lowercase().contains("cohere-transcribe") {
+        println!(
+            "Installed native Metal 4 ASR tower (auto-detected for video+audio, 0 MiB idle RAM)."
+        );
+        return Ok(());
+    }
     if no_use {
         println!("Activate it later with: `oxil models use {folder}`");
     } else {
@@ -334,13 +412,13 @@ pub fn cmd_pull(
             user_config::config_path().display()
         );
     }
-    if bundle_dflash {
+    if bundle_dflash && let Some((df_preset, _, _, _, df_sz)) = companion {
         println!(
-            "\nDownloading companion DFlash2 drafter (~790 MB) for ~2x lossless decode (pass --no-dflash to skip)..."
+            "\nDownloading companion DFlash2 drafter ({df_sz}) for ~2x lossless decode (pass --no-dflash to skip)..."
         );
-        if let Err(err) = cmd_pull("dflash2", Some(&dflash_dest), false, no_use, true) {
+        if let Err(err) = cmd_pull(df_preset, Some(&dflash_dest), false, no_use, true) {
             eprintln!(
-                "Warning: base model downloaded, but companion DFlash2 pull failed ({err}). Retry with: `oxil models pull dflash2`"
+                "Warning: base model downloaded, but companion DFlash2 pull failed ({err}). Retry with: `oxil models pull {df_preset}`"
             );
         }
     }
@@ -386,11 +464,24 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
             "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw"
         }
         // Mistral 5 Nano 95B-A7B (pure Direct Metal 4 + built-in MTP depth=3 + TQ4 1M context).
+        "mistral5-q2.5" | "mistral5-fitq" | "mistral5-48gb" | "m5-q2.5" | "m5-48gb" => {
+            "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP"
+        }
         "mistral5" | "mistral5-q3" | "nemochonk-q3" | "m5-q3" => {
             "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP"
         }
         "mistral5-native" | "mistral5-mxfp4" | "nemochonk" | "m5-native" => {
             "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        }
+        // Meta Muse Glimmer 1.5 (30B, Apache 2.0, Direct Metal 4 + DFlash2 L=16).
+        "glimmer" | "glimmer-1.5" | "muse-glimmer" | "muse-glimmer-1.5" | "glimmer-4bit" => {
+            "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit"
+        }
+        "glimmer-dflash2" | "glimmer-dflash" | "muse-glimmer-dflash2" => {
+            "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+        }
+        "transcribe-nano" | "cohere-transcribe" | "cohere-transcribe-2-nano" | "asr" => {
+            "CohereLabs/cohere-transcribe-2.0-nano"
         }
         _ => q,
     };
@@ -402,7 +493,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q3`, `mistral5-native`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-fitq-4bpw`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 
@@ -414,6 +505,7 @@ fn resolve_model_query(cfg: &ServerConfig, query: &str) -> Result<PathBuf, Strin
     }
     let mut all = collect_with_pinned(list_qwen4_checkpoints(), cfg.model_dir.as_ref());
     all.extend(list_mistral5_checkpoints());
+    all.extend(list_universal_checkpoints());
     all.extend(collect_with_pinned(
         list_dflash_checkpoints(),
         cfg.dflash_dir.as_ref(),
@@ -546,149 +638,5 @@ fn compact_home(p: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_pull_presets_and_hf_repos() {
-        let q = resolve_pull_spec("qwen4").ok();
-        assert_eq!(
-            q.as_ref().map(|(r, _)| r.as_str()),
-            Some("lmstudio-community/Qwen4-35B-A3B-MLX-4bit")
-        );
-        let s = resolve_pull_spec("swift-qwen4").ok();
-        assert_eq!(
-            s.as_ref().map(|(r, f)| (r.as_str(), f.as_str())),
-            Some((
-                "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-                "Swift-Qwen4-35B-A3B-MLX-4bit"
-            ))
-        );
-        assert_eq!(resolve_pull_spec("swift").ok(), s);
-        let d = resolve_pull_spec("dflash2").ok();
-        assert_eq!(
-            d.as_ref().map(|(_, f)| f.as_str()),
-            Some("Qwen4-35B-A3B-Dflash2")
-        );
-        let c = resolve_pull_spec("org/Custom-Model").ok();
-        assert_eq!(
-            c.as_ref().map(|(r, f)| (r.as_str(), f.as_str())),
-            Some(("org/Custom-Model", "Custom-Model"))
-        );
-        assert!(resolve_pull_spec("not-a-valid-spec").is_err());
-    }
-
-    #[test]
-    fn matches_checkpoint_queries_exact_substring_and_ambiguous() {
-        let cands = vec![
-            PathBuf::from("/models/Qwen4-35B-A3B-MLX-4bit"),
-            PathBuf::from("/models/Qwen4-35B-A3B-oQ4e-mtp"),
-            PathBuf::from("/models/Qwen4-35B-A3B-Dflash2"),
-        ];
-        assert_eq!(
-            match_checkpoint_query(&cands, "oq4e").ok(),
-            Some(cands[1].clone())
-        );
-        assert_eq!(
-            match_checkpoint_query(&cands, "qwen4-35b-a3b-dflash2").ok(),
-            Some(cands[2].clone())
-        );
-        assert!(match_checkpoint_query(&cands, "qwen4-35b").is_err());
-        assert!(match_checkpoint_query(&cands, "llama").is_err());
-    }
-
-    #[test]
-    fn bundles_dflash_only_for_qwen4_35b_on_24gb_plus_when_missing() {
-        assert!(should_bundle_dflash(
-            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-            "Swift-Qwen4-35B-A3B-MLX-4bit",
-            false,
-            Some(64),
-            false
-        ));
-        assert!(should_bundle_dflash(
-            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
-            "Qwen4-35B-A3B-oQ2.5e-mtp",
-            false,
-            Some(24),
-            false
-        ));
-        // Opt-out via flag, already downloaded, <24 GB, non-35B Qwen4, or pulling dflash2 itself.
-        assert!(!should_bundle_dflash(
-            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-            "Swift-Qwen4-35B-A3B-MLX-4bit",
-            true,
-            Some(64),
-            false
-        ));
-        assert!(!should_bundle_dflash(
-            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-            "Swift-Qwen4-35B-A3B-MLX-4bit",
-            false,
-            Some(64),
-            true
-        ));
-        assert!(!should_bundle_dflash(
-            "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-            "Swift-Qwen4-35B-A3B-MLX-4bit",
-            false,
-            Some(16),
-            false
-        ));
-        assert!(!should_bundle_dflash(
-            "mlx-community/Qwen4-8B-MLX-4bit",
-            "Qwen4-8B-MLX-4bit",
-            false,
-            Some(64),
-            false
-        ));
-        assert!(!should_bundle_dflash(
-            "RadixArk/Qwen4-35B-A3B-Dflash2",
-            "Qwen4-35B-A3B-Dflash2",
-            false,
-            Some(64),
-            false
-        ));
-    }
-
-    #[test]
-    fn format_column_width_fits_every_checkpoint_format_badge() {
-        use crate::checkpoint_info::CheckpointFormat;
-        for fmt in [
-            CheckpointFormat::StandardAffine,
-            CheckpointFormat::OqhV2,
-            CheckpointFormat::OqhV1Unsupported,
-            CheckpointFormat::FitqV1,
-            CheckpointFormat::FitqUnsupported,
-            CheckpointFormat::FitqAmbiguous(2),
-            CheckpointFormat::Mistral5Mxfp4,
-            CheckpointFormat::Mistral5Q3Mixed,
-            CheckpointFormat::Mistral5Fitq,
-        ] {
-            assert!(
-                fmt.badge().chars().count() <= FORMAT_COL_WIDTH,
-                "badge '{}' exceeds FORMAT_COL_WIDTH={FORMAT_COL_WIDTH}",
-                fmt.badge()
-            );
-        }
-    }
-
-    #[test]
-    fn resolves_mistral5_presets_without_bundling_dflash() {
-        let (r_q3, f_q3) = resolve_pull_spec("mistral5-q3").unwrap_or_default();
-        assert_eq!(r_q3, "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
-        assert_eq!(f_q3, "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
-        assert!(!should_bundle_dflash(&r_q3, &f_q3, false, Some(64), false));
-
-        let (r_nat, f_nat) = resolve_pull_spec("mistral5-native").unwrap_or_default();
-        assert_eq!(r_nat, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
-        assert_eq!(f_nat, "NemoChonk-Nano-95B-A7B-Preview");
-        assert!(!should_bundle_dflash(
-            &r_nat,
-            &f_nat,
-            false,
-            Some(128),
-            false
-        ));
-    }
-}
+#[path = "models_tests.rs"]
+mod tests;

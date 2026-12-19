@@ -1,21 +1,25 @@
 //! Model definitions, configuration parsing, and MLX checkpoint loading for `oxil`.
 
 mod chat_template;
+pub mod cohere_asr;
 mod config;
 mod cpu_affine;
 pub mod fitq;
 mod media;
+mod media_audio;
 mod media_video;
 pub mod mistral5;
 mod mmap_file;
 mod mmap_weights;
 mod pretokenize;
+pub mod quantize;
 mod qwen4;
 mod row_cache;
 mod token_cache;
 mod tokenizer;
 mod tokenizer_hf;
 mod tool_call;
+pub mod univ;
 mod vision_config;
 mod weights;
 mod weights_embed;
@@ -33,6 +37,7 @@ pub use chat_template::{
     collect_message_media, encode_qwen4_chat, encode_qwen4_chat_with_tools,
     render_qwen4_turn_segments, render_qwen4_turn_segments_with_tools,
 };
+pub use cohere_asr::{discover_cohere_asr_dir, is_cohere_asr_dir, transcribe_wav_lazy};
 pub use config::{
     LayerKind, ModelArchitecture, ModelConfig, QuantizationMap, QuantizationSpec,
     Qwen4MoeTextConfig, RopeParameters,
@@ -41,6 +46,10 @@ pub use fitq::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
 pub use media::{
     ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,
     preprocess_media, smart_resize,
+};
+pub use media_audio::{
+    AudioAnalysis, AudioEnrichOptions, analyze_audio_media, enrich_media_messages,
+    has_audio_or_video,
 };
 pub use media_video::MediaExpansion;
 pub use mistral5::{
@@ -77,6 +86,10 @@ pub use tokenizer::Qwen4Tokenizer;
 pub use tool_call::{
     ChatToolCall, ParsedToolCall, has_declared_tool, normalize_tool_schema,
     parse_qwen4_tool_call_body, parse_qwen4_tool_call_body_with_tools,
+};
+pub use univ::{
+    UnivDFlashConfig, UnivFamily, UnivParsedCompletion, UnivStreamEvent, UniversalConfig,
+    UniversalGenOutcome, UniversalGenParams, UniversalModel,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};

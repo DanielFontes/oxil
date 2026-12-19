@@ -10,8 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -21,64 +20,10 @@ use oxil_models::fitq::{
     unrotate_f64_to_f32,
 };
 use oxil_models::mistral5::{Mistral5Config, Mistral5FfnKind, Mistral5ShardSet};
-use serde::{Deserialize, Serialize};
-
-use crate::fitq_shard_io::decode_mxfp4_pair;
-
-const CAL_MAGIC: &[u8; 8] = b"M5CAL1\0\0";
-const CAL_MAX_EXPERTS: usize = 512;
-
-/// Parsed per-layer calibration data from `m5_cal.bin`.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct M5CalBlock {
-    pub block_idx: u32,
-    pub total_tokens: u64,
-    pub eval_count: usize,
-    pub routed_sq_sum: f64,
-    pub shared_sq_sum: f64,
-    pub stream_sq_sum: f64,
-    pub expert_hits: Vec<u64>,
-    pub h_w1: Vec<f64>,
-    pub eval_x_lat: Vec<f32>,
-    pub eval_topk_ids: Vec<u32>,
-    pub eval_topk_w: Vec<f32>,
-}
-
-/// Complete parsed `m5_cal.bin` calibration dataset.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct M5CalDataset {
-    pub latent_dim: usize,
-    pub top_k: usize,
-    pub blocks: Vec<M5CalBlock>,
-}
-
-/// Per-layer `(w1_code, w2_code)` allocation profile written by `fitq-probe` and consumed by `fitq-quant`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct M5LayerFitqSpec {
-    pub block_idx: u32,
-    pub mixer_sublayer: usize,
-    pub w1_code: String,
-    pub w2_code: String,
-    pub routed_to_stream_rms: f64,
-    pub w1_err_t2: f64,
-    pub w1_err_t2p5: f64,
-    pub w2_err_t2p5: f64,
-    pub w2_err_t3: f64,
-}
-
-/// Full sensitivity-driven mixed-code profile for Mistral 5 FITQ quantization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct M5FitqProfile {
-    pub target_trunk_gib: f64,
-    pub estimated_trunk_gib: f64,
-    pub estimated_total_gib: f64,
-    pub avg_expert_bpw: f64,
-    pub use_ldlq_w1: bool,
-    pub ldlq_damp: f64,
-    pub layers: Vec<M5LayerFitqSpec>,
-}
+use oxil_models::quantize::{
+    M5FitqProfile, M5LayerFitqSpec, decode_mxfp4_pair, load_m5_cal_dataset,
+};
+use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 struct LdlqAbRow {
@@ -108,108 +53,6 @@ struct ProbeReport {
     recommended_damp: f64,
     profile: M5FitqProfile,
     elapsed_secs: f64,
-}
-
-fn read_u32(r: &mut impl Read) -> Result<u32, Box<dyn Error>> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_u64(r: &mut impl Read) -> Result<u64, Box<dyn Error>> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_f64(r: &mut impl Read) -> Result<f64, Box<dyn Error>> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(f64::from_le_bytes(b))
-}
-
-/// Loads `m5_cal.bin` produced by `OXIL_M5_CAL_DUMP_DIR`.
-#[allow(clippy::cast_precision_loss)]
-pub fn load_m5_cal_dataset(path: &Path) -> Result<M5CalDataset, Box<dyn Error>> {
-    let mut r = BufReader::new(File::open(path)?);
-    let mut magic = [0u8; 8];
-    r.read_exact(&mut magic)?;
-    if &magic != CAL_MAGIC {
-        return Err(format!("{}: invalid M5CAL1 magic", path.display()).into());
-    }
-    let version = read_u32(&mut r)?;
-    if version != 1 {
-        return Err(format!("unsupported M5CAL version {version}").into());
-    }
-    let num_blocks = read_u32(&mut r)? as usize;
-    let latent_dim = read_u32(&mut r)? as usize;
-    let top_k = read_u32(&mut r)? as usize;
-    let _max_eval = read_u32(&mut r)? as usize;
-
-    let mut blocks = Vec::with_capacity(num_blocks);
-    for _ in 0..num_blocks {
-        let block_idx = read_u32(&mut r)?;
-        let total_tokens = read_u64(&mut r)?;
-        let eval_count = read_u32(&mut r)? as usize;
-        let routed_sq_sum = read_f64(&mut r)?;
-        let shared_sq_sum = read_f64(&mut r)?;
-        let stream_sq_sum = read_f64(&mut r)?;
-
-        let mut expert_hits = vec![0u64; CAL_MAX_EXPERTS];
-        let mut raw_hits = vec![0u8; CAL_MAX_EXPERTS * 8];
-        r.read_exact(&mut raw_hits)?;
-        for (dst, c) in expert_hits.iter_mut().zip(raw_hits.as_chunks::<8>().0) {
-            *dst = u64::from_le_bytes(*c);
-        }
-
-        let mut h_w1 = vec![0.0_f64; latent_dim * latent_dim];
-        let mut raw_h = vec![0u8; latent_dim * latent_dim * 8];
-        r.read_exact(&mut raw_h)?;
-        let inv_n = 1.0 / total_tokens.max(1) as f64;
-        for (dst, c) in h_w1.iter_mut().zip(raw_h.as_chunks::<8>().0) {
-            *dst = f64::from_le_bytes(*c) * inv_n;
-        }
-
-        let mut eval_x_lat = vec![0.0_f32; eval_count * latent_dim];
-        let mut raw_x = vec![0u8; eval_count * latent_dim * 4];
-        r.read_exact(&mut raw_x)?;
-        for (dst, c) in eval_x_lat.iter_mut().zip(raw_x.as_chunks::<4>().0) {
-            *dst = f32::from_le_bytes(*c);
-        }
-
-        let mut eval_topk_ids = vec![0u32; eval_count * top_k];
-        let mut raw_ids = vec![0u8; eval_count * top_k * 4];
-        r.read_exact(&mut raw_ids)?;
-        for (dst, c) in eval_topk_ids.iter_mut().zip(raw_ids.as_chunks::<4>().0) {
-            *dst = u32::from_le_bytes(*c);
-        }
-
-        let mut eval_topk_w = vec![0.0_f32; eval_count * top_k];
-        let mut raw_w = vec![0u8; eval_count * top_k * 4];
-        r.read_exact(&mut raw_w)?;
-        for (dst, c) in eval_topk_w.iter_mut().zip(raw_w.as_chunks::<4>().0) {
-            *dst = f32::from_le_bytes(*c);
-        }
-
-        blocks.push(M5CalBlock {
-            block_idx,
-            total_tokens,
-            eval_count,
-            routed_sq_sum,
-            shared_sq_sum,
-            stream_sq_sum,
-            expert_hits,
-            h_w1,
-            eval_x_lat,
-            eval_topk_ids,
-            eval_topk_w,
-        });
-    }
-    Ok(M5CalDataset {
-        latent_dim,
-        top_k,
-        blocks,
-    })
 }
 
 fn decode_mxfp4(

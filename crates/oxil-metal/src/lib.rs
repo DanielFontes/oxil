@@ -1,11 +1,17 @@
 //! Clean-room direct Apple Metal 3.1/3.2/4.0 execution engine for OXIL hot decode (`zero libmlx`).
 
+/// Native lazy Direct Metal 4 ASR engine for `Cohere Transcribe 2.0 Nano` (`0 MiB` idle RAM).
+pub mod cohere_asr;
 mod ffi;
+mod ffi_asr;
 mod ffi_m5;
+mod ffi_univ;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
 pub mod mistral5_vision;
+/// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
+pub mod univ;
 
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,

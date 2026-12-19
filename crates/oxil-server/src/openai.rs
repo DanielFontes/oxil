@@ -8,7 +8,10 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use oxil_engine::{ChatInferenceRequest, EngineError, FinishReason, GenerationEvent, UsageStats};
-use oxil_models::{ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind};
+use oxil_models::{
+    AudioEnrichOptions, ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind,
+    enrich_media_messages, has_audio_or_video,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +36,8 @@ pub(crate) async fn chat_completions_handler(
         )));
     }
     let messages = convert_messages(&req.messages)?;
+    let messages =
+        enrich_messages_async(messages, AudioEnrichOptions::qwen4(state.allow_local_media)).await?;
     let (tools, constraint) = resolve_openai_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),
@@ -146,6 +151,36 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
                             kind: MediaKind::Video,
                             source: url.to_owned(),
                         }));
+                    } else if let Some(aud) = p.input_audio.as_ref() {
+                        has_media = true;
+                        let src = if aud.data.trim().starts_with("data:") {
+                            aud.data.clone()
+                        } else {
+                            let fmt = aud.format.trim().to_ascii_lowercase();
+                            let mime = match fmt.as_str() {
+                                "mp3" | "mpeg" => "audio/mpeg",
+                                "m4a" | "mp4" | "aac" => "audio/mp4",
+                                "flac" => "audio/flac",
+                                "ogg" | "opus" => "audio/ogg",
+                                _ => "audio/wav",
+                            };
+                            format!("data:{mime};base64,{}", aud.data)
+                        };
+                        structured.push(ContentPart::Media(MediaInput {
+                            kind: MediaKind::Audio,
+                            source: src,
+                        }));
+                    } else if let Some(url) = p
+                        .audio_url
+                        .as_ref()
+                        .map(super::schema::OpenAiMediaUrl::as_str)
+                        .or(p.audio.as_deref())
+                    {
+                        has_media = true;
+                        structured.push(ContentPart::Media(MediaInput {
+                            kind: MediaKind::Audio,
+                            source: url.to_owned(),
+                        }));
                     } else if let Some(tx) = p.text.as_deref() {
                         text_acc.push_str(tx);
                         structured.push(ContentPart::Text(tx.to_owned()));
@@ -187,6 +222,30 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
         });
     }
     Ok(out)
+}
+
+/// Runs local video audio-demux/ASR and optional keyframe expansion on a blocking worker when any
+/// message contains `Video` or `Audio` attachments (zero overhead for text/image-only turns).
+pub(crate) async fn enrich_messages_async(
+    messages: Vec<ChatMessage>,
+    opts: AudioEnrichOptions,
+) -> Result<Vec<ChatMessage>, ApiError> {
+    if !has_audio_or_video(&messages) {
+        return Ok(messages);
+    }
+    tokio::task::spawn_blocking(move || enrich_media_messages(messages, opts))
+        .await
+        .map_err(|e| {
+            ApiError(EngineError::Model(
+                oxil_models::ModelError::UnsupportedFormat(e.to_string()),
+            ))
+        })?
+        .map_err(|e| match e {
+            oxil_models::ModelError::InvalidShape(msg) => {
+                ApiError(EngineError::InvalidRequest(msg))
+            }
+            other => ApiError(EngineError::Model(other)),
+        })
 }
 
 const fn openai_finish_reason(reason: &FinishReason) -> &'static str {

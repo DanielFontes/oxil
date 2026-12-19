@@ -17,10 +17,11 @@ use axum::{Json, Router};
 use oxil_backend::TokenId;
 use oxil_engine::current_phys_footprint;
 use oxil_models::{
-    ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, Mistral5KvMode,
-    Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams, Mistral5SessionManager,
-    ReasoningEffort, ResolvedVisionMode, Utf8StreamDecoder, VisionMode, collect_message_media,
-    encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
+    AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
+    Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
+    Mistral5SessionManager, ReasoningEffort, ResolvedVisionMode, Utf8StreamDecoder, VisionMode,
+    collect_message_media, encode_mistral5_chat, encode_mistral5_chat_multimodal,
+    has_audio_or_video, parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -33,7 +34,7 @@ use crate::constraints::resolve_openai_constraint;
 use crate::mistral5_anthropic::{StopSequenceFilter, m5_anthropic_messages_handler};
 use crate::mistral5_batch::{M5StreamEvent, Mistral5BatchWorker};
 use crate::mistral5_sse::{Mistral5SseParser, build_m5_openai_sse};
-use crate::openai::convert_messages;
+use crate::openai::{convert_messages, enrich_messages_async};
 use crate::routes::{ApiError, ModelSummary, ModelsListResponse, ServerDefaults};
 use crate::schema::{
     AssistantMessageOut, ChatChoice, ChatCompletionRequest, ChatCompletionResponse,
@@ -217,11 +218,22 @@ pub(crate) async fn prepare_m5_prompt(
     tools: &[serde_json::Value],
     effort: ReasoningEffort,
 ) -> Result<M5PreparedPrompt, ApiError> {
+    let enriched;
+    let effective_msgs: &[ChatMessage] = if has_audio_or_video(messages) {
+        let opts = AudioEnrichOptions::mistral5(
+            state.allow_local_media,
+            state.model.vision_mode().is_some(),
+        );
+        enriched = enrich_messages_async(messages.to_vec(), opts).await?;
+        &enriched
+    } else {
+        messages
+    };
     let tools_opt = (!tools.is_empty()).then_some(tools);
-    let media_inputs = collect_message_media(messages);
+    let media_inputs = collect_message_media(effective_msgs);
     let (prompt_ids, img_token_id, mm_embeds_bf16, media_spans) = if media_inputs.is_empty() {
         let ids: Vec<u32> =
-            encode_mistral5_chat(&state.model.tokenizer, messages, tools_opt, effort)
+            encode_mistral5_chat(&state.model.tokenizer, effective_msgs, tools_opt, effort)
                 .into_iter()
                 .map(|t| t.0)
                 .collect();
@@ -259,7 +271,7 @@ pub(crate) async fn prepare_m5_prompt(
         let img_tok = vcfg.map_or(10u32, |v| v.image_token_id);
         let (tids, spans) = encode_mistral5_chat_multimodal(
             &state.model.tokenizer,
-            messages,
+            effective_msgs,
             tools_opt,
             effort,
             vcfg,

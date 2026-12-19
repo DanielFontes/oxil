@@ -15,19 +15,19 @@ use std::error::Error;
 use std::fs;
 use std::time::Instant;
 
-use oxil_models::fitq::{
+use crate::fitq::{
     FitqEffort, FitqTileBackend, TrellisCode, compute_block16_ldlt, encode_batch_packed_ldlq,
     encode_batch_packed_matrices, generate_signs, rotate_hessian_in,
 };
-use oxil_models::mistral5::{M5DType, Mistral5Config, Mistral5FfnKind, Mistral5ShardSet};
+use crate::mistral5::{M5DType, Mistral5Config, Mistral5FfnKind, Mistral5ShardSet};
 
-use crate::fitq_probe::{M5CalBlock, M5FitqProfile, load_m5_cal_dataset};
-use crate::fitq_quant::{FitqQuantOpts, FitqQuantSummary};
-use crate::fitq_shard_io::{
+use super::cal::{M5CalBlock, M5FitqProfile, load_m5_cal_dataset};
+use super::fitq_driver::{FitqQuantOpts, FitqQuantSummary};
+use super::m5_q3::{quantize_bf16_auto_fp8, quantize_bf16_qscale_to_fp8};
+use super::shard_io::{
     OutTensor, choose_rot_in, decode_mxfp4_batch, flush_shard, is_vision_key, m5_dtype_str,
     pack_oqh_tensors,
 };
-use crate::mistral5_quant::{quantize_bf16_auto_fp8, quantize_bf16_qscale_to_fp8};
 
 const MAX_SHARD_BYTES: usize = 12 * 1024 * 1024 * 1024;
 

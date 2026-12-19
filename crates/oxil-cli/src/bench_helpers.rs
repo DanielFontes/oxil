@@ -13,6 +13,26 @@ use crate::discover::{macos_version, sysctl_string, unified_ram_bytes};
 use crate::profiles::{PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB};
 use crate::server::ServerConfig;
 
+/// Shared options for `oxil bench` and `oxil bench --long`.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct BenchRunOpts<'a> {
+    /// Emit a copy-paste Markdown table.
+    pub markdown: bool,
+    /// Optional path to write structured JSON report.
+    pub out_json: Option<&'a Path>,
+    /// Run 4 deterministic quality gates (`--eval`).
+    pub eval: bool,
+    /// Opt-in transparent submission to the OXIL Shareable Mac Leaderboard (`--share`).
+    pub share: bool,
+    /// Preview leaderboard JSON without any network call (`--dry-run`).
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt for `--share` (`--yes`).
+    pub yes: bool,
+    /// Optional custom leaderboard API endpoint URL.
+    pub leaderboard_url: Option<&'a str>,
+}
+
 /// Probed Apple Silicon host and live server configuration shared across bench modes.
 pub(crate) struct HostMeta {
     pub(crate) chip: String,
@@ -23,11 +43,13 @@ pub(crate) struct HostMeta {
     pub(crate) ple_offload: String,
     pub(crate) decode_backend: String,
     pub(crate) is_m5: bool,
+    pub(crate) is_universal: bool,
 }
 
 impl HostMeta {
     pub(crate) fn probe(health: &HealthInfo) -> Self {
         let is_m5 = health.is_mistral5();
+        let is_universal = health.is_universal();
         Self {
             chip: sysctl_string("machdep.cpu.brand_string")
                 .unwrap_or_else(|| "Apple Silicon".to_owned()),
@@ -38,15 +60,20 @@ impl HostMeta {
                 .kv_mode
                 .clone()
                 .unwrap_or_else(|| "unknown".to_owned()),
-            ple_offload: health
-                .ple_offload
-                .clone()
-                .unwrap_or_else(|| if is_m5 { "n/a" } else { "unknown" }.to_owned()),
+            ple_offload: health.ple_offload.clone().unwrap_or_else(|| {
+                if is_m5 || is_universal {
+                    "n/a"
+                } else {
+                    "unknown"
+                }
+                .to_owned()
+            }),
             decode_backend: health
                 .decode_backend
                 .clone()
                 .unwrap_or_else(|| "unknown".to_owned()),
             is_m5,
+            is_universal,
         }
     }
 }
@@ -270,6 +297,7 @@ pub(crate) fn collect_bench_warnings(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let is_m5 = h.is_mistral5();
+    let is_univ = h.is_universal();
     if is_m5 {
         if !h.mtp_loaded {
             warnings.push(
@@ -280,6 +308,13 @@ pub(crate) fn collect_bench_warnings(
         if h.kv_mode.as_deref() == Some("fp8") && ram_gb > 0 && ram_gb <= 64 {
             warnings.push(
                 "KV cache is `fp8` (2x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                    .to_owned(),
+            );
+        }
+    } else if is_univ {
+        if h.is_glimmer() && !h.dflash_loaded {
+            warnings.push(
+                "Muse Glimmer DFlash2 is NOT loaded (~3-4x faster decode with L=16). Fix: `oxil models pull glimmer-dflash2 && oxil restart`"
                     .to_owned(),
             );
         }

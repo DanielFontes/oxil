@@ -510,10 +510,10 @@ pub enum OpenAiContent {
     Parts(Vec<OpenAiContentPart>),
 }
 
-/// Single entry inside an `OpenAI` content-parts array (`text`, `image_url`, `video_url`, `image`, `video`).
+/// Single entry inside an `OpenAI` content-parts array (`text`, `image_url`, `video_url`, `input_audio`, `audio_url`, `image`, `video`, `audio`).
 #[derive(Debug, Deserialize)]
 pub struct OpenAiContentPart {
-    /// Part type (`"text"`, `"image_url"`, `"video_url"`, `"image"`, `"video"`).
+    /// Part type (`"text"`, `"image_url"`, `"video_url"`, `"input_audio"`, `"audio_url"`, `"image"`, `"video"`, `"audio"`).
     #[serde(rename = "type", default)]
     pub kind: String,
     /// Part text body.
@@ -525,12 +525,35 @@ pub struct OpenAiContentPart {
     /// `OpenAI`-style video URL descriptor (`{"url": "data:video/...;base64,..."}` or path).
     #[serde(default)]
     pub video_url: Option<OpenAiMediaUrl>,
+    /// Official `OpenAI` `input_audio` descriptor (`{"data": "<base64>", "format": "wav" | "mp3"}`).
+    #[serde(default)]
+    pub input_audio: Option<OpenAiInputAudio>,
+    /// `OpenAI`-compatible audio URL descriptor (`{"url": "data:audio/...;base64,..."}` or local path).
+    #[serde(default)]
+    pub audio_url: Option<OpenAiMediaUrl>,
     /// Flat HF-style image reference (`"image": "..."`).
     #[serde(default)]
     pub image: Option<String>,
     /// Flat HF-style video reference (`"video": "..."`).
     #[serde(default)]
     pub video: Option<String>,
+    /// Flat audio reference (`"audio": "..."`).
+    #[serde(default)]
+    pub audio: Option<String>,
+}
+
+/// Official `OpenAI` `input_audio` content part (`{"data": "<base64>", "format": "wav"}`).
+#[derive(Debug, Deserialize)]
+pub struct OpenAiInputAudio {
+    /// Base64-encoded raw audio payload (or data URI).
+    pub data: String,
+    /// Container format hint (`"wav"`, `"mp3"`, `"m4a"`, `"flac"`, `"ogg"`).
+    #[serde(default = "default_audio_format")]
+    pub format: String,
+}
+
+fn default_audio_format() -> String {
+    "wav".to_owned()
 }
 
 /// `OpenAI` `image_url` / `video_url` value (nested `{ "url": ... }` object or bare string).

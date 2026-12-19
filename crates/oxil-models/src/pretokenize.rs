@@ -13,6 +13,8 @@ struct CharTables {
     class_m: Vec<(char, char)>,
     class_n: Vec<(char, char)>,
     class_s: Vec<(char, char)>,
+    class_o200k_upper: Vec<(char, char)>,
+    class_o200k_lower: Vec<(char, char)>,
 }
 
 impl CharTables {
@@ -21,6 +23,8 @@ impl CharTables {
         let class_m = load_ranges(r"\p{M}");
         let class_n = load_ranges(r"\p{N}");
         let class_s = load_ranges(r"\s");
+        let class_o200k_upper = load_ranges(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]");
+        let class_o200k_lower = load_ranges(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]");
 
         let mut ascii_l = [false; 128];
         let mut ascii_n = [false; 128];
@@ -41,6 +45,8 @@ impl CharTables {
             class_m,
             class_n,
             class_s,
+            class_o200k_upper,
+            class_o200k_lower,
         }
     }
 
@@ -84,6 +90,29 @@ impl CharTables {
     #[inline]
     fn is_punct_other(&self, c: char) -> bool {
         !self.is_space(c) && !self.is_letter_or_mark(c) && !self.is_number(c)
+    }
+
+    #[inline]
+    fn is_o200k_punct(&self, c: char) -> bool {
+        !self.is_space(c) && !self.is_letter(c) && !self.is_number(c)
+    }
+
+    #[inline]
+    fn is_o200k_upper(&self, c: char) -> bool {
+        if c.is_ascii() {
+            c.is_ascii_uppercase()
+        } else {
+            in_ranges(&self.class_o200k_upper, c)
+        }
+    }
+
+    #[inline]
+    fn is_o200k_lower(&self, c: char) -> bool {
+        if c.is_ascii() {
+            c.is_ascii_lowercase()
+        } else {
+            in_ranges(&self.class_o200k_lower, c)
+        }
     }
 }
 
@@ -222,6 +251,119 @@ fn consume_while<F: Fn(char) -> bool>(text: &str, start: usize, pred: F) -> usiz
         end = start + rel + c.len_utf8();
     }
     end
+}
+
+/// Exact O(N) `o200k_base` pre-tokenizer used by Meta `Muse Glimmer 1.5`, `Llama 3`, and `GPT-4o`.
+pub(crate) fn pretokenize_o200k<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    let t = tables();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let end = next_o200k_piece(text, pos, t);
+        out.push(&text[pos..end]);
+        pos = end;
+    }
+}
+
+fn match_o200k_upper_star_lower_plus(text: &str, start: usize, t: &CharTables) -> Option<usize> {
+    let mut p = start;
+    let mut upper_stops = Vec::new();
+    upper_stops.push(p);
+    for (rel, c) in text[start..].char_indices() {
+        if t.is_o200k_upper(c) {
+            p = start + rel + c.len_utf8();
+            upper_stops.push(p);
+        } else {
+            break;
+        }
+    }
+    for &u_end in upper_stops.iter().rev() {
+        let l_end = consume_while(text, u_end, |c| t.is_o200k_lower(c));
+        if l_end > u_end {
+            return Some(match_contraction(text.as_bytes(), l_end).unwrap_or(l_end));
+        }
+    }
+    None
+}
+
+fn match_o200k_upper_plus_lower_star(text: &str, start: usize, t: &CharTables) -> Option<usize> {
+    let u_end = consume_while(text, start, |c| t.is_o200k_upper(c));
+    if u_end == start {
+        return None;
+    }
+    let l_end = consume_while(text, u_end, |c| t.is_o200k_lower(c));
+    Some(match_contraction(text.as_bytes(), l_end).unwrap_or(l_end))
+}
+
+fn next_o200k_piece(text: &str, pos: usize, t: &CharTables) -> usize {
+    let mut chars = text[pos..].char_indices();
+    let Some((_, c0)) = chars.next() else {
+        return text.len();
+    };
+    let c0_end = pos + c0.len_utf8();
+    let prefix_ok = c0 != '\r' && c0 != '\n' && !t.is_letter(c0) && !t.is_number(c0);
+
+    // 1. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+    if prefix_ok && let Some(end) = match_o200k_upper_star_lower_plus(text, c0_end, t) {
+        return end;
+    }
+    if let Some(end) = match_o200k_upper_star_lower_plus(text, pos, t) {
+        return end;
+    }
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+    if prefix_ok && let Some(end) = match_o200k_upper_plus_lower_star(text, c0_end, t) {
+        return end;
+    }
+    if let Some(end) = match_o200k_upper_plus_lower_star(text, pos, t) {
+        return end;
+    }
+
+    // 3. \p{N}{1,3} (left-aligned groups of up to 3 digits)
+    if t.is_number(c0) {
+        let mut end = c0_end;
+        for (rel, c) in text[c0_end..].char_indices().take(2) {
+            if !t.is_number(c) {
+                break;
+            }
+            end = c0_end + rel + c.len_utf8();
+        }
+        return end;
+    }
+
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    if c0 == ' '
+        && let Some((_, c1)) = chars.next()
+        && t.is_o200k_punct(c1)
+    {
+        let p_end = consume_while(text, c0_end + c1.len_utf8(), |c| t.is_o200k_punct(c));
+        return consume_while(text, p_end, |c| c == '\r' || c == '\n' || c == '/');
+    }
+    if t.is_o200k_punct(c0) {
+        let p_end = consume_while(text, c0_end, |c| t.is_o200k_punct(c));
+        return consume_while(text, p_end, |c| c == '\r' || c == '\n' || c == '/');
+    }
+
+    // 5. \s*[\r\n]+ | 6. \s+(?!\S) | 7. \s+
+    let mut ws_end = pos;
+    let mut prev_ws_end = pos;
+    let mut last_nl_end: Option<usize> = None;
+    for (rel, c) in text[pos..].char_indices() {
+        if !t.is_space(c) {
+            break;
+        }
+        prev_ws_end = ws_end;
+        ws_end = pos + rel + c.len_utf8();
+        if c == '\r' || c == '\n' {
+            last_nl_end = Some(ws_end);
+        }
+    }
+    if let Some(nl_end) = last_nl_end {
+        return nl_end;
+    }
+    if ws_end < text.len() && prev_ws_end > pos {
+        return prev_ws_end;
+    }
+    ws_end.max(c0_end)
 }
 
 /// Decodes standard RFC 4648 base64 (`tiktoken.model` token strings) with zero dependencies.

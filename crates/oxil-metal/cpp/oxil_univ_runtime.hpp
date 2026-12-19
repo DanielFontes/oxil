@@ -1,0 +1,250 @@
+#pragma once
+
+#include "oxil_arena.hpp"
+#include "oxil_context.hpp"
+#include "oxil_encoder.hpp"
+#include "oxil_qgemm.hpp"
+#include "oxil_types.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace oxil::metal {
+
+#ifdef __OBJC__
+
+struct UnivShardMap {
+  void* mmap_ptr = nullptr;
+  std::size_t mmap_len = 0;
+  std::vector<id<MTLBuffer>> windows;
+  std::vector<id<MTLBuffer>> straddle_bufs;
+};
+
+struct UnivGpuLinear {
+  BufRef w;
+  BufRef s;
+  BufRef b;
+  std::uint32_t rows = 0;
+  std::uint32_t cols = 0;
+  std::uint32_t bits = 0;
+  std::uint32_t gs = 64;
+  bool is_f16 = false;
+  bool present = false;
+};
+
+struct UnivGpuNorm {
+  BufRef buf;
+  bool is_f16 = false;
+  bool present = false;
+};
+
+struct UnivGpuLayer {
+  UnivGpuNorm input_norm;
+  UnivGpuNorm post_attn_norm;
+  UnivGpuNorm pre_ffn_norm;
+  UnivGpuNorm post_ffn_norm;
+  UnivGpuLinear q_proj;
+  UnivGpuLinear k_proj;
+  UnivGpuLinear v_proj;
+  UnivGpuLinear o_proj;
+  UnivGpuLinear attn_gate_proj;
+  UnivGpuNorm q_norm;
+  UnivGpuNorm k_norm;
+  UnivGpuLinear gate_proj;
+  UnivGpuLinear up_proj;
+  UnivGpuLinear down_proj;
+  float rope_theta = 500000.0f;
+  std::uint32_t sliding_window = 0;
+  bool is_sliding = false;
+  bool has_rope = true;
+};
+
+struct UnivKvLayer {
+  id<MTLBuffer> k_buf = nil;
+  id<MTLBuffer> v_buf = nil;
+  std::uint32_t cap = 0;
+  bool is_sliding = false;
+};
+
+struct UnivDfGpuLayer {
+  UnivGpuNorm input_norm;
+  UnivGpuNorm post_attn_norm;
+  UnivGpuLinear q_proj;
+  UnivGpuLinear k_proj;
+  UnivGpuLinear v_proj;
+  UnivGpuLinear o_proj;
+  UnivGpuNorm q_norm;
+  UnivGpuNorm k_norm;
+  UnivGpuLinear gate_proj;
+  UnivGpuLinear up_proj;
+  UnivGpuLinear down_proj;
+  // Optional dynamic grouped convolutions (Muse Glimmer DFlash-2):
+  bool has_attn_conv = false;
+  id<MTLBuffer> attn_conv_base_s0 = nil;
+  id<MTLBuffer> attn_conv_base_s1 = nil;
+  UnivGpuLinear attn_conv_proj;
+  bool has_mlp_conv = false;
+  id<MTLBuffer> mlp_conv_base_s0 = nil;
+  id<MTLBuffer> mlp_conv_base_s1 = nil;
+  UnivGpuLinear mlp_conv_proj;
+  // Ring KV cache `[n_kv, max_ctx, 128]` BF16
+  id<MTLBuffer> ring_k = nil;
+  id<MTLBuffer> ring_v = nil;
+};
+
+struct UnivDFlashState {
+  bool enabled = false;
+  std::uint32_t num_layers = 0;
+  std::uint32_t n_q = 0;
+  std::uint32_t n_kv = 0;
+  std::uint32_t head_dim = 128;
+  std::uint32_t hidden_size = 0;
+  std::uint32_t inter_size = 0;
+  std::uint32_t block_size = 16;
+  std::uint32_t mask_token_id = 0;
+  std::uint32_t max_ctx = 2048;
+  std::uint32_t conv_taps = 2;
+  std::uint32_t conv_group_size = 16;
+  float rope_theta = 500000.0f;
+  float rms_eps = 1e-5f;
+  std::vector<std::uint32_t> target_layer_ids;
+  UnivGpuLinear fc;
+  UnivGpuNorm hidden_norm;
+  UnivGpuNorm final_norm;
+  bool has_selector = false;
+  std::uint32_t selector_rank = 0;
+  std::uint32_t selector_top_k = 16;
+  UnivGpuLinear selector_hidden_proj;
+  BufRef selector_pred_cb;
+  BufRef selector_succ_cb;
+  bool selector_cb_is_f16 = false;
+  std::vector<UnivDfGpuLayer> layers;
+  std::uint32_t ctx_len = 0;
+  std::uint32_t write_head = 0;
+  std::int32_t ctx_pos = 0;
+  // Last target hidden taps buffer `[max_tap_tokens, num_taps * H]` BF16
+  id<MTLBuffer> tap_buf = nil;
+  std::uint32_t tap_cap = 0;
+  std::uint32_t last_tap_tokens = 0;
+  std::int32_t last_tap_start_pos = 0;
+};
+
+struct UnivPsos {
+  id<MTLComputePipelineState> embed = nil;
+  id<MTLComputePipelineState> rmsnorm = nil;
+  id<MTLComputePipelineState> qk_prep = nil;
+  id<MTLComputePipelineState> gated_elem = nil;
+  id<MTLComputePipelineState> tap_copy = nil;
+  id<MTLComputePipelineState> logits_f32 = nil;
+  id<MTLComputePipelineState> attn_split = nil;
+  id<MTLComputePipelineState> attn_reduce = nil;
+  // DFlash-2 pipelines (compiled lazily when dflash.enabled):
+  id<MTLComputePipelineState> df_embed = nil;
+  id<MTLComputePipelineState> df_rmsnorm = nil;
+  id<MTLComputePipelineState> df_add = nil;
+  id<MTLComputePipelineState> df_conv = nil;
+  id<MTLComputePipelineState> df_ctx_scatter = nil;
+  id<MTLComputePipelineState> df_qk_prep = nil;
+  id<MTLComputePipelineState> df_ring_attn = nil;
+  id<MTLComputePipelineState> df_topk16_s1 = nil;
+  id<MTLComputePipelineState> df_topk16_s2 = nil;
+  id<MTLComputePipelineState> df_pair_scores = nil;
+};
+
+struct UnivEngineImpl {
+  ~UnivEngineImpl();
+
+  std::uint32_t hidden_size = 0;
+  std::uint32_t intermediate_size = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint32_t num_layers = 0;
+  std::uint32_t num_heads = 0;
+  std::uint32_t num_kv_heads = 0;
+  std::uint32_t head_dim = 128;
+  float rms_norm_eps = 1e-5f;
+  float post_norm_eps = 1e-8f;
+  float attn_scale = 0.08838835f;
+  float qk_scale_factor = 1.0f;
+  float embed_scale = 1.0f;
+  float output_multiplier = 1.0f;
+  float final_logit_softcap = 0.0f;
+  bool norm_embed_weightless = false;
+  bool layer_norms_zero_centered = false;
+  bool final_norm_zero_centered = false;
+  std::uint32_t qk_norm_mode = 0; // 0=none, 1=weightless, 2=w, 3=1+w
+  bool use_gelu_tanh = false;
+  std::uint32_t kv_mode = 1; // 0=BF16, 1=TQ4
+
+  std::vector<UnivShardMap> shards;
+  std::vector<id<MTLBuffer>> owned_bufs;
+  UnivGpuLinear embed_tokens;
+  UnivGpuNorm final_norm;
+  UnivGpuLinear lm_head;
+  std::vector<UnivGpuLayer> layers;
+  std::vector<UnivKvLayer> kv_caches;
+  std::uint32_t kv_pos = 0;
+  std::uint32_t sliding_slack = 256;
+
+  UnivDFlashState dflash;
+  UnivPsos psos;
+  std::unique_ptr<OxilCommandStream> stream;
+  std::unique_ptr<OxilArena> arena;
+  OxilTransientResidency res_cache;
+  bool prefer_metal4 = false;
+
+  // Dynamic Split-K scratch buffers (grown on demand):
+  id<MTLBuffer> attn_partial_out = nil;
+  id<MTLBuffer> attn_partial_m = nil;
+  id<MTLBuffer> attn_partial_l = nil;
+  std::uint32_t attn_partial_cap_splits = 0;
+  std::uint32_t attn_partial_cap_m = 0;
+
+  // Ephemeral output buffers:
+  id<MTLBuffer> tok_ids_buf = nil;
+  id<MTLBuffer> logits_bf16_buf = nil;
+  id<MTLBuffer> logits_f32_buf = nil;
+  std::uint32_t tok_ids_cap = 0;
+
+  void ensure_kv_capacity(std::uint32_t needed_pos);
+  void ensure_attn_partials(std::uint32_t m, std::uint32_t splits);
+  void ensure_tok_buf(std::uint32_t m);
+  void ensure_tap_buf(std::uint32_t m);
+  void attach_residency(bool include_dflash);
+  void run_target_forward(
+      const std::uint32_t* tokens,
+      std::uint32_t m,
+      bool capture_taps,
+      bool return_logits,
+      float* out_logits,
+      std::uint32_t* out_argmax);
+  void scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
+  void encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
+  void run_dflash_draft(std::uint32_t anchor_id, std::uint32_t block_size, std::uint32_t* out_ids);
+  void run_dflash_commit_and_draft(
+      std::uint32_t n_accepted,
+      std::uint32_t anchor_id,
+      std::uint32_t block_size,
+      std::uint32_t* out_ids);
+};
+
+UnivEngineImpl& require_univ_engine(std::uint64_t handle);
+void compile_univ_psos(UnivEngineImpl& eng);
+void encode_univ_linear(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    const UnivGpuLinear& lin,
+    const BufRef& y,
+    std::uint32_t m,
+    const BufRef* prescaled_x = nullptr,
+    const BufRef* prescaled_unscale = nullptr);
+
+#endif
+
+}  // namespace oxil::metal

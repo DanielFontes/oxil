@@ -4,16 +4,19 @@ mod anthropic;
 mod anthropic_sse;
 mod compat;
 mod constraints;
+pub mod discovery;
 mod mistral5_anthropic;
 mod mistral5_batch;
 mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
 mod openai;
+pub mod quantize;
 mod routes;
 mod schema;
 mod schema_anthropic;
 mod sse;
+mod univ_routes;
 
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
 pub use routes::{
@@ -21,6 +24,7 @@ pub use routes::{
     build_router,
 };
 pub use schema::{AnthropicMessagesRequest, ChatCompletionRequest};
+pub use univ_routes::{UniversalAppState, build_universal_router, serve_universal};
 
 #[cfg(test)]
 mod tests {

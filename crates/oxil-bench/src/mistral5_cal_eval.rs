@@ -7,7 +7,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::time::Instant;
 
 use oxil_models::Mistral5Model;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::mistral5_bench::{Mistral5BenchOpts, compute_kl_f32};
 
@@ -173,38 +173,68 @@ fn top5_ids(logits: &[f32]) -> [usize; 5] {
     best_i
 }
 
-/// Evaluates held-out multi-domain Perplexity (`PPL`) and exact full-vocab FP32 KL divergence
-/// across `256` diverse non-trivial tokens (`4` domains x `64` tokens, disjoint from calibration).
+#[derive(Debug, Deserialize)]
+struct CustomEvalDomain {
+    domain: String,
+    prefix: String,
+    cont: String,
+    tokens: usize,
+}
+
+type EvalDomainSeq = (String, Vec<u32>, Vec<u32>);
+
+fn load_eval_domains(model: &Mistral5Model) -> Result<Vec<EvalDomainSeq>, Box<dyn Error>> {
+    let bos = model.tokenizer.bos_id().0;
+    let encode_pair = |prefix: &str, cont: &str, max_tok: usize| -> (Vec<u32>, Vec<u32>) {
+        let mut pref_ids = vec![bos];
+        pref_ids.extend(
+            model
+                .tokenizer
+                .encode_ordinary(prefix)
+                .into_iter()
+                .map(|t| t.0),
+        );
+        let mut cont_ids: Vec<u32> = model
+            .tokenizer
+            .encode_ordinary(cont)
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        cont_ids.truncate(max_tok);
+        (pref_ids, cont_ids)
+    };
+    if let Ok(path) = std::env::var("OXIL_M5_PPL_JSON")
+        && !path.is_empty()
+    {
+        let raw = std::fs::read_to_string(&path)?;
+        let specs: Vec<CustomEvalDomain> = serde_json::from_str(&raw)?;
+        return Ok(specs
+            .into_iter()
+            .map(|s| {
+                let (p, c) = encode_pair(&s.prefix, &s.cont, s.tokens);
+                (s.domain, p, c)
+            })
+            .collect());
+    }
+    Ok(EVAL_DOMAINS
+        .iter()
+        .map(|&(domain, prefix, cont)| {
+            let (p, c) = encode_pair(prefix, cont, 64);
+            (domain.to_owned(), p, c)
+        })
+        .collect())
+}
+
+/// Evaluates held-out multi-domain Perplexity (`PPL`) and exact full-vocab FP32 KL divergence.
+/// Defaults to `256` tokens (`4` domains x `64`); set `OXIL_M5_PPL_JSON` for custom long corpora.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn run_mistral5_ppl_kl(
     model: &Mistral5Model,
     opts: &Mistral5BenchOpts,
 ) -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
-    let bos = model.tokenizer.bos_id().0;
     let vocab = model.config.vocab_size;
-    let tokens_per_domain = 64usize;
-    let tokenized_domains: Vec<(&str, Vec<u32>, Vec<u32>)> = EVAL_DOMAINS
-        .iter()
-        .map(|&(domain, prefix, cont)| {
-            let mut pref_ids = vec![bos];
-            pref_ids.extend(
-                model
-                    .tokenizer
-                    .encode_ordinary(prefix)
-                    .into_iter()
-                    .map(|t| t.0),
-            );
-            let mut cont_ids: Vec<u32> = model
-                .tokenizer
-                .encode_ordinary(cont)
-                .into_iter()
-                .map(|t| t.0)
-                .collect();
-            cont_ids.truncate(tokens_per_domain);
-            (domain, pref_ids, cont_ids)
-        })
-        .collect();
+    let tokenized_domains = load_eval_domains(model)?;
     let planned_eval_tokens: usize = tokenized_domains.iter().map(|(_, _, c)| c.len()).sum();
 
     let mut dump_w = match opts.dump_logits {
@@ -251,10 +281,10 @@ pub fn run_mistral5_ppl_kl(
     let mut total_nll = 0.0_f64;
     let mut total_ref_nll = 0.0_f64;
     let mut total_eval = 0usize;
-    let mut all_kls = Vec::with_capacity(EVAL_DOMAINS.len() * tokens_per_domain);
+    let mut all_kls = Vec::with_capacity(planned_eval_tokens);
     let mut total_top1 = 0usize;
     let mut total_top5 = 0usize;
-    let mut domain_summaries = Vec::with_capacity(EVAL_DOMAINS.len());
+    let mut domain_summaries = Vec::with_capacity(tokenized_domains.len());
 
     for (domain, pref_ids, cont_ids) in &tokenized_domains {
         if cont_ids.len() < 4 {
@@ -340,7 +370,7 @@ pub fn run_mistral5_ppl_kl(
 
         let n = cont_ids.len() as f64;
         domain_summaries.push(DomainPplSummary {
-            domain: (*domain).to_owned(),
+            domain: domain.clone(),
             eval_tokens: cont_ids.len(),
             ppl: (dom_nll / n).exp(),
             ref_ppl: (!dom_kls.is_empty()).then(|| (dom_ref_nll / n).exp()),
