@@ -16,19 +16,16 @@ use oxil_backend::{MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::qwen4::cache::{LayerCache, Qwen4Cache};
-use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache_typed, to_i32};
+use crate::qwen4::cache_tq4::to_i32;
 use crate::qwen4::dflash_config::DFlashTapMode;
 use crate::qwen4::dflash_direct::prefer_metal4_queue;
 pub(crate) use crate::qwen4::direct_plan::DirectQwen4Cache;
-use crate::qwen4::qsa_indexer::{
-    QUEST_EXACT_DIRECT_LIMIT, QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT, QUEST_MID_PAGE_TOPK,
-    QUEST_PAGE_BLOCKS, QsaIndexer,
-};
+use crate::qwen4::direct_scratch::CachedDirectQwen4;
 use crate::qwen4::{AttentionBranch, Qwen4MoeModel};
 
 /// Captured snapshot state for committing a direct Metal speculative verify step.
 pub(super) struct DirectVerifyState {
-    plan: Qwen4PlanDesc,
+    pub(super) plan: Qwen4PlanDesc,
     caches: Vec<Qwen4LayerCacheDesc>,
     tokens: Vec<TokenId>,
     snap_gen: u64,
@@ -40,6 +37,46 @@ pub(super) struct DirectVerifyOut {
     pub(super) logits: Option<Tensor>,
     pub(super) target_hiddens: Option<Tensor>,
     pub(super) state: DirectVerifyState,
+}
+
+/// Kept taps returned by [`Qwen4MoeModel::commit_verify_direct_cached`].
+pub(super) enum DirectCommitTaps {
+    Scratch {
+        raw: RawBuf,
+        is_f16: bool,
+        n_ctx: usize,
+    },
+    Owned {
+        tensor: Tensor,
+        raw: RawBuf,
+        is_f16: bool,
+        n_ctx: usize,
+    },
+}
+
+enum PleUpfront {
+    None,
+    Inline(Vec<u16>, bool),
+    Tensor {
+        _owner: Tensor,
+        raw: RawBuf,
+        is_f16: bool,
+    },
+}
+
+impl PleUpfront {
+    #[allow(clippy::type_complexity)]
+    fn as_args(&self) -> (Option<(RawBuf, bool)>, Option<(&[u16], bool)>) {
+        match self {
+            Self::None => (None, None),
+            Self::Inline(v, f16) => (None, Some((v.as_slice(), *f16))),
+            Self::Tensor { raw, is_f16, .. } => (Some((*raw, *is_f16)), None),
+        }
+    }
+
+    const fn needs_mlx_sync(&self) -> bool {
+        matches!(self, Self::Tensor { .. })
+    }
 }
 
 pub(super) fn alloc_zeros_act(
@@ -55,406 +92,20 @@ pub(super) fn alloc_zeros_act(
 }
 
 impl Qwen4MoeModel {
-    #[allow(clippy::too_many_lines)]
-    fn prepare_direct_caches(
-        &self,
-        backend: &MlxBackend,
-        plan: &Qwen4PlanDesc,
-        cache: &mut Qwen4Cache,
-        seq_len: usize,
-        has_fork: bool,
-    ) -> Result<Option<Vec<Qwen4LayerCacheDesc>>, ModelError> {
-        // Drain any pending async Metal 3 commit CB before MLX inspects or grows target caches.
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-        let act_f16 = plan.act_is_f16;
-        let act_dt = u32::from(act_f16);
-        if !self.validate_caches_readonly(backend, cache, act_dt)? {
-            return Ok(None);
-        }
-        let h = self.config.hidden_size;
-        let hc = self.config.hc_count;
-        let n_layers = self.layers.len();
-        let mut gdn_had_state = vec![false; n_layers];
-        let mut qsa_quest_meta = vec![(0u64, 0u64, 0u32, 0u32); n_layers];
-        let mut ev = backend.eval_batch();
-        let mut need_eval = false;
-
-        // Pass 1: allocate any missing/undersized/wrong-dtype cache slots (batched eval).
-        for (li, (layer, slot)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
-            match (&layer.attn_branch, slot) {
-                (AttentionBranch::Gdn(g), LayerCache::Gdn(c)) => {
-                    gdn_had_state[li] = c.recurrent_state.is_some();
-                    if c.recurrent_state.is_none() {
-                        let z = backend.zeros_f32(&[1, to_i32(g.num_v_heads)?, 128, 128])?;
-                        ev.push(&z);
-                        need_eval = true;
-                        c.recurrent_state = Some(z);
-                    }
-                    let conv_dim = (2 * g.num_k_heads + g.num_v_heads) * g.head_k_dim;
-                    if c.conv_state.is_none() {
-                        let z = alloc_zeros_act(backend, &[1, 3, to_i32(conv_dim)?], act_f16)?;
-                        ev.push(&z);
-                        need_eval = true;
-                        c.conv_state = Some(z);
-                    }
-                    if let Some(ple) = layer.ple.as_ref()
-                        && c.ple_conv_state.is_none()
-                    {
-                        let z = alloc_zeros_act(
-                            backend,
-                            &[1, to_i32(ple.short_conv_state_len)?, to_i32(hc * h)?],
-                            act_f16,
-                        )?;
-                        ev.push(&z);
-                        need_eval = true;
-                        c.ple_conv_state = Some(z);
-                    }
-                }
-                (AttentionBranch::Full(fa), LayerCache::Attention(c)) => {
-                    let is_tq4 = c.kv_mode == KvQuantMode::TurboQuant4;
-                    if is_tq4 && (fa.head_dim != 256 || fa.num_heads != fa.num_kv_heads * 8) {
-                        return Ok(None);
-                    }
-                    let needed = c.offset + seq_len;
-                    let cur_cap = if is_tq4 {
-                        c.k_tq4
-                            .as_ref()
-                            .and_then(|t| t.codes.shape().get(2).copied())
-                            .unwrap_or(0)
-                    } else {
-                        c.keys
-                            .as_ref()
-                            .and_then(|t| t.shape().get(2).copied())
-                            .unwrap_or(0)
-                    };
-                    let dtype_mismatch = if is_tq4 {
-                        false
-                    } else if let (Some(k), Some(v)) = (c.keys.as_ref(), c.values.as_ref()) {
-                        c.offset == 0
-                            && (backend.inspect_metal_buf(k)?.dtype != act_dt
-                                || backend.inspect_metal_buf(v)?.dtype != act_dt)
-                    } else {
-                        false
-                    };
-                    if cur_cap < needed || dtype_mismatch {
-                        oxil_metal::clear_transient_residency();
-                        reserve_attention_cache_typed(backend, c, &self.config, needed, act_f16)?;
-                    }
-                    let cr = fa.indexer.compress_ratio;
-                    let idx_dim = fa.indexer.head_dim;
-                    let min_blks = c.pooled_blocks + ((c.raw_index_tail_len + seq_len) / cr).max(4);
-                    let pooled_wrong_dt = c.pooled_blocks == 0
-                        && c.pooled_index_keys.as_ref().is_some_and(|t| {
-                            backend
-                                .inspect_metal_buf(t)
-                                .is_ok_and(|info| info.dtype != act_dt)
-                        });
-                    if pooled_wrong_dt
-                        || c.pooled_index_keys
-                            .as_ref()
-                            .and_then(|t| t.shape().get(2).copied())
-                            .unwrap_or(0)
-                            < min_blks
-                    {
-                        oxil_metal::clear_transient_residency();
-                        let cap_b = min_blks.next_multiple_of(64);
-                        let fresh = alloc_zeros_act(
-                            backend,
-                            &[1, 1, to_i32(cap_b)?, to_i32(idx_dim)?],
-                            act_f16,
-                        )?;
-                        let next = if let Some(old) = c.pooled_index_keys.take()
-                            && c.pooled_blocks > 0
-                        {
-                            let pb = to_i32(c.pooled_blocks)?;
-                            let prev = backend.slice(
-                                &old,
-                                &[0, 0, 0, 0],
-                                &[1, 1, pb, to_i32(idx_dim)?],
-                            )?;
-                            backend.slice_update_inplace(
-                                fresh,
-                                &prev,
-                                &[0, 0, 0, 0],
-                                &[1, 1, pb, to_i32(idx_dim)?],
-                            )?
-                        } else {
-                            fresh
-                        };
-                        ev.push(&next);
-                        need_eval = true;
-                        c.pooled_index_keys = Some(next);
-                    }
-                    let tail_wrong_dt = c.raw_index_tail_len == 0
-                        && c.raw_index_tail.as_ref().is_some_and(|t| {
-                            backend
-                                .inspect_metal_buf(t)
-                                .is_ok_and(|info| info.dtype != act_dt)
-                        });
-                    if tail_wrong_dt
-                        || c.raw_index_tail
-                            .as_ref()
-                            .and_then(|t| t.shape().get(1).copied())
-                            .unwrap_or(0)
-                            < cr
-                    {
-                        oxil_metal::clear_transient_residency();
-                        let fresh =
-                            alloc_zeros_act(backend, &[1, to_i32(cr)?, to_i32(idx_dim)?], act_f16)?;
-                        let next = if let Some(old) = c.raw_index_tail.take()
-                            && c.raw_index_tail_len > 0
-                        {
-                            let tl = to_i32(c.raw_index_tail_len)?;
-                            let id = to_i32(idx_dim)?;
-                            let prev = backend.slice(&old, &[0, 0, 0], &[1, tl, id])?;
-                            backend.slice_update_inplace(fresh, &prev, &[0, 0, 0], &[1, tl, id])?
-                        } else {
-                            fresh
-                        };
-                        ev.push(&next);
-                        need_eval = true;
-                        c.raw_index_tail = Some(next);
-                    }
-                    let eff_blks = if has_fork {
-                        c.pooled_blocks
-                    } else {
-                        c.pooled_blocks + (c.raw_index_tail_len + seq_len) / cr
-                    };
-                    let force_exact = c.qsa_quest_pages_override == Some(0);
-                    let (page_topk, direct_limit) = match c.qsa_quest_pages_override {
-                        Some(k) if k > 0 => (k, k.saturating_mul(QUEST_PAGE_BLOCKS)),
-                        _ if eff_blks <= QUEST_MID_BLOCKS_LIMIT => {
-                            (QUEST_MID_PAGE_TOPK, QUEST_EXACT_DIRECT_LIMIT)
-                        }
-                        _ => (QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT),
-                    };
-                    let use_quest = !force_exact
-                        && eff_blks > direct_limit
-                        && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
-                    if use_quest && c.pooled_blocks / QUEST_PAGE_BLOCKS > c.quest_pages {
-                        oxil_metal::clear_transient_residency();
-                        QsaIndexer::flush_quest_pages(backend, c)?;
-                    }
-                    if use_quest
-                        && page_topk <= 1024
-                        && let Some(qb) = c.quest_bounds.as_ref()
-                    {
-                        let qi = backend.inspect_metal_buf(qb)?;
-                        if qi.is_contiguous && qi.dtype == act_dt {
-                            qsa_quest_meta[li] = (
-                                qi.raw.mtl_buf,
-                                qi.raw.offset,
-                                u32::try_from(c.quest_pages).unwrap_or(0),
-                                u32::try_from(page_topk).unwrap_or(0),
-                            );
-                        }
-                    }
-                }
-                _ => return Ok(None),
-            }
-        }
-        if need_eval {
-            ev.eval()?;
-        }
-
-        // Pass 2: batch CoW detach across ALL 40 layers in ONE Metal blit CB (< 0.8 ms on Turn 2!).
-        let mut mut_refs: Vec<&mut Tensor> = Vec::with_capacity(n_layers * 4);
-        for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            match (&layer.attn_branch, slot) {
-                (AttentionBranch::Gdn(_), LayerCache::Gdn(c)) => {
-                    mut_refs.push(
-                        c.recurrent_state
-                            .as_mut()
-                            .ok_or_else(|| ModelError::InvalidShape("missing gdn state".into()))?,
-                    );
-                    mut_refs.push(
-                        c.conv_state
-                            .as_mut()
-                            .ok_or_else(|| ModelError::InvalidShape("missing gdn conv".into()))?,
-                    );
-                    if layer.ple.is_some() {
-                        mut_refs.push(
-                            c.ple_conv_state.as_mut().ok_or_else(|| {
-                                ModelError::InvalidShape("missing ple conv".into())
-                            })?,
-                        );
-                    }
-                }
-                (AttentionBranch::Full(_), LayerCache::Attention(c)) => {
-                    if c.kv_mode == KvQuantMode::TurboQuant4 {
-                        let (Some(kt), Some(vt)) = (c.k_tq4.as_mut(), c.v_tq4.as_mut()) else {
-                            return Ok(None);
-                        };
-                        mut_refs.push(&mut kt.codes);
-                        mut_refs.push(&mut kt.scales);
-                        mut_refs.push(&mut vt.codes);
-                        mut_refs.push(&mut vt.scales);
-                    } else {
-                        let (Some(k), Some(v)) = (c.keys.as_mut(), c.values.as_mut()) else {
-                            return Ok(None);
-                        };
-                        mut_refs.push(k);
-                        mut_refs.push(v);
-                    }
-                    mut_refs.push(
-                        c.raw_index_tail
-                            .as_mut()
-                            .ok_or_else(|| ModelError::InvalidShape("missing raw_tail".into()))?,
-                    );
-                    mut_refs.push(
-                        c.pooled_index_keys
-                            .as_mut()
-                            .ok_or_else(|| ModelError::InvalidShape("missing pooled".into()))?,
-                    );
-                }
-                _ => return Ok(None),
-            }
-        }
-        let infos = backend.ensure_mutable_metal_buf_batch(&mut mut_refs)?;
-
-        // Pass 3: validate dtypes and materialize descriptors.
-        let mut out = Vec::with_capacity(n_layers);
-        let mut ci = 0usize;
-        for (li, (layer, slot)) in self.layers.iter().zip(cache.layers.iter()).enumerate() {
-            match (&layer.attn_branch, slot) {
-                (AttentionBranch::Gdn(_), LayerCache::Gdn(_)) => {
-                    let st_info = infos[ci];
-                    let cv_info = infos[ci + 1];
-                    ci += 2;
-                    if st_info.dtype != 2 || cv_info.dtype != act_dt {
-                        return Ok(None);
-                    }
-                    let (ple_buf, ple_off) = if layer.ple.is_some() {
-                        let pi = infos[ci];
-                        ci += 1;
-                        if pi.dtype != act_dt {
-                            return Ok(None);
-                        }
-                        (pi.raw.mtl_buf, pi.raw.offset)
-                    } else {
-                        (0, 0)
-                    };
-                    out.push(Qwen4LayerCacheDesc {
-                        gdn_state_buf: st_info.raw.mtl_buf,
-                        gdn_state_off: st_info.raw.offset,
-                        gdn_conv_buf: cv_info.raw.mtl_buf,
-                        gdn_conv_off: cv_info.raw.offset,
-                        gdn_has_state: gdn_had_state[li],
-                        ple_conv_buf: ple_buf,
-                        ple_conv_off: ple_off,
-                        kv_is_tq4: false,
-                        kv_cap: 0,
-                        kv_offset: 0,
-                        rope_offset: 0,
-                        k_main_buf: 0,
-                        k_main_off: 0,
-                        k_sc_buf: 0,
-                        k_sc_off: 0,
-                        v_main_buf: 0,
-                        v_main_off: 0,
-                        v_sc_buf: 0,
-                        v_sc_off: 0,
-                        raw_tail_buf: 0,
-                        raw_tail_off: 0,
-                        raw_tail_len: 0,
-                        pooled_buf: 0,
-                        pooled_off: 0,
-                        pooled_blocks: 0,
-                        quest_buf: 0,
-                        quest_off: 0,
-                        quest_pages: 0,
-                        quest_page_blocks: 16,
-                        quest_page_topk: 0,
-                    });
-                }
-                (AttentionBranch::Full(_), LayerCache::Attention(c)) => {
-                    let is_tq4 = c.kv_mode == KvQuantMode::TurboQuant4;
-                    let (kv_cap, km, ks, vm, vs) = if is_tq4 {
-                        let kc = infos[ci];
-                        let ksc = infos[ci + 1];
-                        let vc = infos[ci + 2];
-                        let vsc = infos[ci + 3];
-                        ci += 4;
-                        if kc.dtype != 4 || vc.dtype != 4 || ksc.dtype != 1 || vsc.dtype != 1 {
-                            return Ok(None);
-                        }
-                        let cap = c
-                            .k_tq4
-                            .as_ref()
-                            .and_then(|t| t.codes.shape().get(2).copied())
-                            .unwrap_or(0);
-                        (cap, kc.raw, ksc.raw, vc.raw, vsc.raw)
-                    } else {
-                        let ki = infos[ci];
-                        let vi = infos[ci + 1];
-                        ci += 2;
-                        if ki.dtype != act_dt || vi.dtype != act_dt {
-                            return Ok(None);
-                        }
-                        let cap = c
-                            .keys
-                            .as_ref()
-                            .and_then(|t| t.shape().get(2).copied())
-                            .unwrap_or(0);
-                        (cap, ki.raw, ki.raw, vi.raw, vi.raw)
-                    };
-                    let tail_info = infos[ci];
-                    let pool_info = infos[ci + 1];
-                    ci += 2;
-                    if tail_info.dtype != act_dt || pool_info.dtype != act_dt {
-                        return Ok(None);
-                    }
-                    let (q_buf, q_off, q_pages, q_topk) = qsa_quest_meta[li];
-                    let rope_off = (to_i32(c.offset)? + c.mrope_position_delta).max(0);
-                    out.push(Qwen4LayerCacheDesc {
-                        gdn_state_buf: 0,
-                        gdn_state_off: 0,
-                        gdn_conv_buf: 0,
-                        gdn_conv_off: 0,
-                        gdn_has_state: false,
-                        ple_conv_buf: 0,
-                        ple_conv_off: 0,
-                        kv_is_tq4: is_tq4,
-                        kv_cap: u32::try_from(kv_cap).unwrap_or(0),
-                        kv_offset: u32::try_from(c.offset).unwrap_or(0),
-                        rope_offset: rope_off,
-                        k_main_buf: km.mtl_buf,
-                        k_main_off: km.offset,
-                        k_sc_buf: ks.mtl_buf,
-                        k_sc_off: ks.offset,
-                        v_main_buf: vm.mtl_buf,
-                        v_main_off: vm.offset,
-                        v_sc_buf: vs.mtl_buf,
-                        v_sc_off: vs.offset,
-                        raw_tail_buf: tail_info.raw.mtl_buf,
-                        raw_tail_off: tail_info.raw.offset,
-                        raw_tail_len: u32::try_from(c.raw_index_tail_len).unwrap_or(0),
-                        pooled_buf: pool_info.raw.mtl_buf,
-                        pooled_off: pool_info.raw.offset,
-                        pooled_blocks: u32::try_from(c.pooled_blocks).unwrap_or(0),
-                        quest_buf: q_buf,
-                        quest_off: q_off,
-                        quest_pages: q_pages,
-                        quest_page_blocks: u32::try_from(QUEST_PAGE_BLOCKS).unwrap_or(16),
-                        quest_page_topk: q_topk,
-                    });
-                }
-                _ => return Ok(None),
-            }
-        }
-        Ok(Some(out))
-    }
-
-    #[allow(clippy::type_complexity)]
     fn lookup_ple_upfront(
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
         parents: &[i8],
         cache: &Qwen4Cache,
-    ) -> Result<Option<Option<(Tensor, RawBuf, bool)>>, ModelError> {
+    ) -> Result<Option<PleUpfront>, ModelError> {
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter()) {
             if let (Some(ple), LayerCache::Gdn(gc)) = (&layer.ple, slot) {
+                if let Some((inline, is_f16)) =
+                    ple.lookup_embeddings_inline_direct(backend, tokens, parents, gc)?
+                {
+                    return Ok(Some(PleUpfront::Inline(inline, is_f16)));
+                }
                 let emb = ple.lookup_embeddings_for_direct(backend, tokens, parents, gc)?;
                 let info = backend.inspect_metal_buf(&emb)?;
                 if !info.is_contiguous
@@ -463,10 +114,14 @@ impl Qwen4MoeModel {
                 {
                     return Ok(None);
                 }
-                return Ok(Some(Some((emb, info.raw, info.dtype == 1))));
+                return Ok(Some(PleUpfront::Tensor {
+                    _owner: emb,
+                    raw: info.raw,
+                    is_f16: info.dtype == 1,
+                }));
             }
         }
-        Ok(Some(None))
+        Ok(Some(PleUpfront::None))
     }
 
     pub(super) fn commit_direct_metadata(
@@ -514,7 +169,8 @@ impl Qwen4MoeModel {
         let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], &[-1], cache)? else {
             return Ok(None);
         };
-        let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, 1, false)?
+        let Some((layer_caches, _)) =
+            self.prepare_direct_caches(backend, &plan, cache, 1, false, None)?
         else {
             return Ok(None);
         };
@@ -534,7 +190,7 @@ impl Qwen4MoeModel {
         } else {
             (None, None)
         };
-        let ple_arg = ple_holder.as_ref().map(|(_, r, f)| (*r, *f));
+        let (ple_arg, ple_inline) = ple_holder.as_args();
 
         backend.sync_for_metal();
         let _ = oxil_metal::qwen4_forward_step(
@@ -543,6 +199,7 @@ impl Qwen4MoeModel {
             &[token.0],
             &[-1],
             ple_arg,
+            ple_inline,
             &[],
             0,
             Some(lg_info.raw),
@@ -586,11 +243,12 @@ impl Qwen4MoeModel {
         let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], &[-1], cache)? else {
             return Ok(None);
         };
-        let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, 1, false)?
+        let Some((layer_caches, _)) =
+            self.prepare_direct_caches(backend, &plan, cache, 1, false, None)?
         else {
             return Ok(None);
         };
-        let ple_arg = ple_holder.as_ref().map(|(_, r, f)| (*r, *f));
+        let (ple_arg, ple_inline) = ple_holder.as_args();
 
         backend.sync_for_metal();
         let step = oxil_metal::qwen4_forward_step(
@@ -599,6 +257,7 @@ impl Qwen4MoeModel {
             &[token.0],
             &[-1],
             ple_arg,
+            ple_inline,
             &[],
             0,
             None,
@@ -644,6 +303,32 @@ impl Qwen4MoeModel {
         need_logits: bool,
         need_hidden: bool,
     ) -> Result<Option<DirectVerifyOut>, ModelError> {
+        self.try_forward_verify_direct_cached(
+            backend,
+            tokens,
+            parents,
+            cache,
+            tap_layers,
+            tap_mode,
+            need_logits,
+            need_hidden,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_forward_verify_direct_cached(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cache: &mut Qwen4Cache,
+        tap_layers: &[usize],
+        tap_mode: DFlashTapMode,
+        need_logits: bool,
+        need_hidden: bool,
+        cached_slot: Option<&mut Option<CachedDirectQwen4>>,
+    ) -> Result<Option<DirectVerifyOut>, ModelError> {
         let l = tokens.len();
         if l == 0 || l > 16 || parents.len() != l {
             return Ok(None);
@@ -662,7 +347,8 @@ impl Qwen4MoeModel {
         let Some(ple_holder) = self.lookup_ple_upfront(backend, tokens, parents, cache)? else {
             return Ok(None);
         };
-        let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, l, has_fork)?
+        let Some((layer_caches, cache_hit)) =
+            self.prepare_direct_caches(backend, &plan, cache, l, has_fork, cached_slot)?
         else {
             return Ok(None);
         };
@@ -694,15 +380,18 @@ impl Qwen4MoeModel {
             DFlashTapMode::PostNextHcMix => 0u32,
             DFlashTapMode::LayerOutputMean => 1u32,
         };
-        let ple_arg = ple_holder.as_ref().map(|(_, r, f)| (*r, *f));
+        let (ple_arg, ple_inline) = ple_holder.as_args();
 
-        backend.sync_for_metal();
+        if !cache_hit || ple_holder.needs_mlx_sync() || need_logits || need_hidden {
+            backend.sync_for_metal();
+        }
         let step_out = oxil_metal::qwen4_forward_step(
             &plan,
             &layer_caches,
             &tok_u32,
             parents,
             ple_arg,
+            ple_inline,
             &tap_u32,
             tap_mode_u32,
             logits_raw,
@@ -728,8 +417,7 @@ impl Qwen4MoeModel {
     }
 
     /// Commits `commit_indices` across all 30 GDN + 1 PLE + 10 QSA layers in ONE Metal 3/4 CB
-    /// and gathers kept taps (if `tap_width > 0`) directly into a caller-owned MLX [`Tensor`],
-    /// eliminating any unowned arena-pointer lifetime dependency.
+    /// and gathers kept taps (if `tap_width > 0`) directly into a caller-owned MLX [`Tensor`].
     pub(super) fn commit_verify_direct(
         &self,
         backend: &MlxBackend,
@@ -739,16 +427,57 @@ impl Qwen4MoeModel {
         tap_width: usize,
         reuse_taps: bool,
     ) -> Result<Option<(Tensor, RawBuf, bool, usize)>, ModelError> {
+        match self.commit_verify_direct_cached(
+            backend,
+            cache,
+            state,
+            commit_indices,
+            tap_width,
+            reuse_taps,
+            None,
+            None,
+            false,
+        )? {
+            Some(DirectCommitTaps::Owned {
+                tensor,
+                raw,
+                is_f16,
+                n_ctx,
+            }) => Ok(Some((tensor, raw, is_f16, n_ctx))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Scratch-aware variant of [`Self::commit_verify_direct`] that writes kept taps and/or kept
+    /// MTP hiddens straight into persistent [`DecodeScratchGuard`] slabs with `0` MLX allocs and
+    /// `0` Metal 4 residency commits per step.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_verify_direct_cached(
+        &self,
+        backend: &MlxBackend,
+        cache: &mut Qwen4Cache,
+        state: &DirectVerifyState,
+        commit_indices: &[usize],
+        tap_width: usize,
+        reuse_taps: bool,
+        scratch_taps: Option<RawBuf>,
+        scratch_hidden: Option<RawBuf>,
+        scratch_stable: bool,
+    ) -> Result<Option<DirectCommitTaps>, ModelError> {
         let keep = commit_indices.len();
-        let (taps_tensor, taps_raw) = if tap_width > 0 && keep > 0 {
-            let t = backend.alloc_uninit_act(
-                &[1, to_i32(keep)?, to_i32(tap_width)?],
-                state.plan.act_is_f16,
-            )?;
-            let raw = backend.inspect_metal_buf(&t)?.raw;
-            (Some(t), Some(raw))
+        let (taps_tensor, taps_raw, used_scratch_taps) = if tap_width > 0 && keep > 0 {
+            if let Some(raw) = scratch_taps {
+                (None, Some(raw), true)
+            } else {
+                let t = backend.alloc_uninit_act(
+                    &[1, to_i32(keep)?, to_i32(tap_width)?],
+                    state.plan.act_is_f16,
+                )?;
+                let raw = backend.inspect_metal_buf(&t)?.raw;
+                (Some(t), Some(raw), false)
+            }
         } else {
-            (None, None)
+            (None, None, false)
         };
         let idx_u32: Vec<u32> = commit_indices
             .iter()
@@ -760,13 +489,27 @@ impl Qwen4MoeModel {
             &idx_u32,
             state.snap_gen,
             taps_raw,
+            scratch_hidden,
+            scratch_stable,
             prefer_metal4_queue(),
             !reuse_taps,
         )
         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         self.commit_direct_metadata(cache, &state.tokens, commit_indices);
-        let kept = match (taps_tensor, taps_raw) {
-            (Some(t), Some(raw)) if out.taps_mtl_buf != 0 => Some((t, raw, out.taps_is_f16, keep)),
+        let kept = match (taps_tensor, taps_raw, used_scratch_taps) {
+            (None, Some(raw), true) if out.taps_mtl_buf != 0 => Some(DirectCommitTaps::Scratch {
+                raw,
+                is_f16: out.taps_is_f16,
+                n_ctx: keep,
+            }),
+            (Some(tensor), Some(raw), false) if out.taps_mtl_buf != 0 => {
+                Some(DirectCommitTaps::Owned {
+                    tensor,
+                    raw,
+                    is_f16: out.taps_is_f16,
+                    n_ctx: keep,
+                })
+            }
             _ => None,
         };
         Ok(kept)

@@ -240,6 +240,8 @@ impl Qwen4MoeModel {
                 TokenId(1),
                 ring,
                 raw_arg,
+                false,
+                None,
                 0.0,
                 &[],
             )?;

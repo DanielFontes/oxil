@@ -27,6 +27,7 @@ fn main() {
         "cpp/oxil_qwen4_fitq.mm",
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
+        "cpp/oxil_v019_qsa_verify.mm",
         "cpp/oxil_mistral5.hpp",
         "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_vision.hpp",
@@ -62,6 +63,7 @@ fn main() {
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
         "cpp/shaders/dflash_1cb.hpp",
+        "cpp/shaders/dflash_1cb_ops.hpp",
         "cpp/shaders/qwen4_quant_helpers.hpp",
         "cpp/shaders/qwen4_quant_dot32.hpp",
         "cpp/shaders/qwen4_hc_ple.hpp",
@@ -99,6 +101,7 @@ fn main() {
         .file("cpp/oxil_qwen4_fitq.mm")
         .file("cpp/oxil_v018_verify.mm")
         .file("cpp/oxil_v019_verify.mm")
+        .file("cpp/oxil_v019_qsa_verify.mm")
         .file("cpp/oxil_mistral5_init.mm")
         .file("cpp/oxil_mistral5_state.mm")
         .file("cpp/oxil_mistral5_hypic.mm")

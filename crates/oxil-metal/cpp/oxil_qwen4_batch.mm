@@ -37,6 +37,8 @@ void oxil_metal_qwen4_clear_transient_residency() {
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.wait_commit();
+    rt.pinned_scratch_bufs[0] = 0ULL;
+    rt.pinned_scratch_bufs[1] = 0ULL;
     rt.transient_res.clear();
   }
 }
@@ -46,6 +48,8 @@ void oxil_metal_qwen4_clear_all_residency() {
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.wait_commit();
+    rt.pinned_scratch_bufs[0] = 0ULL;
+    rt.pinned_scratch_bufs[1] = 0ULL;
     rt.transient_res.clear();
     rt.batch_res.clear();
     OxilContext::instance().clear_weight_residency();
@@ -311,7 +315,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
     sc.x_mma = arena.alloc_scratch(32ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
-    sc.x_unscale = arena.alloc_scratch(128ULL);
+    sc.x_unscale = arena.alloc_scratch(1024ULL);
     sc.concat_tmp = arena.alloc_scratch(static_cast<std::uint64_t>(B) * std::max<std::uint64_t>(max_gdn_fs, max_k) * 2ULL + 4096ULL);
     sc.taps_out = argmax_shared;
     sc.oracle_ref = argmax_shared;

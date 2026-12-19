@@ -30,7 +30,7 @@ use crate::qwen4::{
 };
 use crate::{ModelError, WeightStore};
 
-fn build_native_fitq_qwen4(
+pub(super) fn build_native_fitq_qwen4(
     dir: &Path,
     ple_packedrow: bool,
     ple_exact: bool,

@@ -536,7 +536,7 @@ void encode_q4_qsa_branch_batch(
       stream.set_buffer(pl_b, 9);
       stream.set_bytes(&ap, sizeof(ap), 10);
       stream.set_buffer(fused_b, 11);
-      stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, static_cast<std::uint32_t>(splits[b])), MTLSizeMake(256, 1, 1));
+      stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, static_cast<std::uint32_t>(splits[b])), MTLSizeMake(128, 1, 1));
     } else if (gqa8_dense) {
       stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", f16));
       stream.set_buffer(q_b, 0);
@@ -549,7 +549,7 @@ void encode_q4_qsa_branch_batch(
       stream.set_buffer(pl_b, 7);
       stream.set_bytes(&ap, sizeof(ap), 8);
       stream.set_buffer(fused_b, 9);
-      stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, static_cast<std::uint32_t>(splits[b])), MTLSizeMake(256, 1, 1));
+      stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, static_cast<std::uint32_t>(splits[b])), MTLSizeMake(128, 1, 1));
     } else {
       stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", f16));
       stream.set_buffer(q_b, 0);

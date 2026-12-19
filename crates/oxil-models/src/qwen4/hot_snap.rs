@@ -99,6 +99,14 @@ impl Qwen4Cache {
         Ok(())
     }
 
+    /// Returns `true` if any QSA attention layer currently owns a `quest_bounds` tensor.
+    #[must_use]
+    pub fn has_quest_bounds(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|slot| matches!(slot, LayerCache::Attention(a) if a.quest_bounds.is_some()))
+    }
+
     /// Materializes lazy `quest_bounds` across all QSA layers so long `< 131K` decodes never
     /// accumulate unevaluated super-page update chains while direct exact scoring is active.
     pub fn materialize_quest(&self, backend: &MlxBackend) -> Result<(), ModelError> {

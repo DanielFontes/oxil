@@ -248,7 +248,11 @@ pub fn lm_head_argmax_raw(
 
 /// Executes an entire `DFlash2` step (optional context KV scatter + 5 decoder layers +
 /// single-pass narrow-vocab `lm_head` + GPU Top-16 + bilinear selector) in ONE Metal 3/4 CB.
-#[allow(clippy::too_many_arguments, clippy::similar_names)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::fn_params_excessive_bools
+)]
 pub fn dflash_step(
     plan: &DFlashPlanDesc,
     ctx_hidden: Option<RawBuf>,
@@ -268,6 +272,7 @@ pub fn dflash_step(
     vocab_prefix: u32,
     vocab_tail_start: u32,
     vocab_sub_n: u32,
+    ctx_stable: bool,
     prefer_metal4: bool,
 ) -> Result<DFlashStepOut, MetalError> {
     let (cb, co) = ctx_hidden.map_or((0, 0), |r| (r.mtl_buf, r.offset));
@@ -291,6 +296,7 @@ pub fn dflash_step(
         vocab_prefix,
         vocab_tail_start,
         vocab_sub_n,
+        ctx_stable,
         prefer_metal4,
     )?)
 }
@@ -305,6 +311,7 @@ pub fn qwen4_forward_step(
     tok_ids: &[u32],
     parents: &[i8],
     ple_emb: Option<(RawBuf, bool)>,
+    ple_emb_inline: Option<(&[u16], bool)>,
     tap_layers: &[u32],
     tap_mode: u32,
     logits_out: Option<RawBuf>,
@@ -313,7 +320,11 @@ pub fn qwen4_forward_step(
     in_place_commit: bool,
     prefer_metal4: bool,
 ) -> Result<Qwen4StepOut, MetalError> {
-    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (pe_b, pe_o, pe_f16, pe_in): (u64, u64, bool, &[u16]) = match (ple_emb, ple_emb_inline) {
+        (Some((r, f)), _) => (r.mtl_buf, r.offset, f, &[]),
+        (None, Some((s, f))) => (0, 0, f, s),
+        (None, None) => (0, 0, false, &[]),
+    };
     let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     let (or_b, or_o) = oracle_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     let (hd_b, hd_o) = hidden_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
@@ -325,6 +336,7 @@ pub fn qwen4_forward_step(
         pe_b,
         pe_o,
         pe_f16,
+        pe_in,
         tap_layers,
         tap_mode,
         lg_b,
@@ -339,7 +351,7 @@ pub fn qwen4_forward_step(
 }
 
 /// Commits the winning speculative path `commit_indices` across all 30 GDN + 1 PLE + 10 QSA
-/// layers (plus optional owned tap gather) in ONE Metal 3/4 Command Buffer.
+/// layers (plus optional owned tap & MTP hidden gather) in ONE Metal 3/4 Command Buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_commit_step(
     plan: &Qwen4PlanDesc,
@@ -347,10 +359,13 @@ pub fn qwen4_commit_step(
     commit_indices: &[u32],
     expected_snap_gen: u64,
     taps_out: Option<RawBuf>,
+    hidden_out: Option<RawBuf>,
+    scratch_stable: bool,
     prefer_metal4: bool,
     sync_wait: bool,
 ) -> Result<Qwen4CommitOut, MetalError> {
     let (tp_b, tp_o) = taps_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    let (hd_b, hd_o) = hidden_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_commit_step(
         plan,
         caches,
@@ -358,6 +373,9 @@ pub fn qwen4_commit_step(
         expected_snap_gen,
         tp_b,
         tp_o,
+        hd_b,
+        hd_o,
+        scratch_stable,
         prefer_metal4,
         sync_wait,
     )?)

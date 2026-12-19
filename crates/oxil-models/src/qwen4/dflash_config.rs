@@ -7,6 +7,8 @@ use oxil_backend::{MlxBackend, Tensor};
 use serde::Deserialize;
 
 use crate::ModelError;
+use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::direct_scratch::CachedDirectRing;
 
 /// Which Qwen4 target hidden-state reduction is captured at each `target_layer_ids[i]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -358,5 +360,163 @@ impl DFlashKvRing {
                     + s.values.as_ref().map_or(0, |t| t.nbytes().as_bytes())
             })
             .sum()
+    }
+
+    pub(super) fn validate_direct_readonly(
+        &self,
+        backend: &MlxBackend,
+        n_layers: usize,
+        n_ctx: usize,
+    ) -> Result<bool, ModelError> {
+        if self.layers.len() != n_layers {
+            return Ok(false);
+        }
+        if n_ctx > 0 && (self.max_ctx_tokens == 0 || self.write_head >= self.max_ctx_tokens) {
+            return Ok(false);
+        }
+        let mut ring_dt: Option<u32> = None;
+        let mut saw_none = false;
+        for slot in &self.layers {
+            match (slot.keys.as_ref(), slot.values.as_ref()) {
+                (Some(k), Some(v)) => {
+                    let ki = backend.inspect_metal_buf(k)?;
+                    let vi = backend.inspect_metal_buf(v)?;
+                    if !ki.is_contiguous
+                        || !vi.is_contiguous
+                        || ki.dtype != vi.dtype
+                        || (ki.dtype != 0 && ki.dtype != 1)
+                        || ring_dt.is_some_and(|d| d != ki.dtype)
+                    {
+                        return Ok(false);
+                    }
+                    ring_dt = Some(ki.dtype);
+                }
+                (None, None) => saw_none = true,
+                _ => return Ok(false),
+            }
+        }
+        Ok(!(n_ctx > 0 && saw_none && ring_dt == Some(1)))
+    }
+
+    /// Extracts (or reuses cached) detached Direct Metal buffer descriptors for all ring layers.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn prepare_direct_buffers(
+        &mut self,
+        backend: &MlxBackend,
+        n_layers: usize,
+        num_kv_heads: usize,
+        n_ctx: usize,
+        cached_slot: Option<&mut Option<CachedDirectRing>>,
+    ) -> Result<Option<(CachedDirectRing, bool)>, ModelError> {
+        if let Some(slot) = cached_slot.as_deref()
+            && let Some(cached) = slot.as_ref()
+            && cached.matches(self, n_layers, n_ctx)
+        {
+            return Ok(Some((cached.clone(), true)));
+        }
+        if !self.validate_direct_readonly(backend, n_layers, n_ctx)? {
+            return Ok(None);
+        }
+        let max_ctx = self.max_ctx_tokens;
+        let n_kv = to_i32(num_kv_heads)?;
+        let max_ctx_i32 = to_i32(max_ctx)?;
+        let mut k_bufs = Vec::with_capacity(n_layers);
+        let mut k_offs = Vec::with_capacity(n_layers);
+        let mut v_bufs = Vec::with_capacity(n_layers);
+        let mut v_offs = Vec::with_capacity(n_layers);
+        let mut ring_dtype: Option<u32> = None;
+
+        if n_ctx > 0 {
+            let mut ev = backend.eval_batch();
+            let mut need_eval = false;
+            for slot in &mut self.layers {
+                if slot.keys.is_none() {
+                    let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
+                    ev.push(&z);
+                    need_eval = true;
+                    slot.keys = Some(z);
+                }
+                if slot.values.is_none() {
+                    let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
+                    ev.push(&z);
+                    need_eval = true;
+                    slot.values = Some(z);
+                }
+            }
+            if need_eval {
+                ev.eval()?;
+            }
+            // Mandatory batch CoW detach gate: protects `DFlashKvSnap` in ONE Metal blit CB!
+            let mut mut_refs: Vec<&mut Tensor> = Vec::with_capacity(n_layers * 2);
+            for slot in &mut self.layers {
+                mut_refs.push(
+                    slot.keys
+                        .as_mut()
+                        .ok_or_else(|| ModelError::InvalidShape("missing ring key slot".into()))?,
+                );
+                mut_refs.push(
+                    slot.values
+                        .as_mut()
+                        .ok_or_else(|| ModelError::InvalidShape("missing ring val slot".into()))?,
+                );
+            }
+            let infos = backend.ensure_mutable_metal_buf_batch(&mut mut_refs)?;
+            for pair in infos.as_chunks::<2>().0 {
+                let (k_info, v_info) = (pair[0], pair[1]);
+                if k_info.dtype != v_info.dtype || (k_info.dtype != 0 && k_info.dtype != 1) {
+                    return Ok(None);
+                }
+                if ring_dtype.is_some_and(|d| d != k_info.dtype) {
+                    return Ok(None);
+                }
+                ring_dtype = Some(k_info.dtype);
+                k_bufs.push(k_info.raw.mtl_buf);
+                k_offs.push(k_info.raw.offset);
+                v_bufs.push(v_info.raw.mtl_buf);
+                v_offs.push(v_info.raw.offset);
+            }
+        } else {
+            for slot in &self.layers {
+                if let (Some(k), Some(v)) = (slot.keys.as_ref(), slot.values.as_ref()) {
+                    let ki = backend.inspect_metal_buf(k)?;
+                    let vi = backend.inspect_metal_buf(v)?;
+                    if !ki.is_contiguous
+                        || !vi.is_contiguous
+                        || ki.dtype != vi.dtype
+                        || (ki.dtype != 0 && ki.dtype != 1)
+                    {
+                        return Ok(None);
+                    }
+                    if ring_dtype.is_some_and(|d| d != ki.dtype) {
+                        return Ok(None);
+                    }
+                    ring_dtype = Some(ki.dtype);
+                    k_bufs.push(ki.raw.mtl_buf);
+                    k_offs.push(ki.raw.offset);
+                    v_bufs.push(vi.raw.mtl_buf);
+                    v_offs.push(vi.raw.offset);
+                } else {
+                    k_bufs.push(0);
+                    k_offs.push(0);
+                    v_bufs.push(0);
+                    v_offs.push(0);
+                }
+            }
+        }
+        let built = CachedDirectRing {
+            k_bufs,
+            k_offs,
+            v_bufs,
+            v_offs,
+            ring_is_f16: ring_dtype == Some(1),
+            max_ctx,
+            writable: n_ctx > 0,
+        };
+        if let Some(slot) = cached_slot
+            && (n_ctx > 0 || slot.is_none())
+        {
+            *slot = Some(built.clone());
+        }
+        Ok(Some((built, false)))
     }
 }

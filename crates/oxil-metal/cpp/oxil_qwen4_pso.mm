@@ -33,7 +33,7 @@ id<MTLComputePipelineState> get_q4_hc_pso(const char* fn, bool act_is_f16) {
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4hc18_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4hc19_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_hc_ple_source(bf16, act_is_f16);
@@ -60,7 +60,7 @@ id<MTLComputePipelineState> get_q4_hc_fused_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4hcf20_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4hcf25_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + (is_l16 ? "_l16" : "")
       + "_d" + std::to_string(bd) + "_" + std::to_string(gd)
       + "_u" + std::to_string(bu) + "_" + std::to_string(gu);
@@ -119,7 +119,7 @@ id<MTLComputePipelineState> get_q4_qsa_select_pso(const char* fn, bool act_is_f1
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4qs19_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4qs22_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_qsa_select_source(bf16, act_is_f16);
@@ -137,7 +137,7 @@ id<MTLComputePipelineState> get_q4_qsa_attn_pso(const char* fn, bool act_is_f16)
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4qa20_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4qa24_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_qsa_attn_source(bf16, act_is_f16);
@@ -163,7 +163,7 @@ id<MTLComputePipelineState> get_q4_moe_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4moe22_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4moe26_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + "_r" + std::to_string(br) + "_" + std::to_string(gr)
       + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
@@ -216,6 +216,7 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_pool_step", f16)) return false;
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_compact_alt", f16)) return false;
           if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", f16)) return false;
+          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks_mma", f16)) return false;
           if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", f16)) return false;
           if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", f16)) return false;
           if (!get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16)) return false;
@@ -255,6 +256,7 @@ bool oxil_metal_qwen4_selftest() {
 void oxil_metal_qwen4_warmup_sparse(bool act_is_f16) {
   @autoreleasepool {
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", act_is_f16);
+    (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks_mma", act_is_f16);
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", act_is_f16);
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", act_is_f16);
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", act_is_f16);

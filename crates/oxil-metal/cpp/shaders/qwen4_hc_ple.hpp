@@ -133,6 +133,7 @@ struct Q4HcNormParams {
 };
 
 // Optional pending branch inject + per-stream zero-centered RMSNorm (`x * (1 + w)`).
+// `emit_updated & 1u`: write updated `hyper_out`; `emit_updated & 2u`: also emit `norm_max_out[tok*8 + s*2 + {0,1}]`.
 // Grid: {1, L * HC, 1}, TG: {256, 1, 1}.
 kernel void oxil_q4_hc_inject_norm(
     const device OxilActT* hyper_in [[buffer(0)]],
@@ -142,7 +143,8 @@ kernel void oxil_q4_hc_inject_norm(
     device OxilActT* hyper_out [[buffer(4)]],
     device OxilActT* normed_out [[buffer(5)]],
     device float* oracle_out [[buffer(6)]],
-    constant Q4HcNormParams& p [[buffer(7)]],
+    device float* norm_max_out [[buffer(7)]],
+    constant Q4HcNormParams& p [[buffer(8)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -161,6 +163,8 @@ kernel void oxil_q4_hc_inject_norm(
   const float w_inj = (p.has_pending != 0u) ? act_ld(pending_inj[size_t(tok) * size_t(p.HC) + size_t(s)]) : 0.0f;
   const device OxilActT* bp = pending_branch + size_t(tok) * size_t(p.H);
   const bool do_cap = (p.capture_slot != 0xFFFFFFFFu && tok == 0u);
+  const bool do_emit_upd = ((p.emit_updated & 1u) != 0u);
+  const bool do_emit_max = ((p.emit_updated & 2u) != 0u);
   const size_t cap_base = (size_t(p.capture_slot) * size_t(p.HC) + size_t(s)) * size_t(p.H);
 
   if (p.H == 2048u) {
@@ -171,9 +175,9 @@ kernel void oxil_q4_hc_inject_norm(
       if (p.has_pending != 0u) { \
         const float _prod = act_ld(act_st(act_ld(bp[_c]) * w_inj)); \
         const OxilActT _u = act_st(_v + _prod); \
-        if (p.emit_updated != 0u) hout[_c] = _u; \
+        if (do_emit_upd) hout[_c] = _u; \
         _v = act_ld(_u); \
-      } else if (p.emit_updated != 0u) { \
+      } else if (do_emit_upd) { \
         hout[_c] = hin[_c]; \
       } \
       if (do_cap) oracle_out[cap_base + size_t(_c)] = _v; \
@@ -191,14 +195,33 @@ kernel void oxil_q4_hc_inject_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot = ((sm[0] + sm[1]) + (sm[2] + sm[3])) + ((sm[4] + sm[5]) + (sm[6] + sm[7]));
     const float inv = metal::rsqrt(tot * (1.0f / 2048.0f) + p.eps);
-    nout[tid +    0u] = act_st(v0 * inv * (1.0f + act_ld(wp[tid +    0u])));
-    nout[tid +  256u] = act_st(v1 * inv * (1.0f + act_ld(wp[tid +  256u])));
-    nout[tid +  512u] = act_st(v2 * inv * (1.0f + act_ld(wp[tid +  512u])));
-    nout[tid +  768u] = act_st(v3 * inv * (1.0f + act_ld(wp[tid +  768u])));
-    nout[tid + 1024u] = act_st(v4 * inv * (1.0f + act_ld(wp[tid + 1024u])));
-    nout[tid + 1280u] = act_st(v5 * inv * (1.0f + act_ld(wp[tid + 1280u])));
-    nout[tid + 1536u] = act_st(v6 * inv * (1.0f + act_ld(wp[tid + 1536u])));
-    nout[tid + 1792u] = act_st(v7 * inv * (1.0f + act_ld(wp[tid + 1792u])));
+    const OxilActT o0 = act_st(v0 * inv * (1.0f + act_ld(wp[tid +    0u])));
+    const OxilActT o1 = act_st(v1 * inv * (1.0f + act_ld(wp[tid +  256u])));
+    const OxilActT o2 = act_st(v2 * inv * (1.0f + act_ld(wp[tid +  512u])));
+    const OxilActT o3 = act_st(v3 * inv * (1.0f + act_ld(wp[tid +  768u])));
+    const OxilActT o4 = act_st(v4 * inv * (1.0f + act_ld(wp[tid + 1024u])));
+    const OxilActT o5 = act_st(v5 * inv * (1.0f + act_ld(wp[tid + 1280u])));
+    const OxilActT o6 = act_st(v6 * inv * (1.0f + act_ld(wp[tid + 1536u])));
+    const OxilActT o7 = act_st(v7 * inv * (1.0f + act_ld(wp[tid + 1792u])));
+    nout[tid +    0u] = o0; nout[tid +  256u] = o1; nout[tid +  512u] = o2; nout[tid +  768u] = o3;
+    nout[tid + 1024u] = o4; nout[tid + 1280u] = o5; nout[tid + 1536u] = o6; nout[tid + 1792u] = o7;
+    if (do_emit_max && p.HC == 4u) {
+      const float ml = simd_max(metal::max(metal::max(metal::abs(act_ld(o0)), metal::abs(act_ld(o1))),
+                                           metal::max(metal::abs(act_ld(o2)), metal::abs(act_ld(o3)))));
+      const float mh = simd_max(metal::max(metal::max(metal::abs(act_ld(o4)), metal::abs(act_ld(o5))),
+                                           metal::max(metal::abs(act_ld(o6)), metal::abs(act_ld(o7)))));
+      threadgroup float sml[8], smh[8];
+      if (lane == 0u) { sml[sg] = ml; smh[sg] = mh; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        const float gl = metal::max(metal::max(metal::max(sml[0], sml[1]), metal::max(sml[2], sml[3])),
+                                    metal::max(metal::max(sml[4], sml[5]), metal::max(sml[6], sml[7])));
+        const float gh = metal::max(metal::max(metal::max(smh[0], smh[1]), metal::max(smh[2], smh[3])),
+                                    metal::max(metal::max(smh[4], smh[5]), metal::max(smh[6], smh[7])));
+        norm_max_out[size_t(tok) * 8u + size_t(s) * 2u + 0u] = gl;
+        norm_max_out[size_t(tok) * 8u + size_t(s) * 2u + 1u] = gh;
+      }
+    }
     return;
   }
 
@@ -208,9 +231,9 @@ kernel void oxil_q4_hc_inject_norm(
     if (p.has_pending != 0u) {
       const float prod = act_ld(act_st(act_ld(bp[c]) * w_inj));
       const OxilActT u = act_st(v + prod);
-      if (p.emit_updated != 0u) hout[c] = u;
+      if (do_emit_upd) hout[c] = u;
       v = act_ld(u);
-    } else if (p.emit_updated != 0u) {
+    } else if (do_emit_upd) {
       hout[c] = hin[c];
     }
     if (do_cap) oracle_out[cap_base + size_t(c)] = v;
@@ -226,7 +249,7 @@ kernel void oxil_q4_hc_inject_norm(
 
   for (uint c = tid; c < p.H; c += 256u) {
     float v;
-    if (p.emit_updated != 0u) {
+    if (do_emit_upd) {
       v = act_ld(hout[c]);
     } else if (p.has_pending != 0u) {
       const float prod = act_ld(act_st(act_ld(bp[c]) * w_inj));

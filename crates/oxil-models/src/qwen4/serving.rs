@@ -365,7 +365,7 @@ impl Qwen4MoeModel {
         };
         let logits = self.logits_for_last_token(backend, &last_hidden)?;
         if let Some(ms) = mtp_state.as_mut()
-            && ms.tail_hidden.is_none()
+            && !ms.has_tail_or_pending()
         {
             backend.eval(&last_hidden)?;
             ms.tail_hidden = Some(last_hidden.clone());

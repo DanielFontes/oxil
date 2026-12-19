@@ -125,6 +125,8 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
     if (arena) {
       transient_res.clear();
       batch_res.clear();
+      pinned_scratch_bufs[0] = 0ULL;
+      pinned_scratch_bufs[1] = 0ULL;
     }
     arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
   }
@@ -294,10 +296,17 @@ void Qwen4Runtime::attach_transient_residency(
     push_raw(stable, lc.pooled_buf);
     push_raw(stable, lc.quest_buf);
   }
-  push_raw(step, extra0);
-  push_raw(step, extra1);
-  push_raw(step, extra2);
-  push_raw(step, extra3);
+  push_raw(stable, pinned_scratch_bufs[0]);
+  push_raw(stable, pinned_scratch_bufs[1]);
+  auto push_step = [&](std::uint64_t raw) {
+    if (raw != 0ULL && raw != pinned_scratch_bufs[0] && raw != pinned_scratch_bufs[1]) {
+      push_raw(step, raw);
+    }
+  };
+  push_step(extra0);
+  push_step(extra1);
+  push_step(extra2);
+  push_step(extra3);
   transient_res.attach(s0, s1, stable, step, "oxil.metal.qwen4");
 }
 
@@ -308,6 +317,9 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
+    std::uint64_t hidden_out_buf,
+    std::uint64_t hidden_out_off,
+    bool scratch_stable,
     bool prefer_metal4,
     bool sync_wait) {
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
@@ -356,8 +368,15 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
     } stream_guard{&stream};
+    if (stream.using_metal4() && scratch_stable) {
+      rt.pinned_scratch_bufs[0] = taps_out_buf;
+      rt.pinned_scratch_bufs[1] = hidden_out_buf;
+    } else {
+      rt.pinned_scratch_bufs[0] = 0ULL;
+      rt.pinned_scratch_bufs[1] = 0ULL;
+    }
     stream.begin(async_commit && !stream.using_metal4());
-    rt.attach_transient_residency(stream, nullptr, caches, taps_out_buf, 0ULL, 0ULL, 0ULL);
+    rt.attach_transient_residency(stream, nullptr, caches, taps_out_buf, hidden_out_buf, 0ULL, 0ULL);
 
     // Dispatch ALL 30 GDN state/conv commits + PLE commit + 10 QSA compact/pool CONCURRENTLY in 1 CB!
     for (std::uint32_t li = 0; li < n_layers; ++li) {
@@ -427,7 +446,15 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       }
     }
 
-    // Gather kept taps directly into caller-owned buffer (if provided) or internal `taps_kept` on alt branch.
+    // Gather kept taps and optional kept MTP hiddens into caller-owned buffers in the SAME commit CB!
+    id<MTLComputePipelineState> gather_pso = nil;
+    auto get_gather_pso = [&]() -> id<MTLComputePipelineState> {
+      if (!gather_pso) {
+        gather_pso = OxilContext::instance().get_pipeline(
+            "oxil_q4_gather_taps_l16", kQ4GatherTapsSrc, "oxil_q4_gather_taps", 31u);
+      }
+      return gather_pso;
+    };
     BufRef final_taps = rt.snap.taps_out;
     if (rt.snap.total_taps > 0u && (taps_out_buf != 0ULL || used_alt)) {
       const BufRef dst_taps = (taps_out_buf != 0ULL)
@@ -436,14 +463,26 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       const std::uint32_t w = rt.snap.total_taps * rt.snap.H;
       Q4GatherTapsParams gtp{w, keep, {}};
       for (std::uint32_t i = 0; i < keep; ++i) gtp.commit_idx[i] = commit_indices[i];
-      id<MTLComputePipelineState> pso = OxilContext::instance().get_pipeline(
-          "oxil_q4_gather_taps_l16", kQ4GatherTapsSrc, "oxil_q4_gather_taps", 31u);
-      stream.set_pipeline(pso);
+      stream.set_pipeline(get_gather_pso());
       stream.set_buffer(rt.snap.taps_out, 0);
       stream.set_buffer(dst_taps, 1);
       stream.set_bytes(&gtp, sizeof(gtp), 2);
       stream.dispatch(MTLSizeMake((w + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
       final_taps = dst_taps;
+    }
+    if (hidden_out_buf != 0ULL) {
+      if (rt.snap.final_hyper.mtl_buf == 0ULL || rt.snap.HC == 0u) {
+        throw std::invalid_argument(
+            "oxil_metal_qwen4_commit_step hidden_out_buf requires arena-owned final_hyper");
+      }
+      const std::uint32_t hw = rt.snap.HC * rt.snap.H;
+      Q4GatherTapsParams ghp{hw, keep, {}};
+      for (std::uint32_t i = 0; i < keep; ++i) ghp.commit_idx[i] = commit_indices[i];
+      stream.set_pipeline(get_gather_pso());
+      stream.set_buffer(rt.snap.final_hyper, 0);
+      stream.set_buffer(BufRef{hidden_out_buf, hidden_out_off, 0}, 1);
+      stream.set_bytes(&ghp, sizeof(ghp), 2);
+      stream.dispatch(MTLSizeMake((hw + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
     }
 
     if (async_commit) {

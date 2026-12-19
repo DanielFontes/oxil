@@ -20,10 +20,10 @@ use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::direct_scratch::DecodeScratchGuard;
 use crate::qwen4::direct_spec_ops::{
-    DirectCommitSyncGuard, PendingTaps, commit_block_direct_or_mlx, flush_pending_taps,
-    propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
-    verify_single_direct_or_mlx,
+    PendingTaps, commit_block_direct_or_mlx, flush_pending_taps, propose_block_with_pending,
+    sync_direct_qwen4, verify_block_direct_or_mlx, verify_single_direct_or_mlx,
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SplitMixRng};
@@ -86,7 +86,7 @@ where
     F: FnMut(TokenId) -> bool,
     Y: FnMut() -> bool,
 {
-    let _commit_sync_guard = DirectCommitSyncGuard;
+    let mut scratch = DecodeScratchGuard::new();
     let num_props = dflash.config().num_proposals();
     let tap_layers = &dflash.config().target_layer_ids;
     let tap_width_usize = tap_layers.len() * dflash.config().hidden_size;
@@ -140,6 +140,7 @@ where
                 seen_tokens.as_ref(),
                 tap_width_usize,
                 false,
+                &mut scratch,
             )?;
             verify_secs += tv.elapsed().as_secs_f64();
             let tc = Instant::now();
@@ -154,22 +155,37 @@ where
                     pending_taps.take(),
                     tap_width,
                     false,
+                    &mut scratch,
                 )?;
-                flush_pending_taps(dflash, model, backend, ring, kept_tap, tap_width, false)?;
+                flush_pending_taps(
+                    dflash,
+                    model,
+                    backend,
+                    ring,
+                    kept_tap,
+                    tap_width,
+                    false,
+                    &mut scratch,
+                )?;
             } else {
                 if let Some(pt) = pending_taps.take() {
                     let n = pt.token_count();
-                    deferred
-                        .dflash_taps
-                        .push(pt.into_exact_tensor(backend, tap_width)?);
+                    deferred.dflash_taps.push(pt.into_exact_tensor(
+                        backend,
+                        tap_width,
+                        &mut scratch,
+                    )?);
                     deferred.dflash_tap_tokens += n;
                 }
                 if let Some(kt) = kept_tap {
-                    deferred
-                        .dflash_taps
-                        .push(kt.into_exact_tensor(backend, tap_width)?);
+                    deferred.dflash_taps.push(kt.into_exact_tensor(
+                        backend,
+                        tap_width,
+                        &mut scratch,
+                    )?);
                     deferred.dflash_tap_tokens += 1;
                 }
+                scratch.invalidate_dflash_ring();
                 deferred.flush_dflash(dflash, backend, ring)?;
             }
             commit_secs += tc.elapsed().as_secs_f64();
@@ -199,13 +215,31 @@ where
             let (draft_path, used_lookup, draft_tokens): (_, bool, Vec<TokenId>) =
                 if let Some(props) = lookup_props {
                     if let Some(pt) = pending_taps.take() {
-                        let n = pt.token_count();
-                        deferred
-                            .dflash_taps
-                            .push(pt.into_exact_tensor(backend, tap_width)?);
-                        deferred.dflash_tap_tokens += n;
+                        if deferred.dflash_taps.is_empty()
+                            && matches!(pt, PendingTaps::ScratchDirect { .. })
+                        {
+                            flush_pending_taps(
+                                dflash,
+                                model,
+                                backend,
+                                ring,
+                                Some(pt),
+                                tap_width,
+                                false,
+                                &mut scratch,
+                            )?;
+                        } else {
+                            let n = pt.token_count();
+                            deferred.dflash_taps.push(pt.into_exact_tensor(
+                                backend,
+                                tap_width,
+                                &mut scratch,
+                            )?);
+                            deferred.dflash_tap_tokens += n;
+                        }
                     }
                     if deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
+                        scratch.invalidate_dflash_ring();
                         deferred.flush_dflash(dflash, backend, ring)?;
                         step_t0 = Instant::now();
                         td = step_t0;
@@ -213,6 +247,7 @@ where
                     (None, true, props)
                 } else {
                     if !deferred.dflash_taps.is_empty() {
+                        scratch.invalidate_dflash_ring();
                         deferred.flush_dflash(dflash, backend, ring)?;
                         step_t0 = Instant::now();
                         td = step_t0;
@@ -235,6 +270,7 @@ where
                         tap_width,
                         temp,
                         &uniforms,
+                        &mut scratch,
                     )?;
                     let dyn_k = path
                         .dynamic_k
@@ -310,6 +346,8 @@ where
                 prng.as_mut(),
                 seen_tokens.as_ref(),
                 false,
+                false,
+                &mut scratch,
             )?;
             let accepted = verified.accepted_toks.len();
             let verify_step_secs = tv.elapsed().as_secs_f64();
@@ -351,7 +389,7 @@ where
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
             let commit_indices = &verified.node_indices[..keep];
-            pending_taps = commit_block_direct_or_mlx(
+            let (next_taps, _) = commit_block_direct_or_mlx(
                 model,
                 backend,
                 target_cache,
@@ -361,7 +399,11 @@ where
                 tap_width_usize,
                 tap_width,
                 true,
+                !used_lookup,
+                None,
+                &mut scratch,
             )?;
+            pending_taps = next_taps;
             let mut committed_step = Vec::with_capacity(keep);
             committed_step.push(cur_tok);
             committed_step.extend_from_slice(&verified.accepted_toks[..emitted_drafts]);
@@ -394,7 +436,10 @@ where
             }
             if done || switched {
                 sync_direct_qwen4()?;
-                deferred.flush_dflash(dflash, backend, ring)?;
+                if !deferred.dflash_taps.is_empty() {
+                    scratch.invalidate_dflash_ring();
+                    deferred.flush_dflash(dflash, backend, ring)?;
+                }
                 flush_pending_taps(
                     dflash,
                     model,
@@ -403,6 +448,7 @@ where
                     pending_taps.take(),
                     tap_width,
                     false,
+                    &mut scratch,
                 )?;
                 ring.materialize(backend)?;
             }
@@ -410,8 +456,9 @@ where
             verify_steps += 1;
             proposed_drafts += active_props;
             accepted_drafts += accepted;
-            if verify_steps % 32 == 0 {
+            if verify_steps % 32 == 0 && target_cache.has_quest_bounds() {
                 sync_direct_qwen4()?;
+                scratch.invalidate_all();
                 target_cache.materialize_quest(backend)?;
             }
             cur_tok = verified.bonus_or_fix;
@@ -431,6 +478,7 @@ where
                 seen_tokens.as_ref(),
                 tap_width_usize,
                 false,
+                &mut scratch,
             )?;
             verify_secs += tv.elapsed().as_secs_f64();
 
@@ -446,9 +494,11 @@ where
             committed_tokens.push(cur_tok);
             ring.observe_token_ids(&[cur_tok]);
             if let Some(kt) = kept_tap {
-                deferred
-                    .dflash_taps
-                    .push(kt.into_exact_tensor(backend, tap_width)?);
+                deferred.dflash_taps.push(kt.into_exact_tensor(
+                    backend,
+                    tap_width,
+                    &mut scratch,
+                )?);
                 deferred.dflash_tap_tokens += 1;
             }
             let done = stop || produced >= max_new_tokens;
@@ -464,12 +514,16 @@ where
                 yielded = true;
                 break;
             }
-            if done || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
+            if (done || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS)
+                && !deferred.dflash_taps.is_empty()
+            {
+                scratch.invalidate_dflash_ring();
                 deferred.flush_dflash(dflash, backend, ring)?;
             }
             commit_secs += tc.elapsed().as_secs_f64();
             verify_steps += 1;
-            if verify_steps % 64 == 0 {
+            if verify_steps % 64 == 0 && target_cache.has_quest_bounds() {
+                scratch.invalidate_all();
                 target_cache.materialize_quest(backend)?;
             }
             cur_tok = next_tok;
@@ -482,7 +536,10 @@ where
     if yielded {
         sync_direct_qwen4()?;
     } else {
-        deferred.flush_dflash(dflash, backend, ring)?;
+        if !deferred.dflash_taps.is_empty() {
+            scratch.invalidate_dflash_ring();
+            deferred.flush_dflash(dflash, backend, ring)?;
+        }
         flush_pending_taps(
             dflash,
             model,
@@ -491,9 +548,11 @@ where
             pending_taps.take(),
             tap_width,
             false,
+            &mut scratch,
         )?;
         ring.materialize(backend)?;
     }
+    drop(scratch);
     backend.synchronize()?;
     Ok(SpecDecodeOutcome {
         stats: build_mtp_stats(

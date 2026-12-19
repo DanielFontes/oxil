@@ -183,12 +183,15 @@ impl VerifyBudget {
     }
 }
 
-/// Online hardware step-latency estimator separating `BM = 8` (`L <= 8`) and `2x BM = 8` (`L >= 9`).
+/// Online hardware step-latency estimator separating `BM = 8` (`L <= 8`) and `L >= 9`
+/// (`2x BM = 8` weight reads on Apple7/8 vs 2-acc `BM = 16` on Apple9/10+).
 #[derive(Debug, Clone)]
 pub(super) struct StepCosts {
     draft_ms: f64,
     narrow_verify_ms: f64,
     wide_verify_ms: f64,
+    wide_prior_ratio: f64,
+    wide_floor_ratio: f64,
     draft_samples: u32,
     narrow_samples: u32,
     wide_samples: u32,
@@ -196,11 +199,19 @@ pub(super) struct StepCosts {
 
 impl StepCosts {
     #[must_use]
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
+        let has_bf16_l16 = oxil_backend::oxil_metal::probe_caps().has_metal32_bfloat;
+        let (wide_prior_ratio, wide_floor_ratio) = if has_bf16_l16 {
+            (1.16, 1.08)
+        } else {
+            (1.30, 1.24)
+        };
         Self {
             draft_ms: 4.5,
             narrow_verify_ms: 32.0,
-            wide_verify_ms: 40.96,
+            wide_verify_ms: 32.0 * wide_prior_ratio,
+            wide_prior_ratio,
+            wide_floor_ratio,
             draft_samples: 0,
             narrow_samples: 0,
             wide_samples: 0,
@@ -234,7 +245,7 @@ impl StepCosts {
             }
             self.narrow_samples = self.narrow_samples.saturating_add(1);
             if self.wide_samples == 0 {
-                self.wide_verify_ms = self.narrow_verify_ms * 1.28;
+                self.wide_verify_ms = self.narrow_verify_ms * self.wide_prior_ratio;
             }
         } else {
             let norm = c / wide_scale(tree_len);
@@ -245,7 +256,7 @@ impl StepCosts {
             }
             self.wide_samples = self.wide_samples.saturating_add(1);
             if self.narrow_samples == 0 {
-                self.narrow_verify_ms = (self.wide_verify_ms / 1.28).max(1.0);
+                self.narrow_verify_ms = (self.wide_verify_ms / self.wide_prior_ratio).max(1.0);
             }
         }
     }
@@ -256,8 +267,11 @@ impl StepCosts {
         let verify = if tree_len <= 8 {
             self.narrow_verify_ms * narrow_scale(tree_len)
         } else {
-            // Across growing KV contexts, wide (2x BM=8 MMA) can never undercut narrow (1x BM=8).
-            let eff_wide = self.wide_verify_ms.max(self.narrow_verify_ms * 1.05);
+            // `wide_scale(9) == 1.0`, so `wide_floor_ratio` guarantees `cost(9)` never undercuts
+            // `cost(8)` across growing KV contexts or 2x `BM=8` MMA tiling on Apple7/8.
+            let eff_wide = self
+                .wide_verify_ms
+                .max(self.narrow_verify_ms * self.wide_floor_ratio);
             eff_wide * wide_scale(tree_len)
         };
         (self.draft_ms + verify).max(0.5)
@@ -294,8 +308,10 @@ fn narrow_scale(l: usize) -> f64 {
 }
 
 fn wide_scale(l: usize) -> f64 {
-    let u12 = unique_experts(12);
-    0.60_f64 + 0.40_f64 * (unique_experts(l.clamp(9, 16)) / u12)
+    let u9 = unique_experts(9);
+    let u16 = unique_experts(16);
+    let frac = ((unique_experts(l.clamp(9, 16)) - u9) / (u16 - u9)).clamp(0.0, 1.0);
+    1.0_f64 + 0.18_f64 * frac
 }
 
 /// Solves 5x5 symmetric positive-definite system `mat * sol = rhs` via exact Cholesky decomposition.

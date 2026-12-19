@@ -9,6 +9,21 @@ namespace oxil::metal {
 // Clean-room direct Metal QSA indexer scoring (1-stage & 2-level Quest) and parallel radix Top-K.
 inline std::string build_qwen4_qsa_select_source(bool use_bf16_hw, bool act_is_f16) {
   std::string src = build_qwen4_act_preamble(use_bf16_hw, act_is_f16);
+  if (!act_is_f16 && use_bf16_hw) {
+    src += R"(
+#define OXIL_QSA_SEL_MATCH 1
+using OxilQsaSelMmaT = bfloat;
+using OxilQsaSelSgm = simdgroup_bfloat8x8;
+inline bfloat qsa_sel_st(float v) { return bfloat(v); }
+)";
+  } else {
+    src += std::string("#define OXIL_QSA_SEL_MATCH ") + (act_is_f16 ? "1\n" : "0\n");
+    src += R"(
+using OxilQsaSelMmaT = half;
+using OxilQsaSelSgm = simdgroup_half8x8;
+inline half qsa_sel_st(float v) { return half(metal::clamp(v, -65504.0f, 65504.0f)); }
+)";
+  }
   src += R"(
 struct Q4QsaSelectParams {
   uint L;
@@ -117,6 +132,116 @@ kernel void oxil_q4_qsa_score_blocks(
     }
     if (cache_q && q0 + 8u < p.L) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// MMA 8x8 QSA block scoring (`D_IDX = 128`, `L >= 3`, `H <= 4`): 32 blocks/TG (8/SG), zero simd_sum!
+// Grid: {ceil(n_blk / 32), 1, 1}, TG: {128, 1, 1} (4 SGs, 12 KB SRAM).
+kernel void oxil_q4_qsa_score_blocks_mma(
+    const device OxilActT* q_rot [[buffer(0)]],
+    const device OxilActT* k_pool [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant Q4QsaSelectParams& p [[buffer(3)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128u;
+  alignas(16) threadgroup OxilQsaSelMmaT k_s[4u * 8u * D];
+  alignas(16) threadgroup OxilQsaSelMmaT q_s[8u * D];
+  alignas(16) threadgroup float tmp_s[4u * 64u];
+  alignas(16) threadgroup float acc_s[4u * 64u];
+
+  const uint complete_max = (p.past_len + p.L) / p.compress;
+  const uint b_sg = tgp.x * 32u + sg * 8u;
+  threadgroup OxilQsaSelMmaT* my_ks = k_s + sg * (8u * D);
+  threadgroup float* my_tmp = tmp_s + sg * 64u;
+  threadgroup float* my_acc = acc_s + sg * 64u;
+
+  bool any_v = false;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint blk = b_sg + j;
+    const bool valid = (blk < p.n_blk && blk < complete_max);
+    if (valid) {
+      any_v = true;
+      const device OxilActT* kp = k_pool + size_t(blk) * D + size_t(lane) * 4u;
+      threadgroup OxilQsaSelMmaT* dst = my_ks + j * D + lane * 4u;
+#if OXIL_QSA_SEL_MATCH
+      *reinterpret_cast<threadgroup uint2*>(dst) = *reinterpret_cast<const device uint2*>(kp);
+#else
+      dst[0] = qsa_sel_st(act_ld(kp[0])); dst[1] = qsa_sel_st(act_ld(kp[1]));
+      dst[2] = qsa_sel_st(act_ld(kp[2])); dst[3] = qsa_sel_st(act_ld(kp[3]));
+#endif
+    } else {
+      threadgroup vec<OxilQsaSelMmaT, 4>* d4 =
+          reinterpret_cast<threadgroup vec<OxilQsaSelMmaT, 4>*>(my_ks + j * D + lane * 4u);
+      *d4 = vec<OxilQsaSelMmaT, 4>(OxilQsaSelMmaT(0.0f));
+      if (blk < p.n_blk && lane == 0u) {
+        for (uint qi = 0u; qi < p.L; ++qi) {
+          scores[size_t(qi) * size_t(p.n_blk) + size_t(blk)] = -1.0f;
+        }
+      }
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint q0 = 0u; q0 < p.L; q0 += 8u) {
+    const uint q_cnt = metal::min(8u, p.L - q0);
+    my_acc[lane] = 0.0f;
+    my_acc[lane + 32u] = 0.0f;
+    for (uint h = 0u; h < p.h_idx; ++h) {
+      // Cooperatively stage q_rot[h, q0..q0+7, 0..127] (256 vec4s -> 2 per thread).
+      for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint qi_loc = idx >> 5u;
+        const uint l_ld = idx & 31u;
+        threadgroup OxilQsaSelMmaT* dst = q_s + qi_loc * D + l_ld * 4u;
+        if (qi_loc < q_cnt) {
+          const device OxilActT* qp =
+              q_rot + (size_t(h) * size_t(p.L) + size_t(q0 + qi_loc)) * D + size_t(l_ld) * 4u;
+#if OXIL_QSA_SEL_MATCH
+          *reinterpret_cast<threadgroup uint2*>(dst) = *reinterpret_cast<const device uint2*>(qp);
+#else
+          dst[0] = qsa_sel_st(act_ld(qp[0])); dst[1] = qsa_sel_st(act_ld(qp[1]));
+          dst[2] = qsa_sel_st(act_ld(qp[2])); dst[3] = qsa_sel_st(act_ld(qp[3]));
+#endif
+        } else {
+          *reinterpret_cast<threadgroup vec<OxilQsaSelMmaT, 4>*>(dst) =
+              vec<OxilQsaSelMmaT, 4>(OxilQsaSelMmaT(0.0f));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (any_v) {
+        simdgroup_float8x8 dmat = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma unroll
+        for (uint c = 0u; c < 16u; ++c) {
+          OxilQsaSelSgm qm, km;
+          simdgroup_load(qm, q_s + c * 8u, D);
+          simdgroup_load(km, my_ks + c * 8u, D, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(dmat, qm, km, dmat);
+        }
+        simdgroup_store(dmat, my_tmp, 8u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const float v0 = my_tmp[lane];
+        const float v1 = my_tmp[lane + 32u];
+        if (v0 > 0.0f) my_acc[lane] += v0;
+        if (v1 > 0.0f) my_acc[lane + 32u] += v1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (any_v) {
+      for (uint pass = 0u; pass < 2u; ++pass) {
+        const uint e = lane + pass * 32u;
+        const uint qi_loc = e >> 3u;
+        const uint j = e & 7u;
+        const uint blk = b_sg + j;
+        if (qi_loc < q_cnt && blk < p.n_blk && blk < complete_max) {
+          const uint qi = q0 + qi_loc;
+          const uint complete = metal::min((p.past_len + qi + 1u) / p.compress, p.n_blk);
+          scores[size_t(qi) * size_t(p.n_blk) + size_t(blk)] =
+              (blk < complete) ? (my_acc[e] * p.inv_sqrt_d) : -1.0f;
+        }
+      }
     }
   }
 }
@@ -300,8 +425,8 @@ kernel void oxil_q4_qsa_select_topk(
   threadgroup uint sg_base[16];
   threadgroup uint st[4];
   threadgroup uint gt_idx[1024];
-  threadgroup uint eq_idx[2048];
-  threadgroup uint eq_key[2048];
+  threadgroup uint eq_idx[512];
+  threadgroup uint eq_key[512];
 
   for (uint i = tid; i < 2048u; i += TG) atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -345,7 +470,7 @@ kernel void oxil_q4_qsa_select_topk(
     } else if (tid == 511u && before + s < k_sel) {
       st[0] = 0u;
       st[1] = before + s;
-      st[2] = 0u;
+      st[2] = c3;
     }
     if (tid == 0u) {
       atomic_store_explicit(&hist2k[0], 0u, memory_order_relaxed);
@@ -364,30 +489,32 @@ kernel void oxil_q4_qsa_select_topk(
     if (b > hi_bin) {
       const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
       if (pos < k_sel && pos < 1024u) gt_idx[pos] = e;
-    } else if (b == hi_bin && raw_eq_cnt <= 2048u) {
+    } else if (b == hi_bin && raw_eq_cnt <= 512u) {
       const uint pos = atomic_fetch_add_explicit(&hist2k[1], 1u, memory_order_relaxed);
-      if (pos < 2048u) { eq_idx[pos] = e; eq_key[pos] = k; }
+      if (pos < 512u) { eq_idx[pos] = e; eq_key[pos] = k; }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint real_gt = metal::min(atomic_load_explicit(&hist2k[0], memory_order_relaxed), k_sel);
   const uint need = k_sel - real_gt;
-  if (need > 0u && raw_eq_cnt <= 2048u) {
-    const uint real_eq = metal::min(atomic_load_explicit(&hist2k[1], memory_order_relaxed), 2048u);
+  if (need > 0u && raw_eq_cnt <= 512u) {
+    const uint real_eq = metal::min(atomic_load_explicit(&hist2k[1], memory_order_relaxed), 512u);
     if (tid == 0u) { st[0] = hi_bin << 21u; st[1] = need; st[2] = real_eq; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int pass = 0; pass < 2; ++pass) {
-      const uint sh = (pass == 0) ? 14u : 8u;
-      const uint nbins = (pass == 0) ? 128u : 64u;
+    const uint shifts[3] = {14u, 8u, 0u};
+    const uint widths[3] = {7u, 6u, 8u};
+    for (int pass = 0; pass < 3; ++pass) {
+      const uint sh = shifts[pass];
+      const uint nbins = 1u << widths[pass];
       const uint bmask = nbins - 1u;
-      const uint pmask = ~0u << (sh + ((pass == 0) ? 7u : 6u));
+      const uint pmask = ~0u << (sh + widths[pass]);
       const uint pref = st[0];
       const uint rem = st[1];
       if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < real_eq; i += TG) {
-        const uint kv = eq_key[i];
+      if (tid < real_eq) {
+        const uint kv = eq_key[tid];
         if ((kv & pmask) == pref) atomic_fetch_add_explicit(&hist2k[(kv >> sh) & bmask], 1u, memory_order_relaxed);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -409,29 +536,61 @@ kernel void oxil_q4_qsa_select_topk(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    const uint thresh24 = st[0];
+    const uint thresh32 = st[0];
     const uint tie_keep = st[1];
+    const uint tie_cnt = st[2];
+    const bool take_all_ties = (tie_cnt <= tie_keep);
     if (tid == 0u) atomic_store_explicit(&hist2k[0], real_gt, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < real_eq; i += TG) {
-      const uint kv = eq_key[i];
-      const uint kv24 = kv & 0xFFFFFF00u;
-      bool pick = (kv24 > thresh24);
-      if (kv24 == thresh24) {
-        const uint my_e = eq_idx[i];
-        uint larger = 0u;
-        for (uint j = 0u; j < real_eq; ++j) {
-          const uint kj = eq_key[j];
-          if ((kj & 0xFFFFFF00u) == thresh24 && (kj > kv || (kj == kv && eq_idx[j] > my_e))) ++larger;
-        }
-        pick = (larger < tie_keep);
-      }
-      if (pick) {
-        const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
-        if (pos < k_sel && pos < 1024u) gt_idx[pos] = eq_idx[i];
-      }
+    const uint my_kv = (tid < real_eq) ? eq_key[tid] : 0u;
+    const uint my_ei = (tid < real_eq) ? eq_idx[tid] : 0u;
+    if (tid < real_eq && (my_kv > thresh32 || (take_all_ties && my_kv == thresh32))) {
+      const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
+      if (pos < k_sel && pos < 1024u) gt_idx[pos] = my_ei;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!take_all_ties && tie_keep > 0u) {
+      // Exact O(log^2(512)) descending tie-break (larger index wins, zero O(n^2) loop!).
+      const uint cur_gt = metal::min(atomic_load_explicit(&hist2k[0], memory_order_relaxed), k_sel);
+      uint val = (tid < real_eq && my_kv == thresh32) ? (0xFFFFFFFEu - my_ei) : 0xFFFFFFFFu;
+      for (uint size = 2u; size <= 32u; size <<= 1u) {
+        const bool dir = ((tid & size) == 0u);
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+          const uint other = simd_shuffle_xor(val, ushort(stride));
+          const bool want_min = (dir == ((lane & stride) == 0u));
+          val = want_min ? metal::min(val, other) : metal::max(val, other);
+        }
+      }
+      eq_key[tid] = val;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint size = 64u; size <= 512u; size <<= 1u) {
+        const bool dir = ((tid & size) == 0u);
+        for (uint stride = size >> 1u; stride >= 32u; stride >>= 1u) {
+          const uint partner = tid ^ stride;
+          if (partner > tid) {
+            const uint a = eq_key[tid], b = eq_key[partner];
+            if ((a > b) == dir) { eq_key[tid] = b; eq_key[partner] = a; }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        val = eq_key[tid];
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+          const uint other = simd_shuffle_xor(val, ushort(stride));
+          const bool want_min = (dir == ((lane & stride) == 0u));
+          val = want_min ? metal::min(val, other) : metal::max(val, other);
+        }
+        if (size < 512u) {
+          eq_key[tid] = val;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      }
+      const uint rem_ties = metal::min(tie_keep, k_sel - cur_gt);
+      if (tid < rem_ties && val != 0xFFFFFFFFu && cur_gt + tid < 1024u) {
+        gt_idx[cur_gt + tid] = 0xFFFFFFFEu - val;
+      }
+      if (tid == 0u) atomic_store_explicit(&hist2k[0], cur_gt + rem_ties, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   } else if (need > 0u) {
     // Exact global 3-pass radix refinement when >2048 items share the boundary 11-bit bin (131K..1M ctx).
     if (tid == 0u) { st[0] = hi_bin << 21u; st[1] = need; }

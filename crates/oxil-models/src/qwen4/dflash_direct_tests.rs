@@ -411,6 +411,7 @@ fn gate_m2_direct_dflash_1cb_parity_wraparound_and_cow() -> Result<(), ModelErro
                 0,
                 0,
                 vocab as u32,
+                false,
                 use_m4,
             )
             .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
@@ -767,6 +768,7 @@ fn dflash_direct_fitq_int8row_plain8_and_f16_norms_parity() -> Result<(), ModelE
         0,
         0,
         vocab as u32,
+        false,
         false,
     )
     .map_err(|e| ModelError::InvalidShape(e.to_string()))?;

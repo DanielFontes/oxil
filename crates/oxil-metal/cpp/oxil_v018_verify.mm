@@ -201,7 +201,7 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     const std::uint64_t b_us = static_cast<std::uint64_t>(K) * (R / GS) * 2ULL;
     const std::uint64_t b_pt = 16ULL * L * PR * 4ULL;
     const std::uint64_t b_am = 8ULL * R * 2ULL;
-    const std::uint64_t b_au = 8ULL * 4ULL;
+    const std::uint64_t b_au = 32ULL * 8ULL * 4ULL;
     auto align256 = [](std::uint64_t x) { return (x + 255ULL) & ~255ULL; };
     std::uint64_t off = 0ULL;
     const auto o_hin = off; off = align256(off + b_hy);
@@ -260,7 +260,7 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
       std::uint32_t total_taps, tap_mode;
       float eps;
     };
-    Q4HcNormP np{L, H, HC, HC, 1u, 1u, EPS, 0xFFFFFFFFu};
+    Q4HcNormP np{L, H, HC, HC, 1u, 3u, EPS, 0xFFFFFFFFu};
     Q4HcFusedP fp{L, H, HC, 1u, 1u, 1u, 0u, 0u, 0, 1u, 0u, EPS};
 
     OxilCommandStream stream(false, /*attach_weights=*/false);
@@ -302,7 +302,8 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
       stream.set_buffer(arena.shared_ref(o_hou, b_hy), 4);
       stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 5);
       stream.set_buffer(arena.shared_ref(o_tap, b_br), 6);
-      stream.set_bytes(&np, sizeof(np), 7);
+      stream.set_buffer(arena.shared_ref(o_aus, b_au), 7);
+      stream.set_bytes(&np, sizeof(np), 8);
       stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1));
       stream.barrier();
 
@@ -312,7 +313,8 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
       stream.set_buffer(arena.shared_ref(o_ds, b_ds), 2);
       stream.set_buffer(arena.shared_ref(o_db, b_ds), 3);
       stream.set_buffer(arena.shared_ref(o_pts, b_pt), 4);
-      stream.set_bytes(&fp, sizeof(fp), 5);
+      stream.set_buffer(arena.shared_ref(o_aus, b_au), 5);
+      stream.set_bytes(&fp, sizeof(fp), 6);
       stream.dispatch(MTLSizeMake(1, (PR + 31u) / 32u, 16), MTLSizeMake(128, 1, 1));
       stream.barrier();
 

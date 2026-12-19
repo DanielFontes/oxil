@@ -173,6 +173,32 @@ inline float q4_qdot16(
   return fma(sc, acc, bi * sx);
 }
 
+inline void q4_dequant16_q4_u2(
+    uint2 wv, float sf_raw, float bf_raw, threadgroup vec<OxilQ4MmaT, 4>* dst) {
+#if !OXIL_Q4_BF16_MMA
+  const half sc = half(sf_raw * 64.0f), bi = half(bf_raw * 64.0f);
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t u = (h == 0) ? wv.x : wv.y;
+    const half2 w04 = fma(as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w15 = fma(as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w26 = fma(as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w37 = fma(as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+    dst[h * 2]     = half4(w04.x, w15.x, w26.x, w37.x);
+    dst[h * 2 + 1] = half4(w04.y, w15.y, w26.y, w37.y);
+  }
+#else
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t u = (h == 0) ? wv.x : wv.y;
+    const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    dst[h * 2]     = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sf_raw, bf_raw));
+    dst[h * 2 + 1] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sf_raw, bf_raw));
+  }
+#endif
+}
+
 template <int BITS>
 inline void q4_dequant16_sram(
     const device uint8_t* p, float sf_raw, float bf_raw, threadgroup vec<OxilQ4MmaT, 4>* dst,
@@ -193,30 +219,14 @@ inline void q4_dequant16_sram(
 #endif
     return;
   }
+  if constexpr (BITS == 4) {
+    q4_dequant16_q4_u2(((const device uint2*)p)[0], sf_raw, bf_raw, dst);
+    return;
+  }
 #if !OXIL_Q4_BF16_MMA
   const half sc = half(sf_raw * 64.0f);
   const half bi = half(bf_raw * 64.0f);
-  if (BITS == 4) {
-    const uint2 wv = ((const device uint2*)p)[0];
-    {
-      const uint32_t u = wv.x;
-      const half2 w04 = fma(as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w15 = fma(as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w26 = fma(as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w37 = fma(as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      dst[0] = half4(w04.x, w15.x, w26.x, w37.x);
-      dst[1] = half4(w04.y, w15.y, w26.y, w37.y);
-    }
-    {
-      const uint32_t u = wv.y;
-      const half2 w04 = fma(as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w15 = fma(as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w26 = fma(as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      const half2 w37 = fma(as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
-      dst[2] = half4(w04.x, w15.x, w26.x, w37.x);
-      dst[3] = half4(w04.y, w15.y, w26.y, w37.y);
-    }
-  } else if (BITS == 8) {
+  if (BITS == 8) {
     const uint4 wv = ((const device uint4*)p)[0];
     dst[0] = fma(half4(as_type<uchar4>(wv.x)), sc, bi);
     dst[1] = fma(half4(as_type<uchar4>(wv.y)), sc, bi);
@@ -279,27 +289,7 @@ inline void q4_dequant16_sram(
     }
   }
 #else
-  if (BITS == 4) {
-    const uint2 wv = ((const device uint2*)p)[0];
-    {
-      const uint32_t u = wv.x;
-      const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      dst[0] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sf_raw, bf_raw));
-      dst[1] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sf_raw, bf_raw));
-    }
-    {
-      const uint32_t u = wv.y;
-      const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-      dst[2] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sf_raw, bf_raw));
-      dst[3] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sf_raw, bf_raw));
-    }
-  } else if (BITS == 8) {
+  if (BITS == 8) {
     const uint4 wv = ((const device uint4*)p)[0];
     dst[0] = bfloat4(fma(float4(as_type<uchar4>(wv.x)), sf_raw, bf_raw));
     dst[1] = bfloat4(fma(float4(as_type<uchar4>(wv.y)), sf_raw, bf_raw));

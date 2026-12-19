@@ -2,6 +2,7 @@
 
 mod chat_template;
 mod config;
+mod cpu_affine;
 pub mod fitq;
 mod media;
 mod media_video;

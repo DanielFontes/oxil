@@ -296,12 +296,16 @@ void encode_q4_qsa_branch(
       Q4QsaSelectParams sp{
           L, eff_blks, lc.kv_offset, qa.compress_ratio, qa.block_topk, qa.idx_heads, qa.idx_dim,
           0u, 0u, 16u, 0u, inv_sq};
-      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", f16));
+      const bool use_score_mma = (L >= 3u && qa.idx_heads <= 4u && qa.idx_dim == 128u);
+      stream.set_pipeline(get_q4_qsa_select_pso(
+          use_score_mma ? "oxil_q4_qsa_score_blocks_mma" : "oxil_q4_qsa_score_blocks", f16));
       stream.set_buffer(sc.qsa_q_idx, 0);
       stream.set_buffer(BufRef{lc.pooled_buf, lc.pooled_off, 0}, 1);
       stream.set_buffer(sc.qsa_scores, 2);
       stream.set_bytes(&sp, sizeof(sp), 3);
-      stream.dispatch(MTLSizeMake((eff_blks + 15u) / 16u, 1, 1), MTLSizeMake(128, 1, 1));
+      stream.dispatch(
+          MTLSizeMake(use_score_mma ? ((eff_blks + 31u) / 32u) : ((eff_blks + 15u) / 16u), 1, 1),
+          MTLSizeMake(128, 1, 1));
       stream.barrier();
 
       stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16));
@@ -340,7 +344,7 @@ void encode_q4_qsa_branch(
     stream.set_buffer(sc.qsa_part_l, 9);
     stream.set_bytes(&ap, sizeof(ap), 10);
     stream.set_buffer(sc.qsa_fused, 11);
-    stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(256, 1, 1));
+    stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(128, 1, 1));
   } else if (qa.head_dim == 256u && qa.num_heads == qa.num_kv_heads * 8u && qa.compress_ratio == 4u) {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", f16));
     stream.set_buffer(sc.qsa_q, 0);
@@ -353,7 +357,7 @@ void encode_q4_qsa_branch(
     stream.set_buffer(sc.qsa_part_l, 7);
     stream.set_bytes(&ap, sizeof(ap), 8);
     stream.set_buffer(sc.qsa_fused, 9);
-    stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(256, 1, 1));
+    stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(128, 1, 1));
   } else {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", f16));
     stream.set_buffer(sc.qsa_q, 0);

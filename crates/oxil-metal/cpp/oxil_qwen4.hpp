@@ -33,6 +33,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
+    rust::Slice<const std::uint16_t> ple_emb_inline,
     rust::Slice<const std::uint32_t> tap_layers,
     std::uint32_t tap_mode,
     std::uint64_t logits_out_buf,
@@ -54,6 +55,9 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
+    std::uint64_t hidden_out_buf,
+    std::uint64_t hidden_out_off,
+    bool scratch_stable,
     bool prefer_metal4,
     bool sync_wait);
 
@@ -121,12 +125,14 @@ struct Qwen4LastStepSnap {
   std::uint32_t L = 0;
   std::uint32_t total_taps = 0;
   std::uint32_t H = 0;
+  std::uint32_t HC = 0;
   bool act_is_f16 = false;
   bool has_ple = false;
   std::int8_t parents[16] = {};
   BufRef ple_normed{};
   BufRef taps_out{};
   BufRef taps_kept{};
+  BufRef final_hyper{};
   std::vector<Qwen4GdnSnapRef> gdn;
   std::vector<BufRef> qsa_raw_k_idx;
 };
@@ -161,6 +167,7 @@ struct Qwen4Runtime {
   std::uint64_t pinned_n_layers = 0;
   std::uint64_t pinned_epoch = 0;
   std::uint64_t next_snap_gen = 1;
+  std::uint64_t pinned_scratch_bufs[2] = {0ULL, 0ULL};
   Qwen4LastStepSnap snap;
   OxilTransientResidency transient_res;
   OxilBatchResidency batch_res;

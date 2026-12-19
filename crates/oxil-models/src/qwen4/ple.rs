@@ -521,6 +521,20 @@ impl PleLayer {
             .lookup(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
     }
 
+    /// Zero-MLX inline `Vec<u16>` (`BF16`/`F16`) PLE lookup for direct Metal decode (`L <= 16`).
+    /// Returns `Ok(None)` when the backing requires MLX decoding (e.g. FITQ trellis shards).
+    pub(super) fn lookup_embeddings_inline_direct(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cache: &GdnLayerCache,
+    ) -> Result<Option<(Vec<u16>, bool)>, ModelError> {
+        let ngram_ids = self.compute_ngram_ids_arbitrary_tree(tokens, parents, cache);
+        self.backing
+            .lookup_inline_u16(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
+    }
+
     /// Looks up PLE n-gram embeddings for a continuous batch of `B` independent decode streams
     /// (`1` new token per stream) WITHOUT mutating any stream's `ple_token_history`.
     pub(super) fn lookup_embeddings_for_batch_direct(

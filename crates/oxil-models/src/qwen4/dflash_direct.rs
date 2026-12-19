@@ -18,6 +18,7 @@ use crate::qwen4::dflash_selector::{SelectedDraftPath, walk_lattice};
 use crate::qwen4::direct_inspect::{
     empty_linear_desc, inspect_embedding, inspect_linear, inspect_tensor_aligned,
 };
+use crate::qwen4::direct_scratch::CachedDirectRing;
 
 #[must_use]
 pub(super) fn direct_dflash_enabled() -> bool {
@@ -355,42 +356,6 @@ impl DFlash2DraftModel {
         self.propose_block(target, backend, anchor, ring, temperature, uniforms)
     }
 
-    fn validate_ring_readonly(
-        &self,
-        backend: &MlxBackend,
-        ring: &DFlashKvRing,
-        n_ctx: usize,
-    ) -> Result<bool, ModelError> {
-        if ring.layers.len() != self.layers.len() {
-            return Ok(false);
-        }
-        if n_ctx > 0 && (ring.max_ctx_tokens == 0 || ring.write_head >= ring.max_ctx_tokens) {
-            return Ok(false);
-        }
-        let mut ring_dt: Option<u32> = None;
-        let mut saw_none = false;
-        for slot in &ring.layers {
-            match (slot.keys.as_ref(), slot.values.as_ref()) {
-                (Some(k), Some(v)) => {
-                    let ki = backend.inspect_metal_buf(k)?;
-                    let vi = backend.inspect_metal_buf(v)?;
-                    if !ki.is_contiguous
-                        || !vi.is_contiguous
-                        || ki.dtype != vi.dtype
-                        || (ki.dtype != 0 && ki.dtype != 1)
-                        || ring_dt.is_some_and(|d| d != ki.dtype)
-                    {
-                        return Ok(false);
-                    }
-                    ring_dt = Some(ki.dtype);
-                }
-                (None, None) => saw_none = true,
-                _ => return Ok(false),
-            }
-        }
-        Ok(!(n_ctx > 0 && saw_none && ring_dt == Some(1)))
-    }
-
     fn raw_ctx_valid(&self, plan: &DFlashPlanDesc, raw: RawBuf) -> Option<u64> {
         let tap_w = self.config.target_layer_ids.len() * self.config.hidden_size;
         let row_bytes = (tap_w as u64).checked_mul(2)?;
@@ -416,27 +381,43 @@ impl DFlash2DraftModel {
         anchor: TokenId,
         ring: &mut DFlashKvRing,
         pending_raw: Option<(RawBuf, bool, usize)>,
+        ctx_stable: bool,
+        mut ring_cache: Option<&mut Option<CachedDirectRing>>,
         temperature: f32,
         uniforms: &[f32],
     ) -> Result<(Option<SelectedDraftPath>, usize), ModelError> {
         let Some(plan) = self.resolve_direct_plan(target, backend)? else {
             return Ok((None, 0));
         };
+        let n_layers = self.layers.len();
         let mut scattered = 0usize;
         let (ctx_raw, ctx_is_f16, n_ctx) = match pending_raw {
             Some((buf, f16, n)) if n > 0 && n <= 16 => {
                 let Some(row_bytes) = self.raw_ctx_valid(&plan, buf) else {
                     return Ok((None, 0));
                 };
-                if !self.validate_ring_readonly(backend, ring, n)? {
+                let ring_ok = ring_cache
+                    .as_deref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|c| c.matches(ring, n_layers, n))
+                    || ring.validate_direct_readonly(backend, n_layers, n)?;
+                if !ring_ok {
                     return Ok((None, 0));
                 }
                 if n <= 8 {
                     (Some(buf), f16, n)
                 } else {
                     let pre = n - 8;
-                    let pre_done =
-                        self.append_context_raw_direct(target, backend, buf, f16, pre, ring)?;
+                    let pre_done = self.append_context_raw_direct(
+                        target,
+                        backend,
+                        buf,
+                        f16,
+                        pre,
+                        ctx_stable,
+                        ring,
+                        ring_cache.as_deref_mut(),
+                    )?;
                     if pre_done < pre {
                         return Ok((None, pre_done));
                     }
@@ -459,6 +440,8 @@ impl DFlash2DraftModel {
             ctx_raw,
             ctx_is_f16,
             n_ctx,
+            ctx_stable,
+            ring_cache,
             temperature,
             uniforms,
         )? {
@@ -471,6 +454,7 @@ impl DFlash2DraftModel {
 
     /// Scatters `n_ctx <= 16` raw direct-Metal taps into `ring` (`anchor_id = u32::MAX` early exit)
     /// in `<= 8`-token chunks and returns the exact number of rows scattered (`0..=n_ctx`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn append_context_raw_direct(
         &self,
         target: &Qwen4MoeModel,
@@ -478,7 +462,9 @@ impl DFlash2DraftModel {
         raw: RawBuf,
         is_f16: bool,
         n_ctx: usize,
+        ctx_stable: bool,
         ring: &mut DFlashKvRing,
+        mut ring_cache: Option<&mut Option<CachedDirectRing>>,
     ) -> Result<usize, ModelError> {
         if n_ctx == 0 || n_ctx > 16 {
             return Ok(0);
@@ -489,7 +475,13 @@ impl DFlash2DraftModel {
         let Some(row_bytes) = self.raw_ctx_valid(&plan, raw) else {
             return Ok(0);
         };
-        if !self.validate_ring_readonly(backend, ring, n_ctx)? {
+        let n_layers = self.layers.len();
+        let ring_ok = ring_cache
+            .as_deref()
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.matches(ring, n_layers, n_ctx))
+            || ring.validate_direct_readonly(backend, n_layers, n_ctx)?;
+        if !ring_ok {
             return Ok(0);
         }
         let mut done = 0usize;
@@ -508,6 +500,8 @@ impl DFlash2DraftModel {
                     Some(chunk_raw),
                     is_f16,
                     chunk,
+                    ctx_stable,
+                    ring_cache.as_deref_mut(),
                     0.0,
                     &[],
                 )?,
@@ -578,6 +572,8 @@ impl DFlash2DraftModel {
             ctx_raw,
             ctx_is_f16,
             n_ctx,
+            false,
+            None,
             temperature,
             uniforms,
         )? {
@@ -602,101 +598,22 @@ impl DFlash2DraftModel {
         ctx_raw: Option<RawBuf>,
         ctx_is_f16: bool,
         n_ctx: usize,
+        ctx_stable: bool,
+        ring_cache: Option<&mut Option<CachedDirectRing>>,
         temperature: f32,
         uniforms: &[f32],
     ) -> Result<DirectDFlashOutcome, ModelError> {
-        if !self.validate_ring_readonly(backend, ring, n_ctx)? {
+        let Some((rb, ring_cache_hit)) = ring.prepare_direct_buffers(
+            backend,
+            self.layers.len(),
+            self.config.num_key_value_heads,
+            n_ctx,
+            ring_cache,
+        )?
+        else {
             return Ok(DirectDFlashOutcome::Fallback);
-        }
-        let max_ctx = ring.max_ctx_tokens;
-        let n_kv = to_i32(self.config.num_key_value_heads)?;
-        let max_ctx_i32 = to_i32(max_ctx)?;
-        let n_layers = self.layers.len();
-        let mut ring_k_bufs = Vec::with_capacity(n_layers);
-        let mut ring_k_offs = Vec::with_capacity(n_layers);
-        let mut ring_v_bufs = Vec::with_capacity(n_layers);
-        let mut ring_v_offs = Vec::with_capacity(n_layers);
-        let mut ring_dtype: Option<u32> = None;
-
-        if n_ctx > 0 {
-            let mut ev = backend.eval_batch();
-            let mut need_eval = false;
-            for slot in &mut ring.layers {
-                if slot.keys.is_none() {
-                    let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
-                    ev.push(&z);
-                    need_eval = true;
-                    slot.keys = Some(z);
-                }
-                if slot.values.is_none() {
-                    let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
-                    ev.push(&z);
-                    need_eval = true;
-                    slot.values = Some(z);
-                }
-            }
-            if need_eval {
-                ev.eval()?;
-            }
-            // Mandatory batch CoW detach gate: protects `DFlashKvSnap` in ONE Metal blit CB!
-            let mut mut_refs: Vec<&mut Tensor> = Vec::with_capacity(n_layers * 2);
-            for slot in &mut ring.layers {
-                mut_refs.push(
-                    slot.keys
-                        .as_mut()
-                        .ok_or_else(|| ModelError::InvalidShape("missing ring key slot".into()))?,
-                );
-                mut_refs.push(
-                    slot.values
-                        .as_mut()
-                        .ok_or_else(|| ModelError::InvalidShape("missing ring val slot".into()))?,
-                );
-            }
-            let infos = backend.ensure_mutable_metal_buf_batch(&mut mut_refs)?;
-            for pair in infos.as_chunks::<2>().0 {
-                let (k_info, v_info) = (pair[0], pair[1]);
-                if k_info.dtype != v_info.dtype || (k_info.dtype != 0 && k_info.dtype != 1) {
-                    return Ok(DirectDFlashOutcome::Fallback);
-                }
-                if ring_dtype.is_some_and(|d| d != k_info.dtype) {
-                    return Ok(DirectDFlashOutcome::Fallback);
-                }
-                ring_dtype = Some(k_info.dtype);
-                ring_k_bufs.push(k_info.raw.mtl_buf);
-                ring_k_offs.push(k_info.raw.offset);
-                ring_v_bufs.push(v_info.raw.mtl_buf);
-                ring_v_offs.push(v_info.raw.offset);
-            }
-        } else {
-            for slot in &ring.layers {
-                if let (Some(k), Some(v)) = (slot.keys.as_ref(), slot.values.as_ref()) {
-                    let ki = backend.inspect_metal_buf(k)?;
-                    let vi = backend.inspect_metal_buf(v)?;
-                    if !ki.is_contiguous
-                        || !vi.is_contiguous
-                        || ki.dtype != vi.dtype
-                        || (ki.dtype != 0 && ki.dtype != 1)
-                    {
-                        return Ok(DirectDFlashOutcome::Fallback);
-                    }
-                    if ring_dtype.is_some_and(|d| d != ki.dtype) {
-                        return Ok(DirectDFlashOutcome::Fallback);
-                    }
-                    ring_dtype = Some(ki.dtype);
-                    ring_k_bufs.push(ki.raw.mtl_buf);
-                    ring_k_offs.push(ki.raw.offset);
-                    ring_v_bufs.push(vi.raw.mtl_buf);
-                    ring_v_offs.push(vi.raw.offset);
-                } else {
-                    ring_k_bufs.push(0);
-                    ring_k_offs.push(0);
-                    ring_v_bufs.push(0);
-                    ring_v_offs.push(0);
-                }
-            }
-        }
-        let ring_is_f16 = ring_dtype == Some(1);
-
+        };
+        let max_ctx = rb.max_ctx;
         let start_pos = to_i32(ring.seq_pos)?;
         let write_head = u32::try_from(ring.write_head).unwrap_or(0);
         let new_ctx_len = (ring.ctx_len + n_ctx).min(max_ctx);
@@ -728,8 +645,10 @@ impl DFlash2DraftModel {
             (0, 0, plan.vocab_size)
         };
 
-        // Synchronize pending MLX writes (e.g. `pending_ctx_hidden`) and commit residency once.
-        backend.sync_for_metal();
+        // Skip MLX stream sync when BOTH ring handles and pinned scratch taps are already Direct-owned.
+        if !ring_cache_hit || (n_ctx > 0 && !ctx_stable) {
+            backend.sync_for_metal();
+        }
 
         let step_out = oxil_metal::dflash_step(
             plan,
@@ -738,11 +657,11 @@ impl DFlash2DraftModel {
             u32::try_from(n_ctx).unwrap_or(0),
             write_head,
             start_pos,
-            &ring_k_bufs,
-            &ring_k_offs,
-            &ring_v_bufs,
-            &ring_v_offs,
-            ring_is_f16,
+            &rb.k_bufs,
+            &rb.k_offs,
+            &rb.v_bufs,
+            &rb.v_offs,
+            rb.ring_is_f16,
             u32::try_from(max_ctx).unwrap_or(1),
             u32::try_from(new_ctx_len).unwrap_or(0),
             anchor.0,
@@ -750,6 +669,7 @@ impl DFlash2DraftModel {
             vocab_prefix,
             vocab_tail_start,
             vocab_sub_n,
+            ctx_stable,
             prefer_metal4_queue(),
         )
         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;

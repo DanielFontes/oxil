@@ -277,6 +277,65 @@ kernel void oxil_q4_moe_gu_big(
       reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + wc16 * 16u);
 
   uint buf = 0u;
+#if OXIL_BITS_R == 4 && OXIL_BITS_S == 4
+  if ((p.H & 127u) == 0u) {
+    const uint col_sub = ((wc16 & 1u) * 2u + (wc16 >> 1u)) * 16u;
+    threadgroup vec<OxilQ4MmaT, 4>* wd_sub =
+        reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + col_sub);
+    const size_t rb = size_t(p.H) / 2u;
+    const uint gs_cur = is_shared ? uint(OXIL_GS_S) : uint(OXIL_GS_R);
+    const size_t ng = size_t(p.H / gs_cur);
+    const device uint8_t* wp128 = (is_shared ? sh_w : rt_w) + row_in_mat * rb + size_t(wc16 * 16u);
+    const device ushort* sp = (is_shared ? sh_s : rt_s) + row_in_mat * ng;
+    const device ushort* bp = (is_shared ? sh_b : rt_b) + row_in_mat * ng;
+    for (uint k_base = 0u; k_base < p.H; k_base += 128u) {
+      const uint4 wv = col_ok ? ((const device uint4*)wp128)[0] : uint4(0u);
+      const uint2 sh_hi = uint2(simd_shuffle_xor(wv.z, 2), simd_shuffle_xor(wv.w, 2));
+      const uint2 sh_lo = uint2(simd_shuffle_xor(wv.x, 2), simd_shuffle_xor(wv.y, 2));
+      const uint2 w_c[2] = {
+          ((wc16 & 2u) == 0u) ? wv.xy : sh_hi,
+          ((wc16 & 2u) == 0u) ? sh_lo : wv.zw};
+      wp128 += 64u;
+#pragma unroll
+      for (uint h = 0u; h < 2u; ++h) {
+        const uint k_cur = k_base + h * 64u;
+        threadgroup OxilQ4MmaT* cur_xs = x_s + buf * (8u * X_STRIDE);
+        threadgroup vec<OxilQ4MmaT, 4>* xd =
+            reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4);
+        if (xr < count) {
+#if !OXIL_Q4_BF16_MMA
+          xd[0] = reinterpret_cast<const device half4*>(
+              x_in + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_cur + xc4))[0];
+#elif !OXIL_ACT_F16
+          xd[0] = reinterpret_cast<const device bfloat4*>(
+              x_raw + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_cur + xc4))[0];
+#else
+          xd[0] = bfloat4(q4_act_ld4(x_raw + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_cur + xc4)));
+#endif
+        } else {
+          xd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+        }
+        if (col_ok) {
+          const uint g = (k_cur + col_sub) / gs_cur;
+          q4_dequant16_q4_u2(w_c[h], w16_ld(sp[g], wf16), w16_ld(bp[g], wf16), wd_sub);
+        } else {
+          wd_sub[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd_sub[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+          wd_sub[2] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd_sub[3] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+          OxilQ4Sgm xm, wm;
+          simdgroup_load(xm, cur_xs + uint(c) * 8u, X_STRIDE);
+          simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc, xm, wm, acc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1u;
+      }
+    }
+  } else
+#endif
   for (uint ch = 0u; ch < p.H / BK; ++ch) {
     const uint k_base = ch * BK;
     threadgroup OxilQ4MmaT* cur_xs = x_s + buf * (8u * X_STRIDE);

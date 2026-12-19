@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dflash_1cb_ops.hpp"
+
 #include <string>
 
 namespace oxil::metal {
@@ -53,167 +55,23 @@ inline ushort bf_or_f16_st(float v, bool is_f16) {
   return is_f16 ? as_type<ushort>(half(v)) : bf_st(v);
 #endif
 }
-
-struct EmbedParams {
-  uint anchor_id;
-  uint mask_id;
-  uint block_size;
-  uint H;
-  uint bits;      // 0 = dense 16-bit, else {2,3,4,5,6,8} affine
-  uint gs;
-  uint is_f16;    // 0 = BF16 weights/scales/biases, 1 = F16
-  uint pad;
-};
-
-inline uint unpack_q_elem(const device uint8_t* row, uint k, uint bits) {
-  const uint bit_pos = k * bits;
-  const uint byte_pos = bit_pos >> 3u;
-  const uint shift = bit_pos & 7u;
-  const uint mask = (1u << bits) - 1u;
-  uint w = uint(row[byte_pos]);
-  if (shift + bits > 8u) w |= uint(row[byte_pos + 1u]) << 8u;
-  return (w >> shift) & mask;
+inline vec<OxilAttnMmaT, 4> ring_to_mma4(ushort4 v, bool rf16) {
+#if OXIL_USE_BF16_HW
+  return rf16 ? bfloat4(as_type<half4>(v)) : as_type<bfloat4>(v);
+#else
+  return rf16 ? as_type<half4>(v) : half4(metal::clamp(as_type<float4>(uint4(v) << 16u), -65504.0f, 65504.0f));
+#endif
 }
-
-// Grid: {1, block_size, 1}, TG: {256, 1, 1}.
-kernel void oxil_dflash_embed_block(
-    const device uint8_t* w [[buffer(0)]],
-    const device ushort* scales [[buffer(1)]],
-    const device ushort* biases [[buffer(2)]],
-    device OxilBfT* out [[buffer(3)]],
-    constant EmbedParams& p [[buffer(4)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  const uint slot = tgp.y;
-  const uint tok_id = (slot == 0u) ? p.anchor_id : p.mask_id;
-  const bool f16 = (p.is_f16 != 0u);
-  device OxilBfT* dst = out + size_t(slot) * size_t(p.H);
-  if (p.bits == 0u) {
-    const device ushort* src = reinterpret_cast<const device ushort*>(w) + size_t(tok_id) * size_t(p.H);
-    for (uint c = tid; c < p.H; c += 256u) dst[c] = bf_st(bf_or_f16_ld(src[c], f16));
-  } else {
-    const size_t row_bytes = size_t(p.H) * size_t(p.bits) / 8u;
-    const size_t n_groups = size_t(p.H / p.gs);
-    const device uint8_t* wr = w + size_t(tok_id) * row_bytes;
-    const device ushort* sr = scales + size_t(tok_id) * n_groups;
-    const device ushort* br = biases + size_t(tok_id) * n_groups;
-    for (uint c = tid; c < p.H; c += 256u) {
-      const uint g = c / p.gs;
-      const float q = float(unpack_q_elem(wr, c, p.bits));
-      dst[c] = bf_st(fma(q, bf_or_f16_ld(sr[g], f16), bf_or_f16_ld(br[g], f16)));
-    }
-  }
+inline vec<OxilAttnMmaT, 4> blk_to_mma4(vec<OxilBfT, 4> v) {
+#if OXIL_USE_BF16_HW
+  return v;
+#else
+  return half4(metal::clamp(as_type<float4>(uint4(v) << 16u), -65504.0f, 65504.0f));
+#endif
 }
-
-struct RmsParams {
-  uint H;
-  float eps;
-  uint zero_centered;  // 0: w[c], 1: (1.0f + w[c])
-  uint norms_is_f16;
-};
-
-// Grid: {1, rows, 1}, TG: {256, 1, 1}.
-kernel void oxil_rmsnorm_bf16(
-    const device OxilBfT* x [[buffer(0)]],
-    const device ushort* w [[buffer(1)]],
-    device OxilBfT* y [[buffer(2)]],
-    constant RmsParams& p [[buffer(3)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const device OxilBfT* xr = x + size_t(tgp.y) * size_t(p.H);
-  device OxilBfT* yr = y + size_t(tgp.y) * size_t(p.H);
-  const bool nf16 = (p.norms_is_f16 != 0u);
-  float ss = 0.0f;
-  for (uint c = tid; c < p.H; c += 256u) {
-    const float v = bf_ld(xr[c]);
-    ss = fma(v, v, ss);
-  }
-  ss = simd_sum(ss);
-  threadgroup float sm[8];
-  if (lane == 0u) sm[sg] = ss;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  for (int i = 0; i < 8; ++i) total += sm[i];
-  const float inv = metal::rsqrt(total / float(p.H) + p.eps);
-  for (uint c = tid; c < p.H; c += 256u) {
-    const float wv = bf_or_f16_ld(w[c], nf16);
-    const float wt = (p.zero_centered != 0u) ? (1.0f + wv) : wv;
-    yr[c] = bf_st(bf_ld(xr[c]) * inv * wt);
-  }
-}
-
-// Grid: {1, rows, 1}, TG: {256, 1, 1}.
-kernel void oxil_add_bf16(
-    const device OxilBfT* a [[buffer(0)]],
-    const device OxilBfT* b [[buffer(1)]],
-    device OxilBfT* y [[buffer(2)]],
-    constant uint& width [[buffer(3)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  const size_t base = size_t(tgp.y) * size_t(width);
-  for (uint c = tid; c < width; c += 256u) {
-    y[base + c] = bf_st(bf_ld(a[base + c]) + bf_ld(b[base + c]));
-  }
-}
-
-// Grid: {1, rows, 1}, TG: {256, 1, 1}. `gu` is `[rows, 2*I]`, `out` is `[rows, I]`.
-kernel void oxil_swiglu_split_bf16(
-    const device OxilBfT* gu [[buffer(0)]],
-    device OxilBfT* out [[buffer(1)]],
-    constant uint& inter [[buffer(2)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  const device OxilBfT* g = gu + size_t(tgp.y) * size_t(2u * inter);
-  const device OxilBfT* u = g + size_t(inter);
-  device OxilBfT* dst = out + size_t(tgp.y) * size_t(inter);
-  for (uint c = tid; c < inter; c += 256u) {
-    const float gv = bf_ld(g[c]);
-    const float silu = gv * oxil_sigmoid(gv);
-    dst[c] = bf_st(silu * bf_ld(u[c]));
-  }
-}
-
-struct ConvParams {
-  uint H;
-  uint G;
-  uint GS;
-  uint TAPS;
-  uint SIDE;
-  uint HAS_RES;
-};
-
-// Grid: {1, L, 1}, TG: {256, 1, 1}.
-kernel void oxil_dflash_grouped_conv(
-    const device OxilBfT* x [[buffer(0)]],
-    const device OxilBfT* proj [[buffer(1)]],
-    const device float* base_f32 [[buffer(2)]],
-    const device OxilBfT* residual [[buffer(3)]],
-    device OxilBfT* out [[buffer(4)]],
-    constant ConvParams& p [[buffer(5)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  const uint pos = tgp.y;
-  for (uint c = tid; c < p.H; c += 256u) {
-    const uint g = c / p.GS;
-    float acc = 0.0f;
-    for (uint j = 0u; j < p.TAPS; ++j) {
-      if (pos >= j) {
-        const size_t d_idx =
-            (((size_t(pos) * 2u + size_t(p.SIDE)) * size_t(p.TAPS) + size_t(j)) * size_t(p.G) + size_t(g));
-        const float coef = base_f32[size_t(j) * size_t(p.H) + size_t(c)] + bf_ld(proj[d_idx]);
-        acc += coef * bf_ld(x[size_t(pos - j) * size_t(p.H) + size_t(c)]);
-      }
-    }
-    if (p.HAS_RES != 0u) {
-      // Match MLX `float(TX(acc)) + float(residual)` BF16 rounding before residual add!
-      acc = bf_ld(bf_st(acc)) + bf_ld(residual[size_t(pos) * size_t(p.H) + size_t(c)]);
-    }
-    out[size_t(pos) * size_t(p.H) + size_t(c)] = bf_st(acc);
-  }
-}
-
+)";
+  hdr += build_dflash_1cb_ops_source();
+  hdr += R"(
 struct CtxKvScatterParams {
   uint n_kv;
   uint n_tok;
@@ -375,6 +233,8 @@ kernel void oxil_dflash_ring_attn_p1(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128u;
   constexpr uint BK = 16u;
+  constexpr uint KV_STRIDE = 136u;
+  constexpr uint OUT_STRIDE = 132u;
   const uint kv_h = tgp.y;
   const uint q_sp = tgp.z;
   const uint q_idx = q_sp / uint(p.splits);
@@ -382,11 +242,11 @@ kernel void oxil_dflash_ring_attn_p1(
   const uint tid = sg * 32u + lane;
   const bool rf16 = (p.ring_is_f16 != 0u);
 
-  threadgroup OxilAttnMmaT kv_s[BK * D];
+  alignas(16) threadgroup OxilAttnMmaT kv_s[BK * KV_STRIDE];
   threadgroup float s_sg[2 * 8 * BK];
   threadgroup OxilAttnMmaT p_s[8 * BK];
   threadgroup float diag_m[64];
-  threadgroup float out_s[8 * D];
+  alignas(16) threadgroup float out_s[8 * OUT_STRIDE];
   threadgroup float row_m[8];
   threadgroup float row_l[8];
   threadgroup atomic_uint need_rescale;
@@ -398,15 +258,15 @@ kernel void oxil_dflash_ring_attn_p1(
     const uint q_h = kv_h * 8u + r;
     const device OxilBfT* qp = q + (size_t(q_h) * size_t(p.blk_len) + size_t(q_idx)) * size_t(D);
     const uint g0 = sg * 64u + lane * 2u;
-    kv_s[r * D + g0] = attn_mma_st(bf_ld(qp[g0]));
-    kv_s[r * D + g0 + 1u] = attn_mma_st(bf_ld(qp[g0 + 1u]));
+    kv_s[r * KV_STRIDE + g0] = attn_mma_st(bf_ld(qp[g0]));
+    kv_s[r * KV_STRIDE + g0 + 1u] = attn_mma_st(bf_ld(qp[g0 + 1u]));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   OxilAttnSgm q_mat[8];
   simdgroup_float8x8 o_mat[8];
   for (int c = 0; c < 8; ++c) {
-    simdgroup_load(q_mat[c], kv_s + sg * 64u + uint(c) * 8u, D);
+    simdgroup_load(q_mat[c], kv_s + sg * 64u + uint(c) * 8u, KV_STRIDE);
     o_mat[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
 
@@ -420,9 +280,7 @@ kernel void oxil_dflash_ring_attn_p1(
   const int n_ring_tiles = (k_end - k_start + 15) / 16;
   const int has_blk = (int(sp) == p.splits - 1) ? 1 : 0;
   const int total_tiles = n_ring_tiles + has_blk;
-
-  const uint ld_tok = tid >> 2u;
-  const uint ld_ch = tid & 3u;
+  const uint col4 = lane * 4u;
 
   for (int ti = 0; ti < total_tiles; ++ti) {
     const bool is_blk = (ti == n_ring_tiles);
@@ -433,28 +291,34 @@ kernel void oxil_dflash_ring_attn_p1(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
-    {
-      threadgroup OxilAttnMmaT* dst = kv_s + ld_tok * D + ld_ch * 32u;
-      if (int(ld_tok) < n_valid) {
+#pragma unroll
+    for (uint dr = 0u; dr < 8u; ++dr) {
+      const uint r_tok = sg * 8u + dr;
+      threadgroup vec<OxilAttnMmaT, 4>* dst4 =
+          reinterpret_cast<threadgroup vec<OxilAttnMmaT, 4>*>(kv_s + r_tok * KV_STRIDE + col4);
+      if (int(r_tok) < n_valid) {
         if (is_blk) {
-          const device OxilBfT* src = bk_head + size_t(t0 + int(ld_tok)) * size_t(D) + size_t(ld_ch * 32u);
-          for (uint i = 0u; i < 32u; ++i) dst[i] = attn_mma_st(bf_ld(src[i]));
+          const auto v = reinterpret_cast<const device vec<OxilBfT, 4>*>(
+              bk_head + size_t(t0 + int(r_tok)) * size_t(D) + size_t(col4))[0];
+          dst4[0] = blk_to_mma4(v);
         } else {
-          const device ushort* src = rk_head + size_t(t0 + int(ld_tok)) * size_t(D) + size_t(ld_ch * 32u);
-          for (uint i = 0u; i < 32u; ++i) dst[i] = attn_mma_st(bf_or_f16_ld(src[i], rf16));
+          const ushort4 v = reinterpret_cast<const device ushort4*>(
+              rk_head + size_t(t0 + int(r_tok)) * size_t(D) + size_t(col4))[0];
+          dst4[0] = ring_to_mma4(v, rf16);
         }
       } else {
-        for (uint i = 0u; i < 32u; ++i) dst[i] = OxilAttnMmaT(0.0f);
+        dst4[0] = vec<OxilAttnMmaT, 4>(OxilAttnMmaT(0.0f));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma unroll
     for (int c = 0; c < 8; ++c) {
       OxilAttnSgm k0, k1;
-      simdgroup_load(k0, kv_s + sg * 64u + uint(c) * 8u, D, ulong2(0, 0), true);
-      simdgroup_load(k1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, D, ulong2(0, 0), true);
+      simdgroup_load(k0, kv_s + sg * 64u + uint(c) * 8u, KV_STRIDE, ulong2(0, 0), true);
+      simdgroup_load(k1, kv_s + 8u * KV_STRIDE + sg * 64u + uint(c) * 8u, KV_STRIDE, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(s0, q_mat[c], k0, s0);
       simdgroup_multiply_accumulate(s1, q_mat[c], k1, s1);
     }
@@ -497,18 +361,23 @@ kernel void oxil_dflash_ring_attn_p1(
         row_l[r] = row_l[r] * alpha + tsum;
       }
     }
-    {
-      threadgroup OxilAttnMmaT* dst = kv_s + ld_tok * D + ld_ch * 32u;
-      if (int(ld_tok) < n_valid) {
+#pragma unroll
+    for (uint dr = 0u; dr < 8u; ++dr) {
+      const uint r_tok = sg * 8u + dr;
+      threadgroup vec<OxilAttnMmaT, 4>* dst4 =
+          reinterpret_cast<threadgroup vec<OxilAttnMmaT, 4>*>(kv_s + r_tok * KV_STRIDE + col4);
+      if (int(r_tok) < n_valid) {
         if (is_blk) {
-          const device OxilBfT* src = bv_head + size_t(t0 + int(ld_tok)) * size_t(D) + size_t(ld_ch * 32u);
-          for (uint i = 0u; i < 32u; ++i) dst[i] = attn_mma_st(bf_ld(src[i]));
+          const auto v = reinterpret_cast<const device vec<OxilBfT, 4>*>(
+              bv_head + size_t(t0 + int(r_tok)) * size_t(D) + size_t(col4))[0];
+          dst4[0] = blk_to_mma4(v);
         } else {
-          const device ushort* src = rv_head + size_t(t0 + int(ld_tok)) * size_t(D) + size_t(ld_ch * 32u);
-          for (uint i = 0u; i < 32u; ++i) dst[i] = attn_mma_st(bf_or_f16_ld(src[i], rf16));
+          const ushort4 v = reinterpret_cast<const device ushort4*>(
+              rv_head + size_t(t0 + int(r_tok)) * size_t(D) + size_t(col4))[0];
+          dst4[0] = ring_to_mma4(v, rf16);
         }
       } else {
-        for (uint i = 0u; i < 32u; ++i) dst[i] = OxilAttnMmaT(0.0f);
+        dst4[0] = vec<OxilAttnMmaT, 4>(OxilAttnMmaT(0.0f));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -525,17 +394,18 @@ kernel void oxil_dflash_ring_attn_p1(
         o_mat[c] = scaled;
       }
     }
+#pragma unroll
     for (int c = 0; c < 8; ++c) {
       OxilAttnSgm v0, v1;
-      simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, D);
-      simdgroup_load(v1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, D);
+      simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, KV_STRIDE);
+      simdgroup_load(v1, kv_s + 8u * KV_STRIDE + sg * 64u + uint(c) * 8u, KV_STRIDE);
       simdgroup_multiply_accumulate(o_mat[c], p0, v0, o_mat[c]);
       simdgroup_multiply_accumulate(o_mat[c], p1, v1, o_mat[c]);
     }
   }
 
   for (int c = 0; c < 8; ++c) {
-    simdgroup_store(o_mat[c], out_s + sg * 64u + uint(c) * 8u, D);
+    simdgroup_store(o_mat[c], out_s + sg * 64u + uint(c) * 8u, OUT_STRIDE);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -545,14 +415,14 @@ kernel void oxil_dflash_ring_attn_p1(
     if (p.splits == 1) {
       const float inv_l = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f;
       device OxilBfT* op = out_direct + (size_t(q_idx) * size_t(p.n_q) + size_t(q_h)) * size_t(D);
-      op[g0] = bf_st(out_s[r * D + g0] * inv_l);
-      op[g0 + 1u] = bf_st(out_s[r * D + g0 + 1u] * inv_l);
+      op[g0] = bf_st(out_s[r * OUT_STRIDE + g0] * inv_l);
+      op[g0 + 1u] = bf_st(out_s[r * OUT_STRIDE + g0 + 1u] * inv_l);
     } else {
       const size_t slot =
           (size_t(q_h) * size_t(p.blk_len) + size_t(q_idx)) * size_t(p.splits) + size_t(sp);
       device float* po = part_o + slot * size_t(D);
-      po[g0] = out_s[r * D + g0];
-      po[g0 + 1u] = out_s[r * D + g0 + 1u];
+      po[g0] = out_s[r * OUT_STRIDE + g0];
+      po[g0 + 1u] = out_s[r * OUT_STRIDE + g0 + 1u];
       if (tid == 0u) {
         part_m[slot] = row_m[r];
         part_l[slot] = row_l[r];

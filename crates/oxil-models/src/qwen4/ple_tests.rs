@@ -190,6 +190,27 @@ fn run_ple_parity(per_head_layout: bool, row_cache_bytes: usize) -> Result<(), M
         let out_ram = ram_ple.forward(&b, &h, &toks, &mut c_ram)?;
         let out_mmap = mmap_ple.forward(&b, &h, &toks, &mut c_mmap)?;
         assert_eq!(out_ram.to_vec_f32()?, out_mmap.to_vec_f32()?);
+        let parents: Vec<i8> = (0..toks.len())
+            .map(|i| {
+                if i == 0 {
+                    -1
+                } else {
+                    i8::try_from(i - 1).unwrap_or(0)
+                }
+            })
+            .collect();
+        let ref_emb = ram_ple.lookup_embeddings_for_direct(&b, &toks, &parents, &c_ram)?;
+        let (ram_in, ram_f16) = ram_ple
+            .lookup_embeddings_inline_direct(&b, &toks, &parents, &c_ram)?
+            .ok_or_else(|| ModelError::InvalidShape("expected inline RAM PLE".into()))?;
+        let (mmap_in, mmap_f16) = mmap_ple
+            .lookup_embeddings_inline_direct(&b, &toks, &parents, &c_mmap)?
+            .ok_or_else(|| ModelError::InvalidShape("expected inline Mmap PLE".into()))?;
+        assert_eq!(ram_f16, mmap_f16);
+        assert_eq!(ram_in, mmap_in);
+        let shape = [1, to_i32(toks.len())?, 128];
+        let inline_t = b.tensor_from_u16_act(&ram_in, &shape, ram_f16)?;
+        assert_eq!(ref_emb.to_vec_f32()?, inline_t.to_vec_f32()?);
     }
     if row_cache_bytes > 0 {
         assert!(

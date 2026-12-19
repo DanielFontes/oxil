@@ -274,6 +274,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
+    rust::Slice<const std::uint16_t> ple_emb_inline,
     rust::Slice<const std::uint32_t> tap_layers,
     std::uint32_t tap_mode,
     std::uint64_t logits_out_buf,
@@ -363,6 +364,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         }
         scan_parts(ly.ple.kv_proj);
         if (!ly.ple.kv_proj.empty()) {
+          if (ple_emb_buf == 0ULL && !ple_emb_inline.empty() &&
+              ple_emb_inline.size() < static_cast<std::size_t>(L) * ly.ple.kv_proj[0].in_features) {
+            throw std::invalid_argument("oxil_metal_qwen4_forward_step ple_emb_inline too short");
+          }
           max_k = std::max(max_k, ly.ple.kv_proj[0].in_features);
           max_k = std::max(max_k, parts_out(ly.ple.kv_proj));
         }
@@ -447,10 +452,23 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         + fitq_xrot_bytes + fitq_part_bytes + fitq_moe_bytes
         + static_cast<std::uint64_t>(max_gdn_hv) * 128ULL * 128ULL * 4ULL
         + 24ULL * 1024ULL * 1024ULL;
-    OxilArena& arena = rt.ensure_arena(priv_need, 64ULL * 1024ULL);
+    const std::uint64_t inline_ple_bytes = static_cast<std::uint64_t>(ple_emb_inline.size()) * 2ULL;
+    const std::uint64_t shared_need =
+        std::max<std::uint64_t>(64ULL * 1024ULL, 256ULL + ((inline_ple_bytes + 255ULL) & ~255ULL));
+    OxilArena& arena = rt.ensure_arena(priv_need, shared_need);
     rt.ensure_plan_pinned(plan);
 
     const BufRef argmax_shared = arena.shared_ref(0ULL, 128ULL);
+    std::uint64_t eff_ple_buf = ple_emb_buf;
+    std::uint64_t eff_ple_off = ple_emb_off;
+    std::uint64_t step_ple_buf = ple_emb_buf;
+    if (eff_ple_buf == 0ULL && inline_ple_bytes > 0ULL) {
+      std::memcpy(arena.shared_ptr(256ULL), ple_emb_inline.data(), static_cast<std::size_t>(inline_ple_bytes));
+      const BufRef ple_sh = arena.shared_ref(256ULL, inline_ple_bytes);
+      eff_ple_buf = ple_sh.mtl_buf;
+      eff_ple_off = ple_sh.offset;
+      step_ple_buf = 0ULL;
+    }
     const BufRef hyper_a = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * H * 2ULL);
     const BufRef hyper_b = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * H * 2ULL);
 
@@ -496,7 +514,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
     sc.x_mma = arena.alloc_scratch(32ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
-    sc.x_unscale = arena.alloc_scratch(128ULL);
+    sc.x_unscale = arena.alloc_scratch(1024ULL);
     sc.concat_tmp = arena.alloc_scratch(static_cast<std::uint64_t>(L) * std::max<std::uint64_t>(max_gdn_fs, max_k) * 2ULL + 4096ULL);
     sc.taps_out = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
     const BufRef taps_kept = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
@@ -529,11 +547,13 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     }
     rt.snap.total_taps = total_taps;
     rt.snap.H = H;
+    rt.snap.HC = HC;
     rt.snap.act_is_f16 = f16;
     rt.snap.has_ple = false;
     rt.snap.ple_normed = sc.ple_normed;
     rt.snap.taps_out = sc.taps_out;
     rt.snap.taps_kept = taps_kept;
+    rt.snap.final_hyper = BufRef{};
     rt.snap.gdn.clear();
     rt.snap.gdn.resize(n_layers);
     rt.snap.qsa_raw_k_idx.clear();
@@ -587,11 +607,11 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         body_stream.barrier_queue_dispatch();
       }
       rt.attach_transient_residency(
-          kick_stream, &body_stream, caches, ple_emb_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
+          kick_stream, &body_stream, caches, step_ple_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
     } else {
       body_stream.begin();
       rt.attach_transient_residency(
-          body_stream, nullptr, caches, ple_emb_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
+          body_stream, nullptr, caches, step_ple_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
     }
     OxilCommandStream* cur_s = (kick_end > 0u) ? &kick_stream : &body_stream;
 
@@ -620,12 +640,12 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       const std::uint32_t prev_cap = (oracle_out_buf != 0ULL && li > 0u) ? (li - 1u) : 0xFFFFFFFFu;
       bool cap_done = false;
 
-      if (ly.ple.present && ple_emb_buf != 0ULL) {
+      if (ly.ple.present && eff_ple_buf != 0ULL) {
         rt.snap.has_ple = true;
         if (has_pending) cap_done = true;
         encode_q4_ple_block(
             *cur_s, arena, plan, ly, lc, sc, cur_hyper, alt_hyper, has_pending,
-            tree, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
+            tree, eff_ple_buf, eff_ple_off, ple_emb_is_f16,
             prev_cap, in_place_commit);
         oxil_stage_prof_mark(*cur_s, kProfPle);
       }
@@ -663,7 +683,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     const std::uint32_t last_cap = (oracle_out_buf != 0ULL) ? (n_layers - 1u) : 0xFFFFFFFFu;
     const BufRef final_hyper_dst =
         (hidden_out_buf != 0ULL) ? BufRef{hidden_out_buf, hidden_out_off, 0} : alt_hyper;
-    const bool emit_final_hyper = (hidden_out_buf != 0ULL) || (last_tap >= 0 && tap_mode == 1u);
+    const bool emit_final_hyper =
+        !in_place_commit || (hidden_out_buf != 0ULL) || (last_tap >= 0 && tap_mode == 1u);
+    rt.snap.final_hyper = (!in_place_commit && hidden_out_buf == 0ULL) ? alt_hyper : BufRef{};
     encode_q4_hc_block(
         *cur_s, arena, plan.final_hc, sc, cur_hyper,
         has_pending ? &sc.mlp_out : nullptr, has_pending ? &sc.inj_b : nullptr,

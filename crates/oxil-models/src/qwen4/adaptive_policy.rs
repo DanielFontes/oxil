@@ -1,14 +1,21 @@
 //! Switching policy and zero-overhead deferred state sync for dual-drafter decoding
 //! (`DFlash2 L=8` <-> `Lightning MTP k=1`).
 
+use std::collections::HashSet;
+
 use oxil_backend::{MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
+use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
+use crate::qwen4::dflash_decode::verify_greedy_chain;
+use crate::qwen4::direct_scratch::DecodeScratchGuard;
+use crate::qwen4::direct_spec_ops::{VerifyBackendState, sync_direct_qwen4};
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::MtpDraftModel;
+use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
 
 /// Qwen4 `<tool_call>` opening token (`RadixArk DFlash2` low-AL zone vs `100%` MTP).
 pub(super) const TOOL_CALL_OPEN_ID: u32 = 248_058;
@@ -400,6 +407,95 @@ fn concat_seq_axis1(backend: &MlxBackend, parts: &[Tensor]) -> Result<Tensor, Mo
         .into_iter()
         .next()
         .ok_or_else(|| ModelError::InvalidShape("empty concat level".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_mtp_k1_direct_or_mlx(
+    model: &Qwen4MoeModel,
+    dflash: &DFlash2DraftModel,
+    backend: &MlxBackend,
+    verify_toks: [TokenId; 2],
+    target_cache: &mut Qwen4Cache,
+    sample_cfg: Option<MtpSampleConfig>,
+    prng: Option<&mut SplitMixRng>,
+    q_dist: Option<&SparseDist>,
+    seen_tokens: Option<&HashSet<u32>>,
+    scratch: &mut DecodeScratchGuard,
+) -> Result<(usize, TokenId, Tensor, VerifyBackendState), ModelError> {
+    let tap_layers = &dflash.config().target_layer_ids;
+    let draft_tok = verify_toks[1];
+    let accept_stochastic = |logits: &Tensor,
+                             cfg: MtpSampleConfig,
+                             r: &mut SplitMixRng,
+                             q: &SparseDist|
+     -> Result<(usize, TokenId), ModelError> {
+        let p = SparseDist::from_tensor_rows_penalized(
+            backend,
+            logits,
+            2,
+            cfg,
+            seen_tokens,
+            &[draft_tok],
+        )?;
+        let (q_d, p_d) = (q.prob(draft_tok.0).max(1e-12), p[0].prob(draft_tok.0));
+        if p_d > 0.0 && (p_d >= q_d || r.next_unit() * q_d < p_d) {
+            Ok((1, TokenId(p[1].sample(r))))
+        } else {
+            Ok((0, TokenId(p[0].sample_residual(q, r))))
+        }
+    };
+    if let Some(dir) = model.try_forward_verify_direct_cached(
+        backend,
+        &verify_toks,
+        &[-1, 0],
+        target_cache,
+        tap_layers,
+        dflash.tap_mode(),
+        sample_cfg.is_some(),
+        true,
+        Some(&mut scratch.qwen4_caches),
+    )? {
+        let (acc, fix) = if let (Some(cfg), Some(r), Some(q), Some(logits)) =
+            (sample_cfg, prng, q_dist, dir.logits.as_ref())
+        {
+            accept_stochastic(logits, cfg, r, q)?
+        } else {
+            let ids: Vec<i32> = dir
+                .argmax_tokens
+                .iter()
+                .map(|&id| i32::try_from(id).unwrap_or(0))
+                .collect();
+            verify_greedy_chain(&[draft_tok], &ids)?
+        };
+        let h = dir
+            .target_hiddens
+            .ok_or_else(|| ModelError::InvalidShape("missing direct MTP target_hiddens".into()))?;
+        return Ok((acc, fix, h, VerifyBackendState::Direct(Box::new(dir.state))));
+    }
+    sync_direct_qwen4()?;
+    scratch.invalidate_qwen4();
+    let (logits, target_hiddens, verify_state, maybe_taps) = model.forward_verify_batch_tapped(
+        backend,
+        &verify_toks,
+        target_cache,
+        tap_layers,
+        dflash.tap_mode(),
+    )?;
+    let (acc, fix) = if let (Some(cfg), Some(r), Some(q)) = (sample_cfg, prng, q_dist) {
+        accept_stochastic(&logits, cfg, r, q)?
+    } else {
+        verify_greedy_chain(&[draft_tok], &backend.argmax_tokens(&logits)?)?
+    };
+    Ok((
+        acc,
+        fix,
+        target_hiddens,
+        VerifyBackendState::Mlx {
+            state: verify_state,
+            taps: maybe_taps,
+            used_tree: false,
+        },
+    ))
 }
 
 #[cfg(test)]

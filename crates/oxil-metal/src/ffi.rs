@@ -521,7 +521,7 @@ pub(crate) mod raw {
         fn oxil_metal_clear_weights();
         fn oxil_metal_resident_count() -> u64;
 
-        #[allow(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
         fn oxil_metal_dflash_step(
             plan: &DFlashPlanDesc,
             ctx_hidden_buf: u64,
@@ -542,6 +542,7 @@ pub(crate) mod raw {
             vocab_prefix: u32,
             vocab_tail_start: u32,
             vocab_sub_n: u32,
+            ctx_stable: bool,
             prefer_metal4: bool,
         ) -> Result<DFlashStepOut>;
 
@@ -554,6 +555,7 @@ pub(crate) mod raw {
             ple_emb_buf: u64,
             ple_emb_off: u64,
             ple_emb_is_f16: bool,
+            ple_emb_inline: &[u16],
             tap_layers: &[u32],
             tap_mode: u32,
             logits_out_buf: u64,
@@ -574,6 +576,9 @@ pub(crate) mod raw {
             expected_snap_gen: u64,
             taps_out_buf: u64,
             taps_out_off: u64,
+            hidden_out_buf: u64,
+            hidden_out_off: u64,
+            scratch_stable: bool,
             prefer_metal4: bool,
             sync_wait: bool,
         ) -> Result<Qwen4CommitOut>;

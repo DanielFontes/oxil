@@ -271,6 +271,7 @@ impl MtpDraftModel {
     {
         let k_max = draft_k.clamp(1, 4);
         let width = to_i32(self.hc_count * self.hidden_size)?;
+        mtp_state.ensure_synced(self, model, backend)?;
         mtp_state.reserve(
             backend,
             model,

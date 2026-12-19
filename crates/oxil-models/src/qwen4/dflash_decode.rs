@@ -11,10 +11,10 @@ use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::direct_scratch::DecodeScratchGuard;
 use crate::qwen4::direct_spec_ops::{
-    DirectCommitSyncGuard, PendingTaps, commit_block_direct_or_mlx, flush_pending_taps,
-    propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
-    verify_single_direct_or_mlx,
+    PendingTaps, commit_block_direct_or_mlx, flush_pending_taps, propose_block_with_pending,
+    sync_direct_qwen4, verify_block_direct_or_mlx, verify_single_direct_or_mlx,
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
@@ -77,7 +77,7 @@ impl DFlash2DraftModel {
     where
         F: FnMut(TokenId) -> bool,
     {
-        let _commit_sync_guard = DirectCommitSyncGuard;
+        let mut scratch = DecodeScratchGuard::new();
         let num_props = self.config().num_proposals();
         let tap_layers = &self.config().target_layer_ids;
         let tap_width_usize = tap_layers.len() * self.config().hidden_size;
@@ -120,6 +120,7 @@ impl DFlash2DraftModel {
                     pending_taps.take(),
                     tap_width,
                     true,
+                    &mut scratch,
                 )?;
                 let tv = Instant::now();
                 let (next_tok, _, kept_tap) = verify_single_direct_or_mlx(
@@ -133,12 +134,22 @@ impl DFlash2DraftModel {
                     seen_tokens.as_ref(),
                     tap_width_usize,
                     false,
+                    &mut scratch,
                 )?;
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 committed_tokens.push(cur_tok);
                 ring.observe_token_ids(&[cur_tok]);
-                flush_pending_taps(self, model, backend, ring, kept_tap, tap_width, false)?;
+                flush_pending_taps(
+                    self,
+                    model,
+                    backend,
+                    ring,
+                    kept_tap,
+                    tap_width,
+                    false,
+                    &mut scratch,
+                )?;
                 commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
@@ -165,6 +176,7 @@ impl DFlash2DraftModel {
                 tap_width,
                 temp,
                 &uniforms,
+                &mut scratch,
             )?;
             let draft_step_secs = td.elapsed().as_secs_f64();
             draft_secs += draft_step_secs;
@@ -225,6 +237,8 @@ impl DFlash2DraftModel {
                 prng.as_mut(),
                 seen_tokens.as_ref(),
                 false,
+                false,
+                &mut scratch,
             )?;
             let accepted = verified.accepted_toks.len();
             let verify_step_secs = tv.elapsed().as_secs_f64();
@@ -257,7 +271,7 @@ impl DFlash2DraftModel {
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
             let commit_indices = &verified.node_indices[..keep];
-            pending_taps = commit_block_direct_or_mlx(
+            let (next_taps, _) = commit_block_direct_or_mlx(
                 model,
                 backend,
                 target_cache,
@@ -267,7 +281,11 @@ impl DFlash2DraftModel {
                 tap_width_usize,
                 tap_width,
                 true,
+                true,
+                None,
+                &mut scratch,
             )?;
+            pending_taps = next_taps;
             let mut committed_step = Vec::with_capacity(keep);
             committed_step.push(cur_tok);
             committed_step.extend_from_slice(&verified.accepted_toks[..emitted_drafts]);
@@ -286,8 +304,9 @@ impl DFlash2DraftModel {
             verify_steps += 1;
             proposed_drafts += active_props;
             accepted_drafts += accepted;
-            if verify_steps.is_multiple_of(32) {
+            if verify_steps.is_multiple_of(32) && target_cache.has_quest_bounds() {
                 sync_direct_qwen4()?;
+                scratch.invalidate_all();
                 target_cache.materialize_quest(backend)?;
             }
             cur_tok = verified.bonus_or_fix;
@@ -304,8 +323,10 @@ impl DFlash2DraftModel {
             pending_taps.take(),
             tap_width,
             false,
+            &mut scratch,
         )?;
         ring.materialize(backend)?;
+        drop(scratch);
         backend.synchronize()?;
         Ok(build_mtp_stats(
             num_props,

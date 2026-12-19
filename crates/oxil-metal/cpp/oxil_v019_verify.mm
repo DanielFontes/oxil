@@ -1,6 +1,7 @@
 #import "oxil_qwen4.hpp"
 #import "oxil_context.hpp"
 #import "oxil_qgemm.hpp"
+#import "shaders/dflash_1cb.hpp"
 #import "shaders/qgemm_m3.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 #import "shaders/qwen4_gdn.hpp"
@@ -177,6 +178,12 @@ void verify_coup2_apple9_apple10_compile(id<MTLDevice> dev) {
     }
   }
   compile_and_check_fns(
+      dev, build_dflash_1cb_source(true), "dflash_1cb_a9", 32u,
+      {"oxil_dflash_embed_block", "oxil_rmsnorm_bf16", "oxil_add_bf16",
+       "oxil_swiglu_split_bf16", "oxil_dflash_grouped_conv", "oxil_dflash_ctx_kv_scatter",
+       "oxil_dflash_qkv_prep", "oxil_dflash_ring_attn_p1", "oxil_dflash_ring_attn_p2",
+       "oxil_dflash_topk16_s1", "oxil_dflash_topk16_s2", "oxil_dflash_pair_scores"});
+  compile_and_check_fns(
       dev, kQgemmM4NaxSource, "qgemm_m4_nax_all22", 40u,
       {"oxil_qgemm_q4_nax_m4", "oxil_qgemm_q4_nax_m4_l16", "oxil_qgemm_q4_nax_m4_l32",
        "oxil_qgemm_q4_f16_nax_m4", "oxil_qgemm_q4_f16_nax_m4_l16", "oxil_qgemm_q4_f16_nax_m4_l32",
@@ -209,7 +216,7 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
       const auto o_nw = shb.alloc(b_nm), o_dw = shb.alloc(b_dw), o_ds = shb.alloc(b_ds);
       const auto o_db = shb.alloc(b_ds), o_uw = shb.alloc(b_uw), o_us = shb.alloc(b_us);
       const auto o_ub = shb.alloc(b_us), o_parts = shb.alloc(b_parts);
-      const auto o_xmma = shb.alloc(32ULL * 1024ULL * 2u), o_xun = shb.alloc(128u);
+      const auto o_xmma = shb.alloc(32ULL * 1024ULL * 2u), o_xun = shb.alloc(1024u);
       const auto o_ij = shb.alloc(std::uint64_t(L) * HC * 2u);
       const auto o_mx = shb.alloc(std::uint64_t(L) * H * 2u);
       const auto o_tap = shb.alloc(std::uint64_t(L) * H * 2u), o_or = shb.alloc(64u);
@@ -219,33 +226,35 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
       rng.fill_u8(arena, o_dw, b_dw); rng.fill_bf(arena, o_ds, b_ds / 2u, 0.04f); rng.fill_bf(arena, o_db, b_ds / 2u, 0.05f);
       rng.fill_u8(arena, o_uw, b_uw); rng.fill_bf(arena, o_us, b_us / 2u, 0.04f); rng.fill_bf(arena, o_ub, b_us / 2u, 0.05f);
 
-      Q4HcNormP np{L, H, HC, HC, 0u, 1u, 1e-6f, 0xFFFFFFFFu};
+      Q4HcNormP np{L, H, HC, HC, 0u, 3u, 1e-6f, 0xFFFFFFFFu};
       Q4HcFusedP fp{L, H, HC, 0u, 1u, 1u, 0u, 0u, -1, 0u, 0u, 1e-6f};
       stream.begin();
       stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_inject_norm", false));
       stream.set_buffer(arena.shared_ref(o_hin, b_hy), 0); stream.set_buffer(arena.shared_ref(o_hin, b_hy), 1);
       stream.set_buffer(arena.shared_ref(o_hin, b_hy), 2); stream.set_buffer(arena.shared_ref(o_nw, b_nm), 3);
       stream.set_buffer(arena.shared_ref(o_hout, b_hy), 4); stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 5);
-      stream.set_buffer(arena.shared_ref(o_or, 64u), 6); stream.set_bytes(&np, sizeof(np), 7);
+      stream.set_buffer(arena.shared_ref(o_or, 64u), 6); stream.set_buffer(arena.shared_ref(o_xun, 1024u), 7);
+      stream.set_bytes(&np, sizeof(np), 8);
       stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1)); stream.barrier();
 
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", false, bits, GS, bits, GS, use_l16));
       stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 0); stream.set_buffer(arena.shared_ref(o_dw, b_dw), 1);
       stream.set_buffer(arena.shared_ref(o_ds, b_ds), 2); stream.set_buffer(arena.shared_ref(o_db, b_ds), 3);
-      stream.set_buffer(arena.shared_ref(o_parts, b_parts), 4); stream.set_bytes(&fp, sizeof(fp), 5);
+      stream.set_buffer(arena.shared_ref(o_parts, b_parts), 4); stream.set_buffer(arena.shared_ref(o_xun, 1024u), 5);
+      stream.set_bytes(&fp, sizeof(fp), 6);
       stream.dispatch(MTLSizeMake(m_tiles, 9u, 16u), MTLSizeMake(128, 1, 1)); stream.barrier();
 
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", false, bits, GS, bits, GS, false));
       stream.set_buffer(arena.shared_ref(o_parts, b_parts), 0);
       stream.set_buffer(arena.shared_ref(o_xmma, 32ULL * 1024ULL * 2u), 1);
-      stream.set_buffer(arena.shared_ref(o_xun, 128u), 2);
+      stream.set_buffer(arena.shared_ref(o_xun, 1024u), 2);
       stream.set_buffer(arena.shared_ref(o_ij, std::uint64_t(L) * HC * 2u), 3);
       stream.set_bytes(&fp, sizeof(fp), 4);
       stream.dispatch(MTLSizeMake(1u, l_pad, 1u), MTLSizeMake(256, 1, 1)); stream.barrier();
 
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", false, bits, GS, bits, GS, use_l16));
       stream.set_buffer(arena.shared_ref(o_xmma, 32ULL * 1024ULL * 2u), 0);
-      stream.set_buffer(arena.shared_ref(o_xun, 128u), 1); stream.set_buffer(arena.shared_ref(o_uw, b_uw), 2);
+      stream.set_buffer(arena.shared_ref(o_xun, 1024u), 1); stream.set_buffer(arena.shared_ref(o_uw, b_uw), 2);
       stream.set_buffer(arena.shared_ref(o_us, b_us), 3); stream.set_buffer(arena.shared_ref(o_ub, b_us), 4);
       stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 5); stream.set_buffer(arena.shared_ref(o_hout, b_hy), 6);
       stream.set_buffer(arena.shared_ref(o_mx, std::uint64_t(L) * H * 2u), 7);
@@ -747,6 +756,8 @@ void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
 
 }  // namespace
 
+void verify_v019_qsa_mma_kernels(id<MTLDevice> dev);
+
 void oxil_metal_verify_v019_kernels() {
   @autoreleasepool {
     id<MTLDevice> dev = OxilContext::instance().device();
@@ -756,6 +767,7 @@ void oxil_metal_verify_v019_kernels() {
     verify_moe_3bucket_l16_parity(dev);
     verify_gdn_specialized_and_parallel_prep(dev);
     verify_qsa_score_blocks_l16_and_select_stress(dev);
+    verify_v019_qsa_mma_kernels(dev);
     verify_qgemm_uint4_unroll_and_dense_l16(dev);
   }
 }
