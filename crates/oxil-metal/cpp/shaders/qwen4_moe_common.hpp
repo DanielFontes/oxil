@@ -57,7 +57,7 @@ kernel void oxil_q4_moe_route_pack_256(
     uint lane [[thread_index_in_simdgroup]]) {
   const uint tid = sg * 32u + lane;
   const uint total = p.L * p.TOPK;
-  const uint rl_stride = p.NE + p.has_packed_sg;
+  const uint rl_stride = p.NE + ((p.has_packed_sg == 1u) ? 1u : 0u);
 
   threadgroup uint raw_exp[256];
   threadgroup float raw_w[256];
@@ -140,7 +140,7 @@ kernel void oxil_q4_moe_route_pack_256(
       for (uint j = 0u; j < p.TOPK; ++j) {
         raw_w[tok * p.TOPK + j] = act_ld(act_st(raw_w[tok * p.TOPK + j] * inv_w));
       }
-      sh_gate_out[tok] = (p.has_packed_sg != 0u) ? row[p.NE] : sh_gate_in[tok];
+      if (p.has_packed_sg != 2u) sh_gate_out[tok] = (p.has_packed_sg == 1u) ? row[p.NE] : sh_gate_in[tok];
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -229,7 +229,7 @@ kernel void oxil_q4_moe_route_pack(
     uint lane [[thread_index_in_simdgroup]]) {
   const uint tid = sg * 32u + lane;
   const uint total = p.L * p.TOPK;
-  const uint rl_stride = p.NE + p.has_packed_sg;
+  const uint rl_stride = p.NE + ((p.has_packed_sg == 1u) ? 1u : 0u);
 
   threadgroup float tg_vals[8 * 512];
   threadgroup uint raw_exp[256];
@@ -296,7 +296,7 @@ kernel void oxil_q4_moe_route_pack(
       for (uint j = 0u; j < p.TOPK; ++j) {
         raw_w[tok * p.TOPK + j] = act_ld(act_st(raw_w[tok * p.TOPK + j] * inv_w));
       }
-      sh_gate_out[tok] = (p.has_packed_sg != 0u) ? row[p.NE] : sh_gate_in[tok];
+      if (p.has_packed_sg != 2u) sh_gate_out[tok] = (p.has_packed_sg == 1u) ? row[p.NE] : sh_gate_in[tok];
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

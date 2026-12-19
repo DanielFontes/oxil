@@ -166,7 +166,13 @@ OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
   return *commit_m4;
 }
 
+OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
+  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true);
+  return *taps_m4;
+}
+
 void Qwen4Runtime::wait_commit() {
+  if (taps_m4) taps_m4->wait_and_check_committed();
   if (commit_m3) commit_m3->wait_and_check_committed();
   if (commit_m4) commit_m4->wait_and_check_committed();
   transient_res.clear_step();
@@ -186,6 +192,7 @@ void qwen4_begin_after_commit(OxilCommandStream& stream) {
   id<MTLEvent> m3_ev = nil;
   std::uint64_t m3_val = 0ULL;
   if (!stream.using_metal4()) {
+    if (rt.taps_m4) rt.taps_m4->wait_and_check_committed();
     if (rt.commit_m4) rt.commit_m4->wait_and_check_committed();
     if (rt.commit_m3) rt.commit_m3->pending_m3_event(&m3_ev, &m3_val);
   } else if (rt.commit_m3) {
@@ -202,8 +209,12 @@ void qwen4_wait_before_m4_commit(OxilCommandStream& stream) {
     std::lock_guard<std::mutex> lock(rt.mu);
     id<MTLSharedEvent> ev = nil;
     std::uint64_t val = 0ULL;
-    if (rt.commit_m4 && rt.commit_m4->pending_m4_event(&ev, &val)) {
+    // Wait ONLY on `taps_m4` (tiny ~15us gather) so `dflash_step` overlaps `commit_m4` (30 GDN + 10 QSA) on GPU!
+    if (rt.taps_m4 && rt.taps_m4->pending_m4_event(&ev, &val)) {
       stream.wait_for_m4_event(ev, val);
+    } else if (rt.commit_m4 && rt.commit_m4->pending_m4_event(&ev, &val)) {
+      // Fallback if commit_m4 did not split taps_m4 (no taps gather was needed, or taps stayed in commit_m4).
+      (void)ev; (void)val;
     }
   }
 #else
@@ -284,6 +295,7 @@ void Qwen4Runtime::attach_transient_residency(
   if (kick_m4) kick_m4->collect_internal_buffers(stable);
   if (body_m4) body_m4->collect_internal_buffers(stable);
   if (commit_m4) commit_m4->collect_internal_buffers(stable);
+  if (taps_m4) taps_m4->collect_internal_buffers(stable);
   for (const auto& lc : caches) {
     push_raw(stable, lc.gdn_state_buf);
     push_raw(stable, lc.gdn_conv_buf);
@@ -349,12 +361,18 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       }
       if (idx != i) needs_compact = true;
     }
+    if (hidden_out_buf != 0ULL && (rt.snap.final_hyper.mtl_buf == 0ULL || rt.snap.HC == 0u)) {
+      throw std::invalid_argument(
+          "oxil_metal_qwen4_commit_step hidden_out_buf requires arena-owned final_hyper");
+    }
     // Consume the snapshot generation up front so double-commit or partial failure cannot reuse it.
     rt.snap.gen = 0ULL;
     rt.ensure_plan_pinned(plan);
 
     const bool f16 = rt.snap.act_is_f16;
     const bool used_alt = needs_compact;
+    const bool do_taps_gather = (rt.snap.total_taps > 0u) && (taps_out_buf != 0ULL || used_alt);
+    const bool do_hidden_gather = (hidden_out_buf != 0ULL);
 
     const auto& ctx = OxilContext::instance();
     const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
@@ -363,11 +381,13 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     OxilCommandStream& stream = async_commit
         ? (use_m4 ? rt.ensure_commit_m4() : rt.ensure_commit_m3())
         : rt.ensure_body(use_m4);
+    const bool split_taps_m4 = async_commit && stream.using_metal4() && (do_taps_gather || do_hidden_gather);
+    OxilCommandStream* taps_s = split_taps_m4 ? &rt.ensure_taps_m4() : nullptr;
     struct StreamGuard {
       OxilCommandStream* s;
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
-    } stream_guard{&stream};
+    } stream_guard{&stream}, taps_guard{taps_s};
     if (stream.using_metal4() && scratch_stable) {
       rt.pinned_scratch_bufs[0] = taps_out_buf;
       rt.pinned_scratch_bufs[1] = hidden_out_buf;
@@ -375,8 +395,52 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       rt.pinned_scratch_bufs[0] = 0ULL;
       rt.pinned_scratch_bufs[1] = 0ULL;
     }
+    if (taps_s) taps_s->begin(false);
     stream.begin(async_commit && !stream.using_metal4());
-    rt.attach_transient_residency(stream, nullptr, caches, taps_out_buf, hidden_out_buf, 0ULL, 0ULL);
+    rt.attach_transient_residency(
+        taps_s ? *taps_s : stream, taps_s ? &stream : nullptr,
+        caches, taps_out_buf, hidden_out_buf, 0ULL, 0ULL);
+
+    // Gather kept taps + MTP hiddens FIRST into `taps_m4` (if async M4) so `dflash_step` can start in ~15us
+    // while ALL 30 GDN + 10 QSA + PLE commits execute concurrently in `commit_m4`!
+    id<MTLComputePipelineState> gather_pso = nil;
+    auto get_gather_pso = [&]() -> id<MTLComputePipelineState> {
+      if (!gather_pso) {
+        gather_pso = OxilContext::instance().get_pipeline(
+            "oxil_q4_gather_taps_l16", kQ4GatherTapsSrc, "oxil_q4_gather_taps", 31u);
+      }
+      return gather_pso;
+    };
+    OxilCommandStream& gather_stream = taps_s ? *taps_s : stream;
+    BufRef final_taps = rt.snap.taps_out;
+    if (do_taps_gather) {
+      const BufRef dst_taps = (taps_out_buf != 0ULL)
+          ? BufRef{taps_out_buf, taps_out_off, 0}
+          : rt.snap.taps_kept;
+      const std::uint32_t w = rt.snap.total_taps * rt.snap.H;
+      Q4GatherTapsParams gtp{w, keep, {}};
+      for (std::uint32_t i = 0; i < keep; ++i) gtp.commit_idx[i] = commit_indices[i];
+      gather_stream.set_pipeline(get_gather_pso());
+      gather_stream.set_buffer(rt.snap.taps_out, 0);
+      gather_stream.set_buffer(dst_taps, 1);
+      gather_stream.set_bytes(&gtp, sizeof(gtp), 2);
+      gather_stream.dispatch(MTLSizeMake((w + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
+      final_taps = dst_taps;
+    }
+    if (do_hidden_gather) {
+      const std::uint32_t hw = rt.snap.HC * rt.snap.H;
+      Q4GatherTapsParams ghp{hw, keep, {}};
+      for (std::uint32_t i = 0; i < keep; ++i) ghp.commit_idx[i] = commit_indices[i];
+      gather_stream.set_pipeline(get_gather_pso());
+      gather_stream.set_buffer(rt.snap.final_hyper, 0);
+      gather_stream.set_buffer(BufRef{hidden_out_buf, hidden_out_off, 0}, 1);
+      gather_stream.set_bytes(&ghp, sizeof(ghp), 2);
+      gather_stream.dispatch(MTLSizeMake((hw + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
+    }
+    if (taps_s) {
+      taps_s->commit();
+      taps_guard.armed = false;
+    }
 
     // Dispatch ALL 30 GDN state/conv commits + PLE commit + 10 QSA compact/pool CONCURRENTLY in 1 CB!
     for (std::uint32_t li = 0; li < n_layers; ++li) {
@@ -444,45 +508,6 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
         stream.set_bytes(&pool_p, sizeof(pool_p), 4);
         stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
       }
-    }
-
-    // Gather kept taps and optional kept MTP hiddens into caller-owned buffers in the SAME commit CB!
-    id<MTLComputePipelineState> gather_pso = nil;
-    auto get_gather_pso = [&]() -> id<MTLComputePipelineState> {
-      if (!gather_pso) {
-        gather_pso = OxilContext::instance().get_pipeline(
-            "oxil_q4_gather_taps_l16", kQ4GatherTapsSrc, "oxil_q4_gather_taps", 31u);
-      }
-      return gather_pso;
-    };
-    BufRef final_taps = rt.snap.taps_out;
-    if (rt.snap.total_taps > 0u && (taps_out_buf != 0ULL || used_alt)) {
-      const BufRef dst_taps = (taps_out_buf != 0ULL)
-          ? BufRef{taps_out_buf, taps_out_off, 0}
-          : rt.snap.taps_kept;
-      const std::uint32_t w = rt.snap.total_taps * rt.snap.H;
-      Q4GatherTapsParams gtp{w, keep, {}};
-      for (std::uint32_t i = 0; i < keep; ++i) gtp.commit_idx[i] = commit_indices[i];
-      stream.set_pipeline(get_gather_pso());
-      stream.set_buffer(rt.snap.taps_out, 0);
-      stream.set_buffer(dst_taps, 1);
-      stream.set_bytes(&gtp, sizeof(gtp), 2);
-      stream.dispatch(MTLSizeMake((w + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
-      final_taps = dst_taps;
-    }
-    if (hidden_out_buf != 0ULL) {
-      if (rt.snap.final_hyper.mtl_buf == 0ULL || rt.snap.HC == 0u) {
-        throw std::invalid_argument(
-            "oxil_metal_qwen4_commit_step hidden_out_buf requires arena-owned final_hyper");
-      }
-      const std::uint32_t hw = rt.snap.HC * rt.snap.H;
-      Q4GatherTapsParams ghp{hw, keep, {}};
-      for (std::uint32_t i = 0; i < keep; ++i) ghp.commit_idx[i] = commit_indices[i];
-      stream.set_pipeline(get_gather_pso());
-      stream.set_buffer(rt.snap.final_hyper, 0);
-      stream.set_buffer(BufRef{hidden_out_buf, hidden_out_off, 0}, 1);
-      stream.set_bytes(&ghp, sizeof(ghp), 2);
-      stream.dispatch(MTLSizeMake((hw + 255u) / 256u, keep, 1), MTLSizeMake(256, 1, 1));
     }
 
     if (async_commit) {

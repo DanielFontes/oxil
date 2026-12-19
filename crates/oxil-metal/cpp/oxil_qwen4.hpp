@@ -162,6 +162,7 @@ struct Qwen4Runtime {
   std::unique_ptr<OxilCommandStream> kick_m4;
   std::unique_ptr<OxilCommandStream> body_m4;
   std::unique_ptr<OxilCommandStream> commit_m4;
+  std::unique_ptr<OxilCommandStream> taps_m4;
   std::uint64_t pinned_embed = 0;
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_n_layers = 0;
@@ -177,6 +178,7 @@ struct Qwen4Runtime {
   OxilCommandStream& ensure_body(bool prefer_metal4);
   OxilCommandStream& ensure_commit_m3();
   OxilCommandStream& ensure_commit_m4();
+  OxilCommandStream& ensure_taps_m4();
   void wait_commit();
   void ensure_plan_pinned(const Qwen4PlanDesc& plan);
   void attach_transient_residency(

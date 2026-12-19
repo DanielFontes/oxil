@@ -496,7 +496,16 @@ void encode_q4_moe_block(
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
   }
-  encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_moe && r_non_fitq);
+  const bool split_packed_sg = m.has_packed_sg && r_non_fitq && L >= 3u
+      && (m.num_experts == 256u) && (m.router.out_features == 257u)
+      && ((m.router.bits == 0u) || (m.router.group_size > 0u && (H % m.router.group_size) == 0u));
+  if (split_packed_sg) {
+    DFlashLinearDesc router_only = m.router;
+    router_only.out_features = m.num_experts;
+    encode_q4_linear(stream, arena, router_only, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_moe);
+  } else {
+    encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_moe && r_non_fitq);
+  }
   if (!m.has_packed_sg) {
     if (!r_non_fitq) stream.barrier();
     encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc, f16, f16, prescale_moe && sg_non_fitq);
@@ -520,8 +529,9 @@ void encode_q4_moe_block(
   };
   const std::uint32_t gu_q4 = (fast_bits(br) && fast_bits(bs) && (H & 255u) == 0u) ? 1u : 0u;
   const std::uint32_t dn_q4 = (fast_bits(dbr) && fast_bits(dbs) && (m.intermediate_size & 511u) == 0u) ? 1u : 0u;
+  const std::uint32_t packed_sg_mode = split_packed_sg ? 2u : (m.has_packed_sg ? 1u : 0u);
   Q4MoeParams mp{
-      L, H, m.intermediate_size, m.num_experts, m.top_k, m.has_packed_sg ? 1u : 0u,
+      L, H, m.intermediate_size, m.num_experts, m.top_k, packed_sg_mode,
       m.rt_gate_up.is_f16 ? 1u : 0u, m.sh_gate_up.is_f16 ? 1u : 0u,
       m.norm_topk_prob ? 1u : 0u, gu_q4, dn_q4, separate_shared ? 1u : 0u};
   const BufRef rt_gu_w{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0};
@@ -543,6 +553,22 @@ void encode_q4_moe_block(
   stream.set_bytes(&mp, sizeof(mp), 8);
   stream.set_buffer(sc.moe_meta_b16, 9);
   stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+  if (split_packed_sg) {
+    // Run the 257th row (`shared_expert_gate`) in 1 TG CONCURRENTLY with `route_pack_256` (1 TG):
+    // cuts `m.router` from 33 TGs (2 waves on 32-core Max) to 32 TGs exact (1 wave) across all 40 layers!
+    DFlashLinearDesc sh_row = m.router;
+    sh_row.out_features = 1u;
+    const std::uint64_t w_row_b = (m.router.bits == 0u)
+        ? (static_cast<std::uint64_t>(H) * 2ULL)
+        : (static_cast<std::uint64_t>(H) * static_cast<std::uint64_t>(m.router.bits) / 8ULL);
+    sh_row.w_off += static_cast<std::uint64_t>(m.num_experts) * w_row_b;
+    if (m.router.bits > 0u) {
+      const std::uint64_t sb_row_b = static_cast<std::uint64_t>(H / m.router.group_size) * 2ULL;
+      sh_row.s_off += static_cast<std::uint64_t>(m.num_experts) * sb_row_b;
+      sh_row.b_off += static_cast<std::uint64_t>(m.num_experts) * sb_row_b;
+    }
+    encode_q4_linear(stream, arena, sh_row, sc.mixed_in, sc.moe_sh_out, L, sc, f16, f16, prescale_moe);
+  }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeRoute);
 

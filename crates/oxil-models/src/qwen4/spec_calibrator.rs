@@ -304,7 +304,9 @@ fn unique_experts(l: usize) -> f64 {
 
 fn narrow_scale(l: usize) -> f64 {
     let u8 = unique_experts(8);
-    0.68_f64 + 0.32_f64 * (unique_experts(l.clamp(1, 8)) / u8)
+    // Dense MMA (`BM=8`: HC, GDN, QSA, router, lm_head, shared expert) is ~80% of verify latency;
+    // only routed MoE (~20%) scales with unique experts across `L = 1..=8`.
+    0.80_f64 + 0.20_f64 * (unique_experts(l.clamp(1, 8)) / u8)
 }
 
 fn wide_scale(l: usize) -> f64 {

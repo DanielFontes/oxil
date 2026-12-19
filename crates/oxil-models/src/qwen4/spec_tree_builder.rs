@@ -20,7 +20,7 @@ const MAX_TREE_NODES: usize = 16;
 pub(super) const MAX_CHILDREN: usize = 4;
 pub(super) const MIN_SLOT_SCORE: f32 = 0.008;
 const WIDE_SWITCH_HYSTERESIS: f64 = 1.02;
-const NARROW_SHRINK_HYSTERESIS: f64 = 1.03;
+const NARROW_SHRINK_HYSTERESIS: f64 = 1.05;
 
 /// Per-node verification and calibration metadata aligned with [`SpecTreePlan::tokens`].
 #[derive(Debug, Clone)]
