@@ -1,6 +1,6 @@
 # Why I Put a Direct Metal 3/4 Decode Engine Behind libmlx for 1M-Context Local Coding Agents
 
-Repository: https://github.com/zach0028/oxil
+Website & Benchmarks: https://oxil.dev · Community Reports: https://oxil.dev/community · Repository: https://github.com/zach0028/oxil
 
 OXIL is an Apache-2.0 Rust inference server I built for Apple Silicon, focused on running 40-layer Qwen4 35B-A3B MoE coding agents at 500K to 1M tokens on the Mac already sitting on your desk.
 In v0.1.8, prefill, vision, and 1M-token KV/NVMe storage stay on `libmlx`, while the entire decode loop moves onto a standalone zero-copy Metal 3/4 engine (`crates/oxil-metal`).
