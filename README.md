@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Low-level LLM &amp; VLM inference engine pushing Apple Silicon to its limits.</strong><br />
-  Written in Rust + C++20 over <code>libmlx</code> with hand-written Metal kernels.
+  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M5).
 </p>
 
 <div align="center">
@@ -18,8 +18,16 @@ English | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-T
 </div>
 
 <p align="center">
+  <a href="https://oxil.dev"><strong>oxil.dev</strong></a> ·
+  <a href="https://oxil.dev/benchmarks">Interactive Benchmarks</a> ·
+  <a href="https://oxil.dev/compatibility">Mac Compatibility</a> ·
+  <a href="https://oxil.dev/community">Community Reports</a> ·
+  <a href="https://huggingface.co/oxil-engine">Hugging Face</a>
+</p>
+
+<p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#quality--verification">Quality &amp; HumanEval</a> ·
+  <a href="#quality--verification">Verification</a> ·
   <a href="#latency--cold-resume">Latency</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quickstart">Quickstart</a> ·
@@ -502,4 +510,4 @@ Runs `cargo fmt --check`, `./scripts/check_line_limits.sh` (warns `> 400`, block
   2. Multi-architecture support (`Qwen3`, `Llama`, `DeepSeek` MLA) — see [Adding a New Model Architecture](CONTRIBUTING.md#adding-a-new-model-architecture).
   3. Lightweight QSA-only persistence for `< 1K` intermediate chat turns so interleaved multi-turn conversations maintain an unbroken `ExactPrefixBoundary` SSD chain across cold restarts.
   4. Full `HumanEval+` (EvalPlus extended test suite) harness integration.
-- **Docs**: [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md) · [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [ADR 0003: FITQ Trellis Engine](docs/adr/0003-universal-fitq-trellis-engine.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)
+- **Website & Docs**: [oxil.dev](https://oxil.dev) · [Benchmarks](https://oxil.dev/benchmarks) · [Mac Compatibility](https://oxil.dev/compatibility) · [Community Reports](https://oxil.dev/community) · [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md) · [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [ADR 0003: FITQ Trellis Engine](docs/adr/0003-universal-fitq-trellis-engine.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)

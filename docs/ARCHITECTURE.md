@@ -1,6 +1,6 @@
 # OXIL Architecture & Metal Engineering Guide
 
-`oxil` is a low-level Rust + C++20 + custom Metal inference engine built directly over Apple Silicon's `libmlx` for hybrid MoE LLM & VLM architectures (`Qwen4-35B-A3B` in `v0.1`).
+`oxil` ([oxil.dev](https://oxil.dev)) is a low-level Rust + Direct Metal 4 inference engine for Apple Silicon (`Qwen4-35B-A3B` and `Mistral 5 Nano 95B-A7B` as of `v0.1.9`). See [Direct Metal 3/4 Engine Notes](DIRECT_METAL_ENGINE.md) for the current Metal 4 runtime and [oxil.dev/benchmarks](https://oxil.dev/benchmarks) for live reproducible numbers.
 
 ---
 
