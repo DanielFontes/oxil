@@ -184,7 +184,7 @@ UnivEngineImpl::~UnivEngineImpl() {
     stream.reset();
     res_cache.clear();
     arena.reset();
-    kv_caches.clear();
+    slots.clear();
     dflash.layers.clear();
     dflash.tap_buf = nil;
     attn_partial_out = nil;
@@ -257,54 +257,6 @@ void compile_univ_psos(UnivEngineImpl& eng) {
   ctx.flush_binary_archive();
 }
 
-void UnivEngineImpl::ensure_kv_capacity(std::uint32_t needed_pos) {
-  id<MTLDevice> dev = OxilContext::instance().device();
-  const std::size_t n_blks = head_dim >> 5u;
-  const std::size_t kv_head_bytes =
-      (kv_mode == 0u) ? (std::size_t(head_dim) * 2u) : ((head_dim >> 1u) + n_blks * 2u);
-  bool grew = false;
-  for (std::uint32_t li = 0u; li < num_layers; ++li) {
-    auto& kv = kv_caches[li];
-    const auto& ly = layers[li];
-    const std::uint32_t req = ly.is_sliding ? (ly.sliding_window + sliding_slack) : needed_pos;
-    if (kv.cap >= req && kv.k_buf != nil) continue;
-    std::uint32_t new_cap = kv.cap == 0u ? 4096u : kv.cap;
-    if (ly.is_sliding) {
-      new_cap = 1024u;
-      while (new_cap < req) new_cap <<= 1u;
-    } else {
-      while (new_cap < req) {
-        new_cap = (new_cap < 65536u) ? (new_cap * 2u) : (new_cap + 65536u);
-      }
-    }
-    const std::size_t new_bytes = std::size_t(num_kv_heads) * std::size_t(new_cap) * kv_head_bytes;
-    id<MTLBuffer> nk = [dev newBufferWithLength:new_bytes options:MTLResourceStorageModeShared];
-    id<MTLBuffer> nv = [dev newBufferWithLength:new_bytes options:MTLResourceStorageModeShared];
-    if (!nk || !nv) throw std::runtime_error("oxil-metal univ: KV cache allocation failed");
-    if (kv.k_buf != nil && kv.cap > 0u && !ly.is_sliding) {
-      const std::size_t old_stride = std::size_t(kv.cap) * kv_head_bytes;
-      const std::size_t new_stride = std::size_t(new_cap) * kv_head_bytes;
-      const std::size_t copy_bytes = std::size_t(std::min(kv.cap, kv_pos)) * kv_head_bytes;
-      for (std::uint32_t h = 0u; h < num_kv_heads; ++h) {
-        std::memcpy(
-            static_cast<char*>(nk.contents) + h * new_stride,
-            static_cast<const char*>(kv.k_buf.contents) + h * old_stride,
-            copy_bytes);
-        std::memcpy(
-            static_cast<char*>(nv.contents) + h * new_stride,
-            static_cast<const char*>(kv.v_buf.contents) + h * old_stride,
-            copy_bytes);
-      }
-    }
-    kv.k_buf = nk;
-    kv.v_buf = nv;
-    kv.cap = new_cap;
-    kv.is_sliding = ly.is_sliding;
-    grew = true;
-  }
-  if (grew) res_cache.clear();
-}
-
 void UnivEngineImpl::ensure_attn_partials(std::uint32_t m, std::uint32_t splits) {
   if (splits <= 1u) return;
   if (attn_partial_out != nil && attn_partial_cap_m >= m && attn_partial_cap_splits >= splits) {
@@ -313,11 +265,14 @@ void UnivEngineImpl::ensure_attn_partials(std::uint32_t m, std::uint32_t splits)
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::uint32_t cm = std::max(m, std::max(attn_partial_cap_m, 16u));
   const std::uint32_t cs = std::max(splits, std::max(attn_partial_cap_splits, 32u));
-  const std::size_t slots = std::size_t(cm) * std::size_t(num_heads) * std::size_t(cs);
-  attn_partial_out = [dev newBufferWithLength:slots * std::size_t(head_dim) * 4u
+  const std::size_t row_po = ((std::size_t(num_heads) * cs * head_dim * 4u) + 255u) & ~std::size_t(255u);
+  const std::size_t row_ml = ((std::size_t(num_heads) * cs * 4u) + 255u) & ~std::size_t(255u);
+  attn_partial_out = [dev newBufferWithLength:std::size_t(cm) * row_po
                                       options:MTLResourceStorageModePrivate];
-  attn_partial_m = [dev newBufferWithLength:slots * 4u options:MTLResourceStorageModePrivate];
-  attn_partial_l = [dev newBufferWithLength:slots * 4u options:MTLResourceStorageModePrivate];
+  attn_partial_m = [dev newBufferWithLength:std::size_t(cm) * row_ml
+                                    options:MTLResourceStorageModePrivate];
+  attn_partial_l = [dev newBufferWithLength:std::size_t(cm) * row_ml
+                                    options:MTLResourceStorageModePrivate];
   attn_partial_cap_m = cm;
   attn_partial_cap_splits = cs;
   res_cache.clear();
@@ -343,32 +298,19 @@ void UnivEngineImpl::ensure_tap_buf(std::uint32_t m) {
   res_cache.clear();
 }
 
-void UnivEngineImpl::attach_residency(bool include_dflash) {
-  (void)include_dflash;
-  std::vector<id<MTLBuffer>> stable;
-  stable.reserve(kv_caches.size() * 2u + 32u);
-  stable.push_back(arena->private_buf());
-  stable.push_back(arena->shared_buf());
-  stream->collect_internal_buffers(stable);
-  if (tok_ids_buf) stable.push_back(tok_ids_buf);
-  if (logits_bf16_buf) stable.push_back(logits_bf16_buf);
-  if (logits_f32_buf) stable.push_back(logits_f32_buf);
-  if (attn_partial_out) stable.push_back(attn_partial_out);
-  if (attn_partial_m) stable.push_back(attn_partial_m);
-  if (attn_partial_l) stable.push_back(attn_partial_l);
-  for (const auto& kv : kv_caches) {
-    if (kv.k_buf) stable.push_back(kv.k_buf);
-    if (kv.v_buf) stable.push_back(kv.v_buf);
+void UnivEngineImpl::ensure_logits_buf(std::uint32_t rows) {
+  if (logits_bf16_buf != nil && logits_f32_buf != nil && logits_cap_rows >= rows) return;
+  id<MTLDevice> dev = OxilContext::instance().device();
+  const std::uint32_t cap = std::max(rows, std::max(logits_cap_rows, 16u));
+  logits_bf16_buf = [dev newBufferWithLength:std::size_t(cap) * vocab_size * 2u
+                                     options:MTLResourceStorageModePrivate];
+  logits_f32_buf = [dev newBufferWithLength:std::size_t(cap) * vocab_size * 4u
+                                    options:MTLResourceStorageModeShared];
+  if (!logits_bf16_buf || !logits_f32_buf) {
+    throw std::runtime_error("oxil-metal univ: logits scratch allocation failed");
   }
-  if (dflash.enabled) {
-    if (dflash.tap_buf) stable.push_back(dflash.tap_buf);
-    for (const auto& ly : dflash.layers) {
-      if (ly.ring_k) stable.push_back(ly.ring_k);
-      if (ly.ring_v) stable.push_back(ly.ring_v);
-    }
-  }
-  std::vector<id<MTLBuffer>> step;
-  res_cache.attach(*stream, nullptr, stable, step, "oxil.univ");
+  logits_cap_rows = cap;
+  res_cache.clear();
 }
 
 std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
@@ -428,6 +370,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       gl.sliding_window = ld.sliding_window;
       gl.is_sliding = ld.is_sliding;
       gl.has_rope = ld.has_rope;
+      if (gl.is_sliding) eng->has_sliding_layers = true;
       eng->layers.push_back(gl);
     }
 
@@ -467,8 +410,6 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
         df.selector_cb_is_f16 = d.selector_pred_cb.is_f16;
       }
       df.layers.reserve(d.layers.size());
-      const std::size_t ring_bytes =
-          std::size_t(d.n_kv) * std::size_t(d.max_ctx) * std::size_t(d.head_dim) * 2u;
       for (const auto& l : d.layers) {
         UnivDfGpuLayer gl;
         gl.input_norm = map_norm(eng->shards, dev, l.input_norm, d.hidden_size);
@@ -496,25 +437,21 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
               gl.mlp_conv_base_s0, gl.mlp_conv_base_s1);
           gl.mlp_conv_proj = map_linear(eng->shards, dev, l.mlp_conv_proj);
         }
-        gl.ring_k = [dev newBufferWithLength:ring_bytes options:MTLResourceStorageModePrivate];
-        gl.ring_v = [dev newBufferWithLength:ring_bytes options:MTLResourceStorageModePrivate];
         df.layers.push_back(gl);
       }
     }
 
     ctx.commit_weight_residency();
-    eng->kv_caches.resize(eng->num_layers);
     eng->prefer_metal4 = ctx.caps().has_metal4_queue;
     eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
 
-    // 192 MiB private scratch arena covers M<=256 prefill chunks for H=6656, I=19968 cleanly!
+    // 192 MiB private scratch arena covers M<=256 prefill chunks & B<=32 continuous batching cleanly!
     const std::uint64_t arena_bytes = 192ULL << 20;
     eng->arena = std::make_unique<OxilArena>(dev, arena_bytes, 64ULL << 10);
-    eng->logits_bf16_buf = [dev newBufferWithLength:std::size_t(16u) * eng->vocab_size * 2u
-                                            options:MTLResourceStorageModePrivate];
-    eng->logits_f32_buf = [dev newBufferWithLength:std::size_t(16u) * eng->vocab_size * 4u
-                                           options:MTLResourceStorageModeShared];
-    eng->ensure_kv_capacity(4096u);
+    eng->ensure_logits_buf(16u);
+    eng->slots.emplace(0u, eng->alloc_slot(0u, 4096u, eng->dflash.enabled));
+    eng->active_slot_id = 0u;
+    eng->next_slot_id = 1u;
     eng->ensure_tok_buf(512u);
     if (eng->dflash.enabled) eng->ensure_tap_buf(512u);
     compile_univ_psos(*eng);
@@ -534,53 +471,26 @@ void oxil_metal_univ_destroy(std::uint64_t handle) {
 
 void oxil_metal_univ_reset(std::uint64_t handle) {
   auto& eng = require_univ_engine(handle);
-  eng.kv_pos = 0u;
-  eng.dflash.ctx_len = 0u;
-  eng.dflash.write_head = 0u;
-  eng.dflash.ctx_pos = 0;
-  eng.dflash.last_tap_tokens = 0u;
+  std::lock_guard<std::mutex> lk(eng.mu);
+  eng.reset_slot_locked(eng.active_slot(), false);
 }
 
 void oxil_metal_univ_truncate(std::uint64_t handle, std::uint32_t keep_pos) {
   auto& eng = require_univ_engine(handle);
-  if (keep_pos >= eng.kv_pos) return;
-  const std::uint32_t dropped = eng.kv_pos - keep_pos;
-  bool has_sliding = false;
-  for (const auto& ly : eng.layers) {
-    if (ly.is_sliding) { has_sliding = true; break; }
-  }
-  if (has_sliding && dropped > eng.sliding_slack) {
-    // Sliding ring slots beyond slack may have been overwritten; caller will re-prefill cleanly.
-    oxil_metal_univ_reset(handle);
-    return;
-  }
-  eng.kv_pos = keep_pos;
-  if (eng.dflash.enabled) {
-    if (dropped <= eng.dflash.ctx_len) {
-      eng.dflash.ctx_len -= dropped;
-      eng.dflash.write_head = (eng.dflash.write_head + eng.dflash.max_ctx - (dropped % eng.dflash.max_ctx))
-                              % eng.dflash.max_ctx;
-      eng.dflash.ctx_pos -= static_cast<std::int32_t>(dropped);
-    } else {
-      eng.dflash.ctx_len = 0u;
-      eng.dflash.write_head = 0u;
-      eng.dflash.ctx_pos = 0;
-    }
-  }
+  std::lock_guard<std::mutex> lk(eng.mu);
+  eng.truncate_slot_locked(eng.active_slot(), keep_pos);
 }
 
 std::uint32_t oxil_metal_univ_kv_pos(std::uint64_t handle) {
-  return require_univ_engine(handle).kv_pos;
+  auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
+  return eng.active_slot().kv_pos;
 }
 
 std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle) {
-  const auto& eng = require_univ_engine(handle);
-  std::uint64_t tot = 0u;
-  for (const auto& kv : eng.kv_caches) {
-    if (kv.k_buf) tot += kv.k_buf.length;
-    if (kv.v_buf) tot += kv.v_buf.length;
-  }
-  return tot;
+  auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
+  return eng.total_kv_bytes_locked();
 }
 
 bool oxil_metal_univ_selftest() {

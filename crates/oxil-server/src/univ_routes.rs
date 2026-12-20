@@ -1,5 +1,6 @@
 //! Pure Direct Metal 4 HTTP router for Universal Transformer models (`Muse Glimmer`, `Llama`,
-//! `Qwen2/3`, `Gemma2/3`, `Mistral`) + companion `DFlash2`.
+//! `Qwen2/3`, `Gemma2/3`, `Mistral`) + companion `DFlash2`, multi-slot `HotSessionPool`, and
+//! `B = 1..32` continuous batching.
 //!
 //! Serves `/health`, `/v1/models`, `POST /v1/chat/completions` (OpenAI JSON + SSE + tools),
 //! `POST /v1/messages` (Anthropic Claude Code JSON + SSE + thinking + tools), and
@@ -9,7 +10,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::middleware;
@@ -22,8 +23,8 @@ use oxil_engine::{
     current_phys_footprint,
 };
 use oxil_models::{
-    AudioEnrichOptions, ReasoningEffort, UnivStreamEvent, UniversalGenOutcome, UniversalGenParams,
-    UniversalModel,
+    AudioEnrichOptions, ReasoningEffort, UnivHotPoolConfig, UnivSessionManager, UnivStreamEvent,
+    UniversalGenOutcome, UniversalGenParams, UniversalModel,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -46,8 +47,10 @@ use crate::schema::{
     OpenAiToolCallDelta, OpenAiToolCallOut, OpenAiUsage, PromptTokensDetails, StopParam,
 };
 use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_timestamp_secs};
+use crate::univ_batch::{UnivBatchEvent, UnivBatchWorker};
 
-/// Shared runtime state for a Universal Direct Metal 4 HTTP server.
+/// Shared runtime state for a Universal Direct Metal 4 HTTP server with multi-slot
+/// `HotSessionPool` and `B = 1..32` continuous batching.
 pub struct UniversalAppState {
     /// Model display ID (checkpoint directory basename).
     pub model_id: String,
@@ -61,8 +64,10 @@ pub struct UniversalAppState {
     pub kv_mode: String,
     /// Whether companion `DFlash2` drafter is loaded.
     pub dflash_loaded: bool,
-    /// Protected GPU model instance (serialized per-request on a dedicated blocking pool).
-    pub model: Arc<Mutex<UniversalModel>>,
+    /// Multi-slot `HotSessionPool` (`1..4` RAM slots + `Esc` rewind + `HotFork` + `parked_side`).
+    pub sessions: Arc<UnivSessionManager>,
+    /// Dedicated continuous-batching worker (`B = 1` DFlash2 fast path + `B = 2..32` lockstep).
+    pub batch: UnivBatchWorker,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted.
@@ -83,7 +88,8 @@ pub fn build_universal_router(state: Arc<UniversalAppState>) -> Router {
         .with_state(state)
 }
 
-/// Loads a Universal Direct Metal 4 checkpoint (+ optional `DFlash2` drafter) and serves HTTP.
+/// Loads a Universal Direct Metal 4 checkpoint (+ optional `DFlash2` drafter) and serves HTTP
+/// with multi-slot `HotSessionPool` and `B = 1..32` continuous batching.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_universal(
     model_dir: &Path,
@@ -92,15 +98,22 @@ pub async fn serve_universal(
     port: u16,
     kv_tq4: bool,
     allow_local_media: bool,
+    max_batch_size: usize,
+    pool_cfg: UnivHotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
-    let model = UniversalModel::load(model_dir, dflash_dir, kv_tq4)?;
+    let model = Arc::new(UniversalModel::load(model_dir, dflash_dir, kv_tq4)?);
     let model_id = model.config.model_id.clone();
     let architecture = model.config.family.as_str().to_owned();
     let max_context_tokens = model.config.max_position_embeddings;
     let decode_backend = UniversalModel::decode_backend_tag().to_owned();
     let kv_mode = model.kv_mode_label().to_owned();
     let dflash_loaded = model.dflash_loaded();
+    let load_secs = model.load_secs();
+
+    let sessions = Arc::new(UnivSessionManager::new(model, pool_cfg));
+    let batch = UnivBatchWorker::spawn(Arc::clone(&sessions), max_batch_size)?;
+    let eff_batch = batch.stats().max_batch_size;
 
     info!(
         model = %model_id,
@@ -108,8 +121,10 @@ pub async fn serve_universal(
         backend = %decode_backend,
         kv = %kv_mode,
         dflash = dflash_loaded,
-        load_secs = format!("{:.2}", model.load_secs()),
-        "Universal Direct Metal 4 model loaded (zero libmlx)"
+        max_batch_size = eff_batch,
+        hot_slots = pool_cfg.max_slots,
+        load_secs = format!("{load_secs:.2}"),
+        "Universal Direct Metal 4 model loaded (zero libmlx, continuous batching enabled)"
     );
 
     let state = Arc::new(UniversalAppState {
@@ -119,7 +134,8 @@ pub async fn serve_universal(
         decode_backend,
         kv_mode,
         dflash_loaded,
-        model: Arc::new(Mutex::new(model)),
+        sessions,
+        batch,
         defaults,
         allow_local_media,
     });
@@ -159,7 +175,8 @@ fn log_univ_telemetry(endpoint: &str, arch: &str, out: &UniversalGenOutcome) {
 }
 
 async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value> {
-    let kv_bytes = state.model.try_lock().map_or(0, |m| m.kv_cache_bytes());
+    let pool = state.sessions.pool_stats();
+    let batch = state.batch.stats();
     let phys = current_phys_footprint().as_bytes();
     Json(json!({
         "status": "ok",
@@ -174,7 +191,13 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "max_context_tokens": state.max_context_tokens,
         "phys_footprint_bytes": phys,
         "gpu_active_bytes": phys,
-        "kv_cache_bytes": kv_bytes,
+        "kv_cache_bytes": pool.total_kv_bytes,
+        "hot_pool_slots": pool.hot_slots,
+        "hot_pool_max_slots": pool.max_slots,
+        "parked_side_active": pool.parked_side_active,
+        "max_batch_size": batch.max_batch_size,
+        "active_requests": batch.active_requests,
+        "queued_requests": batch.queued_requests,
         "memory_pressure": "ok",
     }))
 }
@@ -208,6 +231,47 @@ async fn univ_get_model(
         Ok(Json(univ_model_summary(&state)))
     } else {
         Err(ApiError(EngineError::ModelNotFound(id)))
+    }
+}
+
+fn build_openai_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: ChatDelta,
+    finish_reason: Option<&'static str>,
+    usage: Option<OpenAiUsage>,
+    x_oxil: Option<OxilMetricsJson>,
+) -> Option<Event> {
+    let chunk = ChatChunkResponse {
+        id: id.to_owned(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.to_owned(),
+        choices: vec![ChatChunkChoice {
+            index: 0,
+            delta,
+            finish_reason,
+        }],
+        usage,
+        x_oxil,
+    };
+    serde_json::to_string(&chunk)
+        .ok()
+        .map(|j| Event::default().data(j))
+}
+
+fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
+    OxilMetricsJson {
+        ttft_ms: (out.ttft_ms * 100.0).round() / 100.0,
+        decode_tok_s: (out.decode_tok_s * 100.0).round() / 100.0,
+        hypic_prefix_reused_tokens: out.cached_tokens,
+        hypic_stitched_tokens: 0,
+        hypic_recomputed_tokens: out.prompt_tokens.saturating_sub(out.cached_tokens),
+        ssd_hydrated_chunks: 0,
+        mtp_enabled: false,
+        mtp_acceptance_rate: 0.0,
+        hot_session_hit: out.cached_tokens > 0,
     }
 }
 
@@ -253,13 +317,10 @@ async fn univ_chat_completions(
     let completion_id = format!("chatcmpl-oxil-{}", next_request_id().0);
     let created = unix_timestamp_secs();
 
-    let (default_t, default_p, default_k, default_min_p) = {
-        let guard = state
-            .model
-            .lock()
-            .map_err(|_| ApiError(EngineError::InvalidRequest("model lock poisoned".into())))?;
-        guard.config.resolve_mode_defaults(enable_thinking)
-    };
+    let (default_t, default_p, default_k, default_min_p) = state
+        .sessions
+        .config()
+        .resolve_mode_defaults(enable_thinking);
     let resolved_temp = req
         .temperature
         .or(state.defaults.temperature)
@@ -289,189 +350,159 @@ async fn univ_chat_completions(
         stop,
     };
 
+    // Lock-free prompt tokenization off the GPU worker thread.
+    let sessions_tok = Arc::clone(&state.sessions);
+    let (ids, prefilled_user) = tokio::task::spawn_blocking(move || {
+        let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
+        sessions_tok.encode_chat(&messages, tools_opt, effort, enable_thinking)
+    })
+    .await
+    .map_err(|e| ApiError(EngineError::InvalidRequest(e.to_string())))?;
+
+    let cancel = CancellationToken::new();
+    let mut batch_rx = state
+        .batch
+        .submit(ids, prefilled_user, params, cancel.clone());
+
     if req.stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let cancel = CancellationToken::new();
-        let model_arc = Arc::clone(&state.model);
-        let id_clone = completion_id.clone();
-        let m_clone = model_name.clone();
         let arch_clone = state.architecture.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let role_chunk = ChatChunkResponse {
-                id: id_clone.clone(),
-                object: "chat.completion.chunk",
+        tokio::spawn(async move {
+            if let Some(ev) = build_openai_chunk(
+                &completion_id,
                 created,
-                model: m_clone.clone(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        role: Some("assistant"),
-                        content: None,
-                        reasoning_content: None,
-                        tool_calls: None,
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-                x_oxil: None,
-            };
-            if let Ok(j) = serde_json::to_string(&role_chunk) {
-                let _ = sse_tx.send(Ok(Event::default().data(j)));
+                &model_name,
+                ChatDelta {
+                    role: Some("assistant"),
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+                None,
+                None,
+                None,
+            ) {
+                let _ = sse_tx.send(Ok(ev));
             }
-
-            let res = {
-                let Ok(mut m) = model_arc.lock() else {
-                    return;
-                };
-                let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
-                let (ids, prefilled_user) = m.encode_chat(
-                    &messages,
-                    tools_opt,
-                    params.reasoning_effort,
-                    params.enable_thinking,
-                );
-                m.generate_streaming(&ids, prefilled_user, &params, |ev| {
-                    let delta = match ev {
-                        UnivStreamEvent::Content(s) => ChatDelta {
-                            role: None,
-                            content: Some(s),
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        UnivStreamEvent::Reasoning(r) => ChatDelta {
-                            role: None,
-                            content: None,
-                            reasoning_content: Some(r),
-                            tool_calls: None,
-                        },
-                    };
-                    let chunk = ChatChunkResponse {
-                        id: id_clone.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: m_clone.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta,
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                        x_oxil: None,
-                    };
-                    if let Ok(j) = serde_json::to_string(&chunk) {
-                        let _ = sse_tx.send(Ok(Event::default().data(j)));
-                    }
-                })
-            };
-
-            if let Ok(out) = res {
-                log_univ_telemetry("openai_sse", &arch_clone, &out);
-                if !out.parsed.tool_calls.is_empty() {
-                    let deltas: Vec<OpenAiToolCallDelta> = out
-                        .parsed
-                        .tool_calls
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, tc)| OpenAiToolCallDelta {
-                            index: idx,
-                            id: format!("call_oxil_{}_{idx}", next_request_id().0),
-                            kind: "function",
-                            function: OpenAiFunctionCallOut {
-                                name: tc.name.clone(),
-                                arguments: tc.arguments_json.clone(),
+            while let Some(item) = batch_rx.recv().await {
+                match item {
+                    UnivBatchEvent::Delta(ev) => {
+                        let delta = match ev {
+                            UnivStreamEvent::Content(s) => ChatDelta {
+                                role: None,
+                                content: Some(s),
+                                reasoning_content: None,
+                                tool_calls: None,
                             },
-                        })
-                        .collect();
-                    let tc_chunk = ChatChunkResponse {
-                        id: id_clone.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: m_clone.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta: ChatDelta {
+                            UnivStreamEvent::Reasoning(r) => ChatDelta {
+                                role: None,
+                                content: None,
+                                reasoning_content: Some(r),
+                                tool_calls: None,
+                            },
+                        };
+                        if let Some(chunk) = build_openai_chunk(
+                            &completion_id,
+                            created,
+                            &model_name,
+                            delta,
+                            None,
+                            None,
+                            None,
+                        ) && sse_tx.send(Ok(chunk)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    UnivBatchEvent::Done(out) => {
+                        log_univ_telemetry("openai_sse", &arch_clone, &out);
+                        if !out.parsed.tool_calls.is_empty() {
+                            let deltas: Vec<OpenAiToolCallDelta> = out
+                                .parsed
+                                .tool_calls
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, tc)| OpenAiToolCallDelta {
+                                    index: idx,
+                                    id: format!("call_oxil_{}_{idx}", next_request_id().0),
+                                    kind: "function",
+                                    function: OpenAiFunctionCallOut {
+                                        name: tc.name.clone(),
+                                        arguments: tc.arguments_json.clone(),
+                                    },
+                                })
+                                .collect();
+                            if let Some(tc_ev) = build_openai_chunk(
+                                &completion_id,
+                                created,
+                                &model_name,
+                                ChatDelta {
+                                    role: None,
+                                    content: None,
+                                    reasoning_content: None,
+                                    tool_calls: Some(deltas),
+                                },
+                                None,
+                                None,
+                                None,
+                            ) {
+                                let _ = sse_tx.send(Ok(tc_ev));
+                            }
+                        }
+                        if let Some(fin) = build_openai_chunk(
+                            &completion_id,
+                            created,
+                            &model_name,
+                            ChatDelta {
                                 role: None,
                                 content: None,
                                 reasoning_content: None,
-                                tool_calls: Some(deltas),
+                                tool_calls: None,
                             },
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                        x_oxil: None,
-                    };
-                    if let Ok(j) = serde_json::to_string(&tc_chunk) {
-                        let _ = sse_tx.send(Ok(Event::default().data(j)));
+                            Some(out.finish_reason),
+                            Some(OpenAiUsage {
+                                prompt_tokens: out.prompt_tokens,
+                                completion_tokens: out.completion_tokens,
+                                total_tokens: out.prompt_tokens + out.completion_tokens,
+                                prompt_tokens_details: PromptTokensDetails {
+                                    cached_tokens: out.cached_tokens,
+                                },
+                            }),
+                            Some(build_oxil_metrics(&out)),
+                        ) {
+                            let _ = sse_tx.send(Ok(fin));
+                        }
+                        break;
                     }
-                }
-                let metrics = OxilMetricsJson {
-                    ttft_ms: (out.ttft_ms * 100.0).round() / 100.0,
-                    decode_tok_s: (out.decode_tok_s * 100.0).round() / 100.0,
-                    hypic_prefix_reused_tokens: out.cached_tokens,
-                    hypic_stitched_tokens: 0,
-                    hypic_recomputed_tokens: out.prompt_tokens.saturating_sub(out.cached_tokens),
-                    ssd_hydrated_chunks: 0,
-                    mtp_enabled: false,
-                    mtp_acceptance_rate: 0.0,
-                    hot_session_hit: out.cached_tokens > 0,
-                };
-                let fin = ChatChunkResponse {
-                    id: id_clone,
-                    object: "chat.completion.chunk",
-                    created,
-                    model: m_clone,
-                    choices: vec![ChatChunkChoice {
-                        index: 0,
-                        delta: ChatDelta {
-                            role: None,
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        finish_reason: Some(out.finish_reason),
-                    }],
-                    usage: Some(OpenAiUsage {
-                        prompt_tokens: out.prompt_tokens,
-                        completion_tokens: out.completion_tokens,
-                        total_tokens: out.prompt_tokens + out.completion_tokens,
-                        prompt_tokens_details: PromptTokensDetails {
-                            cached_tokens: out.cached_tokens,
-                        },
-                    }),
-                    x_oxil: Some(metrics),
-                };
-                if let Ok(j) = serde_json::to_string(&fin) {
-                    let _ = sse_tx.send(Ok(Event::default().data(j)));
+                    UnivBatchEvent::Error(_) => break,
                 }
             }
             let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
         });
-
         let stream = CancelOnDropSseStream::new(sse_rx, cancel);
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response());
     }
 
-    let model_arc = Arc::clone(&state.model);
-    let out = tokio::task::spawn_blocking(move || {
-        let mut m = model_arc
-            .lock()
-            .map_err(|_| EngineError::InvalidRequest("model lock poisoned".into()))?;
-        let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
-        let (ids, prefilled_user) = m.encode_chat(
-            &messages,
-            tools_opt,
-            params.reasoning_effort,
-            params.enable_thinking,
-        );
-        m.generate_streaming(&ids, prefilled_user, &params, |_| {})
-            .map_err(|e| EngineError::InvalidRequest(e.to_string()))
-    })
-    .await
-    .map_err(|e| ApiError(EngineError::InvalidRequest(e.to_string())))?
-    .map_err(ApiError)?;
+    let mut outcome: Option<UniversalGenOutcome> = None;
+    while let Some(item) = batch_rx.recv().await {
+        match item {
+            UnivBatchEvent::Delta(_) => {}
+            UnivBatchEvent::Done(out) => {
+                outcome = Some(out);
+                break;
+            }
+            UnivBatchEvent::Error(e) => {
+                return Err(ApiError(EngineError::InvalidRequest(e.to_string())));
+            }
+        }
+    }
+    let out = outcome.ok_or_else(|| {
+        ApiError(EngineError::InvalidRequest(
+            "Universal worker closed before completion".into(),
+        ))
+    })?;
     log_univ_telemetry("openai_json", &state.architecture, &out);
 
     let tool_calls: Vec<OpenAiToolCallOut> = out
@@ -497,9 +528,9 @@ async fn univ_chat_completions(
             index: 0,
             message: AssistantMessageOut {
                 role: "assistant",
-                content: (!out.parsed.content.is_empty()).then_some(out.parsed.content),
+                content: (!out.parsed.content.is_empty()).then_some(out.parsed.content.clone()),
                 reasoning_content: (!out.parsed.reasoning.is_empty())
-                    .then_some(out.parsed.reasoning),
+                    .then_some(out.parsed.reasoning.clone()),
                 tool_calls,
             },
             finish_reason: out.finish_reason,
@@ -512,17 +543,7 @@ async fn univ_chat_completions(
                 cached_tokens: out.cached_tokens,
             },
         },
-        x_oxil: OxilMetricsJson {
-            ttft_ms: (out.ttft_ms * 100.0).round() / 100.0,
-            decode_tok_s: (out.decode_tok_s * 100.0).round() / 100.0,
-            hypic_prefix_reused_tokens: out.cached_tokens,
-            hypic_stitched_tokens: 0,
-            hypic_recomputed_tokens: out.prompt_tokens.saturating_sub(out.cached_tokens),
-            ssd_hydrated_chunks: 0,
-            mtp_enabled: false,
-            mtp_acceptance_rate: 0.0,
-            hot_session_hit: out.cached_tokens > 0,
-        },
+        x_oxil: build_oxil_metrics(&out),
     };
     Ok(Json(resp).into_response())
 }
@@ -555,13 +576,10 @@ async fn univ_anthropic_messages(
         req.model.clone()
     };
     let msg_id = format!("msg_oxil_{}", next_request_id().0);
-    let (default_t, default_p, default_k, default_min_p) = {
-        let guard = state
-            .model
-            .lock()
-            .map_err(|_| ApiError(EngineError::InvalidRequest("model lock poisoned".into())))?;
-        guard.config.resolve_mode_defaults(enable_thinking)
-    };
+    let (default_t, default_p, default_k, default_min_p) = state
+        .sessions
+        .config()
+        .resolve_mode_defaults(enable_thinking);
     let resolved_temp = req
         .temperature
         .or(state.defaults.temperature)
@@ -588,68 +606,82 @@ async fn univ_anthropic_messages(
         stop: req.stop_sequences,
     };
 
+    let sessions_tok = Arc::clone(&state.sessions);
+    let (ids, prefilled_user) = tokio::task::spawn_blocking(move || {
+        let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
+        sessions_tok.encode_chat(&messages, tools_opt, effort, enable_thinking)
+    })
+    .await
+    .map_err(|e| ApiError(EngineError::InvalidRequest(e.to_string())))?;
+
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();
-    let model_arc = Arc::clone(&state.model);
+    let mut batch_rx = state
+        .batch
+        .submit(ids, prefilled_user, params, cancel.clone());
     let arch_clone = state.architecture.clone();
-    tokio::task::spawn_blocking(move || {
-        let Ok(mut m) = model_arc.lock() else {
-            return;
-        };
-        let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
-        let (ids, prefilled_user) = m.encode_chat(
-            &messages,
-            tools_opt,
-            params.reasoning_effort,
-            params.enable_thinking,
-        );
-        match m.generate_streaming(&ids, prefilled_user, &params, |ev| match ev {
-            UnivStreamEvent::Content(s) => {
-                let _ = ev_tx.send(GenerationEvent::Delta {
-                    content: s,
-                    reasoning: String::new(),
-                });
-            }
-            UnivStreamEvent::Reasoning(r) => {
-                let _ = ev_tx.send(GenerationEvent::Delta {
-                    content: String::new(),
-                    reasoning: r,
-                });
-            }
-        }) {
-            Ok(out) => {
-                log_univ_telemetry("anthropic", &arch_clone, &out);
-                for tc in out.parsed.tool_calls {
-                    let _ = ev_tx.send(GenerationEvent::ToolCall(tc));
+
+    tokio::spawn(async move {
+        while let Some(item) = batch_rx.recv().await {
+            match item {
+                UnivBatchEvent::Delta(UnivStreamEvent::Content(s)) => {
+                    if ev_tx
+                        .send(GenerationEvent::Delta {
+                            content: s,
+                            reasoning: String::new(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-                let reason = match out.finish_reason {
-                    "tool_calls" => FinishReason::ToolCalls,
-                    "length" => FinishReason::Length,
-                    _ => FinishReason::Stop,
-                };
-                let _ = ev_tx.send(GenerationEvent::Finished {
-                    finish_reason: reason,
-                    usage: UsageStats {
-                        prompt_tokens: out.prompt_tokens,
-                        cached_tokens: out.cached_tokens,
-                        completion_tokens: out.completion_tokens,
-                    },
-                    metrics: InferenceMetrics {
-                        ttft_ms: out.ttft_ms,
-                        decode_tok_s: out.decode_tok_s,
-                        hypic_prefix_reused_tokens: out.cached_tokens,
-                        hypic_recomputed_tokens: out
-                            .prompt_tokens
-                            .saturating_sub(out.cached_tokens),
-                        hot_session_hit: out.cached_tokens > 0,
-                        ..InferenceMetrics::default()
-                    },
-                });
-            }
-            Err(e) => {
-                let _ = ev_tx.send(GenerationEvent::Error(EngineError::InvalidRequest(
-                    e.to_string(),
-                )));
+                UnivBatchEvent::Delta(UnivStreamEvent::Reasoning(r)) => {
+                    if ev_tx
+                        .send(GenerationEvent::Delta {
+                            content: String::new(),
+                            reasoning: r,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                UnivBatchEvent::Done(out) => {
+                    log_univ_telemetry("anthropic", &arch_clone, &out);
+                    for tc in out.parsed.tool_calls {
+                        let _ = ev_tx.send(GenerationEvent::ToolCall(tc));
+                    }
+                    let reason = match out.finish_reason {
+                        "tool_calls" => FinishReason::ToolCalls,
+                        "length" => FinishReason::Length,
+                        _ => FinishReason::Stop,
+                    };
+                    let _ = ev_tx.send(GenerationEvent::Finished {
+                        finish_reason: reason,
+                        usage: UsageStats {
+                            prompt_tokens: out.prompt_tokens,
+                            cached_tokens: out.cached_tokens,
+                            completion_tokens: out.completion_tokens,
+                        },
+                        metrics: InferenceMetrics {
+                            ttft_ms: out.ttft_ms,
+                            decode_tok_s: out.decode_tok_s,
+                            hypic_prefix_reused_tokens: out.cached_tokens,
+                            hypic_recomputed_tokens: out
+                                .prompt_tokens
+                                .saturating_sub(out.cached_tokens),
+                            hot_session_hit: out.cached_tokens > 0,
+                            ..InferenceMetrics::default()
+                        },
+                    });
+                    break;
+                }
+                UnivBatchEvent::Error(e) => {
+                    let _ = ev_tx.send(GenerationEvent::Error(EngineError::InvalidRequest(
+                        e.to_string(),
+                    )));
+                    break;
+                }
             }
         }
     });

@@ -56,8 +56,8 @@ oxil launch claude               # 或: oxil code .  |  oxil bench --eval --shar
 | 模型 / 引擎（`v0.2.0`，M1 Max 64 GB） | 解码 / 预填充速度 | 内存 / 上下文 | 质量校验与说明 |
 | :--- | :---: | :---: | :--- |
 | **`Swift-Qwen4-35B-A3B`**（`4-bit` + `DFlash2`） | **`114.6–116.9 tok/s`**（`181` 峰值，**`189.6`** `B=8`） | `1M` 实时（`41.4 GiB`）· `500K` SSD `3.3 s` | **`4/4 QUALITY VERIFIED`** · `128K` `68.2 tok/s` · `0.19 s` Esc |
-| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2`（通用 Metal 4） | **`31.6–35.6 tok/s`**（`42.1` 工具，`40.2` @ 15K） | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `118 tok/s` prefill · 零 `libmlx` |
-| **`Qwen3-4B-4bit`**（通用 Metal 4，`< 24 GB` Mac） | **`71.0–73.4 tok/s`** · **`313 tok/s`** prefill | `2.78 GiB` RAM · `2.07 s` 加载 · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `462 ms` Turn-2 · 零 `libmlx` |
+| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2`（通用 Metal 4） | **`31.6–36.7 tok/s`**（**`49.3`** `B=8`，`42.1` 工具） | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `99.7%` `HotFork` · 零 `libmlx` |
+| **`Qwen3-4B-4bit`**（通用 Metal 4，`< 24 GB` Mac） | **`70.6–73.4 tok/s`**（**`235.6`** `B=8`）· `313` prefill | `2.78 GiB` RAM · `2.07 s` 加载 · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `211 ms` Turn-2 · 零 `libmlx` |
 | **`Cohere Transcribe 2.0 Nano`**（原生 Metal 4 ASR） | **`0.48–1.42 s`** 延迟 | **空闲 `0 MiB`**（`912 MB` 按需加载） | **`0.00% WER`**（FLEURS EN/FR）· 端到端 `video_url` 与 `input_audio` |
 
 ## 按 Mac 内存容量推荐配置（`oxil doctor` / `oxil setup`）

@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __OBJC__
@@ -18,6 +20,8 @@
 namespace oxil::metal {
 
 #ifdef __OBJC__
+
+constexpr std::uint32_t kUnivMaxBatchSlots = 32u;
 
 struct UnivShardMap {
   void* mmap_ptr = nullptr;
@@ -72,6 +76,21 @@ struct UnivKvLayer {
   bool is_sliding = false;
 };
 
+/// Isolated per-session KV cache + optional lazy DFlash-2 ring buffers for multi-slot
+/// `HotSessionPool` and `B = 1..32` continuous batching.
+struct UnivSessionSlot {
+  std::uint32_t slot_id = 0;
+  std::vector<UnivKvLayer> kv_caches;
+  std::uint32_t kv_pos = 0;
+  // Optional per-slot DFlash-2 ring buffers (allocated lazily on solo slots; 0 B on batch slots).
+  bool has_df_ring = false;
+  std::vector<id<MTLBuffer>> df_ring_k;
+  std::vector<id<MTLBuffer>> df_ring_v;
+  std::uint32_t df_ctx_len = 0;
+  std::uint32_t df_write_head = 0;
+  std::int32_t df_ctx_pos = 0;
+};
+
 struct UnivDfGpuLayer {
   UnivGpuNorm input_norm;
   UnivGpuNorm post_attn_norm;
@@ -93,9 +112,6 @@ struct UnivDfGpuLayer {
   id<MTLBuffer> mlp_conv_base_s0 = nil;
   id<MTLBuffer> mlp_conv_base_s1 = nil;
   UnivGpuLinear mlp_conv_proj;
-  // Ring KV cache `[n_kv, max_ctx, 128]` BF16
-  id<MTLBuffer> ring_k = nil;
-  id<MTLBuffer> ring_v = nil;
 };
 
 struct UnivDFlashState {
@@ -125,10 +141,7 @@ struct UnivDFlashState {
   BufRef selector_succ_cb;
   bool selector_cb_is_f16 = false;
   std::vector<UnivDfGpuLayer> layers;
-  std::uint32_t ctx_len = 0;
-  std::uint32_t write_head = 0;
-  std::int32_t ctx_pos = 0;
-  // Last target hidden taps buffer `[max_tap_tokens, num_taps * H]` BF16
+  // Last target hidden taps buffer `[max_tap_tokens, num_taps * H]` BF16 (bound to active slot).
   id<MTLBuffer> tap_buf = nil;
   std::uint32_t tap_cap = 0;
   std::uint32_t last_tap_tokens = 0;
@@ -165,6 +178,7 @@ struct UnivPsos {
 struct UnivEngineImpl {
   ~UnivEngineImpl();
 
+  std::mutex mu;
   std::uint32_t hidden_size = 0;
   std::uint32_t intermediate_size = 0;
   std::uint32_t vocab_size = 0;
@@ -185,6 +199,8 @@ struct UnivEngineImpl {
   std::uint32_t qk_norm_mode = 0; // 0=none, 1=weightless, 2=w, 3=1+w
   bool use_gelu_tanh = false;
   std::uint32_t kv_mode = 1; // 0=BF16, 1=TQ4
+  bool has_sliding_layers = false;
+  std::uint32_t sliding_slack = 512;
 
   std::vector<UnivShardMap> shards;
   std::vector<id<MTLBuffer>> owned_bufs;
@@ -192,18 +208,20 @@ struct UnivEngineImpl {
   UnivGpuNorm final_norm;
   UnivGpuLinear lm_head;
   std::vector<UnivGpuLayer> layers;
-  std::vector<UnivKvLayer> kv_caches;
-  std::uint32_t kv_pos = 0;
-  std::uint32_t sliding_slack = 512;
+
+  // Multi-slot session state (slot 0 always exists as the default slot).
+  std::unordered_map<std::uint32_t, std::unique_ptr<UnivSessionSlot>> slots;
+  std::uint32_t active_slot_id = 0;
+  std::uint32_t next_slot_id = 1;
 
   UnivDFlashState dflash;
   UnivPsos psos;
   std::unique_ptr<OxilCommandStream> stream;
   std::unique_ptr<OxilArena> arena;
-  OxilTransientResidency res_cache;
+  OxilBatchResidency res_cache;
   bool prefer_metal4 = false;
 
-  // Dynamic Split-K scratch buffers (grown on demand):
+  // Dynamic Split-K scratch buffers (grown on demand; 256B-aligned per row for batching):
   id<MTLBuffer> attn_partial_out = nil;
   id<MTLBuffer> attn_partial_m = nil;
   id<MTLBuffer> attn_partial_l = nil;
@@ -215,17 +233,39 @@ struct UnivEngineImpl {
   id<MTLBuffer> logits_bf16_buf = nil;
   id<MTLBuffer> logits_f32_buf = nil;
   std::uint32_t tok_ids_cap = 0;
+  std::uint32_t logits_cap_rows = 0;
 
-  void ensure_kv_capacity(std::uint32_t needed_pos);
+  UnivSessionSlot& active_slot();
+  UnivSessionSlot& require_slot(std::uint32_t slot_id);
+  std::unique_ptr<UnivSessionSlot> alloc_slot(
+      std::uint32_t slot_id, std::uint32_t initial_kv_cap, bool with_dflash);
+  void ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t needed_pos);
+  void ensure_slot_dflash_ring(UnivSessionSlot& sl);
+  void reset_slot_locked(UnivSessionSlot& sl, bool shrink_kv);
+  void truncate_slot_locked(UnivSessionSlot& sl, std::uint32_t keep_pos);
+  std::uint64_t slot_mem_bytes_locked(const UnivSessionSlot& sl) const;
+  std::uint64_t total_kv_bytes_locked() const;
+
   void ensure_attn_partials(std::uint32_t m, std::uint32_t splits);
   void ensure_tok_buf(std::uint32_t m);
   void ensure_tap_buf(std::uint32_t m);
+  void ensure_logits_buf(std::uint32_t rows);
   void attach_residency(bool include_dflash);
+  void attach_residency_slots(
+      UnivSessionSlot* const* bslots, std::uint32_t count, bool include_dflash);
+
   void run_target_forward(
       const std::uint32_t* tokens,
       std::uint32_t m,
       bool capture_taps,
       bool only_last_head,
+      bool return_logits,
+      float* out_logits,
+      std::uint32_t* out_argmax);
+  void run_batch_forward(
+      UnivSessionSlot* const* bslots,
+      const std::uint32_t* tokens,
+      std::uint32_t B,
       bool return_logits,
       float* out_logits,
       std::uint32_t* out_argmax);
@@ -242,6 +282,8 @@ struct UnivEngineImpl {
 UnivEngineImpl& require_univ_engine(std::uint64_t handle);
 void compile_univ_psos(UnivEngineImpl& eng);
 void warmup_univ_engine(UnivEngineImpl& eng);
+std::uint32_t univ_choose_attn_splits(
+    std::uint32_t m, std::uint32_t n_q, std::uint32_t n_kv, std::uint32_t span, std::uint32_t mode);
 void encode_univ_linear(
     OxilCommandStream& stream,
     OxilArena& arena,

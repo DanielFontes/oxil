@@ -109,6 +109,7 @@ bool use_dflash_selector(const UnivEngineImpl& eng, std::uint32_t S) {
 
 void encode_dflash_draft_body(
     UnivEngineImpl& eng,
+    UnivSessionSlot& sl,
     std::uint32_t anchor_id,
     std::uint32_t B,
     const BufRef& argmax_shared) {
@@ -216,10 +217,10 @@ void encode_dflash_draft_body(
     encode_univ_linear(*eng.stream, *eng.arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
     eng.stream->barrier();
 
-    // 2c. Q/K RMSNorm + split-half RoPE at offset = kv_pos
+    // 2c. Q/K RMSNorm + split-half RoPE at offset = sl.kv_pos
     {
       DfQkPrepParamsHost qp{
-          NQ, NKV, B, static_cast<std::int32_t>(eng.kv_pos), neg_log2_step,
+          NQ, NKV, B, static_cast<std::int32_t>(sl.kv_pos), neg_log2_step,
           eng.dflash.rms_eps, ly.q_norm.is_f16 ? 1u : 0u, 0u};
       eng.stream->set_pipeline(eng.psos.df_qk_prep);
       eng.stream->set_buffer(q_buf, 0);
@@ -234,14 +235,14 @@ void encode_dflash_draft_body(
     // 2d. Non-causal DFlash-2 Ring + Block Attention (16x-less-DRAM MMA path when B*GQA >= 8!)
     {
       DfRingAttnParamsHost ap{
-          NQ, NKV, B, eng.dflash.ctx_len, eng.dflash.max_ctx, eng.dflash.write_head,
+          NQ, NKV, B, sl.df_ctx_len, eng.dflash.max_ctx, sl.df_write_head,
           df_attn_scale, 0u};
       const std::uint32_t df_gqa = std::max(1u, NQ / std::max(1u, NKV));
       const bool use_df_mma = (B * df_gqa >= 8u) && (eng.psos.df_ring_attn_mma != nil);
       eng.stream->set_pipeline(use_df_mma ? eng.psos.df_ring_attn_mma : eng.psos.df_ring_attn);
       eng.stream->set_buffer(q_buf, 0);
-      eng.stream->set_buffer(OxilArena::wrap(ly.ring_k, 0, ly.ring_k.length), 1);
-      eng.stream->set_buffer(OxilArena::wrap(ly.ring_v, 0, ly.ring_v.length), 2);
+      eng.stream->set_buffer(OxilArena::wrap(sl.df_ring_k[li], 0, sl.df_ring_k[li].length), 1);
+      eng.stream->set_buffer(OxilArena::wrap(sl.df_ring_v[li], 0, sl.df_ring_v[li].length), 2);
       eng.stream->set_buffer(k_buf, 3);
       eng.stream->set_buffer(v_buf, 4);
       eng.stream->set_buffer(attn_out, 5);
@@ -552,6 +553,8 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
     stream->barrier();
   }
 
+  auto& sl = active_slot();
+  ensure_slot_dflash_ring(sl);
   for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
     const auto& ly = dflash.layers[li];
     encode_univ_linear(*stream, *arena, ctx_h, ly.k_proj, k_tmp, n_tok, px_ptr, pu_ptr);
@@ -559,27 +562,28 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
     stream->barrier();
 
     DfCtxScatterParamsHost sp{
-        NKV, n_tok, dflash.max_ctx, dflash.write_head, start_pos,
+        NKV, n_tok, dflash.max_ctx, sl.df_write_head, start_pos,
         neg_log2_step, dflash.rms_eps, ly.k_norm.is_f16 ? 1u : 0u};
     stream->set_pipeline(psos.df_ctx_scatter);
     stream->set_buffer(k_tmp, 0);
     stream->set_buffer(v_tmp, 1);
     stream->set_buffer(ly.k_norm.buf, 2);
-    stream->set_buffer(OxilArena::wrap(ly.ring_k, 0, ly.ring_k.length), 3);
-    stream->set_buffer(OxilArena::wrap(ly.ring_v, 0, ly.ring_v.length), 4);
+    stream->set_buffer(OxilArena::wrap(sl.df_ring_k[li], 0, sl.df_ring_k[li].length), 3);
+    stream->set_buffer(OxilArena::wrap(sl.df_ring_v[li], 0, sl.df_ring_v[li].length), 4);
     stream->set_bytes(&sp, sizeof(sp), 5);
     stream->dispatch(MTLSizeMake(1, 2u * NKV, n_tok), MTLSizeMake(32, 1, 1));
     stream->barrier();
   }
 
-  dflash.write_head = (dflash.write_head + n_tok) % dflash.max_ctx;
-  dflash.ctx_len = std::min(dflash.max_ctx, dflash.ctx_len + n_tok);
-  dflash.ctx_pos = start_pos + static_cast<std::int32_t>(n_tok);
+  sl.df_write_head = (sl.df_write_head + n_tok) % dflash.max_ctx;
+  sl.df_ctx_len = std::min(dflash.max_ctx, sl.df_ctx_len + n_tok);
+  sl.df_ctx_pos = start_pos + static_cast<std::int32_t>(n_tok);
 }
 
 void UnivEngineImpl::scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos) {
   @autoreleasepool {
     if (!dflash.enabled || n_tok == 0u) return;
+    ensure_slot_dflash_ring(active_slot());
     arena->reset_scratch();
     struct StreamGuard {
       OxilCommandStream* s;
@@ -602,7 +606,10 @@ void UnivEngineImpl::run_dflash_draft(
     if (!dflash.enabled) {
       throw std::runtime_error("oxil-metal univ: DFlash2 is not loaded");
     }
+    auto& sl = active_slot();
+    ensure_slot_dflash_ring(sl);
     const std::uint32_t B = std::clamp(block_size, 2u, std::min(dflash.block_size, 32u));
+    ensure_logits_buf(B);
     arena->reset_scratch();
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(B - 1u) * 4ULL);
     struct StreamGuard {
@@ -612,7 +619,7 @@ void UnivEngineImpl::run_dflash_draft(
     } guard{stream.get()};
     stream->begin();
     attach_residency(true);
-    encode_dflash_draft_body(*this, anchor_id, B, argmax_shared);
+    encode_dflash_draft_body(*this, sl, anchor_id, B, argmax_shared);
     stream->commit_and_wait();
     guard.armed = false;
     read_dflash_draft_out(*this, anchor_id, B, out_ids);
@@ -631,8 +638,11 @@ void UnivEngineImpl::run_dflash_commit_and_draft(
     if (n_accepted == 0u || n_accepted > dflash.last_tap_tokens) {
       throw std::runtime_error("oxil-metal univ: invalid n_accepted for dflash_commit_and_draft");
     }
+    auto& sl = active_slot();
+    ensure_slot_dflash_ring(sl);
     const std::uint32_t B = std::clamp(block_size, 2u, std::min(dflash.block_size, 32u));
-    kv_pos = static_cast<std::uint32_t>(dflash.last_tap_start_pos) + n_accepted;
+    ensure_logits_buf(B);
+    sl.kv_pos = static_cast<std::uint32_t>(dflash.last_tap_start_pos) + n_accepted;
 
     arena->reset_scratch();
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(B - 1u) * 4ULL);
@@ -647,7 +657,7 @@ void UnivEngineImpl::run_dflash_commit_and_draft(
     encode_scatter_dflash_taps(n_accepted, dflash.last_tap_start_pos);
     dflash.last_tap_tokens = 0u;
     // 2. Immediately encode next DFlash-2 draft block in the EXACT SAME command buffer!
-    encode_dflash_draft_body(*this, anchor_id, B, argmax_shared);
+    encode_dflash_draft_body(*this, sl, anchor_id, B, argmax_shared);
     stream->commit_and_wait();
     guard.armed = false;
     read_dflash_draft_out(*this, anchor_id, B, out_ids);
@@ -659,6 +669,7 @@ rust::Vec<std::uint32_t> oxil_metal_univ_dflash_draft(
     std::uint32_t anchor_id,
     std::uint32_t block_size) {
   auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
   const std::uint32_t b = std::clamp(block_size, 2u, std::min(eng.dflash.block_size, 32u));
   rust::Vec<std::uint32_t> out;
   out.reserve(b);
@@ -673,6 +684,7 @@ rust::Vec<std::uint32_t> oxil_metal_univ_dflash_commit_and_draft(
     std::uint32_t anchor_id,
     std::uint32_t block_size) {
   auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
   const std::uint32_t b = std::clamp(block_size, 2u, std::min(eng.dflash.block_size, 32u));
   rust::Vec<std::uint32_t> out;
   out.reserve(b);
@@ -697,11 +709,12 @@ std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle) {
 
 void oxil_metal_univ_dflash_commit(std::uint64_t handle, std::uint32_t n_accepted) {
   auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
   if (!eng.dflash.enabled) return;
   if (n_accepted == 0u || n_accepted > eng.dflash.last_tap_tokens) {
     throw std::runtime_error("oxil-metal univ: invalid n_accepted for dflash_commit");
   }
-  eng.kv_pos = static_cast<std::uint32_t>(eng.dflash.last_tap_start_pos) + n_accepted;
+  eng.active_slot().kv_pos = static_cast<std::uint32_t>(eng.dflash.last_tap_start_pos) + n_accepted;
   eng.scatter_dflash_taps(n_accepted, eng.dflash.last_tap_start_pos);
   eng.dflash.last_tap_tokens = 0u;
 }

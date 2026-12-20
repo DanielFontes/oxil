@@ -109,8 +109,10 @@ struct UnivLogitsParamsHost {
   std::uint32_t pad0;
 };
 
+}  // namespace
+
 // Attention kernel mode: 0 = scalar split, 1 = vectorized GQA M=1, 2 = BQ=16 MMA, 3 = BQ=64 prefill MMA.
-std::uint32_t choose_attn_splits(
+std::uint32_t univ_choose_attn_splits(
     std::uint32_t m, std::uint32_t n_q, std::uint32_t n_kv, std::uint32_t span, std::uint32_t mode) {
   const std::uint32_t gqa = std::max(1u, n_q / std::max(1u, n_kv));
   if (mode == 0u) {
@@ -131,8 +133,6 @@ std::uint32_t choose_attn_splits(
   if (span <= 8192u) return (base_tgs < 16u) ? 16u : 8u;
   return 32u;
 }
-
-}  // namespace
 
 void encode_univ_linear(
     OxilCommandStream& stream,
@@ -166,10 +166,13 @@ void UnivEngineImpl::run_target_forward(
     std::uint32_t* out_argmax) {
   @autoreleasepool {
     if (m == 0u) return;
-    const std::uint32_t pos_base = kv_pos;
-    ensure_kv_capacity(pos_base + m);
+    auto& sl = active_slot();
+    const std::uint32_t pos_base = sl.kv_pos;
+    ensure_slot_kv_capacity(sl, pos_base + m);
     ensure_tok_buf(m);
     if (capture_taps && dflash.enabled) ensure_tap_buf(m);
+    const std::uint32_t head_m_pre = only_last_head ? 1u : m;
+    if (return_logits || lm_head.bits == 0u) ensure_logits_buf(head_m_pre);
 
     const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
     const bool d_ok = (head_dim == 64u || head_dim == 128u);
@@ -185,7 +188,7 @@ void UnivEngineImpl::run_target_forward(
       const std::uint32_t span = ly.is_sliding
           ? std::min(pos_base + m, ly.sliding_window)
           : (pos_base + m);
-      max_splits = std::max(max_splits, choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode));
+      max_splits = std::max(max_splits, univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode));
     }
     ensure_attn_partials(m, max_splits);
 
@@ -279,7 +282,7 @@ void UnivEngineImpl::run_target_forward(
 
     for (std::uint32_t li = 0u; li < num_layers; ++li) {
       const auto& ly = layers[li];
-      const auto& kv = kv_caches[li];
+      const auto& kv = sl.kv_caches[li];
 
       // 2a. Q, K, V (+ optional Muse Glimmer attention gate_proj) concurrently using pre-normed &
       // pre-scaled `x_norm`/`x_mma` from layer-0 norm or previous layer's fused post+pre norm!
@@ -321,7 +324,7 @@ void UnivEngineImpl::run_target_forward(
         const std::uint32_t span = ly.is_sliding
             ? std::min(pos_base + m, ly.sliding_window)
             : (pos_base + m);
-        const std::uint32_t splits = choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
+        const std::uint32_t splits = univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
         UnivAttnParamsHost ap{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? ly.sliding_window : 0u,
@@ -548,7 +551,7 @@ void UnivEngineImpl::run_target_forward(
     stream->commit_and_wait();
     guard.armed = false;
 
-    kv_pos = pos_base + m;
+    sl.kv_pos = pos_base + m;
     if (capture_taps && dflash.enabled) {
       dflash.last_tap_tokens = m;
       dflash.last_tap_start_pos = static_cast<std::int32_t>(pos_base);
@@ -606,11 +609,7 @@ void warmup_univ_engine(UnivEngineImpl& eng) {
       const std::uint32_t b = std::min(eng.dflash.block_size, 8u);
       eng.run_dflash_draft(0u, std::max(2u, b), dummy_draft);
     }
-    eng.kv_pos = 0u;
-    eng.dflash.ctx_len = 0u;
-    eng.dflash.write_head = 0u;
-    eng.dflash.ctx_pos = 0;
-    eng.dflash.last_tap_tokens = 0u;
+    eng.reset_slot_locked(eng.active_slot(), false);
   }
 }
 
@@ -620,6 +619,7 @@ std::uint32_t oxil_metal_univ_prefill(
     bool return_logits,
     rust::Slice<float> out_logits) {
   auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
   if (token_ids.empty()) throw std::runtime_error("oxil-metal univ: empty prefill token_ids");
   if (return_logits && out_logits.size() < eng.vocab_size) {
     throw std::runtime_error("oxil-metal univ: out_logits buffer too small");
@@ -646,12 +646,37 @@ std::uint32_t oxil_metal_univ_prefill(
   return next_tok;
 }
 
+std::uint32_t oxil_metal_univ_prefill_chunk(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> token_ids,
+    bool capture_taps,
+    bool return_logits,
+    rust::Slice<float> out_logits) {
+  auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
+  const std::uint32_t len = static_cast<std::uint32_t>(token_ids.size());
+  if (len == 0u || len > 512u) {
+    throw std::runtime_error("oxil-metal univ: prefill_chunk requires 1 <= len <= 512");
+  }
+  if (return_logits && out_logits.size() < eng.vocab_size) {
+    throw std::runtime_error("oxil-metal univ: out_logits buffer too small");
+  }
+  const bool capture = capture_taps && eng.dflash.enabled;
+  std::uint32_t next_tok = 0u;
+  eng.run_target_forward(
+      token_ids.data(), len, capture, true, return_logits,
+      return_logits ? out_logits.data() : nullptr, &next_tok);
+  if (capture) eng.scatter_dflash_taps(len, eng.dflash.last_tap_start_pos);
+  return next_tok;
+}
+
 rust::Vec<std::uint32_t> oxil_metal_univ_decode_step(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> token_ids,
     bool return_logits,
     rust::Slice<float> out_logits) {
   auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
   const std::uint32_t m = static_cast<std::uint32_t>(token_ids.size());
   if (m == 0u || m > 16u) {
     throw std::runtime_error("oxil-metal univ: decode_step requires 1 <= token_ids.len() <= 16");

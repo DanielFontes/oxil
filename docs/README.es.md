@@ -56,8 +56,8 @@ Medido en el mismo **M1 Max 64 GB (Direct Metal 4, `kv=tq4`, `0 MB` swap)**:
 | Modelo / Pipeline (`v0.2.0`, M1 Max 64 GB) | Decode / Prefill | Memoria / Contexto | Calidad / Notas |
 | :--- | :---: | :---: | :--- |
 | **`Swift-Qwen4-35B-A3B`** (`4-bit` + `DFlash2`) | **`114.6–116.9 tok/s`** (`181` pico, **`189.6`** `B=8`) | `1M` en vivo (`41.4 GiB`) · `500K` SSD `3.3 s` | **`4/4 QUALITY VERIFIED`** · `128K` `68.2 tok/s` · `0.19 s` Esc |
-| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (Universal Metal 4) | **`31.6–35.6 tok/s`** (`42.1` tools, `40.2` @ 15K) | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `118 tok/s` prefill · cero `libmlx` |
-| **`Qwen3-4B-4bit`** (Universal Metal 4, `< 24 GB`) | **`71.0–73.4 tok/s`** · **`313 tok/s`** prefill | `2.78 GiB` RAM · `2.07 s` carga · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `462 ms` Turn-2 · cero `libmlx` |
+| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (Universal Metal 4) | **`31.6–36.7 tok/s`** (**`49.3`** `B=8`, `42.1` tools) | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `99.7%` `HotFork` · cero `libmlx` |
+| **`Qwen3-4B-4bit`** (Universal Metal 4, `< 24 GB`) | **`70.6–73.4 tok/s`** (**`235.6`** `B=8`) · `313` prefill | `2.78 GiB` RAM · `2.07 s` carga · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `211 ms` Turn-2 · cero `libmlx` |
 | **`Cohere Transcribe 2.0 Nano`** (ASR nativo Metal 4) | **`0.48–1.42 s`** latencia | **`0 MiB` en reposo** (`912 MB` lazy) | **`0.00% WER`** (FLEURS EN/FR) · `video_url` e `input_audio` E2E |
 
 ## Matriz recomendada según RAM del Mac (`oxil doctor` / `oxil setup`)

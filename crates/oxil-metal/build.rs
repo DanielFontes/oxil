@@ -89,6 +89,8 @@ fn main() {
         "cpp/oxil_univ_init.mm",
         "cpp/oxil_univ_exec.mm",
         "cpp/oxil_univ_dflash.mm",
+        "cpp/oxil_univ_slots.mm",
+        "cpp/oxil_univ_batch.mm",
         "cpp/shaders/univ_ops.hpp",
         "cpp/shaders/univ_attn.hpp",
         "cpp/shaders/univ_dflash.hpp",
@@ -138,6 +140,8 @@ fn main() {
     .file("cpp/oxil_univ_init.mm")
     .file("cpp/oxil_univ_exec.mm")
     .file("cpp/oxil_univ_dflash.mm")
+    .file("cpp/oxil_univ_slots.mm")
+    .file("cpp/oxil_univ_batch.mm")
     .file("cpp/oxil_cohere_asr.mm")
     .include("cpp")
     .flag("-fobjc-arc")

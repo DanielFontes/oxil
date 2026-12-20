@@ -156,6 +156,13 @@ pub(crate) mod raw_univ {
             return_logits: bool,
             out_logits: &mut [f32],
         ) -> Result<u32>;
+        fn oxil_metal_univ_prefill_chunk(
+            handle: u64,
+            token_ids: &[u32],
+            capture_taps: bool,
+            return_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<u32>;
         fn oxil_metal_univ_decode_step(
             handle: u64,
             token_ids: &[u32],
@@ -175,6 +182,31 @@ pub(crate) mod raw_univ {
         ) -> Result<Vec<u32>>;
         fn oxil_metal_univ_optimal_dflash_block(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_dflash_commit(handle: u64, n_accepted: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_create(
+            handle: u64,
+            initial_kv_cap: u32,
+            with_dflash: bool,
+        ) -> Result<u32>;
+        fn oxil_metal_univ_slot_destroy(handle: u64, slot_id: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_bind(handle: u64, slot_id: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_active(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_slot_kv_pos(handle: u64, slot_id: u32) -> Result<u32>;
+        fn oxil_metal_univ_slot_mem_bytes(handle: u64, slot_id: u32) -> Result<u64>;
+        fn oxil_metal_univ_slot_reset(handle: u64, slot_id: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_truncate(handle: u64, slot_id: u32, keep_pos: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_clone_prefix(
+            handle: u64,
+            src_slot: u32,
+            dst_slot: u32,
+            prefix_tokens: u32,
+        ) -> Result<bool>;
+        fn oxil_metal_univ_forward_batch(
+            handle: u64,
+            slot_ids: &[u32],
+            tokens: &[u32],
+            return_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<Vec<u32>>;
         fn oxil_metal_univ_selftest() -> bool;
     }
 }

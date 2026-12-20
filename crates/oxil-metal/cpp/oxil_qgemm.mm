@@ -122,7 +122,10 @@ void encode_qgemm_impl(
     return;
   }
 
-  if (variant == 7u && qgemm_skinny_eligible(m, k, bits, gs)) {
+  if ((variant == 7u ||
+       (variant == 0u && !ctx.caps().has_metal32_bfloat && bits == 4u &&
+        m >= 3u && m <= 4u && n >= 2048u && n < 65536u && k >= 4096u)) &&
+      qgemm_skinny_eligible(m, k, bits, gs)) {
     encode_qgemm_skinny(stream, x, w, s, b, y, params);
     return;
   }

@@ -88,8 +88,12 @@ pub use tool_call::{
     parse_qwen4_tool_call_body, parse_qwen4_tool_call_body_with_tools,
 };
 pub use univ::{
-    UnivDFlashConfig, UnivFamily, UnivParsedCompletion, UnivStreamEvent, UniversalConfig,
-    UniversalGenOutcome, UniversalGenParams, UniversalModel,
+    GlimmerStreamRouter, SoloLoopStop, UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode,
+    UnivDFlashConfig, UnivDecodeState, UnivFamily, UnivHotPoolConfig, UnivParsedCompletion,
+    UnivPoolStats, UnivPreparedBatchSlot, UnivSessionManager, UnivStreamEvent, UnivYieldOutcome,
+    UniversalConfig, UniversalGenOutcome, UniversalGenParams, UniversalModel,
+    default_univ_hot_pool_bytes, default_univ_hot_slots, default_univ_max_batch_size,
+    sample_univ_batch_row,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};

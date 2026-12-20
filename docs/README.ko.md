@@ -56,8 +56,8 @@ oxil launch claude               # 또는: oxil code .  |  oxil bench --eval --s
 | 모델 / 파이프라인 (`v0.2.0`, M1 Max 64 GB) | 디코드 / 프리필 속도 | 메모리 / 컨텍스트 | 품질 검증 및 비고 |
 | :--- | :---: | :---: | :--- |
 | **`Swift-Qwen4-35B-A3B`** (`4-bit` + `DFlash2`) | **`114.6–116.9 tok/s`** (`181` 피크, **`189.6`** `B=8`) | `1M` 라이브 (`41.4 GiB`) · `500K` SSD `3.3 s` | **`4/4 QUALITY VERIFIED`** · `128K` `68.2 tok/s` · `0.19 s` Esc |
-| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (범용 Metal 4) | **`31.6–35.6 tok/s`** (`42.1` 툴, `40.2` @ 15K) | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `118 tok/s` prefill · `libmlx` 미사용 |
-| **`Qwen3-4B-4bit`** (범용 Metal 4, `< 24 GB` Mac) | **`71.0–73.4 tok/s`** · **`313 tok/s`** prefill | `2.78 GiB` RAM · `2.07 s` 로드 · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `462 ms` Turn-2 · `libmlx` 미사용 |
+| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (범용 Metal 4) | **`31.6–36.7 tok/s`** (**`49.3`** `B=8`, `42.1` 툴) | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `99.7%` `HotFork` · `libmlx` 미사용 |
+| **`Qwen3-4B-4bit`** (범용 Metal 4, `< 24 GB` Mac) | **`70.6–73.4 tok/s`** (**`235.6`** `B=8`) · `313` prefill | `2.78 GiB` RAM · `2.07 s` 로드 · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `211 ms` Turn-2 · `libmlx` 미사용 |
 | **`Cohere Transcribe 2.0 Nano`** (Metal 4 ASR) | **`0.48–1.42 s`** 지연 | **유휴 `0 MiB`** (`912 MB` 지연 로드) | **`0.00% WER`** (FLEURS EN/FR) · `video_url` & `input_audio` E2E |
 
 ## Mac 메모리 용량별 추천 매트릭스 (`oxil doctor` / `oxil setup`)

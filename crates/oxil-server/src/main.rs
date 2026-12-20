@@ -338,6 +338,13 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "auto-discovered companion DFlash2 drafter for Universal Direct Metal 4 model"
             );
         }
+        let univ_pool_cfg = oxil_models::UnivHotPoolConfig {
+            max_slots: hot_pool_max_slots.clamp(1, 4),
+            max_pool_bytes: oxil_models::default_univ_hot_pool_bytes(phys_ram),
+        };
+        let univ_max_batch = cli
+            .max_batch_size
+            .unwrap_or_else(|| oxil_models::default_univ_max_batch_size(phys_ram));
         return serve_universal(
             &model_root,
             df_dir,
@@ -345,6 +352,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.port,
             matches!(cli.kv_quant, KvQuantArg::Tq4),
             allow_local_media,
+            univ_max_batch,
+            univ_pool_cfg,
             build_server_defaults(&cli),
         )
         .await;

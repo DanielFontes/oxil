@@ -16,6 +16,7 @@ mod routes;
 mod schema;
 mod schema_anthropic;
 mod sse;
+mod univ_batch;
 mod univ_routes;
 
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};

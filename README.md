@@ -47,7 +47,7 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 **OXIL** addresses all three natively on Apple Silicon: **`114-189 tok/s`** lossless Qwen4 coding & batched decode, **`Mistral 5 Nano 95B`** on **48 GB Macs (`34.94 GiB` FITQ, `0 MB` swap)**, a zero-`libmlx` **Universal Direct Metal 4 engine** (`Muse Glimmer 1.5`, `Qwen3-4B`), native **photo + video-with-audio (`Cohere ASR`)**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (`24.1 s` cold SSD resume) on a 2021 Apple M1 Max (64 GB).
 
-> **Current scope (`v0.2.0`)**: OXIL runs **`Mistral 5 Nano 95B-A7B`** (Pure Direct Metal 4 end-to-end, including the new **`34.94 GiB` `OXIL-Q2.5-FITQ-MTP`** pack for **48 GB Macs**, `OXIL-Q3-MTP` for 64 GB, `MXFP4+FP8+ViT` for 96 GB+, `MTP depth=3`, `HYPIC-M5`, `M5S1 NVMe`, `B=1..32` batching), **`Qwen4-35B-A3B`** (`1M` `TQ4` context, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), our new **Universal Direct Metal 4 Engine** (**`Meta Muse Glimmer 1.5 30B + DFlash2`** and **`Qwen3-4B`**, zero `libmlx`, `TQ4` 128K/1M), **Native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` (`912 MB`, `0.00%` WER EN/FR)** for end-to-end **video-with-audio & audio** analysis, **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), and the **`oxil quantize`** Metal 4 GPU quantizer CLI.
+> **Current scope (`v0.2.0`)**: OXIL runs **`Mistral 5 Nano 95B-A7B`** (Pure Direct Metal 4 end-to-end, including the new **`34.94 GiB` `OXIL-Q2.5-FITQ-MTP`** pack for **48 GB Macs**, `OXIL-Q3-MTP` for 64 GB, `MXFP4+FP8+ViT` for 96 GB+, `MTP depth=3`, `HYPIC-M5`, `M5S1 NVMe`, `B=1..32` batching), **`Qwen4-35B-A3B`** (`1M` `TQ4` context, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), our new **Universal Direct Metal 4 Engine** (**`Meta Muse Glimmer 1.5 30B + DFlash2`** and **`Qwen3-4B`**, zero `libmlx`, `TQ4` 128K/1M, **`B=1..32` continuous batching + 4-slot `HotSessionPool` / `<1 ms` `HotFork` across OpenAI & Anthropic SSE**), **Native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` (`912 MB`, `0.00%` WER EN/FR)** for end-to-end **video-with-audio & audio** analysis, **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), and the **`oxil quantize`** Metal 4 GPU quantizer CLI.
 
 ---
 
@@ -122,7 +122,7 @@ Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`, zero `libmlx`, b
 
 ### 4. Universal Direct Metal 4 Engine (`Muse Glimmer 1.5 30B`, `Qwen3-4B`) & Native Audio/Video (`v0.2.0`)
 
-OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, fused `BQ=64` prefill attention, `TG=128` QMV + SwiGLU fusion, `TQ4` KV cache, and `DFlash2` auto-discovery) plus a **native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` ASR engine (`912 MB`, `0 MiB` idle RAM)** for end-to-end **video-with-audio & audio** analysis:
+OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, fused `BQ=64` prefill attention, `TG=128` QMV + SwiGLU fusion, `TQ4` KV cache, `DFlash2` auto-discovery, and full **`B=1..32` continuous batching + 4-slot `HotSessionPool` / `<1 ms` cross-slot `HotFork` / `ParkedSide`** across OpenAI & Anthropic SSE) plus a **native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` ASR engine (`912 MB`, `0 MiB` idle RAM)** for end-to-end **video-with-audio & audio** analysis:
 
 | Universal Engine / Media Gate (M1 Max 64 GB, Pure Direct Metal 4) | Measured Result | Memory / KV | Quality Verification |
 | :--- | :---: | :---: | :--- |
@@ -138,6 +138,8 @@ OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, f
 | `Swift-Qwen4-35B-A3B` (`4-bit` + `DFlash2`) | **`114.6 / 116.9 tok/s`** (`154.9` code eval) | **`116.9 tok/s`** | **`189.6 tok/s`** | `33.3 GiB` RAM at `B=8` (`+0.0 MB` swap) · **`4/4 QUALITY VERIFIED`** |
 | `Mistral 5 Nano 95B-A7B` (`OXIL-Q2.5-FITQ-MTP`) | **`54.0 / 57.2 tok/s`** (`MTP-d3`) | **`81.3 tok/s`** | **`83.9 tok/s`** | `34.94 GiB` 48 GB+ pack · **`4/4 QUALITY VERIFIED`** |
 | `Mistral 5 Nano 95B-A7B` (`OXIL-Q3-MTP`) | **`61.1 tok/s`** (`off`) / `50.4` (`bench`) | **`78.8 tok/s`** | **`83.7 tok/s`** | `69.8 tok/s` `SWARM B=3` · **`4/4 QUALITY VERIFIED`** |
+| `Meta Muse Glimmer 1.5 30B` (`4-bit` + `DFlash2`) | **`31.6–36.7 tok/s`** (`DFlash2` solo) | **`25.8 tok/s`** | **`49.3 tok/s`** | `99.7%` `HotFork` · `695 ms` Turn-2 `HotLive` · OpenAI + Anthropic SSE |
+| `Qwen3-4B` (`4-bit` Universal Metal 4) | **`70.6–73.4 tok/s`** | **`131.7 tok/s`** | **`235.6 tok/s`** | `99.7%` `HotFork` · `211 ms` Turn-2 `HotLive` · `79 ms` `ParkedSide` |
 
 ---
 
@@ -547,7 +549,7 @@ Runs `cargo fmt --check`, `./scripts/check_line_limits.sh` (warns `> 400`, block
 
 - **Planned next**:
   1. Expanding the Universal Direct Metal 4 runtime to additional MoE and MLA architectures (`DeepSeek` MLA, `Llama 4`, `Gemma 3`) — see [Adding a New Model Architecture](CONTRIBUTING.md#adding-a-new-model-architecture).
-  2. Continuous batching (`B=1..32`) and HYPIC NVMe SSD persistence on the Universal Direct Metal 4 runtime.
+  2. HYPIC NVMe SSD persistence on the Universal Direct Metal 4 runtime (`B=1..32` continuous batching & 4-slot `HotSessionPool` / `HotFork` shipped in `v0.2.0`).
   3. Lightweight QSA-only persistence for `< 1K` intermediate chat turns so interleaved multi-turn conversations maintain an unbroken `ExactPrefixBoundary` SSD chain across cold restarts.
   4. Native Apple M5+ NAX `FITQ` trellis decode kernels and extended long-context `MMLU-Pro`/`AIME` automated regression harnesses.
 - **Website & Docs**: [oxil.dev](https://oxil.dev) · [Benchmarks](https://oxil.dev/benchmarks) · [Mac Leaderboard](https://oxil.dev/leaderboard) · [Mac Compatibility](https://oxil.dev/compatibility) · [Community Reports](https://oxil.dev/community) · [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md) · [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [ADR 0003: FITQ Trellis Engine](docs/adr/0003-universal-fitq-trellis-engine.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)

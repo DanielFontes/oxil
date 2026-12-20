@@ -17,10 +17,12 @@ pub struct DirectUnivEngine {
     dflash_block_size: usize,
 }
 
-// SAFETY: Every C++ FFI entrypoint takes `&mut self` (exclusive ownership) or serializes through
-// the engine's internal Metal command stream and mutex-protected handle map.
+// SAFETY: Every C++ FFI entrypoint serializes through the engine's internal `std::mutex` and
+// Metal command stream, allowing safe `Arc<DirectUnivEngine>` sharing across worker and `/health`.
 #[allow(unsafe_code)]
 unsafe impl Send for DirectUnivEngine {}
+#[allow(unsafe_code)]
+unsafe impl Sync for DirectUnivEngine {}
 
 impl DirectUnivEngine {
     /// Maps zero-copy safetensors shards, compiles Metal pipelines, and allocates KV caches.
@@ -59,13 +61,13 @@ impl DirectUnivEngine {
         self.vocab_size
     }
 
-    /// Resets KV cache position and `DFlash2` ring buffer to empty.
-    pub fn reset(&mut self) -> Result<(), MetalError> {
+    /// Resets KV cache position and `DFlash2` ring buffer to empty on the active slot.
+    pub fn reset(&self) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_reset(self.handle).map_err(MetalError::from)
     }
 
     /// Rewinds KV cache to `keep_pos` tokens (for `HotSession` prefix reuse & `Esc` rewind).
-    pub fn truncate(&mut self, keep_pos: u32) -> Result<(), MetalError> {
+    pub fn truncate(&self, keep_pos: u32) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_truncate(self.handle, keep_pos).map_err(MetalError::from)
     }
 
@@ -83,7 +85,7 @@ impl DirectUnivEngine {
     /// When `out_logits` is `Some(buf)` (`buf.len() == vocab_size`), writes exact FP32 logits
     /// (including `output_multiplier` + `final_logit_softcap`) for the final prompt token.
     pub fn prefill(
-        &mut self,
+        &self,
         token_ids: &[u32],
         out_logits: Option<&mut [f32]>,
     ) -> Result<u32, MetalError> {
@@ -101,7 +103,7 @@ impl DirectUnivEngine {
     /// decode or `M <= 16` `DFlash2` verify). Returns `M` greedy argmax token IDs and optionally
     /// writes `M * vocab_size` FP32 logits into `out_logits`.
     pub fn decode_step(
-        &mut self,
+        &self,
         token_ids: &[u32],
         out_logits: Option<&mut [f32]>,
     ) -> Result<Vec<u32>, MetalError> {
@@ -117,25 +119,21 @@ impl DirectUnivEngine {
 
     /// Runs the 5-layer companion `DFlash2` drafter in ONE Metal 3/4 command buffer and returns
     /// `[anchor_id, draft_1, ..., draft_{block_size-1}]`.
-    pub fn dflash_draft(
-        &mut self,
-        anchor_id: u32,
-        block_size: u32,
-    ) -> Result<Vec<u32>, MetalError> {
+    pub fn dflash_draft(&self, anchor_id: u32, block_size: u32) -> Result<Vec<u32>, MetalError> {
         raw_univ::oxil_metal_univ_dflash_draft(self.handle, anchor_id, block_size)
             .map_err(MetalError::from)
     }
 
     /// Commits `n_accepted` tokens from the last `decode_step`, scattering their tapped target
     /// hidden states into the `DFlash2` ring KV cache and rewinding target `kv_pos`.
-    pub fn dflash_commit(&mut self, n_accepted: u32) -> Result<(), MetalError> {
+    pub fn dflash_commit(&self, n_accepted: u32) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_dflash_commit(self.handle, n_accepted).map_err(MetalError::from)
     }
 
     /// Fused single-command-buffer `dflash_commit(n_accepted)` + `dflash_draft(anchor_id, block_size)`,
     /// eliminating an entire Metal submission and CPU-GPU synchronization barrier per step.
     pub fn dflash_commit_and_draft(
-        &mut self,
+        &self,
         n_accepted: u32,
         anchor_id: u32,
         block_size: u32,
@@ -147,6 +145,110 @@ impl DirectUnivEngine {
             block_size,
         )
         .map_err(MetalError::from)
+    }
+
+    /// Prefills one chunk (`1 <= token_ids.len() <= 512`) into the currently bound slot with
+    /// optional `DFlash2` tap capture and final-token FP32 logits (supports cooperative cancel).
+    pub fn prefill_chunk(
+        &self,
+        token_ids: &[u32],
+        capture_taps: bool,
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<u32, MetalError> {
+        if let Some(buf) = out_logits {
+            raw_univ::oxil_metal_univ_prefill_chunk(self.handle, token_ids, capture_taps, true, buf)
+                .map_err(MetalError::from)
+        } else {
+            let mut empty = [];
+            raw_univ::oxil_metal_univ_prefill_chunk(
+                self.handle,
+                token_ids,
+                capture_taps,
+                false,
+                &mut empty,
+            )
+            .map_err(MetalError::from)
+        }
+    }
+
+    /// Allocates a new isolated Metal 4 session slot (`slot_id >= 1`) with its own KV cache and
+    /// optional lazy `DFlash2` ring buffers (`with_dflash = false` for zero-overhead batch slots).
+    pub fn slot_create(&self, initial_kv_cap: u32, with_dflash: bool) -> Result<u32, MetalError> {
+        raw_univ::oxil_metal_univ_slot_create(self.handle, initial_kv_cap, with_dflash)
+            .map_err(MetalError::from)
+    }
+
+    /// Destroys an isolated session slot (`slot_id != 0`) and immediately releases its Metal KV RAM.
+    pub fn slot_destroy(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_slot_destroy(self.handle, slot_id).map_err(MetalError::from)
+    }
+
+    /// Binds `slot_id` as the active slot for subsequent single-stream `prefill`/`decode_step`/`dflash` calls.
+    pub fn slot_bind(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_slot_bind(self.handle, slot_id).map_err(MetalError::from)
+    }
+
+    /// Returns the currently bound active `slot_id`.
+    pub fn slot_active(&self) -> Result<u32, MetalError> {
+        raw_univ::oxil_metal_univ_slot_active(self.handle).map_err(MetalError::from)
+    }
+
+    /// Returns committed KV position of `slot_id`.
+    pub fn slot_kv_pos(&self, slot_id: u32) -> Result<u32, MetalError> {
+        raw_univ::oxil_metal_univ_slot_kv_pos(self.handle, slot_id).map_err(MetalError::from)
+    }
+
+    /// Returns live Metal unified RAM bytes owned by `slot_id`.
+    pub fn slot_mem_bytes(&self, slot_id: u32) -> Result<u64, MetalError> {
+        raw_univ::oxil_metal_univ_slot_mem_bytes(self.handle, slot_id).map_err(MetalError::from)
+    }
+
+    /// Resets `slot_id` to empty (`kv_pos = 0`) and shrinks oversized full-attention KV buffers.
+    pub fn slot_reset(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_slot_reset(self.handle, slot_id).map_err(MetalError::from)
+    }
+
+    /// Rewinds `slot_id` to `keep_pos` tokens (resetting to 0 if sliding-window slack was exceeded).
+    pub fn slot_truncate(&self, slot_id: u32, keep_pos: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_slot_truncate(self.handle, slot_id, keep_pos)
+            .map_err(MetalError::from)
+    }
+
+    /// Clones `[0..prefix_tokens)` KV state from `src_slot` into `dst_slot` (`HotFork`).
+    /// Returns `Ok(false)` cleanly if sliding-window wraparound already overwrote required history.
+    pub fn slot_clone_prefix(
+        &self,
+        src_slot: u32,
+        dst_slot: u32,
+        prefix_tokens: u32,
+    ) -> Result<bool, MetalError> {
+        raw_univ::oxil_metal_univ_slot_clone_prefix(self.handle, src_slot, dst_slot, prefix_tokens)
+            .map_err(MetalError::from)
+    }
+
+    /// Executes ONE lockstep Direct Metal 4 continuous-batching decode step across `1..=32`
+    /// isolated slots (`slot_ids[r]` fed `tokens[r]`). Returns `[B]` greedy argmax tokens and
+    /// optionally populates `out_logits` (`[B * vocab_size]`).
+    pub fn forward_batch(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<Vec<u32>, MetalError> {
+        if let Some(buf) = out_logits {
+            raw_univ::oxil_metal_univ_forward_batch(self.handle, slot_ids, tokens, true, buf)
+                .map_err(MetalError::from)
+        } else {
+            let mut empty = [];
+            raw_univ::oxil_metal_univ_forward_batch(
+                self.handle,
+                slot_ids,
+                tokens,
+                false,
+                &mut empty,
+            )
+            .map_err(MetalError::from)
+        }
     }
 
     /// Hardware-optimal default `DFlash2` draft block size (`8` on Apple7/8 M1/M2 where `bm_tg=8`
@@ -188,6 +290,7 @@ mod tests {
             ("m1_32l2r_n130_k256", 1u32, 130u32, 256u32, 64u32),
             ("m1_32l2r_n1024_k768", 1, 1_024, 768, 64),
             ("m1_2rq_n2050_k512", 1, 2_050, 512, 64),
+            ("m4_skinny_n6144_k4096", 4, 6_144, 4_096, 64),
             ("m8_wk4_n4100_k256", 5, 4_100, 256, 64),
             ("m8_4n32_n5130_k256", 5, 5_130, 256, 64),
             ("m8_yt_n16400_k256", 5, 16_400, 256, 64),
