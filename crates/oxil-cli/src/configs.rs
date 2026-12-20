@@ -247,30 +247,69 @@ fn build_ai_sdk_model_entry(ep: &ServerEndpoint) -> Value {
     }
     let lower = ep.model_id.to_ascii_lowercase();
     let is_m5 = lower.contains("nemochonk") || lower.contains("mistral5");
-    let variants = if is_m5 {
-        json!({
-            "off":  { "reasoningEffort": "none", "reasoning_effort": "off",  "enable_thinking": false, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
-            "low":  { "reasoningEffort": "low",  "reasoning_effort": "low",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
-            "high": { "reasoningEffort": "high", "reasoning_effort": "high", "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
-            "max":  { "reasoningEffort": "max",  "reasoning_effort": "max",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 }
-        })
+    let is_glimmer = lower.contains("glimmer") || lower.contains("muse");
+    let is_qwen3 = lower.contains("qwen3") && !lower.contains("qwen4");
+    let is_qwen4 = lower.contains("qwen4");
+    let (reasoning, variants) = if is_m5 {
+        (
+            true,
+            Some(json!({
+                "off":  { "reasoningEffort": "none", "reasoning_effort": "off",  "enable_thinking": false, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+                "low":  { "reasoningEffort": "low",  "reasoning_effort": "low",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+                "high": { "reasoningEffort": "high", "reasoning_effort": "high", "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+                "max":  { "reasoningEffort": "max",  "reasoning_effort": "max",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 }
+            })),
+        )
+    } else if is_glimmer {
+        (
+            true,
+            Some(json!({
+                "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 1.0, "top_p": 0.95, "top_k": 64 },
+                "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 64 },
+                "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 64 },
+                "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 64 }
+            })),
+        )
+    } else if is_qwen3 {
+        (
+            true,
+            Some(json!({
+                "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
+                "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 0.6, "top_p": 0.95, "top_k": 20 },
+                "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 0.6, "top_p": 0.95, "top_k": 20 },
+                "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 0.6, "top_p": 0.95, "top_k": 20 }
+            })),
+        )
+    } else if is_qwen4 {
+        (
+            true,
+            Some(json!({
+                "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20, "presence_penalty": 1.5 },
+                "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+                "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+                "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
+            })),
+        )
     } else {
-        json!({
-            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20, "presence_penalty": 1.5 },
-            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
-        })
+        (false, None)
     };
-    json!({
-        "name": format!("{} (oxil)", ep.model_id),
-        "tool_call": true,
-        "reasoning": true,
-        "attachment": ep.vision_loaded,
-        "modalities": { "input": input_modalities, "output": ["text"] },
-        "limit": { "context": ep.context_length, "output": 65536 },
-        "variants": variants
-    })
+    let mut entry = serde_json::Map::new();
+    entry.insert("name".to_owned(), json!(format!("{} (oxil)", ep.model_id)));
+    entry.insert("tool_call".to_owned(), json!(true));
+    entry.insert("reasoning".to_owned(), json!(reasoning));
+    entry.insert("attachment".to_owned(), json!(ep.vision_loaded));
+    entry.insert(
+        "modalities".to_owned(),
+        json!({ "input": input_modalities, "output": ["text"] }),
+    );
+    entry.insert(
+        "limit".to_owned(),
+        json!({ "context": ep.context_length, "output": 65536 }),
+    );
+    if let Some(v) = variants {
+        entry.insert("variants".to_owned(), v);
+    }
+    Value::Object(entry)
 }
 
 /// Writes an isolated `Kilo Code` config file (`KILO_CONFIG`), leaving user config untouched.

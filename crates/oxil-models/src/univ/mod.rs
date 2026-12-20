@@ -2,9 +2,11 @@
 //! with optional lossless `DFlash2` (`L <= 16`) speculative decoding and `HotSession` prefix reuse.
 
 mod loader;
+mod sample;
 mod spec;
 mod template;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,6 +16,9 @@ use serde_json::Value;
 
 use crate::{
     ChatMessage, ModelError, Qwen4Tokenizer, ReasoningEffort, SplitMix64, Utf8StreamDecoder,
+};
+use sample::{
+    argmax_penalized, build_filtered_probs, leviathan_spec_accept, sample_from_probs, sample_logits,
 };
 
 pub use spec::{UnivDFlashConfig, UnivFamily, UnivLayerSchedule, UniversalConfig};
@@ -35,6 +40,8 @@ pub struct UniversalGenParams {
     pub top_k: usize,
     /// Min-P probability threshold (`0.0` = disabled).
     pub min_p: f32,
+    /// OpenAI-style presence penalty (`0.0` = disabled; subtracted once per generated token).
+    pub presence_penalty: f32,
     /// Optional RNG seed for reproducible sampling.
     pub seed: Option<u64>,
     /// Reasoning effort (`off`, `low`, `high`, `xhigh`).
@@ -231,23 +238,26 @@ impl UniversalModel {
             .min(prompt_ids.len().saturating_sub(1));
         let suffix = &prompt_ids[reuse_len..];
 
-        let greedy = params.temperature <= 1e-5;
+        let has_penalty = params.presence_penalty.is_finite() && params.presence_penalty != 0.0;
+        let fast_greedy = params.temperature <= 1e-5 && !has_penalty;
+        let greedy_penalized = params.temperature <= 1e-5 && has_penalty;
         let vocab = self.config.vocab_size;
-        let mut logits_buf = if greedy {
+        let mut logits_buf = if fast_greedy {
             Vec::new()
         } else {
             vec![0.0_f32; vocab]
         };
         let mut rng = SplitMix64::new(params.seed.unwrap_or_else(seed_from_clock));
+        let mut seen_tokens: Option<HashSet<u32>> = has_penalty.then(HashSet::new);
 
         let first_greedy = self
             .engine
-            .prefill(suffix, (!greedy).then_some(logits_buf.as_mut_slice()))
+            .prefill(suffix, (!fast_greedy).then_some(logits_buf.as_mut_slice()))
             .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         self.cached_tokens.clear();
         self.cached_tokens.extend_from_slice(prompt_ids);
 
-        let first_tok = if greedy {
+        let first_tok = if fast_greedy {
             first_greedy
         } else {
             sample_logits(
@@ -256,6 +266,9 @@ impl UniversalModel {
                 params.top_p,
                 params.top_k,
                 params.min_p,
+                params.presence_penalty,
+                seen_tokens.as_ref(),
+                &[],
                 &mut rng,
             )
         };
@@ -309,6 +322,9 @@ impl UniversalModel {
                 &mut utf8,
                 &mut stream_router,
             );
+            if let Some(seen) = seen_tokens.as_mut() {
+                seen.insert(next_tok);
+            }
             if stopped {
                 finish_reason = "stop";
             } else if comp_ids.len() < params.max_tokens && self.engine.has_dflash() {
@@ -317,7 +333,7 @@ impl UniversalModel {
                 // using hardware-optimal block size + fused 1-CB `dflash_commit_and_draft`!
                 let block_size = self.engine.optimal_dflash_block().clamp(2, 16);
                 effective_block = block_size;
-                let mut block_logits = if greedy {
+                let mut block_logits = if fast_greedy {
                     Vec::new()
                 } else {
                     vec![0.0_f32; block_size * vocab]
@@ -338,7 +354,7 @@ impl UniversalModel {
                         .engine
                         .decode_step(
                             &draft,
-                            (!greedy).then(|| &mut block_logits[..cur_len * vocab]),
+                            (!fast_greedy).then(|| &mut block_logits[..cur_len * vocab]),
                         )
                         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
                     verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
@@ -346,7 +362,7 @@ impl UniversalModel {
 
                     let mut emitted = [0u32; 16];
                     let n_commit: usize;
-                    if greedy {
+                    if fast_greedy {
                         let mut n_match = 0usize;
                         while n_match + 1 < cur_len && target_argmax[n_match] == draft[n_match + 1]
                         {
@@ -354,6 +370,35 @@ impl UniversalModel {
                         }
                         n_commit = n_match + 1;
                         emitted[..n_commit].copy_from_slice(&target_argmax[..n_commit]);
+                    } else if greedy_penalized {
+                        let mut nc = 0usize;
+                        let mut rejected = false;
+                        for k in 0..(cur_len - 1) {
+                            let row = &block_logits[k * vocab..(k + 1) * vocab];
+                            let tok = argmax_penalized(
+                                row,
+                                params.presence_penalty,
+                                seen_tokens.as_ref(),
+                                &emitted[..nc],
+                            );
+                            emitted[nc] = tok;
+                            nc += 1;
+                            if tok != draft[k + 1] {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if !rejected {
+                            let last_row = &block_logits[(cur_len - 1) * vocab..cur_len * vocab];
+                            emitted[nc] = argmax_penalized(
+                                last_row,
+                                params.presence_penalty,
+                                seen_tokens.as_ref(),
+                                &emitted[..nc],
+                            );
+                            nc += 1;
+                        }
+                        n_commit = nc;
                     } else {
                         let mut nc = 0usize;
                         let mut rejected = false;
@@ -365,6 +410,9 @@ impl UniversalModel {
                                 params.top_p,
                                 params.top_k,
                                 params.min_p,
+                                params.presence_penalty,
+                                seen_tokens.as_ref(),
+                                &emitted[..nc],
                             );
                             let (accepted, tok) =
                                 leviathan_spec_accept(&probs, draft[k + 1], &mut rng);
@@ -383,6 +431,9 @@ impl UniversalModel {
                                 params.top_p,
                                 params.top_k,
                                 params.min_p,
+                                params.presence_penalty,
+                                seen_tokens.as_ref(),
+                                &emitted[..nc],
                             );
                             emitted[nc] = sample_from_probs(&probs, &mut rng);
                             nc += 1;
@@ -391,6 +442,9 @@ impl UniversalModel {
                     }
                     accepted_total += n_commit;
                     self.cached_tokens.extend_from_slice(&draft[..n_commit]);
+                    if let Some(seen) = seen_tokens.as_mut() {
+                        seen.extend(&emitted[..n_commit]);
+                    }
 
                     let mut hit_stop = false;
                     for &tok in &emitted[..n_commit] {
@@ -432,7 +486,7 @@ impl UniversalModel {
                 }
             } else {
                 // Standard M=1 Direct Metal 4 decode loop (greedy or sampled).
-                let mut step_logits = if greedy {
+                let mut step_logits = if fast_greedy {
                     Vec::new()
                 } else {
                     vec![0.0_f32; vocab]
@@ -441,7 +495,10 @@ impl UniversalModel {
                     let tv = Instant::now();
                     let argmax = self
                         .engine
-                        .decode_step(&[next_tok], (!greedy).then_some(step_logits.as_mut_slice()))
+                        .decode_step(
+                            &[next_tok],
+                            (!fast_greedy).then_some(step_logits.as_mut_slice()),
+                        )
                         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
                     verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
                     if self.engine.has_dflash() {
@@ -451,7 +508,7 @@ impl UniversalModel {
                     verify_steps += 1;
                     accepted_total += 1;
 
-                    next_tok = if greedy {
+                    next_tok = if fast_greedy {
                         argmax[0]
                     } else {
                         sample_logits(
@@ -460,9 +517,15 @@ impl UniversalModel {
                             params.top_p,
                             params.top_k,
                             params.min_p,
+                            params.presence_penalty,
+                            seen_tokens.as_ref(),
+                            &[],
                             &mut rng,
                         )
                     };
+                    if let Some(seen) = seen_tokens.as_mut() {
+                        seen.insert(next_tok);
+                    }
                     if push_token(
                         next_tok,
                         &mut raw_text,
@@ -633,152 +696,4 @@ fn seed_from_clock() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(42, |d| d.as_secs() ^ u64::from(d.subsec_nanos()))
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn build_filtered_probs(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    min_p: f32,
-) -> Vec<(u32, f32)> {
-    if logits.is_empty() {
-        return Vec::new();
-    }
-    let temp = temperature.max(1e-5);
-    let inv_t = 1.0 / temp;
-    let max_raw = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let thresh_raw = max_raw - 18.0 * temp;
-    let mut cands: Vec<(u32, f32)> =
-        Vec::with_capacity(if top_k > 0 { top_k.min(256) } else { 256 });
-    for (idx, &v) in logits.iter().enumerate() {
-        if v >= thresh_raw {
-            cands.push((idx as u32, ((v - max_raw) * inv_t).exp()));
-        }
-    }
-    if cands.is_empty() {
-        return vec![(0, 1.0)];
-    }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 && cands.len() > top_k {
-        cands.truncate(top_k);
-    }
-    if min_p > 0.0 && !cands.is_empty() {
-        let cutoff = cands[0].1 * min_p;
-        cands.retain(|&(_, p)| p >= cutoff);
-    }
-    let sum_all: f32 = cands.iter().map(|&(_, p)| p).sum();
-    if top_p > 0.0 && top_p < 1.0 && sum_all > 0.0 {
-        let mut cum = 0.0_f32;
-        let mut keep = 0usize;
-        for &(_, p) in &cands {
-            cum += p / sum_all;
-            keep += 1;
-            if cum >= top_p {
-                break;
-            }
-        }
-        cands.truncate(keep.max(1));
-    }
-    let total: f32 = cands.iter().map(|&(_, p)| p).sum();
-    if total > 0.0 {
-        let inv_tot = 1.0 / total;
-        for (_, p) in &mut cands {
-            *p *= inv_tot;
-        }
-    }
-    cands
-}
-
-fn sample_from_probs(probs: &[(u32, f32)], rng: &mut SplitMix64) -> u32 {
-    if probs.is_empty() {
-        return 0;
-    }
-    let target = rng.next_f32();
-    let mut acc = 0.0_f32;
-    for &(id, p) in probs {
-        acc += p;
-        if acc >= target {
-            return id;
-        }
-    }
-    probs.last().map_or(0, |&(id, _)| id)
-}
-
-/// Exact Leviathan et al. lossless speculative acceptance for a deterministic proposal
-/// `q(x) = 1[x == draft_tok]` against normalized target distribution `probs` (`KL = 0.0`).
-fn leviathan_spec_accept(
-    probs: &[(u32, f32)],
-    draft_tok: u32,
-    rng: &mut SplitMix64,
-) -> (bool, u32) {
-    let p_d = probs
-        .iter()
-        .find(|&&(id, _)| id == draft_tok)
-        .map_or(0.0_f32, |&(_, p)| p);
-    if p_d >= 1.0 - 1e-7 || rng.next_f32() < p_d {
-        return (true, draft_tok);
-    }
-    let rem_total: f32 = probs
-        .iter()
-        .filter(|&&(id, _)| id != draft_tok)
-        .map(|&(_, p)| p)
-        .sum();
-    if rem_total <= 0.0 {
-        return (true, draft_tok);
-    }
-    let target = rng.next_f32() * rem_total;
-    let mut acc = 0.0_f32;
-    let mut last_other = draft_tok;
-    for &(id, p) in probs {
-        if id == draft_tok {
-            continue;
-        }
-        last_other = id;
-        acc += p;
-        if acc >= target {
-            return (false, id);
-        }
-    }
-    (false, last_other)
-}
-
-fn sample_logits(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    min_p: f32,
-    rng: &mut SplitMix64,
-) -> u32 {
-    let probs = build_filtered_probs(logits, temperature, top_p, top_k, min_p);
-    sample_from_probs(&probs, rng)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leviathan_sampled_spec_is_exact_zero_kl() {
-        let probs = vec![(0u32, 0.55_f32), (1u32, 0.30_f32), (2u32, 0.15_f32)];
-        // Test high-prob draft, low-prob draft, and out-of-support (pruned) draft.
-        for draft_tok in [0u32, 2u32, 99u32] {
-            let mut rng = SplitMix64::new(12345 + u64::from(draft_tok));
-            let mut counts = [0u32; 3];
-            let n = 120_000u32;
-            for _ in 0..n {
-                let (_, tok) = leviathan_spec_accept(&probs, draft_tok, &mut rng);
-                counts[tok as usize] += 1;
-            }
-            for &(id, expected) in &probs {
-                let observed = f64::from(counts[id as usize]) / f64::from(n);
-                assert!(
-                    (observed - f64::from(expected)).abs() < 0.006,
-                    "draft={draft_tok} id={id}: expected={expected} observed={observed}"
-                );
-            }
-        }
-    }
 }

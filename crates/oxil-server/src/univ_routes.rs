@@ -236,6 +236,7 @@ async fn univ_chat_completions(
     .map_err(ApiError)?;
 
     let (req_thinking, req_effort) = req.resolve_reasoning_controls();
+    let req_presence_penalty = req.resolve_presence_penalty();
     let effort = state.defaults.resolve_effort(req_thinking, req_effort);
     let enable_thinking = req_thinking.unwrap_or(effort != ReasoningEffort::Off);
     let max_tokens = req.effective_max_tokens();
@@ -252,26 +253,36 @@ async fn univ_chat_completions(
     let completion_id = format!("chatcmpl-oxil-{}", next_request_id().0);
     let created = unix_timestamp_secs();
 
-    let (default_t, default_p, default_k) = {
+    let (default_t, default_p, default_k, default_min_p) = {
         let guard = state
             .model
             .lock()
             .map_err(|_| ApiError(EngineError::InvalidRequest("model lock poisoned".into())))?;
-        (
-            guard.config.default_temperature,
-            guard.config.default_top_p,
-            guard.config.default_top_k,
-        )
+        guard.config.resolve_mode_defaults(enable_thinking)
     };
+    let resolved_temp = req
+        .temperature
+        .or(state.defaults.temperature)
+        .unwrap_or(default_t);
+    let resolved_min_p = if resolved_temp > 0.0 {
+        req.min_p
+            .filter(|v| v.is_finite())
+            .unwrap_or(default_min_p)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let presence_penalty = req_presence_penalty
+        .filter(|v| v.is_finite())
+        .or_else(|| state.defaults.presence_penalty.filter(|v| v.is_finite()))
+        .unwrap_or(0.0);
     let params = UniversalGenParams {
         max_tokens,
-        temperature: req
-            .temperature
-            .or(state.defaults.temperature)
-            .unwrap_or(default_t),
+        temperature: resolved_temp,
         top_p: req.top_p.or(state.defaults.top_p).unwrap_or(default_p),
         top_k: req.top_k.or(state.defaults.top_k).unwrap_or(default_k),
-        min_p: req.min_p.unwrap_or(0.0),
+        min_p: resolved_min_p,
+        presence_penalty,
         seed: req.seed,
         reasoning_effort: effort,
         enable_thinking,
@@ -544,26 +555,33 @@ async fn univ_anthropic_messages(
         req.model.clone()
     };
     let msg_id = format!("msg_oxil_{}", next_request_id().0);
-    let (default_t, default_p, default_k) = {
+    let (default_t, default_p, default_k, default_min_p) = {
         let guard = state
             .model
             .lock()
             .map_err(|_| ApiError(EngineError::InvalidRequest("model lock poisoned".into())))?;
-        (
-            guard.config.default_temperature,
-            guard.config.default_top_p,
-            guard.config.default_top_k,
-        )
+        guard.config.resolve_mode_defaults(enable_thinking)
     };
+    let resolved_temp = req
+        .temperature
+        .or(state.defaults.temperature)
+        .unwrap_or(default_t);
+    let presence_penalty = state
+        .defaults
+        .presence_penalty
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     let params = UniversalGenParams {
         max_tokens: req.max_tokens.max(1),
-        temperature: req
-            .temperature
-            .or(state.defaults.temperature)
-            .unwrap_or(default_t),
+        temperature: resolved_temp,
         top_p: req.top_p.or(state.defaults.top_p).unwrap_or(default_p),
         top_k: req.top_k.or(state.defaults.top_k).unwrap_or(default_k),
-        min_p: 0.0,
+        min_p: if resolved_temp > 0.0 {
+            default_min_p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        presence_penalty,
         seed: None,
         reasoning_effort: effort,
         enable_thinking,

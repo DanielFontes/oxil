@@ -135,6 +135,8 @@ pub struct UniversalConfig {
     pub default_top_p: f32,
     /// Official default `top_k`.
     pub default_top_k: usize,
+    /// Official default `min_p` (`0.0` = disabled).
+    pub default_min_p: f32,
     /// Per-layer attention/RoPE schedule.
     pub layer_schedule: Vec<UnivLayerSchedule>,
 }
@@ -189,11 +191,16 @@ fn f32_field(v: &Value, key: &str) -> Option<f32> {
     v.get(key).and_then(Value::as_f64).map(|x| x as f32)
 }
 
-fn parse_eos_ids(root: &Value, text: &Value) -> Vec<u32> {
+fn parse_eos_ids(root: &Value, text: &Value, gen_file: Option<&Value>) -> Vec<u32> {
     let mut out = Vec::new();
-    for src in [root.get("generation_config"), Some(root), Some(text)]
-        .into_iter()
-        .flatten()
+    for src in [
+        gen_file,
+        root.get("generation_config"),
+        Some(root),
+        Some(text),
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Some(eos) = src.get("eos_token_id") {
             if let Some(id) = eos.as_u64().and_then(|x| u32::try_from(x).ok())
@@ -361,41 +368,50 @@ impl UniversalConfig {
             });
         }
 
-        let bos_token_id = text
-            .get("bos_token_id")
-            .or_else(|| root.pointer("/generation_config/bos_token_id"))
-            .or_else(|| root.get("bos_token_id"))
-            .and_then(Value::as_u64)
-            .and_then(|x| u32::try_from(x).ok());
-        let eos_token_ids = parse_eos_ids(&root, text);
-
+        let gen_file: Option<Value> = fs::read_to_string(dir.join("generation_config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
         let gen_cfg = root.get("generation_config");
-        let default_temperature = gen_cfg
-            .and_then(|g| f32_field(g, "temperature"))
-            .or_else(|| f32_field(&root, "temperature"))
-            .unwrap_or(if family == UnivFamily::MuseGlimmer {
-                1.0
-            } else {
-                0.7
-            });
-        let default_top_p = gen_cfg
-            .and_then(|g| f32_field(g, "top_p"))
-            .or_else(|| f32_field(&root, "top_p"))
-            .unwrap_or(0.95);
-        let default_top_k = gen_cfg
-            .and_then(|g| u64_field(g, "top_k"))
-            .or_else(|| u64_field(&root, "top_k"))
-            .unwrap_or(if family == UnivFamily::MuseGlimmer {
-                64
-            } else {
-                40
-            }) as usize;
-
         let model_id = dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("universal-model")
             .to_owned();
+
+        let bos_token_id = text
+            .get("bos_token_id")
+            .or_else(|| gen_file.as_ref().and_then(|g| g.get("bos_token_id")))
+            .or_else(|| root.pointer("/generation_config/bos_token_id"))
+            .or_else(|| root.get("bos_token_id"))
+            .and_then(Value::as_u64)
+            .and_then(|x| u32::try_from(x).ok());
+        let eos_token_ids = parse_eos_ids(&root, text, gen_file.as_ref());
+
+        let (fb_temp, fb_top_p, fb_top_k, fb_min_p) = family_creator_defaults(family, &model_id);
+        let default_temperature = gen_file
+            .as_ref()
+            .and_then(|g| f32_field(g, "temperature"))
+            .or_else(|| gen_cfg.and_then(|g| f32_field(g, "temperature")))
+            .or_else(|| f32_field(&root, "temperature"))
+            .unwrap_or(fb_temp);
+        let default_top_p = gen_file
+            .as_ref()
+            .and_then(|g| f32_field(g, "top_p"))
+            .or_else(|| gen_cfg.and_then(|g| f32_field(g, "top_p")))
+            .or_else(|| f32_field(&root, "top_p"))
+            .unwrap_or(fb_top_p);
+        let default_top_k = gen_file
+            .as_ref()
+            .and_then(|g| u64_field(g, "top_k"))
+            .or_else(|| gen_cfg.and_then(|g| u64_field(g, "top_k")))
+            .or_else(|| u64_field(&root, "top_k"))
+            .map_or(fb_top_k, |v| v as usize);
+        let default_min_p = gen_file
+            .as_ref()
+            .and_then(|g| f32_field(g, "min_p"))
+            .or_else(|| gen_cfg.and_then(|g| f32_field(g, "min_p")))
+            .or_else(|| f32_field(&root, "min_p"))
+            .unwrap_or(fb_min_p);
 
         Ok(Self {
             model_id,
@@ -428,8 +444,43 @@ impl UniversalConfig {
             default_temperature,
             default_top_p,
             default_top_k,
+            default_min_p,
             layer_schedule,
         })
+    }
+
+    /// Resolves `(temperature, top_p, top_k, min_p)` for the active thinking mode.
+    ///
+    /// Uses `dir/generation_config.json` (or creator family defaults), switching `Qwen3`
+    /// to its official Non-Thinking preset (`0.7 / 0.80 / 20`) when `enable_thinking == false`.
+    #[must_use]
+    pub const fn resolve_mode_defaults(&self, enable_thinking: bool) -> (f32, f32, usize, f32) {
+        if matches!(self.family, UnivFamily::Qwen3) && !enable_thinking {
+            return (0.7, 0.8, 20, 0.0);
+        }
+        (
+            self.default_temperature,
+            self.default_top_p,
+            self.default_top_k,
+            self.default_min_p,
+        )
+    }
+}
+
+/// Official creator fallback `(temperature, top_p, top_k, min_p)` when `generation_config.json` omits fields.
+fn family_creator_defaults(family: UnivFamily, model_id: &str) -> (f32, f32, usize, f32) {
+    match family {
+        UnivFamily::MuseGlimmer | UnivFamily::Gemma2 | UnivFamily::Gemma3 => (1.0, 0.95, 64, 0.0),
+        UnivFamily::Qwen3 => (0.6, 0.95, 20, 0.0),
+        UnivFamily::Qwen2 => (0.7, 0.8, 20, 0.0),
+        UnivFamily::Llama => (0.6, 0.9, 0, 0.0),
+        UnivFamily::Mistral => {
+            if model_id.to_ascii_lowercase().contains("devstral") {
+                (0.15, 1.0, 0, 0.0)
+            } else {
+                (0.7, 1.0, 0, 0.0)
+            }
+        }
     }
 }
 

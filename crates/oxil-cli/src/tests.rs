@@ -268,6 +268,39 @@ fn opencode_connect_and_disconnect_restores_original_user_config() {
     assert!(m5_raw.contains("\"enable_thinking\": false"));
     assert!(m5_raw.contains("\"attachment\": false"));
 
+    let glimmer_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Muse-Glimmer-1.5-30B-MLX-4bit".to_owned(),
+        context_length: 131_072,
+        vision_loaded: false,
+    };
+    let glimmer_raw =
+        fs::read_to_string(setup_kilo(&glimmer_ep).unwrap_or_default()).unwrap_or_default();
+    assert!(glimmer_raw.contains("\"top_k\": 64"));
+    assert!(!glimmer_raw.contains("\"presence_penalty\""));
+
+    let qwen3_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Qwen3-4B-MLX-4bit".to_owned(),
+        context_length: 131_072,
+        vision_loaded: false,
+    };
+    let qwen3_raw =
+        fs::read_to_string(setup_kilo(&qwen3_ep).unwrap_or_default()).unwrap_or_default();
+    assert!(qwen3_raw.contains("\"temperature\": 0.6"));
+    assert!(qwen3_raw.contains("\"top_k\": 20"));
+
+    let llama_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Llama-3.3-70B-Instruct".to_owned(),
+        context_length: 131_072,
+        vision_loaded: false,
+    };
+    let llama_raw =
+        fs::read_to_string(setup_kilo(&llama_ep).unwrap_or_default()).unwrap_or_default();
+    assert!(llama_raw.contains("\"reasoning\": false"));
+    assert!(!llama_raw.contains("\"variants\""));
+
     let changed = disconnect_opencode().unwrap_or_default();
     assert_ne!(changed, Vec::<String>::new());
     let restored = fs::read_to_string(&cfg_path).unwrap_or_default();
