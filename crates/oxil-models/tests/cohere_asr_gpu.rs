@@ -25,6 +25,7 @@ fn live_gpu_cohere_transcribe_fleurs_en_fr() -> Result<(), ModelError> {
         ("audio/fr_fr-1735__row_000425.wav", Some("fr")),
         ("audio/fr_fr-1765__row_000184.wav", Some("fr")),
         ("audio/en_us-1671__row_000110.wav", None),
+        ("audio/fr_fr-1765__row_000184.wav", None),
     ];
 
     let mut out_map = BTreeMap::new();
@@ -34,7 +35,7 @@ fn live_gpu_cohere_transcribe_fleurs_en_fr() -> Result<(), ModelError> {
         let t0 = Instant::now();
         let text = transcribe_wav_lazy(&dir, &wav, true, *lang)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let label = if idx == 4 {
+        let label = if lang.is_none() {
             format!("{rel}#auto")
         } else {
             (*rel).to_owned()

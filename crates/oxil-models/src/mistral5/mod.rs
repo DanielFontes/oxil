@@ -538,19 +538,24 @@ impl Mistral5Model {
         };
         let mut verify_buf = Vec::with_capacity(4);
 
+        let mut prefetched_drafts: Option<Vec<u32>> = None;
         while generated.len() < max_tokens {
             let remaining = max_tokens - generated.len();
             let d = depth.min(u32::try_from(remaining.saturating_sub(1)).unwrap_or(depth));
-            let t_dr = Instant::now();
-            let drafts = if d > 0 {
-                self.engine
+            let drafts = if let Some(pf) = prefetched_drafts.take() {
+                pf
+            } else if d > 0 {
+                let t_dr = Instant::now();
+                let dr = self
+                    .engine
                     .mtp_draft(cur_tok, d)
                     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?
-                    .draft_tokens
+                    .draft_tokens;
+                stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                dr
             } else {
                 Vec::new()
             };
-            stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
             stats.draft_proposed += drafts.len();
 
             verify_buf.clear();
@@ -631,20 +636,43 @@ impl Mistral5Model {
                 };
             }
 
-            let t_cm = Instant::now();
-            self.engine
-                .commit_spec(&verify_buf[..accepted_in_verify])
-                .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
-            stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
-
             if stopped {
+                let t_cm = Instant::now();
+                self.engine
+                    .commit_spec(&verify_buf[..accepted_in_verify])
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
                 stats.completion_tokens = generated.len();
                 break;
             }
 
             generated.push(next_tok);
             stats.completion_tokens = generated.len();
-            if next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens {
+            let stop_after_next =
+                next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens;
+            let next_d = if stop_after_next {
+                0
+            } else {
+                let rem_after = max_tokens - generated.len();
+                depth.min(u32::try_from(rem_after.saturating_sub(1)).unwrap_or(depth))
+            };
+
+            let t_cm = Instant::now();
+            if next_d > 0 {
+                let fused = self
+                    .engine
+                    .commit_spec_and_mtp_draft(&verify_buf[..accepted_in_verify], next_tok, next_d)
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                prefetched_drafts = Some(fused.draft_tokens);
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                self.engine
+                    .commit_spec(&verify_buf[..accepted_in_verify])
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            if stop_after_next {
                 break;
             }
             cur_tok = next_tok;

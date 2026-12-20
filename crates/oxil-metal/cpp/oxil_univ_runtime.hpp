@@ -138,11 +138,15 @@ struct UnivDFlashState {
 struct UnivPsos {
   id<MTLComputePipelineState> embed = nil;
   id<MTLComputePipelineState> rmsnorm = nil;
+  id<MTLComputePipelineState> post_res_prenorm = nil;
   id<MTLComputePipelineState> qk_prep = nil;
   id<MTLComputePipelineState> gated_elem = nil;
   id<MTLComputePipelineState> tap_copy = nil;
   id<MTLComputePipelineState> logits_f32 = nil;
   id<MTLComputePipelineState> attn_split = nil;
+  id<MTLComputePipelineState> attn_gqa_m1 = nil;
+  id<MTLComputePipelineState> attn_mma = nil;
+  id<MTLComputePipelineState> attn_prefill = nil;
   id<MTLComputePipelineState> attn_reduce = nil;
   // DFlash-2 pipelines (compiled lazily when dflash.enabled):
   id<MTLComputePipelineState> df_embed = nil;
@@ -152,6 +156,7 @@ struct UnivPsos {
   id<MTLComputePipelineState> df_ctx_scatter = nil;
   id<MTLComputePipelineState> df_qk_prep = nil;
   id<MTLComputePipelineState> df_ring_attn = nil;
+  id<MTLComputePipelineState> df_ring_attn_mma = nil;
   id<MTLComputePipelineState> df_topk16_s1 = nil;
   id<MTLComputePipelineState> df_topk16_s2 = nil;
   id<MTLComputePipelineState> df_pair_scores = nil;
@@ -189,7 +194,7 @@ struct UnivEngineImpl {
   std::vector<UnivGpuLayer> layers;
   std::vector<UnivKvLayer> kv_caches;
   std::uint32_t kv_pos = 0;
-  std::uint32_t sliding_slack = 256;
+  std::uint32_t sliding_slack = 512;
 
   UnivDFlashState dflash;
   UnivPsos psos;
@@ -220,6 +225,7 @@ struct UnivEngineImpl {
       const std::uint32_t* tokens,
       std::uint32_t m,
       bool capture_taps,
+      bool only_last_head,
       bool return_logits,
       float* out_logits,
       std::uint32_t* out_argmax);
@@ -235,6 +241,7 @@ struct UnivEngineImpl {
 
 UnivEngineImpl& require_univ_engine(std::uint64_t handle);
 void compile_univ_psos(UnivEngineImpl& eng);
+void warmup_univ_engine(UnivEngineImpl& eng);
 void encode_univ_linear(
     OxilCommandStream& stream,
     OxilArena& arena,

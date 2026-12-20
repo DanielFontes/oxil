@@ -146,6 +146,7 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
     let mut ttft_ms: Option<f64> = None;
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
+    let mut server_decode_tok_s: Option<f64> = None;
     let mut saw_done = false;
     let mut line = String::new();
 
@@ -184,6 +185,14 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
                 completion_tokens = usize::try_from(c).unwrap_or(usize::MAX);
             }
         }
+        if let Some(dt) = ev
+            .get("x_oxil")
+            .and_then(|x| x.get("decode_tok_s"))
+            .and_then(Value::as_f64)
+            && dt > 0.0
+        {
+            server_decode_tok_s = Some(dt);
+        }
         if let Some(choices) = ev.get("choices").and_then(Value::as_array) {
             for ch in choices {
                 let Some(delta) = ch.get("delta") else {
@@ -216,11 +225,12 @@ fn read_sse_lines<R: BufRead, F: FnMut(Delta<'_>)>(
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let ttft = ttft_ms.unwrap_or(total_ms);
     let gen_secs = ((total_ms - ttft).max(1.0)) / 1000.0;
-    let tok_s = if completion_tokens > 1 {
+    let client_tok_s = if completion_tokens > 1 {
         (completion_tokens - 1) as f64 / gen_secs
     } else {
         0.0
     };
+    let tok_s = server_decode_tok_s.unwrap_or(client_tok_s);
     Ok(StreamResult {
         content,
         prompt_tokens,

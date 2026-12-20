@@ -85,7 +85,7 @@ std::unique_ptr<M5SessionSlot> m5_alloc_session_slot(
   sl->saved_hidden_buf =
       [dev newBufferWithLength:std::size_t(eng.dim) * 2u options:MTLResourceStorageModeShared];
   sl->mtp_work_hidden =
-      [dev newBufferWithLength:std::size_t(4u) * eng.dim * 2u options:MTLResourceStorageModeShared];
+      [dev newBufferWithLength:std::size_t(8u) * eng.dim * 2u options:MTLResourceStorageModeShared];
   if (!sl->last_hidden_buf || !sl->saved_hidden_buf || !sl->mtp_work_hidden) {
     throw std::runtime_error("oxil-metal m5: slot hidden buffer allocation failed");
   }
@@ -480,7 +480,7 @@ bool oxil_metal_m5_selftest() {
         !psos.moe_w1_q3_dedup || !psos.moe_w2_q3_dedup ||
         !psos.moe_w1_mxfp4_dedup || !psos.moe_w2_mxfp4_dedup ||
         !psos.moe_bucket_slots || !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
-        !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce) {
+        !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce || !psos.moe_w2_reduce_rmsnorm) {
       std::fprintf(stderr, "oxil-metal m5 selftest: missing PSO in mistral5_psos()\n");
       return false;
     }

@@ -63,6 +63,7 @@ fn main() {
         "cpp/shaders/mistral5_moe_grouped.hpp",
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
+        "cpp/shaders/qgemm_m3_fast_q4.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",

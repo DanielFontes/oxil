@@ -103,7 +103,7 @@ fn gate_code_exec(cfg: &ServerConfig, model_id: &str) -> Result<EvalGate, String
         model_id,
         &json!([{ "role": "user", "content": prompt }]),
         0.0,
-        384,
+        768,
     );
     let r = sse::post_chat_sse(&cfg.host, cfg.port, &payload, EVAL_TIMEOUT, |_| {})?;
     let code = extract_python_block(&r.content);
@@ -130,7 +130,7 @@ fn gate_decimal_math(cfg: &ServerConfig, model_id: &str) -> Result<EvalGate, Str
         model_id,
         &json!([{ "role": "user", "content": prompt }]),
         0.0,
-        384,
+        768,
     );
     let r = sse::post_chat_sse(&cfg.host, cfg.port, &payload, EVAL_TIMEOUT, |_| {})?;
     // Exact gold: (41.22 + 53.75 + 29.18) / (184.65 + 219.40 + 147.85) * 100 = 124.15 / 551.90 * 100 = 22.495017... -> 22.50
@@ -495,7 +495,7 @@ pub(crate) fn verify_tool_call_response(raw_json: &str) -> (bool, String) {
     let verbose_ok = args.get("verbose").and_then(Value::as_bool) == Some(true);
     let release_ok = args.get("release").and_then(Value::as_bool) == Some(false);
     if crate_ok && verbose_ok && release_ok {
-        (true, "strict bool+str OK".to_owned())
+        (true, "strict JSON OK".to_owned())
     } else {
         (
             false,

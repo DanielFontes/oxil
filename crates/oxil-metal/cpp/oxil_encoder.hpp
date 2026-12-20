@@ -134,6 +134,7 @@ class OxilCommandStream {
 //   rebuilt cheaply (~4 us) with zero ABA / freed-allocation risk.
 class OxilTransientResidency {
  public:
+  ~OxilTransientResidency() { clear(); }
   void attach(
       OxilCommandStream& s0,
       OxilCommandStream* s1,
@@ -154,6 +155,7 @@ class OxilTransientResidency {
 #if OXIL_HAS_METAL32_SDK
   id<MTLResidencySet> stable_res_ API_AVAILABLE(macos(15.0)) = nil;
   id<MTLResidencySet> step_res_ API_AVAILABLE(macos(15.0)) = nil;
+  bool stable_res_requested_ = false;
   std::vector<std::pair<std::uintptr_t, std::uint64_t>> stable_sig_;
   std::vector<std::pair<std::uintptr_t, std::uint64_t>> step_sig_;
 #endif

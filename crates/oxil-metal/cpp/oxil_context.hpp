@@ -63,6 +63,7 @@ class OxilContext {
   void commit_weight_residency();
   void clear_weight_residency();
   std::uint64_t resident_weight_count() const;
+  std::uint64_t resident_weight_bytes() const;
   std::uint64_t weight_residency_epoch() const;
   bool weight_residency_capped() const;
 
@@ -100,6 +101,7 @@ class OxilContext {
     bool dirty = false;
     bool attached_m3 = false;
     bool attached_m4 = false;
+    bool requested = false;
   };
   mutable std::mutex res_mu_;
   std::vector<WeightResShard> weight_shards_;

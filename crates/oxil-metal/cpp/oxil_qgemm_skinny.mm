@@ -182,4 +182,48 @@ bool oxil_metal_skinny_selftest() {
   return true;
 }
 
+void encode_q4_m1_swiglu(
+    OxilCommandStream& stream,
+    const BufRef& x,
+    const BufRef& wg, const BufRef& sg, const BufRef& bg,
+    const BufRef& wu, const BufRef& su, const BufRef& bu,
+    const BufRef& y,
+    std::uint32_t n, std::uint32_t k, std::uint32_t gs,
+    std::uint32_t dtype_flags) {
+  QgemmParams params{1u, n, k, gs, 4u, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
+  stream.set_pipeline(get_qgemm_pso("oxil_qmv_q4_m1_swiglu", 4u, gs));
+  stream.set_buffer(x, 0); stream.set_buffer(wg, 1); stream.set_buffer(sg, 2); stream.set_buffer(bg, 3);
+  stream.set_buffer(wu, 4); stream.set_buffer(su, 5); stream.set_buffer(bu, 6); stream.set_buffer(y, 7);
+  stream.set_bytes(&params, sizeof(params), 8);
+  stream.dispatch(MTLSizeMake(1, (n + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+}
+
+void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
+  auto& ctx = OxilContext::instance();
+  (void)get_qgemm_pso("oxil_prescale_x", 4, 64);
+  if (bits == 0u) {
+    (void)get_qgemm_pso("oxil_dense_bf16_mma_fast", 4, 64);
+    (void)get_qgemm_pso("oxil_dense_bf16_mma_wn4", 4, 64);
+    return;
+  }
+  (void)get_qgemm_pso("oxil_qmv_vec_l12", bits, gs);
+  (void)get_qgemm_pso("oxil_qgemm_mma_fast", bits, gs);
+  (void)get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs);
+  (void)get_qgemm_pso("oxil_lm_head_argmax_f32_stage1", bits, gs);
+  (void)get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs);
+  (void)get_qgemm_pso("oxil_lm_head_argmax_stage2", bits, gs);
+  if (bits == 4u) {
+    (void)get_qgemm_pso("oxil_qmv_q4_m1_2rq", 4, gs);
+    (void)get_qgemm_pso("oxil_qmv_q4_m1_32l2r", 4, gs);
+    (void)get_qgemm_pso("oxil_qmv_q4_m1_swiglu", 4, gs);
+    if (!ctx.caps().has_metal32_bfloat) {
+      for (const char* fn : {"oxil_qgemm_q4_yt_m8_n64", "oxil_qgemm_q4_m8_wk4",
+                             "oxil_qgemm_q4_m32_2x4", "oxil_qgemm_q4_m64_4x4",
+                             "oxil_lm_head_argmax_q4_yt_m8_n64"}) {
+        (void)get_qgemm_pso(fn, 4, gs);
+      }
+    }
+  }
+}
+
 }  // namespace oxil::metal

@@ -500,7 +500,7 @@ void m5_encode_dsa_core(
     s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
     s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
     s.set_bytes(&dp, sizeof(dp), 4u);
-    s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, T, 1u), MTLSizeMake(64u, 1u, 1u));
+    s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, (T + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
     s.set_pipeline(psos.dsa_topk_select);
@@ -530,7 +530,7 @@ void m5_encode_dsa_core(
     s.set_buffer(mk_buf(sc, L.ws11), 4u);
     s.set_buffer(mk_buf(sc, L.ws12), 5u);
     s.set_bytes(&dp, sizeof(dp), 6u);
-    s.dispatch(MTLSizeMake(split_k, (e.n_heads + 3u) / 4u, T), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake(split_k, (e.n_heads + 7u) / 8u, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
     s.set_pipeline(psos.dsa_attn_reduce);
@@ -625,13 +625,6 @@ void m5_encode_moe_routed_tail(
     s.set_bytes(&mp, sizeof(mp), 6u);
     s.dispatch(MTLSizeMake((e.moe_latent_dim + 63u) / 64u, e.moe_num_experts, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(psos.moe_w2_reduce);
-    s.set_buffer(mk_buf(sc, L.ws1), 0u);
-    s.set_buffer(mk_buf(sc, L.ws6), 1u);
-    s.set_bytes(&mp, sizeof(mp), 2u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
-    s.barrier();
   } else if (T >= 2u) {
     // GPU-deduplicated indirect-dispatch MoE for MTP verify (`T = 2..4`) & small batching (`2..15`)!
     s.set_pipeline(psos.moe_bucket_compact);
@@ -666,13 +659,6 @@ void m5_encode_moe_routed_tail(
     s.set_bytes(&mp, sizeof(mp), 7u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(psos.moe_w2_reduce);
-    s.set_buffer(mk_buf(sc, L.ws1), 0u);
-    s.set_buffer(mk_buf(sc, L.ws6), 1u);
-    s.set_bytes(&mp, sizeof(mp), 2u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
-    s.barrier();
   } else {
     s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3 : psos.moe_w1_mxfp4);
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
@@ -694,7 +680,17 @@ void m5_encode_moe_routed_tail(
     s.barrier();
   }
 
-  m5_encode_rmsnorm(s, psos, sc, L.ws6, sc, L.ws6, latent_norm, sc, L.ws7, T, e.moe_latent_dim, false, e.norm_eps);
+  if (T >= 2u) {
+    struct { std::uint32_t T, top_k, latent_dim; float eps; } rnp{T, e.moe_top_k, e.moe_latent_dim, e.norm_eps};
+    s.set_pipeline(psos.moe_w2_reduce_rmsnorm);
+    s.set_buffer(mk_buf(sc, L.ws1), 0u);
+    s.set_buffer(mk_ref(latent_norm), 1u);
+    s.set_buffer(mk_buf(sc, L.ws7), 2u);
+    s.set_bytes(&rnp, sizeof(rnp), 3u);
+    s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+  } else {
+    m5_encode_rmsnorm(s, psos, sc, L.ws6, sc, L.ws6, latent_norm, sc, L.ws7, T, e.moe_latent_dim, false, e.norm_eps);
+  }
   s.barrier();
 
   m5_encode_linear(s, psos, sc, L.ws7, up, routed_out_buf, routed_out_off, T, false, false, e.relu2_clamp);

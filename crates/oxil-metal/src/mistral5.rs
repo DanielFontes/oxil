@@ -179,6 +179,21 @@ impl Mistral5MetalEngine {
         Ok(())
     }
 
+    /// Fused single-CB `commit_spec` + first MTP draft step followed by remaining draft steps.
+    pub fn commit_spec_and_mtp_draft(
+        &self,
+        accepted_tokens: &[u32],
+        first_token: u32,
+        depth: u32,
+    ) -> Result<M5DraftOut, MetalError> {
+        Ok(raw::oxil_metal_m5_commit_spec_and_mtp_draft(
+            self.handle,
+            accepted_tokens,
+            first_token,
+            depth,
+        )?)
+    }
+
     /// Returns live memory usage, KV positions, and Metal 4 status.
     pub fn mem_stats(&self) -> Result<M5MemStats, MetalError> {
         Ok(raw::oxil_metal_m5_mem_stats(self.handle)?)

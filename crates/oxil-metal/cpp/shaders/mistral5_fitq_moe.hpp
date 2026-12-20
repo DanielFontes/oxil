@@ -142,76 +142,20 @@ kernel void oxil_m5_fitq_rot_pairs(
     if (blk + 1u < n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-
-struct M5FitqEpilogueParams {
-  uint latent_dim;
-  uint top_k;
-  uint split_k;
-  uint pad0;
-};
-
-// Kept for backward compatibility if split_k > 1 is ever requested.
-kernel void oxil_m5_fitq_w2_splitk_epilogue(
-    const device float* splitk_buf [[buffer(0)]],
-    const device uint* topk_ids [[buffer(1)]],
-    const device float* topk_weights [[buffer(2)]],
-    const device M5FitqExpertPtrs* eptrs [[buffer(3)]],
-    device ushort* routed_out [[buffer(4)]],
-    constant M5FitqEpilogueParams& p [[buffer(5)]],
-    uint tgp [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const uint blk_row0 = tgp * 128u;
-  if (blk_row0 >= p.latent_dim) return;
-  const uint c_loc = lane * 4u;
-  const uint row_off = blk_row0 + c_loc;
-
-  threadgroup float sm[16][128];
-  if (sg < p.top_k) {
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    for (uint s = 0u; s < p.split_k; ++s) {
-      const size_t base = (size_t(sg) * size_t(p.split_k) + size_t(s)) * size_t(p.latent_dim) + size_t(row_off);
-      const float4 pv = *reinterpret_cast<const device float4*>(splitk_buf + base);
-      v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
-    }
-    fitq_fwht_simd_v4<128, true>(v0, v1, v2, v3, lane);
-    const M5FitqExpertPtrs ep = eptrs[topk_ids[sg]];
-    const device uint32_t* osign = reinterpret_cast<const device uint32_t*>(ep.w2_osign);
-    fitq_apply_sign4(osign, size_t(row_off), v0, v1, v2, v3);
-    const float rw = topk_weights[sg];
-    sm[sg][c_loc + 0u] = m5_bf16_round(v0 * rw);
-    sm[sg][c_loc + 1u] = m5_bf16_round(v1 * rw);
-    sm[sg][c_loc + 2u] = m5_bf16_round(v2 * rw);
-    sm[sg][c_loc + 3u] = m5_bf16_round(v3 * rw);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (sg == 0u) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
-      a0 += sm[k][c_loc + 0u];
-      a1 += sm[k][c_loc + 1u];
-      a2 += sm[k][c_loc + 2u];
-      a3 += sm[k][c_loc + 3u];
-    }
-    routed_out[row_off + 0u] = m5_bf16_st(a0);
-    routed_out[row_off + 1u] = m5_bf16_st(a1);
-    routed_out[row_off + 2u] = m5_bf16_st(a2);
-    routed_out[row_off + 3u] = m5_bf16_st(a3);
-  }
-}
 )";
   return src;
 }
 
 // Specialized (`IS_MIXED=0, CODE=0..6`) OR mixed-code (`IS_MIXED=1`) FITQ MoE decode `w1` & `w2`.
 // `MAX_CHUNK = 1` for `T == 1` (minimum register footprint, peak occupancy) or `2` for `T = 2..15`.
-inline std::string build_mistral5_fitq_moe_exec_source(bool is_mixed, int code, int max_chunk) {
+inline std::string build_mistral5_fitq_moe_exec_source(
+    bool is_mixed, int code, int max_chunk, int use_hw = -1) {
   std::string src = build_mistral5_preamble();
   src += build_qwen4_fitq_common_header();
   src += "#define M5_FITQ_MIXED " + std::string(is_mixed ? "1" : "0") + "\n";
   src += "#define M5_FITQ_CODE " + std::to_string(code) + "\n";
   src += "#define M5_FITQ_MAX_CHUNK " + std::to_string(max_chunk) + "\n";
+  src += "#define M5_FITQ_USE_HW " + std::to_string(use_hw) + "\n";
   src += R"(
 struct M5FitqExpertPtrs {
   uint64_t w1_words;
@@ -427,8 +371,8 @@ inline void m5_fitq_qg_2_hw(
     a0 -= bias0; a1 -= bias0; a2 -= bias0; a3 -= bias0;
     b0 -= bias1; b1 -= bias1; b2 -= bias1; b3 -= bias1;
   }
-  a0 += simd_shuffle_down(a0, 8u); a1 += simd_shuffle_down(a1, 8u);
-  a2 += simd_shuffle_down(a2, 8u); a3 += simd_shuffle_down(a3, 8u);
+  a0 += simd_shuffle_xor(a0, 8u); a1 += simd_shuffle_xor(a1, 8u);
+  a2 += simd_shuffle_xor(a2, 8u); a3 += simd_shuffle_xor(a3, 8u);
   b0 += simd_shuffle_xor(b0, 8u); b1 += simd_shuffle_xor(b1, 8u);
   b2 += simd_shuffle_xor(b2, 8u); b3 += simd_shuffle_xor(b3, 8u);
   a0 += simd_shuffle_xor(a0, 4u); a1 += simd_shuffle_xor(a1, 4u);
@@ -565,6 +509,22 @@ kernel void oxil_m5_fitq_moe_w1(
     const uint xr0 = (p.x_slot_div > 1u) ? (sl0 / p.x_slot_div) : sl0;
     const uint xr1 = (p.x_slot_div > 1u) ? (sl1 / p.x_slot_div) : sl1;
 
+#if M5_FITQ_USE_HW == 1
+    for (uint qg_pair = sg * 2u; qg_pair < 32u; qg_pair += 16u) {
+      const uint qg = qg_pair + h_id;
+      m5_fitq_qg_dispatch_hw(
+          ep.w1_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles,
+          x_rot, x_stride_v4, nb, xr0, xr1, h_lane,
+          rs_exp + size_t(qg * 4u), sm, qg * 4u);
+    }
+#elif M5_FITQ_USE_HW == 0
+    for (uint qg = sg; qg < 32u; qg += 8u) {
+      m5_fitq_qg_dispatch(
+          ep.w1_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles, 0u, n_cgs,
+          x_rot, x_stride_v4, nb, xr0, xr1, lane,
+          rs_exp + size_t(qg * 4u), sm, qg * 4u);
+    }
+#else
     if (use_hw) {
       for (uint qg_pair = sg * 2u; qg_pair < 32u; qg_pair += 16u) {
         const uint qg = qg_pair + h_id;
@@ -581,6 +541,7 @@ kernel void oxil_m5_fitq_moe_w1(
             rs_exp + size_t(qg * 4u), sm, qg * 4u);
       }
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < nb) {
@@ -643,6 +604,22 @@ kernel void oxil_m5_fitq_moe_w2(
     const uint sl0 = sorted_slots[b];
     const uint sl1 = (nb > 1u) ? sorted_slots[b + 1u] : sl0;
 
+#if M5_FITQ_USE_HW == 1
+    for (uint qg_pair = sg * 2u; qg_pair < 32u; qg_pair += 16u) {
+      const uint qg = qg_pair + h_id;
+      m5_fitq_qg_dispatch_hw(
+          ep.w2_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles,
+          x_rot, x_stride_v4, nb, sl0, sl1, h_lane,
+          rs_exp + size_t(qg * 4u), sm, qg * 4u);
+    }
+#elif M5_FITQ_USE_HW == 0
+    for (uint qg = sg; qg < 32u; qg += 8u) {
+      m5_fitq_qg_dispatch(
+          ep.w2_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles, cg0, cg1,
+          x_rot, x_stride_v4, nb, sl0, sl1, lane,
+          rs_exp + size_t(qg * 4u), sm, qg * 4u);
+    }
+#else
     if (use_hw) {
       for (uint qg_pair = sg * 2u; qg_pair < 32u; qg_pair += 16u) {
         const uint qg = qg_pair + h_id;
@@ -659,6 +636,7 @@ kernel void oxil_m5_fitq_moe_w2(
             rs_exp + size_t(qg * 4u), sm, qg * 4u);
       }
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < nb) {

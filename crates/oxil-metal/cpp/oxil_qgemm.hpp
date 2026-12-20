@@ -5,6 +5,10 @@
 
 #include <cstdint>
 
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
 namespace oxil::metal {
 
 struct MetalCapsRaw;
@@ -14,6 +18,8 @@ class OxilArena;
 
 #ifdef __OBJC__
 // Internal ObjC++ encoding helpers shared by `oxil_dflash.mm` and `oxil_qwen4.mm` inside a 1-CB stream.
+id<MTLComputePipelineState> get_qgemm_pso(
+    const char* fn_name, std::uint32_t bits, std::uint32_t gs, bool is_l16 = false);
 void encode_prescale_x(
     OxilCommandStream& stream,
     const BufRef& x,
@@ -92,7 +98,20 @@ void encode_lm_head_argmax(
     std::uint32_t bits,
     std::uint32_t gs,
     const BufRef& argmax_shared_out,
+    std::uint32_t dtype_flags = 0u,
+    const BufRef* prescaled_x = nullptr,
+    const BufRef* prescaled_unscale = nullptr);
+
+void encode_q4_m1_swiglu(
+    OxilCommandStream& stream,
+    const BufRef& x,
+    const BufRef& wg, const BufRef& sg, const BufRef& bg,
+    const BufRef& wu, const BufRef& su, const BufRef& bu,
+    const BufRef& y,
+    std::uint32_t n, std::uint32_t k, std::uint32_t gs,
     std::uint32_t dtype_flags = 0u);
+
+void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs);
 #endif
 
 MetalCapsRaw oxil_metal_probe_caps();

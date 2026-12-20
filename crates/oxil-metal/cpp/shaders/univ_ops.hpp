@@ -40,6 +40,13 @@ inline float bf_or_f16_ld(ushort bits, bool is_f16) {
   return is_f16 ? float(as_type<half>(bits)) : bf_ld(bits);
 #endif
 }
+)";
+  return hdr;
+}
+
+inline std::string build_univ_ops_source(bool use_bf16_hw) {
+  std::string src = build_univ_common_header(use_bf16_hw);
+  src += R"(
 inline uint unpack_q_elem(const device uint8_t* row, uint k, uint bits) {
   const uint bit_pos = k * bits;
   const uint byte_pos = bit_pos >> 3u;
@@ -49,13 +56,6 @@ inline uint unpack_q_elem(const device uint8_t* row, uint k, uint bits) {
   if (shift + bits > 8u) w |= uint(row[byte_pos + 1u]) << 8u;
   return (w >> shift) & mask;
 }
-)";
-  return hdr;
-}
-
-inline std::string build_univ_ops_source(bool use_bf16_hw) {
-  std::string src = build_univ_common_header(use_bf16_hw);
-  src += R"(
 struct UnivEmbedParams {
   uint M;
   uint H;
@@ -130,22 +130,35 @@ struct UnivRmsParams {
   uint is_f16;
   uint has_residual;  // 1: y = residual + rmsnorm(x)
   uint skip_norm;     // 1: y = residual + x (when no post_norm exists)
+  uint emit_prescale; // 1: also write scaled half x_mma + float x_unscale (rows M..m_pad zero-filled)
+  uint pad0;
+  uint pad1;
+  uint pad2;
 };
 
-// Grid: {1, M, 1}, TG: {256, 1, 1}.
+// Grid: {1, emit_prescale ? m_pad : M, 1}, TG: {256, 1, 1}.
 kernel void univ_rmsnorm_or_res(
     const device OxilBfT* x [[buffer(0)]],
     const device ushort* w [[buffer(1)]],
     const device OxilBfT* residual [[buffer(2)]],
     device OxilBfT* y [[buffer(3)]],
-    constant UnivRmsParams& p [[buffer(4)]],
+    device half* x_mma [[buffer(4)]],
+    device float* x_unscale [[buffer(5)]],
+    constant UnivRmsParams& p [[buffer(6)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint row = tgp.y;
-  if (row >= p.M) return;
   const size_t base = size_t(row) * size_t(p.H);
+  if (row >= p.M) {
+    if (p.emit_prescale != 0u) {
+      if (tid == 0u) x_unscale[row] = 0.0f;
+      device half* mp = x_mma + base;
+      for (uint c = tid; c < p.H; c += 256u) mp[c] = half(0.0h);
+    }
+    return;
+  }
   const device OxilBfT* xr = x + base;
   device OxilBfT* yr = y + base;
 
@@ -172,18 +185,146 @@ kernel void univ_rmsnorm_or_res(
   const bool f16 = (p.is_f16 != 0u);
   const float add_w = (p.zero_centered != 0u) ? 1.0f : 0.0f;
 
+  float mx = 0.0f;
   if (p.has_residual != 0u) {
     const device OxilBfT* rr = residual + base;
     for (uint c = tid; c < p.H; c += 256u) {
       const float wt = (p.weightless != 0u) ? 1.0f : (add_w + bf_or_f16_ld(w[c], f16));
       const float nv = bf_ld(bf_st(bf_ld(xr[c]) * inv * wt));
-      yr[c] = bf_st(bf_ld(rr[c]) + nv);
+      const OxilBfT out_b = bf_st(bf_ld(rr[c]) + nv);
+      yr[c] = out_b;
+      if (p.emit_prescale != 0u) mx = metal::max(mx, metal::abs(bf_ld(out_b)));
     }
   } else {
     for (uint c = tid; c < p.H; c += 256u) {
       const float wt = (p.weightless != 0u) ? 1.0f : (add_w + bf_or_f16_ld(w[c], f16));
-      yr[c] = bf_st(bf_ld(xr[c]) * inv * wt);
+      const OxilBfT out_b = bf_st(bf_ld(xr[c]) * inv * wt);
+      yr[c] = out_b;
+      if (p.emit_prescale != 0u) mx = metal::max(mx, metal::abs(bf_ld(out_b)));
     }
+  }
+  if (p.emit_prescale != 0u) {
+    mx = simd_max(mx);
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = 0.0f;
+    for (int i = 0; i < 8; ++i) gmax = metal::max(gmax, sm[i]);
+    const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
+    if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
+    device half* mp = x_mma + base;
+    for (uint c = tid; c < p.H; c += 256u) mp[c] = half(bf_ld(yr[c]) * inv_s);
+  }
+}
+
+struct UnivPostPreParams {
+  uint M;
+  uint H;
+  float post_eps;
+  float next_eps;
+  uint post_zc;
+  uint post_f16;
+  uint has_post_norm;
+  uint next_zc;
+  uint next_f16;
+  uint has_next_norm;
+  uint emit_prescale;
+  uint pad0;
+};
+
+// Fused `res_out = res_in + post_norm(proj_out)` + `next_out = next_norm(res_out)` + optional `emit_prescale`.
+// Bit-exact BF16 rounding matches separate kernels while eliminating 2 dispatches + 2 barriers per call!
+// Grid: {1, emit_prescale ? m_pad : M, 1}, TG: {256, 1, 1}.
+kernel void univ_post_res_and_prenorm(
+    const device OxilBfT* proj_out [[buffer(0)]],
+    const device ushort* post_w [[buffer(1)]],
+    const device OxilBfT* res_in [[buffer(2)]],
+    device OxilBfT* res_out [[buffer(3)]],
+    const device ushort* next_w [[buffer(4)]],
+    device OxilBfT* next_out [[buffer(5)]],
+    device half* x_mma [[buffer(6)]],
+    device float* x_unscale [[buffer(7)]],
+    constant UnivPostPreParams& p [[buffer(8)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tgp.y;
+  const size_t base = size_t(row) * size_t(p.H);
+  if (row >= p.M) {
+    if (p.emit_prescale != 0u) {
+      if (tid == 0u) x_unscale[row] = 0.0f;
+      device half* mp = x_mma + base;
+      for (uint c = tid; c < p.H; c += 256u) mp[c] = half(0.0h);
+    }
+    return;
+  }
+
+  const device OxilBfT* pr = proj_out + base;
+  const device OxilBfT* ri = res_in + base;
+  device OxilBfT* ro = res_out + base;
+  threadgroup float sm[8];
+
+  float inv1 = 1.0f;
+  if (p.has_post_norm != 0u) {
+    float ss1 = 0.0f;
+    for (uint c = tid; c < p.H; c += 256u) {
+      const float v = bf_ld(pr[c]);
+      ss1 = fma(v, v, ss1);
+    }
+    ss1 = simd_sum(ss1);
+    if (lane == 0u) sm[sg] = ss1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot1 = 0.0f;
+    for (int i = 0; i < 8; ++i) tot1 += sm[i];
+    inv1 = metal::rsqrt(tot1 / float(p.H) + p.post_eps);
+  }
+
+  const bool pf16 = (p.post_f16 != 0u);
+  const float p_add = (p.post_zc != 0u) ? 1.0f : 0.0f;
+  float ss2 = 0.0f;
+  for (uint c = tid; c < p.H; c += 256u) {
+    float nv = bf_ld(pr[c]);
+    if (p.has_post_norm != 0u) {
+      const float wt = p_add + bf_or_f16_ld(post_w[c], pf16);
+      nv = bf_ld(bf_st(nv * inv1 * wt));
+    }
+    const OxilBfT hb = bf_st(bf_ld(ri[c]) + nv);
+    ro[c] = hb;
+    if (p.has_next_norm != 0u) {
+      const float hv = bf_ld(hb);
+      ss2 = fma(hv, hv, ss2);
+    }
+  }
+  if (p.has_next_norm == 0u) return;
+
+  ss2 = simd_sum(ss2);
+  if (lane == 0u) sm[sg] = ss2;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot2 = 0.0f;
+  for (int i = 0; i < 8; ++i) tot2 += sm[i];
+  const float inv2 = metal::rsqrt(tot2 / float(p.H) + p.next_eps);
+
+  const bool nf16 = (p.next_f16 != 0u);
+  const float n_add = (p.next_zc != 0u) ? 1.0f : 0.0f;
+  device OxilBfT* no = next_out + base;
+  float mx = 0.0f;
+  for (uint c = tid; c < p.H; c += 256u) {
+    const float wt = n_add + bf_or_f16_ld(next_w[c], nf16);
+    const OxilBfT nb = bf_st(bf_ld(ro[c]) * inv2 * wt);
+    no[c] = nb;
+    if (p.emit_prescale != 0u) mx = metal::max(mx, metal::abs(bf_ld(nb)));
+  }
+
+  if (p.emit_prescale != 0u) {
+    mx = simd_max(mx);
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = 0.0f;
+    for (int i = 0; i < 8; ++i) gmax = metal::max(gmax, sm[i]);
+    const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
+    if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
+    device half* mp = x_mma + base;
+    for (uint c = tid; c < p.H; c += 256u) mp[c] = half(bf_ld(no[c]) * inv_s);
   }
 }
 
@@ -348,36 +489,62 @@ kernel void univ_qk_prep_and_kv_write(
 struct UnivElemParams {
   uint rows;
   uint cols;
-  uint mode; // 0 = attn *= sigmoid(gate), 1 = silu(a) * b, 2 = gelu_tanh(a) * b
-  uint pad0;
+  uint mode;          // 0 = attn *= sigmoid(gate), 1 = silu(a) * b, 2 = gelu_tanh(a) * b
+  uint emit_prescale; // 0 = multi-TG {(cols+255)/256, rows, 1}; 1 = fused prescale {1, m_pad, 1}
 };
 
-// Grid: {1, rows, 1}, TG: {256, 1, 1}.
+inline float univ_gated_val(float av, float bv, uint mode) {
+  if (mode == 0u) return av * oxil_sigmoid(bv);
+  if (mode == 1u) return (av * oxil_sigmoid(av)) * bv;
+  const float c0 = 0.7978845608f * (av + 0.044715f * av * av * av);
+  return 0.5f * av * (1.0f + metal::precise::tanh(c0)) * bv;
+}
+
 kernel void univ_gated_elem(
     device OxilBfT* a [[buffer(0)]],
     const device OxilBfT* b [[buffer(1)]],
     device OxilBfT* out [[buffer(2)]],
-    constant UnivElemParams& p [[buffer(3)]],
+    device half* x_mma [[buffer(3)]],
+    device float* x_unscale [[buffer(4)]],
+    constant UnivElemParams& p [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
   const uint row = tgp.y;
-  if (row >= p.rows) return;
   const size_t base = size_t(row) * size_t(p.cols);
-  for (uint c = tid; c < p.cols; c += 256u) {
-    const float av = bf_ld(a[base + c]);
-    const float bv = bf_ld(b[base + c]);
-    float r = 0.0f;
-    if (p.mode == 0u) {
-      r = av * oxil_sigmoid(bv);
-    } else if (p.mode == 1u) {
-      r = (av * oxil_sigmoid(av)) * bv;
-    } else {
-      const float c0 = 0.7978845608f * (av + 0.044715f * av * av * av);
-      const float gelu = 0.5f * av * (1.0f + metal::precise::tanh(c0));
-      r = gelu * bv;
+  if (p.emit_prescale == 0u) {
+    if (row >= p.rows) return;
+    const uint c = tgp.x * 256u + tid;
+    if (c < p.cols) {
+      out[base + c] = bf_st(univ_gated_val(bf_ld(a[base + c]), bf_ld(b[base + c]), p.mode));
     }
-    out[base + c] = bf_st(r);
+    return;
   }
+
+  if (row >= p.rows) {
+    if (tid == 0u) x_unscale[row] = 0.0f;
+    device half* mp = x_mma + base;
+    for (uint c = tid; c < p.cols; c += 256u) mp[c] = half(0.0h);
+    return;
+  }
+
+  float mx = 0.0f;
+  for (uint c = tid; c < p.cols; c += 256u) {
+    const OxilBfT ob = bf_st(univ_gated_val(bf_ld(a[base + c]), bf_ld(b[base + c]), p.mode));
+    out[base + c] = ob;
+    mx = metal::max(mx, metal::abs(bf_ld(ob)));
+  }
+  mx = simd_max(mx);
+  threadgroup float sm[8];
+  if (lane == 0u) sm[sg] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float gmax = 0.0f;
+  for (int i = 0; i < 8; ++i) gmax = metal::max(gmax, sm[i]);
+  const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
+  if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
+  device half* mp = x_mma + base;
+  for (uint c = tid; c < p.cols; c += 256u) mp[c] = half(bf_ld(out[base + c]) * inv_s);
 }
 
 struct UnivTapCopyParams {

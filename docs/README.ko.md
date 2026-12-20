@@ -9,81 +9,75 @@
 </p>
 
 <p align="center">
-  <strong>OXIL v0.1.9: Apple Silicon(M1~M6)의 한계를 끌어내는 Rust + Direct Metal 4 로컬 LLM·VLM 추론 엔진.</strong><br />
-  Python 불필요 · 단일 네이티브 바이너리 · Apache-2.0 · <a href="https://oxil.dev">oxil.dev</a> · <a href="../README.md">영문 전체 README</a>
+  <strong>OXIL v0.2.0: Apple Silicon(M1~M6)의 한계를 끌어내는 Rust + Direct Metal 4 로컬 LLM·VLM 추론 엔진.</strong><br />
+  순수 Rust · 단일 네이티브 바이너리 · Apache-2.0 · <a href="https://oxil.dev">oxil.dev</a> · <a href="https://oxil.dev/leaderboard">Mac 리더보드</a> · <a href="../README.md">영문 전체 README</a>
 </p>
 
 ---
 
-## 왜 OXIL인가
+## 왜 OXIL인가 (`v0.2.0`)
 
-24 GB~512 GB 통합 메모리 Mac에서 장문 컨텍스트 코딩 에이전트(`Claude Code`, `OpenCode`, `Aider`, `Cline` 등)를 로컬로 돌리면 세 가지 장벽에 부딪힙니다. 비양자화 KV 캐시로 인한 macOS 스왑 폭주, 파일 중간 수정이나 서버 재시작 시 수십만 토큰을 다시 프리필해야 하는 대기 시간, 그리고 범용 그래프 디스패치의 오버헤드입니다.
+8 GB~512 GB 통합 메모리 Mac에서 장문 컨텍스트 코딩 에이전트(`Claude Code`, `OpenCode`, `Aider`, `Cline` 등)를 로컬로 돌리면 비양자화 KV 캐시로 인한 macOS 스왑 폭주, 파일 중간 수정이나 서버 재시작 시 긴 재프리필 대기, 범용 그래프 디스패치 오버헤드라는 세 장벽에 부딪힙니다.
 
-OXIL은 Rust와 직접 작성한 Direct Metal 4 셰이더로 이 문제를 근본적으로 해결합니다. M1~M6 전 기종에서 Metal 4 명령 큐와 상주 리지던시 셋을 기본 활성화하고, `TQ4` 4-bit KV 캐시, `HotSessionPool`, `HYPIC` 중간 편집 스티칭, `NVMe SSD` 콜드 복구를 결합해 64 GB Mac에서도 524K~1M 컨텍스트를 스왑 없이 실전 속도로 실행합니다.
+OXIL은 **순수 Rust + 수작업 Direct Metal 4 셰이더**로 이를 해결합니다: **48 GB Mac용 Mistral 5 Nano 95B** (`OXIL-Q2.5-FITQ-MTP`, `34.94 GiB`, `0 MB` swap), 새로운 **범용 Direct Metal 4 엔진** (**Meta Muse Glimmer 1.5 30B + DFlash2**, **Qwen3-4B**, `libmlx` 미사용), **네이티브 Metal 4 음성·영상(오디오 포함) 분석** (**Cohere Transcribe 2.0 Nano**, `912 MB`, EN/FR `0.00% WER`), SHA-256 검증 **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), 그리고 GPU 양자화 CLI **`oxil quantize`**를 제공합니다.
 
 ## 3줄 빠른 시작
 
 ```bash
 brew install zach0028/oxil/oxil
-oxil models pull mistral5-q3   # Qwen4 사용 시: oxil models pull swift-qwen4
-oxil launch claude             # 또는: oxil code .  |  oxil bench --long
+oxil models pull mistral5-q2.5   # 48 GB+ (mistral5-q3, swift-qwen4, glimmer-1.5, qwen3-4b 지원)
+oxil launch claude               # 또는: oxil code .  |  oxil bench --eval --share  |  oxil bench --long
 ```
 
-> `oxil models pull`은 다운로드 직후 체크포인트를 자동 활성화합니다(Qwen4 다운로드 시 `DFlash2` 드래프터 자동 포함). `oxil launch`와 `oxil code`는 백그라운드 `oxil-server` 구동과 에이전트 연결을 한 번에 처리합니다.
+> `oxil models pull`은 다운로드 직후 체크포인트를 자동 활성화합니다(Qwen4 및 Glimmer 1.5는 `DFlash2` 드래프터 자동 포함). `oxil launch`와 `oxil code`는 백그라운드 `oxil-server` 구동과 에이전트 연결을 한 번에 처리합니다.
 
 ## Mistral 5 Nano (95B-A7B, 순수 Direct Metal 4) 실측 벤치마크
 
-**2021 Apple M1 Max 64 GB (macOS 27, `libmlx` 미사용, 내장 `MTP depth=3`, `kv=tq4`)**에서 [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP)(`44.17 GiB`)를 측정한 결과입니다:
+**2021 Apple M1 Max 64 GB (macOS 27, `libmlx` 미사용, 내장 `MTP depth=3`, `kv=tq4`)** 기준 실측치:
 
-| 벤치마크 항목 (M1 Max 64 GB, 순수 Direct Metal 4) | 실측 결과 | 비교 / 메모리 |
-| :--- | :---: | :--- |
-| 단일 스트림 디코드 `B=1` (`thinking=off`) | **`61.1 tok/s`** | TTFT `310 ms`, 불필요한 thinking 토큰 0 |
-| 단일 스트림 디코드 `B=1` (`thinking=on`, `MTP depth=3`) | **`42.2 - 52.3 tok/s`** | 내장 `MTP` 무손실 투기적 디코딩 |
-| 연속 배칭 `B=8` (멀티 에이전트 동시 실행) | **`83.7 tok/s`** | `0 MB` swap (`B=4`: `78.8 tok/s`) |
-| 콜드 로드 시간 (제로카피 `mmap`) | **`1.24 s`** | Python MLX 대비 **`14x`** 빠름 |
-| `16K` 콜드 프리필 (`T=512` 그룹 MMA) | **`223.3 tok/s`** | Python MLX 대비 **`7.9x`** 빠름 |
-| `128K` 장문 컨텍스트 (`131,211` tok, NIAH `2/2`) | **`43.0 tok/s`** | Turn-2 핫 세션 **`596 ms`**, `860 MiB` KV, `0 MB` swap |
-| `268K` NVMe SSD 콜드 재시작 복구 (`M5S1`) | **`21.5 s` TTFT** | 콜드 대비 **`83x`** 빠름, `32.8 tok/s`, NIAH `2/2` |
-| `268K` 중간 코드 편집 스티칭 (`HYPIC-M5`) | **`73.6 s` TTFT** | 콜드 대비 **`24.4x`** 빠름, `221,760` tok GPU 스티칭, `35.0 tok/s` |
-| `524K` 실시간 NIAH (`524,194` tok, `2/2` 통과) | **`20.6 tok/s`** | `TQ4` KV 단 **`1.85 GiB`**, `0 MB` swap |
-| 네이티브 `MXFP4` 대비 수치 오차 | **`KL = 3.22e-7`** | `top-1` 정확 일치 |
+| 벤치마크 항목 (M1 Max 64 GB, 순수 Direct Metal 4) | `OXIL-Q2.5-FITQ-MTP` (`34.94 GiB`, 48 GB+) | `OXIL-Q3-MTP` (`44.17 GiB`, 64 GB+) | 비교 / 메모리 |
+| :--- | :---: | :---: | :--- |
+| 결정적 품질 검증 `--eval` (코드/수학/툴/NIAH) | **`4/4 QUALITY VERIFIED`** | **`4/4 QUALITY VERIFIED`** | `0 MB` swap · SHA-256 서명 |
+| 4K 홀드아웃 PPL & FP32 KL (네이티브 `63.33 GiB` 대비) | **`5.165` · `0.0704` KL** | `5.247` · `0.0844` KL | FITQ+LDLQ가 **`-9.23 GiB`** 절감하며 더 높은 정밀도 |
+| 공식 `effort=max` 추론 벤치 (`MMLU-Pro`/`AIME25`/`GPQA-D`) | **`85.0%` / `83.3%` / `72.0%`** | — | 완료 기준: `88.5%` / `100%` / `92.3%` (공식 참조 `83%`/`88%`/`81%`) |
+| 코딩 디코드 (`oxil bench`, greedy / `temp=0.6`) | **`54.0` / `57.2 tok/s`** | **`50.4` / `50.4 tok/s`** (`61.1` off) | `Q2.5-FITQ`가 sampled에서 Q3보다 **`+13.5%`** 빠름 |
+| 연속 배칭 `B=4` / `B=8` (멀티 에이전트) | **`81.3` / `83.9 tok/s`** | **`78.8` / `83.7 tok/s`** | `0 MB` swap (`SWARM B=3`: `69.8–70.3 tok/s`) |
+| 콜드 로드 / `16K` 프리필 | `2.2 s` · **`205–222.8 tok/s`** | **`1.24 s`** (`14x`) · **`223.3 tok/s`** | Python MLX 대비 `7.9x` 빠름 |
+| `128K` 장문 컨텍스트 (NIAH `2/2`, `bench --long`) | **`45.4–53.3 tok/s`** · **`349 ms`** T2 | **`53.2 tok/s`** (`+24%`) · **`348 ms`** T2 | Turn-2 지연 **`-41.6%`** 감소, `0 MB` swap |
+| `268K` NVMe SSD (`M5S1`) & 중간 편집 (`HYPIC-M5`) | `34.9 ms` `M5S1` · `1.83x` `HYPIC` | **`21.5 s` SSD (`83x`)** · **`73.6 s` HYPIC** | NIAH `2/2`, `32.8–35.0 tok/s` |
+| `524K` 실시간 NIAH (`524,194` tok, `2/2`) | **`23.1 tok/s`** (`130.7` prefill) | **`20.6 tok/s`** (`103.1` prefill) | `TQ4` KV **`1.85 GiB`**, `0 MB` swap |
 
-> **팩 구성 및 Vision 안내**: `OXIL-Q3-MTP`(`44.17 GiB`, 64 GB Mac용)는 텍스트·코딩·추론(`[THINK]`)·툴 호출(`[TOOL_CALLS]`) 전용으로 설계되어 장문 컨텍스트 여유 메모리를 확보하기 위해 `3.11 GiB` 규모의 30블록 Vision ViT 가중치를 제외했습니다. 네이티브 Vision이 필요한 96 GB 이상 Mac에서는 `oxil models pull mistral5-native`(공식 `58.94 GiB` `MXFP4+FP8+ViT`)를 사용하세요. 36~48 GB Mac용 2-bit / 2.5-bit `FITQ` 트렐리스 팩도 [huggingface.co/oxil-engine](https://huggingface.co/oxil-engine)에 곧 공개됩니다.
+> **팩 구성 및 Vision 안내**: `OXIL-Q2.5-FITQ-MTP` (`34.94 GiB`, 48 GB+ Mac) 및 `OXIL-Q3-MTP` (`44.17 GiB`, 64 GB+ Mac)는 텍스트·코딩·추론·툴 호출 전용입니다. 네이티브 30블록 Vision ViT가 필요한 96 GB+ Mac은 `oxil models pull mistral5-native` (`58.94 GiB`)를 사용하세요.
 
-## Qwen4 35B-A3B (M1~M6 기본 Direct Metal 4) 실측 벤치마크
+## Qwen4 35B, 범용 Metal 4 엔진 (`Glimmer 1.5`, `Qwen3-4B`) 및 네이티브 오디오/비디오
 
-동일한 **M1 Max 64 GB (`Swift-Qwen4-35B-A3B-MLX-4bit` + `DFlash2` + `TQ4`)** 기준 실측치입니다:
+동일한 **M1 Max 64 GB (Direct Metal 4, `kv=tq4`, `0 MB` swap)** 기준:
 
-| 벤치마크 항목 (M1 Max 64 GB, Direct Metal 4) | 실측 결과 | 비고 |
-| :--- | :---: | :--- |
-| 코딩 Greedy 디코드 (`oxil bench`) | **`111.3 tok/s`** | `v0.1.7` 대비 **`+45%`** 향상 |
-| 단독 피크 디코드 속도 | **`181.0 tok/s`** | Direct Metal 4 `L<=16` 무손실 투기적 디코딩 |
-| 연속 배칭 `B=8` 합산 처리량 | **`187.5 tok/s`** | `33.3 GiB` RAM, `0 MB` swap |
-| Apple10 M5 NAX 통합 커널 | **`22`개 NAX 커널** | `4 / 6 / 8-bit` 어파인 양자화 전면 지원 |
-| `500K` NVMe SSD 콜드 복구 | **`3.3 s`** | 콜드 대비 **`307x`** 빠름 |
-| `~1M` (`986.4K`) NVMe SSD 콜드 복구 | **`24.1 s`** | 콜드 대비 **`84x`** 빠름, `43.2 GB` RAM 실시간 구동 |
-| `987K` 컨텍스트 `Esc` 취소 되감기 | **`0.19 s`** | KV 복사 0 체크포인트 롤백, `2/2` 정확 회수 |
+| 모델 / 파이프라인 (`v0.2.0`, M1 Max 64 GB) | 디코드 / 프리필 속도 | 메모리 / 컨텍스트 | 품질 검증 및 비고 |
+| :--- | :---: | :---: | :--- |
+| **`Swift-Qwen4-35B-A3B`** (`4-bit` + `DFlash2`) | **`114.6–116.9 tok/s`** (`181` 피크, **`189.6`** `B=8`) | `1M` 라이브 (`41.4 GiB`) · `500K` SSD `3.3 s` | **`4/4 QUALITY VERIFIED`** · `128K` `68.2 tok/s` · `0.19 s` Esc |
+| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (범용 Metal 4) | **`31.6–35.6 tok/s`** (`42.1` 툴, `40.2` @ 15K) | `13.6 GiB` RAM · `26K`/`110K` NIAH `2/2` | **`4/4 QUALITY VERIFIED`** · `118 tok/s` prefill · `libmlx` 미사용 |
+| **`Qwen3-4B-4bit`** (범용 Metal 4, `< 24 GB` Mac) | **`71.0–73.4 tok/s`** · **`313 tok/s`** prefill | `2.78 GiB` RAM · `2.07 s` 로드 · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `462 ms` Turn-2 · `libmlx` 미사용 |
+| **`Cohere Transcribe 2.0 Nano`** (Metal 4 ASR) | **`0.48–1.42 s`** 지연 | **유휴 `0 MiB`** (`912 MB` 지연 로드) | **`0.00% WER`** (FLEURS EN/FR) · `video_url` & `input_audio` E2E |
 
-## Mac 메모리 용량별 추천 매트릭스
+## Mac 메모리 용량별 추천 매트릭스 (`oxil doctor` / `oxil setup`)
 
-`oxil doctor` 또는 `oxil setup`을 실행하면 칩과 통합 메모리를 자동 감지해 최적 조합을 제안합니다:
-
-| Mac 통합 메모리 | 추천 Qwen4 35B 프리셋 | 추천 Mistral 5 95B 프리셋 | 메모리 전략 |
+| Mac 통합 메모리 | 추천 Qwen4 / 범용 모델 | 추천 Mistral 5 95B | 메모리 전략 |
 | :--- | :--- | :--- | :--- |
-| **`24 GB`** | `oxil models pull qwen4-oq2.5e` | *(경량 모델 추후 지원)* | `PLE mmap` 자동 (`~14.5 GiB` 부팅, `64K-128K`) |
-| **`32-36 GB`** | `swift-qwen4` / `qwen4-oq3e` | *`FITQ t2` 출시 예정* | `PLE mmap` 자동 (`17.3-21.3 GiB`, `128K-1M`) |
-| **`48 GB`** | `swift-qwen4` / `swift-qwen4-6bit` | *`FITQ t2.5` 출시 예정* | `PLE mmap` (`21.3-30 GiB`, `500K-1M`) |
-| **`64 GB`** | `oxil models pull swift-qwen4` | `oxil models pull mistral5-q3` | Qwen4 `32.1 GiB` RAM 상주 / Mistral 5 `44.17 GiB` 스왑 0 |
-| **`96-512 GB`** | `oxil models pull swift-qwen4-8bit` | `oxil models pull mistral5-native` | 풀 RAM 상주, Mistral 5 30블록 Vision ViT 포함 (`58.94 GiB`) |
+| **`8–18 GB`** | `oxil models pull qwen3-4b` (`2.8 GiB`) | — | 순수 Direct Metal 4 (`libmlx` 미사용, `71–73 tok/s`) |
+| **`24 GB`** | `qwen4-oq2.5e` (`14.5 GiB`) 또는 `glimmer-1.5` (`13.6 GiB`) | — | `PLE mmap` 자동 (`64K–128K`, 스왑 0) |
+| **`32–36 GB`** | `swift-qwen4` (`21.3 GiB`) 또는 `glimmer-1.5` (`13.6 GiB`) | — | `PLE mmap` 자동 (`128K–1M`) |
+| **`48 GB`** | `swift-qwen4` / `swift-qwen4-6bit` | **`oxil models pull mistral5-q2.5`** (`34.94 GiB`) | FITQ+LDLQ `128K–524K` 스왑 0 |
+| **`64 GB`** | `oxil models pull swift-qwen4` (`32.1 GiB`) | `mistral5-q2.5` (`34.9 GiB`) 또는 `mistral5-q3` (`44.2 GiB`) | Qwen4 `1M` / Mistral 5 `524K` 스왑 0 |
+| **`96–512 GB`** | `oxil models pull swift-qwen4-8bit` | `oxil models pull mistral5-native` (`58.94 GiB`) | 풀 RAM 상주 + 30블록 Vision ViT |
 
-## 14개 코딩 에이전트 및 데스크톱 앱 원클릭 연동
+## 에이전트 연동, GPU 양자화 CLI 및 Mac 리더보드
 
-네이티브 **Anthropic `/v1/messages`**(`count_tokens`, `thinking`, `tool_use`)와 **OpenAI `/v1/chat/completions`**를 모두 지원하며, `off / low / medium / high / xhigh / max` 추론 강도 제어를 완벽히 노출합니다:
-
-- **CLI 코딩 에이전트**: **Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** (`oxil launch aider`) · **Cline** (`oxil launch cline`) · **Kilo Code** (`oxil launch kilo`) · **OpenClaw** (`oxil launch openclaw`) · **Hermes Agent** (`oxil launch hermes`) · **OpenHands** (`oxil launch openhands`)
-- **데스크톱 앱·웹 UI·에디터**: **OpenCode Desktop** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo Code / Continue** (`oxil launch editor`)
+- **14+ 코딩 에이전트 및 데스크톱 앱 원클릭 연동** (네이티브 Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`, `off / low / medium / high / xhigh / max` 추론 강도): **Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
+- **검증된 평가 및 리더보드 공유**: `oxil bench --eval --share`로 4개 품질 게이트를 검증하고 SHA-256 증명과 함께 [oxil.dev/leaderboard](https://oxil.dev/leaderboard)에 옵트인 제출할 수 있습니다(로컬 경로·개인정보 없음).
+- **로컬 Metal 4 GPU 양자화기**: `oxil quantize --preset m5-q2.5-fitq` (또는 `m5-q3-mixed`, `--dry-run` 지원).
 
 ---
 
 - **전체 영문 문서 및 벤치마크 재현 스크립트**: [README.md (English)](../README.md) · [Direct Metal 3/4 엔진 아키텍처 노트](DIRECT_METAL_ENGINE.md)
-- **공식 사이트 및 라이선스**: [https://oxil.dev](https://oxil.dev) · [Hugging Face (`oxil-engine`)](https://huggingface.co/oxil-engine) · Apache-2.0
+- **공식 사이트 및 라이선스**: [https://oxil.dev](https://oxil.dev) · [Mac 리더보드](https://oxil.dev/leaderboard) · [Hugging Face (`oxil-engine`)](https://huggingface.co/oxil-engine) · Apache-2.0

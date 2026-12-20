@@ -302,6 +302,124 @@ kernel void oxil_lm_head_argmax_stage2(
     if (lane == 0u) argmax_out[tok] = id;
   }
 }
+
+#if OXIL_BITS == 4 && !OXIL_USE_BF16_HW
+// Apple7/8 M=3..8 100%-transpose=false Q4 fused lm_head + 64-col tile-argmax (`BM=8, BN=64, BK=64`).
+// Matches `oxil_qgemm_q4_yt_m8_n64` speed (148 GB/s vs 133 GB/s wn4) with 2x fewer stage-2 tiles!
+kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
+    const device OxilMmaT* x_in [[buffer(0)]],
+    const device float* x_unscale [[buffer(1)]],
+    const device uint8_t* w [[buffer(2)]],
+    const device OxilStorageT* scales [[buffer(3)]],
+    const device OxilStorageT* biases [[buffer(4)]],
+    device float* tile_vals [[buffer(5)]],
+    device uint* tile_ids [[buffer(6)]],
+    constant QgemmParams& p [[buffer(7)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint W_STRIDE = 72u;
+  constexpr uint X_STRIDE = 12u;
+  const uint m_base = tgp.x * 8u;
+  if (m_base >= p.M) return;
+  const uint m_lo = min(8u, p.M - m_base);
+  const uint n_tile = tgp.y * 64u;
+  const uint n_sg = n_tile + sg * 16u;
+  const uint tid = sg * 32u + lane;
+
+  alignas(16) threadgroup OxilMmaT x_s[2 * 64 * X_STRIDE];
+  alignas(16) threadgroup OxilMmaT sg_w[4 * 16 * W_STRIDE];
+  threadgroup OxilMmaT* my_ws = sg_w + sg * (16u * W_STRIDE);
+
+  const uint xr = tid >> 4u;
+  const uint xc4 = (tid & 15u) * 4u;
+  const uint r_loc = lane >> 1u;
+  const uint c32 = lane & 1u;
+  const uint out_r = n_sg + r_loc;
+  const bool ok = (out_r < p.N);
+  const size_t w_row_bytes = size_t(p.K) >> 1u;
+  const size_t n_groups = size_t(p.K / uint(OXIL_GS));
+  const device uint8_t* wp = w + size_t(ok ? out_r : 0u) * w_row_bytes + size_t(c32) * 16u;
+  const device OxilStorageT* sp = scales + size_t(ok ? out_r : 0u) * n_groups;
+  const device OxilStorageT* bp = biases + size_t(ok ? out_r : 0u) * n_groups;
+  threadgroup vec<OxilMmaT, 4>* wd =
+      reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c32 * 32u);
+
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint buf = 0u;
+
+  for (uint k_base = 0u; k_base < p.K; k_base += 64u) {
+    threadgroup OxilMmaT* cur_xs = x_s + buf * (64u * X_STRIDE);
+    const half4 h = reinterpret_cast<const device half4*>(
+        x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+    cur_xs[(xc4 + 0u) * X_STRIDE + xr] = h.x;
+    cur_xs[(xc4 + 1u) * X_STRIDE + xr] = h.y;
+    cur_xs[(xc4 + 2u) * X_STRIDE + xr] = h.z;
+    cur_xs[(xc4 + 3u) * X_STRIDE + xr] = h.w;
+
+    if (ok) {
+      const uint4 wv = ((const device uint4*)wp)[0];
+      const uint g = (k_base + c32 * 32u) >> G_SHIFT;
+      const float sf = oxil_ld16(sp[g], w_f16), bf = oxil_ld16(bp[g], w_f16);
+      oxil_dequant16_q4_u2(wv.xy, sf, bf, wd);
+      oxil_dequant16_q4_u2(wv.zw, sf, bf, wd + 4u);
+      wp += 32u;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) wd[i] = half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      OxilSgmMat xm, wm0, wm1;
+      simdgroup_load(xm, cur_xs + uint(c) * 8u * X_STRIDE, X_STRIDE);
+      simdgroup_load(wm0, my_ws + uint(c) * 8u, W_STRIDE);
+      simdgroup_load(wm1, my_ws + 8u * W_STRIDE + uint(c) * 8u, W_STRIDE);
+      simdgroup_multiply_accumulate(acc0, wm0, xm, acc0);
+      simdgroup_multiply_accumulate(acc1, wm1, xm, acc1);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    buf ^= 1u;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(sg_w);
+  simdgroup_store(acc0, out_s + (sg * 16u + 0u) * 8u, 8u);
+  simdgroup_store(acc1, out_s + (sg * 16u + 8u) * 8u, 8u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint n_tiles = (p.N + 63u) / 64u;
+  const uint c0 = lane;
+  const uint c1 = lane + 32u;
+  const uint gcol0 = n_tile + c0;
+  const uint gcol1 = n_tile + c1;
+  for (uint it = 0u; it < 2u; ++it) {
+    const uint tok = sg + it * 4u;
+    if (tok < m_lo) {
+      const uint gtok = m_base + tok;
+      const float u0 = x_unscale[gtok];
+      const float v0 = (gcol0 < p.N) ? (out_s[c0 * 8u + tok] * u0) : -FLT_MAX;
+      const float v1 = (gcol1 < p.N) ? (out_s[c1 * 8u + tok] * u0) : -FLT_MAX;
+      float v = (v1 > v0) ? v1 : v0;
+      uint id = (v1 > v0) ? gcol1 : ((gcol0 < p.N) ? gcol0 : 0xFFFFFFFFu);
+      for (ushort d = 16; d >= 1; d >>= 1) {
+        float ov = simd_shuffle_down(v, d);
+        uint oi = simd_shuffle_down(id, d);
+        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+      }
+      if (lane == 0u) {
+        tile_vals[size_t(gtok) * size_t(n_tiles) + size_t(tgp.y)] = v;
+        tile_ids[size_t(gtok) * size_t(n_tiles) + size_t(tgp.y)] = id;
+      }
+    }
+  }
+}
+#endif
 )";
 }
 

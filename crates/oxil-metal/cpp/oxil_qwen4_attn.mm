@@ -223,7 +223,8 @@ void encode_q4_qsa_branch(
   const bool has_fork = tree.is_tree;
   const std::uint32_t new_blks = (!has_fork) ? ((lc.raw_tail_len + L) / qa.compress_ratio) : 0u;
   const std::uint32_t eff_blks = lc.pooled_blocks + new_blks;
-  if ((!has_fork && new_blks > 0u) || in_place_commit) {
+  const bool has_sparse = (eff_blks > qa.block_topk);
+  if ((has_sparse && !has_fork && new_blks > 0u) || in_place_commit) {
     Q4QsaPoolParams pool_p{
         lc.raw_tail_len, L, qa.compress_ratio, lc.pooled_blocks,
         static_cast<std::int32_t>(lc.pooled_blocks), in_place_commit ? 1u : 0u,
@@ -239,7 +240,6 @@ void encode_q4_qsa_branch(
     stream.barrier();
   }
 
-  const bool has_sparse = (eff_blks > qa.block_topk);
   if (has_sparse) {
     const float inv_sq = 1.0f / std::sqrt(static_cast<float>(qa.idx_dim));
     const bool use_quest = (lc.quest_page_topk > 0u && lc.quest_buf != 0ULL &&

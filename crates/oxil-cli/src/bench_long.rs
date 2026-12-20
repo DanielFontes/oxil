@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -213,7 +214,7 @@ fn print_long_header(
     }
     eprintln!(
         "Estimated time: {} (cold GPU prefill in progress; please wait, do not Ctrl+C)\n",
-        estimate_duration_label(target_tokens, meta.is_m5, meta.ram_gb)
+        estimate_duration_label(target_tokens, meta.is_m5, meta.ram_gb, model_id)
     );
 }
 
@@ -304,6 +305,7 @@ fn emit_long_report(
     if let Some(ref ev) = report.eval {
         print!("{}", bench_eval::format_eval_tui(ev));
     }
+    let _ = io::stdout().flush();
     if let Some(delta) = report.swap_delta_mb
         && delta > 128.0
     {
@@ -428,6 +430,22 @@ pub(crate) fn default_long_context_tokens(
         };
     }
     let lower = model_name.to_ascii_lowercase();
+    if lower.contains("glimmer") || lower.contains("muse") {
+        return if ram_gb <= 80 {
+            (
+                32_768,
+                Some(
+                    "Dense 30B model: pass `--context 64k` or `--context 128k` for deeper TQ4 runs."
+                        .to_owned(),
+                ),
+            )
+        } else {
+            (
+                65_536,
+                Some("Dense 30B model: pass `--context 128k` for deeper TQ4 runs.".to_owned()),
+            )
+        };
+    }
     let is_q25 = lower.contains("oq2.5")
         || lower.contains("q2.5")
         || lower.contains("2.5bit")
@@ -479,7 +497,22 @@ fn swap_risk_warning(
     }
 }
 
-fn estimate_duration_label(target_tokens: usize, is_mistral5: bool, ram_gb: u64) -> &'static str {
+fn estimate_duration_label(
+    target_tokens: usize,
+    is_mistral5: bool,
+    ram_gb: u64,
+    model_name: &str,
+) -> &'static str {
+    let lower = model_name.to_ascii_lowercase();
+    if lower.contains("glimmer") || lower.contains("muse") {
+        return if target_tokens <= 32_768 {
+            "~4-8 min"
+        } else if target_tokens <= 65_536 {
+            "~10-18 min"
+        } else {
+            "~20-40 min"
+        };
+    }
     if is_mistral5 {
         if target_tokens <= 32_768 {
             "~1-3 min"

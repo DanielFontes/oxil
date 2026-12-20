@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -161,6 +162,7 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
     if let Some(ref ev) = report.eval {
         print!("{}", bench_eval::format_eval_tui(ev));
     }
+    let _ = io::stdout().flush();
     eprintln!(
         "Tip: run 'oxil bench --long' for 64K-256K TQ4 long-context + NIAH, or '--eval --share' for the Mac leaderboard."
     );

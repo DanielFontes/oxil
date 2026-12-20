@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -83,7 +84,7 @@ struct DfElemParamsHost {
   std::uint32_t rows;
   std::uint32_t cols;
   std::uint32_t mode;
-  std::uint32_t pad0;
+  std::uint32_t emit_prescale;
 };
 
 struct DfSelectParamsHost {
@@ -150,7 +151,7 @@ void encode_dflash_draft_body(
   const BufRef* px_ptr = fuse_prescale ? &x_mma : nullptr;
   const BufRef* pu_ptr = fuse_prescale ? &x_unscale : nullptr;
 
-  // 1. Embed `[anchor_id, mask_token_id * (B-1)]` WITHOUT target embed_norm!
+  // 1. Embed `[anchor_id, mask_token_id * (B-1)]` using target's raw embed_tokens.
   {
     DfEmbedParamsHost ep{
         anchor_id, eng.dflash.mask_token_id, B, H,
@@ -230,12 +231,14 @@ void encode_dflash_draft_body(
       eng.stream->barrier();
     }
 
-    // 2d. Non-causal DFlash-2 Ring + Block Attention
+    // 2d. Non-causal DFlash-2 Ring + Block Attention (16x-less-DRAM MMA path when B*GQA >= 8!)
     {
       DfRingAttnParamsHost ap{
           NQ, NKV, B, eng.dflash.ctx_len, eng.dflash.max_ctx, eng.dflash.write_head,
           df_attn_scale, 0u};
-      eng.stream->set_pipeline(eng.psos.df_ring_attn);
+      const std::uint32_t df_gqa = std::max(1u, NQ / std::max(1u, NKV));
+      const bool use_df_mma = (B * df_gqa >= 8u) && (eng.psos.df_ring_attn_mma != nil);
+      eng.stream->set_pipeline(use_df_mma ? eng.psos.df_ring_attn_mma : eng.psos.df_ring_attn);
       eng.stream->set_buffer(q_buf, 0);
       eng.stream->set_buffer(OxilArena::wrap(ly.ring_k, 0, ly.ring_k.length), 1);
       eng.stream->set_buffer(OxilArena::wrap(ly.ring_v, 0, ly.ring_v.length), 2);
@@ -243,7 +246,11 @@ void encode_dflash_draft_body(
       eng.stream->set_buffer(v_buf, 4);
       eng.stream->set_buffer(attn_out, 5);
       eng.stream->set_bytes(&ap, sizeof(ap), 6);
-      eng.stream->dispatch(MTLSizeMake(1, NQ, B), MTLSizeMake(128, 1, 1));
+      if (use_df_mma) {
+        eng.stream->dispatch(MTLSizeMake(1, (B * df_gqa + 15u) / 16u, NKV), MTLSizeMake(128, 1, 1));
+      } else {
+        eng.stream->dispatch(MTLSizeMake(1, NQ, B), MTLSizeMake(128, 1, 1));
+      }
       eng.stream->barrier();
     }
 
@@ -319,17 +326,19 @@ void encode_dflash_draft_body(
     encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
     eng.stream->barrier();
     {
-      DfElemParamsHost ep{B, I, 1u, 0u};
+      DfElemParamsHost ep{B, I, 1u, fuse_prescale ? 1u : 0u};
       eng.stream->set_pipeline(eng.psos.gated_elem);
       eng.stream->set_buffer(mlp_gate, 0);
       eng.stream->set_buffer(mlp_up, 1);
       eng.stream->set_buffer(mlp_gate, 2);
-      eng.stream->set_bytes(&ep, sizeof(ep), 3);
-      eng.stream->dispatch(MTLSizeMake(1, B, 1), MTLSizeMake(256, 1, 1));
-      eng.stream->barrier();
-    }
-    if (fuse_prescale) {
-      encode_prescale_x(*eng.stream, mlp_gate, x_mma, x_unscale, B, I, false);
+      eng.stream->set_buffer(x_mma, 3);
+      eng.stream->set_buffer(x_unscale, 4);
+      eng.stream->set_bytes(&ep, sizeof(ep), 5);
+      if (fuse_prescale) {
+        eng.stream->dispatch(MTLSizeMake(1, dispatch_b, 1), MTLSizeMake(256, 1, 1));
+      } else {
+        eng.stream->dispatch(MTLSizeMake((I + 255u) / 256u, B, 1), MTLSizeMake(256, 1, 1));
+      }
       eng.stream->barrier();
     }
     encode_univ_linear(*eng.stream, *eng.arena, mlp_gate, ly.down_proj, proj_out, B, px_ptr, pu_ptr);
@@ -400,9 +409,10 @@ void encode_dflash_draft_body(
         *eng.stream, *eng.arena, x_norm, eng.dflash.selector_hidden_proj, h_proj, S, h_px, h_pu);
     eng.stream->barrier();
 
+    // CandidateSelector bilinear codebooks were calibrated on raw unscaled `lm_head` logits!
     DfSelectParamsHost sp{
-        S, eng.vocab_size, R, anchor_id, eng.output_multiplier, eng.final_logit_softcap,
-        eng.dflash.selector_cb_is_f16 ? 1u : 0u, 0u};
+        S, eng.vocab_size, R, anchor_id,
+        1.0f, 0.0f, eng.dflash.selector_cb_is_f16 ? 1u : 0u, 0u};
     eng.stream->set_pipeline(eng.psos.df_topk16_s1);
     eng.stream->set_buffer(l_bf, 0);
     eng.stream->set_buffer(tile_vals, 1);
@@ -680,9 +690,9 @@ std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle) {
     if (v >= 2 && v <= static_cast<int>(max_b)) return static_cast<std::uint32_t>(v);
   }
   const auto& caps = OxilContext::instance().caps();
-  // Apple9/10+ (`bm_tg = 16` / NAX `tm = 16`): full 16-token single weight read!
-  // Apple7/8 (`bm_tg = 8`): 8-token single weight read (avoids 2x weight reads on M1/M2)!
-  return (caps.has_metal32_bfloat || caps.has_metal4_nax) ? max_b : std::min(max_b, 8u);
+  // Apple9+ (`OXIL_L16` / NAX `tm=16`) reads weights once for M=16; Apple7/8 (M1/M2) has an
+  // occupancy cliff at 2 accs/SG so BM=8 single-tile `block=8` wins on wall tok/s.
+  return caps.has_metal32_bfloat ? max_b : std::min(max_b, 8u);
 }
 
 void oxil_metal_univ_dflash_commit(std::uint64_t handle, std::uint32_t n_accepted) {

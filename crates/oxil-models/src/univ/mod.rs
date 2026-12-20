@@ -18,7 +18,8 @@ use crate::{
 
 pub use spec::{UnivDFlashConfig, UnivFamily, UnivLayerSchedule, UniversalConfig};
 pub use template::{
-    UnivParsedCompletion, parse_atem_blocks, parse_glimmer_completion, render_universal_prompt,
+    UnivParsedCompletion, parse_atem_blocks, parse_glimmer_completion, parse_universal_completion,
+    render_universal_prompt,
 };
 
 /// Sampling & generation parameters for [`UniversalModel`].
@@ -496,15 +497,7 @@ impl UniversalModel {
             1.0
         };
 
-        let parsed = if self.config.family == UnivFamily::MuseGlimmer {
-            parse_glimmer_completion(&raw_text, prefilled_user)
-        } else {
-            UnivParsedCompletion {
-                content: raw_text,
-                reasoning: String::new(),
-                tool_calls: Vec::new(),
-            }
-        };
+        let parsed = parse_universal_completion(self.config.family, &raw_text, prefilled_user);
         if !parsed.tool_calls.is_empty() {
             finish_reason = "tool_calls";
         }

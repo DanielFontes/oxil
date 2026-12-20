@@ -317,12 +317,12 @@ enum ModelsAction {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a clean preset (`swift-qwen4`, `mistral5-q3`, `mistral5-native`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `dflash2`) or `org/repo`.
+    /// Download a clean preset (`swift-qwen4`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (swift-qwen4, mistral5-q3/mistral5-native, qwen4-oq3e/oq2.5e, dflash2) or org/repo"
+        about = "Download a preset (swift-qwen4, mistral5-q2.5/q3/native, glimmer-1.5, qwen4-oq3e/oq2.5e) or org/repo"
     )]
     Pull {
-        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q3`, `mistral5-native`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, opt-in `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
+        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]

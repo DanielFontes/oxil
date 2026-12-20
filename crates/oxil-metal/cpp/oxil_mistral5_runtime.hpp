@@ -203,6 +203,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_w1_q3_grp = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp = nil;
   id<MTLComputePipelineState> moe_w2_reduce = nil;
+  id<MTLComputePipelineState> moe_w2_reduce_rmsnorm = nil;
   // Continuous batching (`B = 1..32`) pointer-table GDP & skinny `BM=8` MMA pipelines
   id<MTLComputePipelineState> gdp_prep_batch = nil;
   id<MTLComputePipelineState> gdp_recur_h3_batch = nil;

@@ -10,7 +10,7 @@ namespace oxil::metal {
 // Pure Metal 3.1/3.2/4.0 shaders for generalized DFlash-2 (`block_size <= 32`, arbitrary GQA,
 // `head_dim = 128`, `sliding_window = 2048`), reusing `dflash_1cb_ops.hpp` directly!
 inline std::string build_univ_dflash_source(bool use_bf16_hw) {
-  std::string src = build_univ_common_header(use_bf16_hw);
+  std::string src = "#include <metal_simdgroup_matrix>\n" + build_univ_common_header(use_bf16_hw);
   src += build_dflash_1cb_ops_source();
   src += R"(
 struct UnivDfCtxScatterParams {
@@ -232,6 +232,224 @@ kernel void univ_df_ring_attn(
       const float sv = w[0] * tg_o[0u * 128u + d] + w[1] * tg_o[1u * 128u + d]
                      + w[2] * tg_o[2u * 128u + d] + w[3] * tg_o[3u * 128u + d];
       dst[d] = bf_st(sv * inv_l);
+    }
+  }
+}
+
+// 2x2 zero-spill MMA Non-causal DFlash-2 Ring + Block Attention (`BQ=16, BKV=32, D=128`):
+// Groups 16 `(tok, qh)` queries sharing 1 KV head -> 16x less ring K/V DRAM traffic per layer!
+// Grid: {1, (blk_len * gqa + 15) / 16, n_kv}, TG: {128, 1, 1}.
+kernel void univ_df_ring_attn_mma(
+    const device OxilBfT* q_buf [[buffer(0)]],
+    const device OxilBfT* ring_k [[buffer(1)]],
+    const device OxilBfT* ring_v [[buffer(2)]],
+    const device OxilBfT* blk_k [[buffer(3)]],
+    const device OxilBfT* blk_v [[buffer(4)]],
+    device OxilBfT* out [[buffer(5)]],
+    constant UnivDfAttnParams& p [[buffer(6)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint KV_STRIDE = 136u;
+  constexpr uint S_STRIDE = 8u;
+  constexpr uint S_SG = 256u;
+  constexpr uint OUT_STRIDE = 132u;
+  const uint q_tile = tgp.y;
+  const uint kvh = tgp.z;
+  const uint gqa = p.n_q / p.n_kv;
+  const uint total_q = p.blk_len * gqa;
+  const uint q_tile_base = q_tile * 16u;
+  if (q_tile_base >= total_q) return;
+
+  alignas(16) threadgroup half KV_s[32 * KV_STRIDE];
+  alignas(16) threadgroup float S_s[4 * S_SG];
+  alignas(16) threadgroup half P_s[16 * 32];
+  alignas(16) threadgroup float diag_m[2 * 64];
+  threadgroup atomic_uint need_rescale_s[2];
+
+  const uint tid = sg * 32u + lane;
+  const uint sg_q = sg >> 1u;
+  const uint sg_d = sg & 1u;
+  diag_m[tid] = 0.0f;
+
+  float q_unscale[4], m_i[4], l_i[4];
+  bool q_ok_r[4];
+  for (uint rr = 0u; rr < 4u; ++rr) {
+    const uint local_q = sg * 4u + rr;
+    const uint q_idx = q_tile_base + local_q;
+    q_ok_r[rr] = (q_idx < total_q);
+    m_i[rr] = -INFINITY;
+    l_i[rr] = 0.0f;
+    if (q_ok_r[rr]) {
+      const uint tok = q_idx / gqa;
+      const uint qh = kvh * gqa + (q_idx % gqa);
+      const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * 128u;
+      float qv[4];
+      float qmx = 0.0f;
+      for (uint b = 0u; b < 4u; ++b) {
+        qv[b] = bf_ld(qp[b * 32u + lane]) * p.attn_scale;
+        qmx = metal::max(qmx, metal::abs(qv[b]));
+      }
+      qmx = simd_max(qmx);
+      const float qs = (qmx > 16.0f) ? (16.0f / qmx) : 1.0f;
+      q_unscale[rr] = (qmx > 16.0f) ? (qmx / 16.0f) : 1.0f;
+      for (uint b = 0u; b < 4u; ++b) KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(qv[b] * qs);
+    } else {
+      q_unscale[rr] = 1.0f;
+      for (uint b = 0u; b < 4u; ++b) KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  simdgroup_half8x8 q_mat_t[8];
+  simdgroup_float8x8 o_acc[8];
+  for (uint c = 0u; c < 8u; ++c) {
+    simdgroup_load(q_mat_t[c], KV_s + (sg_q * 8u) * KV_STRIDE + sg_d * 64u + c * 8u,
+                   KV_STRIDE, ulong2(0, 0), true);
+    o_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device OxilBfT* rk_h = ring_k + size_t(kvh) * size_t(p.max_ctx) * 128u;
+  const device OxilBfT* rv_h = ring_v + size_t(kvh) * size_t(p.max_ctx) * 128u;
+  const uint start_ring = (p.write_head + p.max_ctx - p.ctx_len) % p.max_ctx;
+  const bool pow2_ring = ((p.max_ctx & (p.max_ctx - 1u)) == 0u);
+  const uint ring_mask = p.max_ctx - 1u;
+  const uint total_k = p.ctx_len + p.blk_len;
+  const uint kr0 = tid >> 3u;
+  const uint kc8 = (tid & 7u) * 8u;
+  const uint sg_q_r = sg >> 1u;
+  const uint r_sg_off = (sg & 1u) * 4u;
+  const uint s_pair0 = (sg_q_r * 2u) * S_SG;
+  const uint s_pair1 = s_pair0 + S_SG;
+
+#define OXIL_DF_LOAD_KV(RING_BUF, BLK_BUF) \
+  for (uint pass = 0u; pass < 2u; ++pass) { \
+    const uint kr = pass * 16u + kr0; \
+    for (uint dh = 0u; dh < 2u; ++dh) { \
+      threadgroup half* dst = KV_s + kr * KV_STRIDE + dh * 64u + kc8; \
+      if (kr < k_cnt) { \
+        const uint kidx = kb + kr; \
+        const device OxilBfT* src = (kidx < p.ctx_len) \
+            ? ((RING_BUF) + size_t(pow2_ring ? ((start_ring + kidx) & ring_mask) : ((start_ring + kidx) % p.max_ctx)) * 128u) \
+            : ((BLK_BUF) + (size_t(kidx - p.ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
+        const device ushort4* sp = reinterpret_cast<const device ushort4*>(src) + ((dh * 64u + kc8) >> 2u); \
+        const ushort4 u0 = sp[0], u1 = sp[1]; \
+        reinterpret_cast<threadgroup half4*>(dst)[0] = half4( \
+            bf_or_f16_ld(u0.x, false), bf_or_f16_ld(u0.y, false), \
+            bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false)); \
+        reinterpret_cast<threadgroup half4*>(dst)[1] = half4( \
+            bf_or_f16_ld(u1.x, false), bf_or_f16_ld(u1.y, false), \
+            bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false)); \
+      } else { \
+        reinterpret_cast<threadgroup half4*>(dst)[0] = half4(0.0h); \
+        reinterpret_cast<threadgroup half4*>(dst)[1] = half4(0.0h); \
+      } \
+    } \
+  }
+
+  for (uint kb = 0u; kb < total_k; kb += 32u) {
+    const uint k_cnt = metal::min(32u, total_k - kb);
+    if (tid < 2u) atomic_store_explicit(&need_rescale_s[tid], 0u, memory_order_relaxed);
+    OXIL_DF_LOAD_KV(rk_h, blk_k)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 s2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 s3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint d_off = sg_d * 64u + c * 8u;
+      simdgroup_half8x8 k0, k1, k2, k3;
+      simdgroup_load(k0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(k1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(k2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(k3, KV_s + 24u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_multiply_accumulate(s0, k0, q_mat_t[c], s0);
+      simdgroup_multiply_accumulate(s1, k1, q_mat_t[c], s1);
+      simdgroup_multiply_accumulate(s2, k2, q_mat_t[c], s2);
+      simdgroup_multiply_accumulate(s3, k3, q_mat_t[c], s3);
+    }
+    simdgroup_store(s0, S_s + sg * S_SG +   0u, S_STRIDE);
+    simdgroup_store(s1, S_s + sg * S_SG +  64u, S_STRIDE);
+    simdgroup_store(s2, S_s + sg * S_SG + 128u, S_STRIDE);
+    simdgroup_store(s3, S_s + sg * S_SG + 192u, S_STRIDE);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint k_s_off = lane * S_STRIDE;
+    for (uint rr = 0u; rr < 4u; ++rr) {
+      const uint local_q = sg * 4u + rr;
+      const uint r_loc = r_sg_off + rr;
+      const bool valid = q_ok_r[rr] && (lane < k_cnt);
+      const float sv = valid
+          ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
+          : -INFINITY;
+      const float rmax = simd_max(sv);
+      const float new_m = metal::max(m_i[rr], rmax);
+      const float alp = (m_i[rr] == -INFINITY || new_m == -INFINITY) ? 0.0f
+          : ((new_m > m_i[rr]) ? metal::precise::exp(m_i[rr] - new_m) : 1.0f);
+      const float pv = (valid && new_m != -INFINITY) ? metal::precise::exp(sv - new_m) : 0.0f;
+      const float rsum = simd_sum(pv);
+      l_i[rr] = l_i[rr] * alp + rsum;
+      m_i[rr] = new_m;
+      P_s[local_q * 32u + lane] = half(pv);
+      if (lane == 0u) {
+        diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
+        if (alp != 1.0f && l_i[rr] > rsum) {
+          atomic_store_explicit(&need_rescale_s[sg_q_r], 1u, memory_order_relaxed);
+        }
+      }
+    }
+    OXIL_DF_LOAD_KV(rv_h, blk_v)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&need_rescale_s[sg_q], memory_order_relaxed) != 0u) {
+      simdgroup_float8x8 a_diag;
+      simdgroup_load(a_diag, diag_m + sg_q * 64u, 8u);
+      for (uint c = 0u; c < 8u; ++c) {
+        simdgroup_float8x8 scaled;
+        simdgroup_multiply(scaled, a_diag, o_acc[c]);
+        o_acc[c] = scaled;
+      }
+    }
+    simdgroup_half8x8 pm0, pm1, pm2, pm3;
+    simdgroup_load(pm0, P_s + (sg_q * 8u) * 32u +  0u, 32u);
+    simdgroup_load(pm1, P_s + (sg_q * 8u) * 32u +  8u, 32u);
+    simdgroup_load(pm2, P_s + (sg_q * 8u) * 32u + 16u, 32u);
+    simdgroup_load(pm3, P_s + (sg_q * 8u) * 32u + 24u, 32u);
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint d_off = sg_d * 64u + c * 8u;
+      simdgroup_half8x8 v0, v1, v2, v3;
+      simdgroup_load(v0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(v1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(v2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_load(v3, KV_s + 24u * KV_STRIDE + d_off, KV_STRIDE);
+      simdgroup_multiply_accumulate(o_acc[c], pm0, v0, o_acc[c]);
+      simdgroup_multiply_accumulate(o_acc[c], pm1, v1, o_acc[c]);
+      simdgroup_multiply_accumulate(o_acc[c], pm2, v2, o_acc[c]);
+      simdgroup_multiply_accumulate(o_acc[c], pm3, v3, o_acc[c]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#undef OXIL_DF_LOAD_KV
+
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(KV_s);
+  for (uint c = 0u; c < 8u; ++c) {
+    simdgroup_store(o_acc[c], out_s + (sg_q * 8u) * OUT_STRIDE + sg_d * 64u + c * 8u, OUT_STRIDE);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint rr = 0u; rr < 4u; ++rr) {
+    if (!q_ok_r[rr]) continue;
+    const uint local_q = sg * 4u + rr;
+    const uint q_idx = q_tile_base + local_q;
+    const uint tok = q_idx / gqa;
+    const uint qh = kvh * gqa + (q_idx % gqa);
+    const float inv_l = (l_i[rr] > 0.0f) ? (1.0f / l_i[rr]) : 0.0f;
+    device OxilBfT* dst = out + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * 128u;
+    for (uint b = 0u; b < 4u; ++b) {
+      const uint d = b * 32u + lane;
+      dst[d] = bf_st(out_s[local_q * OUT_STRIDE + d] * inv_l);
     }
   }
 }

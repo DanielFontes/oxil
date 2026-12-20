@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
+use crate::tool_call::parse_qwen4_tool_call_body;
 use crate::univ::spec::UnivFamily;
 use crate::{ChatMessage, ChatRole, ParsedToolCall, ReasoningEffort};
 
@@ -56,10 +57,12 @@ pub fn render_universal_prompt(
         UnivFamily::MuseGlimmer => {
             render_muse_glimmer_prompt(messages, tools, effort, enable_thinking)
         }
-        UnivFamily::Llama => render_llama3_prompt(messages),
-        UnivFamily::Gemma2 | UnivFamily::Gemma3 => render_gemma_prompt(messages),
-        UnivFamily::Mistral => render_mistral_inst_prompt(messages),
-        UnivFamily::Qwen2 | UnivFamily::Qwen3 => render_chatml_prompt(messages, enable_thinking),
+        UnivFamily::Llama => render_llama3_prompt(messages, tools),
+        UnivFamily::Gemma2 | UnivFamily::Gemma3 => render_gemma_prompt(messages, tools),
+        UnivFamily::Mistral => render_mistral_inst_prompt(messages, tools),
+        UnivFamily::Qwen2 | UnivFamily::Qwen3 => {
+            render_chatml_prompt(messages, tools, enable_thinking)
+        }
     }
 }
 
@@ -84,9 +87,13 @@ fn render_glimmer_tool_defs(tools: &[Value]) -> String {
         let f = tool.get("function").unwrap_or(tool);
         let name = f.get("name").and_then(Value::as_str).unwrap_or("");
         let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
-        let params = f.get("parameters").cloned().unwrap_or_else(|| {
-            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
-        });
+        let params = f
+            .get("parameters")
+            .or_else(|| f.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+            });
         let name_j = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
         let desc_j = serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_owned());
         let params_j = serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_owned());
@@ -281,9 +288,43 @@ fn render_atem_call(name: &str, raw_args: &str) -> String {
     out
 }
 
-fn render_llama3_prompt(messages: &[ChatMessage]) -> String {
+fn render_hermes_tools_block(tools: &[Value]) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for tool in tools {
+        let j = serde_json::to_string(tool).unwrap_or_else(|_| "{}".to_owned());
+        let _ = write!(out, "\n{j}");
+    }
+    out.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and \
+         arguments within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    out
+}
+
+fn render_llama3_prompt(messages: &[ChatMessage], tools: Option<&[Value]>) -> String {
     let mut out = String::from("<|begin_of_text|>");
-    for m in messages {
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let mut rest = messages;
+    if has_tools && let Some(ts) = tools {
+        let mut sys = String::new();
+        if let Some(first) = messages.first()
+            && matches!(first.role, ChatRole::System | ChatRole::Developer)
+        {
+            sys.push_str(&first.content);
+            sys.push_str("\n\n");
+            rest = &messages[1..];
+        }
+        sys.push_str(&render_hermes_tools_block(ts));
+        let _ = write!(
+            out,
+            "<|start_header_id|>system<|end_header_id|>\n\n{sys}<|eot_id|>"
+        );
+    }
+    for m in rest {
         let role = match m.role {
             ChatRole::System | ChatRole::Developer => "system",
             ChatRole::User => "user",
@@ -300,8 +341,17 @@ fn render_llama3_prompt(messages: &[ChatMessage]) -> String {
     out
 }
 
-fn render_gemma_prompt(messages: &[ChatMessage]) -> String {
+fn render_gemma_prompt(messages: &[ChatMessage], tools: Option<&[Value]>) -> String {
     let mut out = String::from("<bos>");
+    if let Some(ts) = tools
+        && !ts.is_empty()
+    {
+        let _ = write!(
+            out,
+            "<start_of_turn>user\n{}<end_of_turn>\n",
+            render_hermes_tools_block(ts)
+        );
+    }
     for m in messages {
         let role = match m.role {
             ChatRole::Assistant => "model",
@@ -313,37 +363,143 @@ fn render_gemma_prompt(messages: &[ChatMessage]) -> String {
     out
 }
 
-fn render_mistral_inst_prompt(messages: &[ChatMessage]) -> String {
+fn render_mistral_inst_prompt(messages: &[ChatMessage], tools: Option<&[Value]>) -> String {
     let mut out = String::from("<s>");
+    let mut injected = tools.is_none_or(<[Value]>::is_empty);
     for m in messages {
         match m.role {
             ChatRole::Assistant => {
                 let _ = write!(out, "{}</s>", m.content);
             }
             _ => {
-                let _ = write!(out, "[INST] {} [/INST]", m.content);
+                if !injected && let Some(ts) = tools {
+                    let _ = write!(
+                        out,
+                        "[INST] {}\n\n{} [/INST]",
+                        render_hermes_tools_block(ts),
+                        m.content
+                    );
+                    injected = true;
+                } else {
+                    let _ = write!(out, "[INST] {} [/INST]", m.content);
+                }
             }
         }
     }
     out
 }
 
-fn render_chatml_prompt(messages: &[ChatMessage], enable_thinking: bool) -> String {
+fn render_chatml_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+) -> String {
     let mut out = String::new();
-    for m in messages {
-        let role = match m.role {
-            ChatRole::System | ChatRole::Developer => "system",
-            ChatRole::User => "user",
-            ChatRole::Assistant => "assistant",
-            ChatRole::Tool => "tool",
-        };
-        let _ = write!(out, "<|im_start|>{role}\n{}<|im_end|>\n", m.content);
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let mut rest = messages;
+    if has_tools && let Some(ts) = tools {
+        out.push_str("<|im_start|>system\n");
+        if let Some(first) = messages.first()
+            && matches!(first.role, ChatRole::System | ChatRole::Developer)
+        {
+            out.push_str(&first.content);
+            out.push_str("\n\n");
+            rest = &messages[1..];
+        }
+        out.push_str(&render_hermes_tools_block(ts));
+        out.push_str("<|im_end|>\n");
+    }
+    for m in rest {
+        match m.role {
+            ChatRole::System | ChatRole::Developer => {
+                let _ = write!(out, "<|im_start|>system\n{}<|im_end|>\n", m.content);
+            }
+            ChatRole::User => {
+                let _ = write!(out, "<|im_start|>user\n{}<|im_end|>\n", m.content);
+            }
+            ChatRole::Tool => {
+                let _ = write!(
+                    out,
+                    "<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n",
+                    m.content
+                );
+            }
+            ChatRole::Assistant => {
+                out.push_str("<|im_start|>assistant\n");
+                if !m.content.is_empty() {
+                    out.push_str(&m.content);
+                }
+                for tc in &m.tool_calls {
+                    let args_val: Value = serde_json::from_str(&tc.arguments)
+                        .unwrap_or_else(|_| Value::String(tc.arguments.clone()));
+                    let call_j = serde_json::json!({"name": tc.name, "arguments": args_val});
+                    let _ = write!(out, "\n<tool_call>\n{call_j}\n</tool_call>");
+                }
+                out.push_str("<|im_end|>\n");
+            }
+        }
     }
     out.push_str("<|im_start|>assistant\n");
     if !enable_thinking {
         out.push_str("<think>\n\n</think>\n\n");
     }
     out
+}
+
+/// Parses a raw Universal completion for any family (`MuseGlimmer` recipient/ATEM OR ChatML/Hermes `<think>` + `<tool_call>`).
+#[must_use]
+pub fn parse_universal_completion(
+    family: UnivFamily,
+    raw: &str,
+    prefilled_user: bool,
+) -> UnivParsedCompletion {
+    if family == UnivFamily::MuseGlimmer {
+        return parse_glimmer_completion(raw, prefilled_user);
+    }
+    let mut res = UnivParsedCompletion::default();
+    let trimmed = raw
+        .trim_end_matches("<|im_end|>")
+        .trim_end_matches("<|eot_id|>")
+        .trim_end_matches("<end_of_turn>");
+    let body = if let Some(after_open) = trimmed.strip_prefix("<think>") {
+        if let Some((think, rest)) = after_open.split_once("</think>") {
+            think.trim().clone_into(&mut res.reasoning);
+            rest.trim_start_matches(['\r', '\n'])
+        } else {
+            trimmed
+        }
+    } else if let Some((think, rest)) = trimmed.split_once("</think>") {
+        think
+            .trim_start()
+            .strip_prefix("<think>")
+            .unwrap_or(think)
+            .trim()
+            .clone_into(&mut res.reasoning);
+        rest.trim_start_matches(['\r', '\n'])
+    } else {
+        trimmed
+    };
+
+    let mut visible = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(open) = rest.find("<tool_call>") {
+        visible.push_str(&rest[..open]);
+        let after = &rest[open + 11..];
+        let Some(close) = after.find("</tool_call>") else {
+            visible.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let inner = &after[..close];
+        let call_id = format!("call_oxil_univ_{}", res.tool_calls.len());
+        if let Some(tc) = parse_qwen4_tool_call_body(inner, call_id) {
+            res.tool_calls.push(tc);
+        }
+        rest = &after[close + 12..];
+    }
+    visible.push_str(rest);
+    visible.trim().clone_into(&mut res.content);
+    res
 }
 
 /// Parses a raw Muse Glimmer assistant completion into `(reasoning, content, tool_calls)`.
@@ -496,5 +652,40 @@ mod tests {
         assert_eq!(p.tool_calls[0].arguments["crate"], "oxil-models");
         assert_eq!(p.tool_calls[0].arguments["verbose"], true);
         assert_eq!(p.tool_calls[0].arguments["release"], false);
+    }
+
+    #[test]
+    fn renders_and_parses_qwen3_chatml_tools_and_think() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "run_tests",
+                "description": "Run crate tests",
+                "parameters": {"type": "object", "properties": {"crate": {"type": "string"}}}
+            }
+        })];
+        let msgs = vec![ChatMessage::text(
+            ChatRole::User,
+            "Run tests for oxil-models",
+        )];
+        let prompt = render_universal_prompt(
+            UnivFamily::Qwen3,
+            &msgs,
+            Some(&tools),
+            ReasoningEffort::Off,
+            false,
+        );
+        assert!(prompt.contains("<tools>"));
+        assert!(prompt.contains("\"run_tests\""));
+        assert!(prompt.contains("<think>\n\n</think>"));
+
+        let raw = "<think>\nChecking tests\n</think>\n\n<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {\"crate\": \"oxil-models\", \"verbose\": true}}\n</tool_call>";
+        let parsed = parse_universal_completion(UnivFamily::Qwen3, raw, false);
+        assert_eq!(parsed.reasoning, "Checking tests");
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "run_tests");
+        assert_eq!(parsed.tool_calls[0].arguments["crate"], "oxil-models");
+        assert_eq!(parsed.tool_calls[0].arguments["verbose"], true);
     }
 }

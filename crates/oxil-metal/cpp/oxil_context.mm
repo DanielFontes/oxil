@@ -184,7 +184,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v019r4_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v020r15_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -408,7 +408,7 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
         weight_residency_capped_ = true;
         return;
       }
-      weight_shards_.push_back(WeightResShard{set, 0ULL, true, false, false});
+      weight_shards_.push_back(WeightResShard{set, 0ULL, true, false, false, false});
       target_idx = weight_shards_.size() - 1u;
     } else {
       // At kMaxWeightShards: place in the least-loaded shard to keep total sets strictly <= 16.
@@ -459,6 +459,10 @@ void OxilContext::clear_weight_residency() {
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
+      if (shard.requested) {
+        [set endResidency];
+        shard.requested = false;
+      }
       if (shard.attached_m3 && queue_m3_) {
         [queue_m3_ removeResidencySet:set];
       }
@@ -485,6 +489,11 @@ void OxilContext::clear_weight_residency() {
 std::uint64_t OxilContext::resident_weight_count() const {
   std::lock_guard<std::mutex> lk(res_mu_);
   return static_cast<std::uint64_t>(weight_allocs_.size());
+}
+
+std::uint64_t OxilContext::resident_weight_bytes() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return weight_bytes_;
 }
 
 std::uint64_t OxilContext::weight_residency_epoch() const {
@@ -540,6 +549,12 @@ void OxilContext::ensure_weight_residency_m4() {
     if (!queue_m4_) return;
     std::lock_guard<std::mutex> lk(res_mu_);
     weight_m3_ready_.store(false, std::memory_order_release);
+    const std::uint64_t ws_lim = caps_.recommended_working_set_bytes;
+    const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
+    const std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
+    const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
+    const bool allow_pin = (pin_env != nullptr && pin_env[0] == '1') &&
+                           (weight_bytes_ > 0ULL && weight_bytes_ <= pin_budget);
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
@@ -550,6 +565,13 @@ void OxilContext::ensure_weight_residency_m4() {
       if (shard.dirty) {
         [set commit];
         shard.dirty = false;
+      }
+      if (allow_pin && !shard.requested) {
+        [set requestResidency];
+        shard.requested = true;
+      } else if (!allow_pin && shard.requested) {
+        [set endResidency];
+        shard.requested = false;
       }
       if (!shard.attached_m4) {
         [queue_m4_ addResidencySet:set];

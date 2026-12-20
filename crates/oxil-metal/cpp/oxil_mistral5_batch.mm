@@ -286,7 +286,7 @@ void encode_dsa_batch_block(
       s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
       s.set_buffer(mk_buf(e.dsa_scores_buf, r * score_row_b), 3u);
       s.set_bytes(&dp_row[r], sizeof(M5DsaParamsHost), 4u);
-      s.dispatch(MTLSizeMake((dp_row[r].total_kv + 63u) / 64u, 1u, 1u), MTLSizeMake(64u, 1u, 1u));
+      s.dispatch(MTLSizeMake((dp_row[r].total_kv + 63u) / 64u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     }
     s.barrier();
 
@@ -312,7 +312,7 @@ void encode_dsa_batch_block(
     s.set_buffer(mk_buf(sc, L.ws11 + r * p_ml_row_b), 4u);
     s.set_buffer(mk_buf(sc, L.ws12 + r * p_ml_row_b), 5u);
     s.set_bytes(&dp_row[r], sizeof(M5DsaParamsHost), 6u);
-    s.dispatch(MTLSizeMake(dp_row[r].split_k, (e.n_heads + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake(dp_row[r].split_k, (e.n_heads + 7u) / 8u, 1u), MTLSizeMake(128u, 1u, 1u));
   }
   s.barrier();
 

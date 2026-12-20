@@ -563,66 +563,64 @@ void OxilTransientResidency::attach(
       if (!stable_res_) {
         throw std::runtime_error("oxil-metal: failed to create Metal 4 stable residency set");
       }
+      if (stable_res_requested_) {
+        [stable_res_ endResidency];
+        stable_res_requested_ = false;
+      }
       [stable_res_ removeAllAllocations];
       for (id<MTLBuffer> buf : stable_bufs) {
         if (buf) [stable_res_ addAllocation:to_alloc(buf)];
       }
       [stable_res_ commit];
+      const auto& ctx = OxilContext::instance();
+      const std::uint64_t ws_lim = ctx.caps().recommended_working_set_bytes;
+      const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
+      const std::uint64_t budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
+      const std::uint64_t stable_sz = static_cast<std::uint64_t>(stable_res_.allocatedSize);
+      const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
+      if (pin_env != nullptr && pin_env[0] == '1' &&
+          stable_sz > 0ULL && stable_sz + ctx.resident_weight_bytes() <= budget) {
+        [stable_res_ requestResidency];
+        stable_res_requested_ = true;
+      }
       stable_sig_ = std::move(cur_sig);
     }
     s0.use_residency_set(stable_res_);
     if (s1) s1->use_residency_set(stable_res_);
 
-    if (!step_bufs.empty()) {
-      std::vector<std::pair<std::uintptr_t, std::uint64_t>> cur_step_sig;
-      std::vector<id<MTLAllocation>> step_allocs;
-      cur_step_sig.reserve(step_bufs.size());
-      step_allocs.reserve(step_bufs.size());
-      for (id<MTLBuffer> buf : step_bufs) {
-        if (!buf) continue;
-        id<MTLAllocation> alloc = to_alloc(buf);
-        const std::uint64_t tag = (buf.heap != nil)
-            ? static_cast<std::uint64_t>(buf.heap.size)
-            : static_cast<std::uint64_t>(buf.gpuAddress);
-        const std::pair<std::uintptr_t, std::uint64_t> key{
-            reinterpret_cast<std::uintptr_t>((__bridge const void*)alloc), tag};
-        bool in_stable = false;
-        for (const auto& sk : stable_sig_) {
-          if (sk == key) {
-            in_stable = true;
-            break;
-          }
+    std::vector<std::pair<std::uintptr_t, std::uint64_t>> cur_step_sig;
+    std::vector<id<MTLAllocation>> step_allocs;
+    cur_step_sig.reserve(step_bufs.size());
+    step_allocs.reserve(step_bufs.size());
+    for (id<MTLBuffer> buf : step_bufs) {
+      if (!buf) continue;
+      id<MTLAllocation> alloc = to_alloc(buf);
+      const std::uint64_t tag = (buf.heap != nil)
+          ? static_cast<std::uint64_t>(buf.heap.size)
+          : static_cast<std::uint64_t>(buf.gpuAddress);
+      const std::pair<std::uintptr_t, std::uint64_t> key{
+          reinterpret_cast<std::uintptr_t>((__bridge const void*)alloc), tag};
+      if (std::find(stable_sig_.begin(), stable_sig_.end(), key) != stable_sig_.end()) continue;
+      cur_step_sig.push_back(key);
+      step_allocs.push_back(alloc);
+    }
+    if (!cur_step_sig.empty()) {
+      if (!step_res_ || cur_step_sig != step_sig_) {
+        if (!step_res_) {
+          MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+          desc.label = [NSString stringWithFormat:@"%s.step", label_prefix];
+          desc.initialCapacity = 16;
+          NSError* err = nil;
+          step_res_ = [OxilContext::instance().device() newResidencySetWithDescriptor:desc error:&err];
+          if (!step_res_) throw std::runtime_error("oxil-metal: failed to create Metal 4 step residency set");
         }
-        if (in_stable) continue;
-        cur_step_sig.push_back(key);
-        step_allocs.push_back(alloc);
-      }
-      if (!cur_step_sig.empty()) {
-        if (!step_res_ || cur_step_sig != step_sig_) {
-          if (!step_res_) {
-            MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-            desc.label = [NSString stringWithFormat:@"%s.step", label_prefix];
-            desc.initialCapacity = 16;
-            NSError* err = nil;
-            step_res_ = [OxilContext::instance().device() newResidencySetWithDescriptor:desc error:&err];
-          }
-          if (!step_res_) {
-            throw std::runtime_error("oxil-metal: failed to create Metal 4 step residency set");
-          }
-          [step_res_ removeAllAllocations];
-          for (id<MTLAllocation> alloc : step_allocs) {
-            [step_res_ addAllocation:alloc];
-          }
-          [step_res_ commit];
-          step_sig_ = std::move(cur_step_sig);
-        }
-        s0.use_residency_set(step_res_);
-        if (s1) s1->use_residency_set(step_res_);
-      } else if (step_res_ && !step_sig_.empty()) {
         [step_res_ removeAllAllocations];
+        for (id<MTLAllocation> alloc : step_allocs) [step_res_ addAllocation:alloc];
         [step_res_ commit];
-        step_sig_.clear();
+        step_sig_ = std::move(cur_step_sig);
       }
+      s0.use_residency_set(step_res_);
+      if (s1) s1->use_residency_set(step_res_);
     } else if (step_res_ && !step_sig_.empty()) {
       [step_res_ removeAllAllocations];
       [step_res_ commit];
@@ -638,6 +636,10 @@ void OxilTransientResidency::clear() {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
     if (stable_res_) {
+      if (stable_res_requested_) {
+        [stable_res_ endResidency];
+        stable_res_requested_ = false;
+      }
       [stable_res_ removeAllAllocations];
       [stable_res_ commit];
     }

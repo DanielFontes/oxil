@@ -58,6 +58,14 @@ void oxil_metal_m5_commit_spec(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> accepted_tokens);
 
+/// Fused single-CB commit of `accepted_tokens` + first MTP draft step (`T = rem + 1`) followed by
+/// remaining `depth - 1` draft steps (saves 1 CB + ~1.2 GB MTP weight read every speculative step!).
+M5DraftOut oxil_metal_m5_commit_spec_and_mtp_draft(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> accepted_tokens,
+    std::uint32_t first_token,
+    std::uint32_t depth);
+
 /// Returns live memory and backend statistics for a Mistral 5 engine.
 M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle);
 

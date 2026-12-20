@@ -68,14 +68,23 @@ kernel void oxil_m5_moe_bucket_compact(
   if (tid == 0u) {
     uint run = 0u;
     uint n_act = 0u;
+    const bool pair_split = (p.T <= 15u && n_slots <= p.num_experts);
     for (uint e = 0u; e < p.num_experts; ++e) {
       const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
       if (c > 0u) {
-        active_eids[n_act] = e;
-        active_offsets[n_act] = run;
         atomic_store_explicit(&cur[e], run, memory_order_relaxed);
+        if (pair_split && c > 2u) {
+          for (uint off = 0u; off < c; off += 2u) {
+            active_eids[n_act] = e;
+            active_offsets[n_act] = run + off;
+            ++n_act;
+          }
+        } else {
+          active_eids[n_act] = e;
+          active_offsets[n_act] = run;
+          ++n_act;
+        }
         run += c;
-        ++n_act;
       }
     }
     active_offsets[n_act] = run;
@@ -441,6 +450,66 @@ kernel void oxil_m5_moe_w2_mxfp4_dedup(
     }
     m5_reduce_store_w2(a0, b0, sl0, r0, r1, ok1, lane, topk_weights, p, slot_out);
     if (has2) m5_reduce_store_w2(a1, b1, sl1, r0, r1, ok1, lane, topk_weights, p, slot_out);
+  }
+}
+
+struct M5MoeReduceNormParams {
+  uint T;
+  uint top_k;
+  uint latent_dim;
+  float eps;
+};
+
+// Fused deterministic 0..top_k-1 W2 reduction + BF16 intermediate round + latent RMSNorm!
+// 0-ULP bit-exact with `oxil_m5_moe_w2_reduce` + `oxil_m5_rmsnorm`; eliminates Wave 9 in FITQ MoE
+// and allows `shared_w2 || moe_up` concurrency across all 28 Shortcut MoE blocks!
+// Grid: {T, 1, 1}, TG: {256, 1, 1} (supports latent_dim <= 1024; Mistral 5 = 768).
+kernel void oxil_m5_moe_w2_reduce_rmsnorm(
+    const device ushort* slot_out [[buffer(0)]],  // [T, top_k, D]
+    const device ushort* norm_w [[buffer(1)]],    // [D]
+    device ushort* out_norm [[buffer(2)]],        // [T, D]
+    constant M5MoeReduceNormParams& p [[buffer(3)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint t = tgp;
+  if (t >= p.T) return;
+  const uint D = p.latent_dim;
+  const size_t base = size_t(t) * size_t(p.top_k) * size_t(D);
+  threadgroup float r_s[1024];
+  threadgroup float sh_ss[8];
+
+  float ss = 0.0f;
+  for (uint d = tid; d < D; d += 256u) {
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+      acc += m5_bf16_ld(slot_out[base + size_t(s) * size_t(D) + size_t(d)]);
+    }
+    const float rv = m5_bf16_round(acc);
+    if (d < 1024u) r_s[d] = rv;
+    ss += rv * rv;
+  }
+  const float sg_ss = simd_sum(ss);
+  if (lane == 0u) sh_ss[sg] = sg_ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float tot = (sh_ss[0] + sh_ss[1]) + (sh_ss[2] + sh_ss[3])
+                  + (sh_ss[4] + sh_ss[5]) + (sh_ss[6] + sh_ss[7]);
+  const float inv = metal::rsqrt(tot / float(D) + p.eps);
+  device ushort* dst = out_norm + size_t(t) * size_t(D);
+  for (uint d = tid; d < D; d += 256u) {
+    float rv;
+    if (d < 1024u) {
+      rv = r_s[d];
+    } else {
+      float acc = 0.0f;
+      for (uint s = 0u; s < p.top_k; ++s) {
+        acc += m5_bf16_ld(slot_out[base + size_t(s) * size_t(D) + size_t(d)]);
+      }
+      rv = m5_bf16_round(acc);
+    }
+    dst[d] = m5_bf16_st(rv * inv * m5_bf16_ld(norm_w[d]));
   }
 }
 )";

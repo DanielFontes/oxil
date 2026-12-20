@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -32,6 +33,25 @@ struct UnivRmsParamsHost {
   std::uint32_t is_f16;
   std::uint32_t has_residual;
   std::uint32_t skip_norm;
+  std::uint32_t emit_prescale;
+  std::uint32_t pad0;
+  std::uint32_t pad1;
+  std::uint32_t pad2;
+};
+
+struct UnivPostPreParamsHost {
+  std::uint32_t M;
+  std::uint32_t H;
+  float post_eps;
+  float next_eps;
+  std::uint32_t post_zc;
+  std::uint32_t post_f16;
+  std::uint32_t has_post_norm;
+  std::uint32_t next_zc;
+  std::uint32_t next_f16;
+  std::uint32_t has_next_norm;
+  std::uint32_t emit_prescale;
+  std::uint32_t pad0;
 };
 
 struct UnivQkPrepParamsHost {
@@ -72,7 +92,7 @@ struct UnivElemParamsHost {
   std::uint32_t rows;
   std::uint32_t cols;
   std::uint32_t mode;
-  std::uint32_t pad0;
+  std::uint32_t emit_prescale;
 };
 
 struct UnivTapCopyParamsHost {
@@ -89,11 +109,26 @@ struct UnivLogitsParamsHost {
   std::uint32_t pad0;
 };
 
-std::uint32_t choose_attn_splits(std::uint32_t m, std::uint32_t span) {
-  if (m > 16u || span <= 512u) return 1u;
-  if (span <= 2048u) return 4u;
-  if (span <= 8192u) return 8u;
-  if (span <= 32768u) return 16u;
+// Attention kernel mode: 0 = scalar split, 1 = vectorized GQA M=1, 2 = BQ=16 MMA, 3 = BQ=64 prefill MMA.
+std::uint32_t choose_attn_splits(
+    std::uint32_t m, std::uint32_t n_q, std::uint32_t n_kv, std::uint32_t span, std::uint32_t mode) {
+  const std::uint32_t gqa = std::max(1u, n_q / std::max(1u, n_kv));
+  if (mode == 0u) {
+    if (m > 16u || span <= 512u) return 1u;
+    if (span <= 2048u) return 4u;
+    if (span <= 8192u) return 8u;
+    if (span <= 32768u) return 16u;
+    return 32u;
+  }
+  const std::uint32_t base_tgs = (mode == 3u)
+      ? (((m * gqa + 63u) / 64u) * n_kv)
+      : ((mode == 2u)
+          ? (((m * gqa + 15u) / 16u) * n_kv)
+          : (m * ((gqa + 1u) / 2u) * n_kv));
+  if (base_tgs >= 64u || span <= 128u) return 1u;
+  if (span <= 512u) return (base_tgs < 16u) ? 4u : 1u;
+  if (span <= 2048u) return (base_tgs < 16u) ? 8u : 4u;
+  if (span <= 8192u) return (base_tgs < 16u) ? 16u : 8u;
   return 32u;
 }
 
@@ -125,6 +160,7 @@ void UnivEngineImpl::run_target_forward(
     const std::uint32_t* tokens,
     std::uint32_t m,
     bool capture_taps,
+    bool only_last_head,
     bool return_logits,
     float* out_logits,
     std::uint32_t* out_argmax) {
@@ -135,13 +171,21 @@ void UnivEngineImpl::run_target_forward(
     ensure_tok_buf(m);
     if (capture_taps && dflash.enabled) ensure_tap_buf(m);
 
-    // Pre-determine worst-case Split-K splits so partials buffer is allocated BEFORE stream.begin().
+    const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
+    const bool d_ok = (head_dim == 64u || head_dim == 128u);
+    // Mode 3 (BQ=64 TG=512 prefill MMA) for prefill chunks (`m >= 16 && m*gqa >= 64`, 4x fewer KV reads!);
+    // Mode 2 (BQ=16 TG=128 MMA) for speculative verify (`m > 1 && m*gqa >= 8`);
+    // Mode 1 (vectorized GQA-4) for `m == 1` decode (4x less KV traffic + coalesced loads!).
+    const std::uint32_t attn_mode = !d_ok ? 0u
+        : ((m >= 16u && m * gqa >= 64u)
+            ? 3u
+            : ((m > 1u && m * gqa >= 8u) ? 2u : ((head_dim == 128u && gqa >= 2u) ? 1u : 0u)));
     std::uint32_t max_splits = 1u;
     for (const auto& ly : layers) {
       const std::uint32_t span = ly.is_sliding
           ? std::min(pos_base + m, ly.sliding_window)
           : (pos_base + m);
-      max_splits = std::max(max_splits, choose_attn_splits(m, span));
+      max_splits = std::max(max_splits, choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode));
     }
     ensure_attn_partials(m, max_splits);
 
@@ -168,13 +212,16 @@ void UnivEngineImpl::run_target_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(m) * 4ULL);
     const bool use_shared_prescale = !OxilContext::instance().caps().has_metal32_bfloat && (m > 2u);
     const std::uint32_t m_pad = (m + 7u) & ~7u;
-    BufRef x_mma{};
-    BufRef x_unscale{};
+    const std::uint32_t dispatch_m = use_shared_prescale ? m_pad : m;
+    BufRef x_mma = x_norm;
+    BufRef x_unscale = x_norm;
     if (use_shared_prescale) {
       const std::uint64_t max_k = std::max(H, std::max(q_dim, I));
       x_mma = arena->alloc_scratch(static_cast<std::uint64_t>(m_pad) * max_k * 2ULL);
       x_unscale = arena->alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
     }
+    const BufRef* px_ptr = use_shared_prescale ? &x_mma : nullptr;
+    const BufRef* pu_ptr = use_shared_prescale ? &x_unscale : nullptr;
 
     struct StreamGuard {
       OxilCommandStream* s;
@@ -206,37 +253,36 @@ void UnivEngineImpl::run_target_forward(
     BufRef cur_h = hidden_a;
     BufRef tmp_h = hidden_b;
     const std::uint32_t zc = layer_norms_zero_centered ? 1u : 0u;
+    const bool need_head = (out_argmax != nullptr || return_logits);
+    const bool fuse_final_norm = need_head && (!only_last_head || m == 1u) && (num_layers > 0u);
+    const bool final_emit_prescale = use_shared_prescale;
+
+    // 1b. Layer-0 input_layernorm (+ fused prescale on M1/M2). Layers 1..N-1 & final_norm are fused
+    // directly into the previous layer's `univ_post_res_and_prenorm`!
+    if (num_layers > 0u) {
+      const auto& ly0 = layers[0];
+      UnivRmsParamsHost rp{
+          m, hidden_size, rms_norm_eps, zc, 0u,
+          ly0.input_norm.is_f16 ? 1u : 0u, 0u, 0u,
+          use_shared_prescale ? 1u : 0u, 0u, 0u, 0u};
+      stream->set_pipeline(psos.rmsnorm);
+      stream->set_buffer(cur_h, 0);
+      stream->set_buffer(ly0.input_norm.buf, 1);
+      stream->set_buffer(cur_h, 2);
+      stream->set_buffer(x_norm, 3);
+      stream->set_buffer(x_mma, 4);
+      stream->set_buffer(x_unscale, 5);
+      stream->set_bytes(&rp, sizeof(rp), 6);
+      stream->dispatch(MTLSizeMake(1, dispatch_m, 1), MTLSizeMake(256, 1, 1));
+      stream->barrier();
+    }
 
     for (std::uint32_t li = 0u; li < num_layers; ++li) {
       const auto& ly = layers[li];
       const auto& kv = kv_caches[li];
 
-      // 2a. input_layernorm
-      {
-        UnivRmsParamsHost rp{
-            m, hidden_size, rms_norm_eps, zc, 0u,
-            ly.input_norm.is_f16 ? 1u : 0u, 0u, 0u};
-        stream->set_pipeline(psos.rmsnorm);
-        stream->set_buffer(cur_h, 0);
-        stream->set_buffer(ly.input_norm.buf, 1);
-        stream->set_buffer(cur_h, 2);
-        stream->set_buffer(x_norm, 3);
-        stream->set_bytes(&rp, sizeof(rp), 4);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
-        stream->barrier();
-      }
-
-      // 2b. Q, K, V (+ optional Muse Glimmer attention gate_proj) concurrently!
-      // On Apple7/8 (M1/M2), prescale `x_norm` ONCE so all 4 projections run in parallel
-      // with zero redundant prescales or inter-projection GPU barriers!
-      const BufRef* px_ptr = nullptr;
-      const BufRef* pu_ptr = nullptr;
-      if (use_shared_prescale) {
-        encode_prescale_x(*stream, x_norm, x_mma, x_unscale, m, hidden_size, false);
-        stream->barrier();
-        px_ptr = &x_mma;
-        pu_ptr = &x_unscale;
-      }
+      // 2a. Q, K, V (+ optional Muse Glimmer attention gate_proj) concurrently using pre-normed &
+      // pre-scaled `x_norm`/`x_mma` from layer-0 norm or previous layer's fused post+pre norm!
       encode_univ_linear(*stream, *arena, x_norm, ly.q_proj, q_buf, m, px_ptr, pu_ptr);
       encode_univ_linear(*stream, *arena, x_norm, ly.k_proj, k_buf, m, px_ptr, pu_ptr);
       encode_univ_linear(*stream, *arena, x_norm, ly.v_proj, v_buf, m, px_ptr, pu_ptr);
@@ -270,12 +316,12 @@ void UnivEngineImpl::run_target_forward(
         stream->barrier();
       }
 
-      // 2d. Split-K FlashAttention
+      // 2d. GQA+M simdgroup_matrix FlashAttention-2 (or Split-K fallback for D=256 / tiny M*GQA)
       {
         const std::uint32_t span = ly.is_sliding
             ? std::min(pos_base + m, ly.sliding_window)
             : (pos_base + m);
-        const std::uint32_t splits = choose_attn_splits(m, span);
+        const std::uint32_t splits = choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
         UnivAttnParamsHost ap{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? ly.sliding_window : 0u,
@@ -286,7 +332,10 @@ void UnivEngineImpl::run_target_forward(
             ? OxilArena::wrap(attn_partial_m, 0, attn_partial_m.length) : attn_out;
         const BufRef pl = (splits > 1u)
             ? OxilArena::wrap(attn_partial_l, 0, attn_partial_l.length) : attn_out;
-        stream->set_pipeline(psos.attn_split);
+        stream->set_pipeline(
+            attn_mode == 3u ? psos.attn_prefill
+                            : (attn_mode == 2u ? psos.attn_mma
+                                               : (attn_mode == 1u ? psos.attn_gqa_m1 : psos.attn_split)));
         stream->set_buffer(q_buf, 0);
         stream->set_buffer(OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length), 1);
         stream->set_buffer(OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length), 2);
@@ -295,7 +344,17 @@ void UnivEngineImpl::run_target_forward(
         stream->set_buffer(pm, 5);
         stream->set_buffer(pl, 6);
         stream->set_bytes(&ap, sizeof(ap), 7);
-        stream->dispatch(MTLSizeMake(splits, num_heads, m), MTLSizeMake(128, 1, 1));
+        if (attn_mode == 3u) {
+          const std::uint32_t q_tiles = (m * gqa + 63u) / 64u;
+          stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(512, 1, 1));
+        } else if (attn_mode == 2u) {
+          const std::uint32_t q_tiles = (m * gqa + 15u) / 16u;
+          stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(128, 1, 1));
+        } else if (attn_mode == 1u) {
+          stream->dispatch(MTLSizeMake(splits, ((gqa + 1u) / 2u) * num_kv_heads, m), MTLSizeMake(128, 1, 1));
+        } else {
+          stream->dispatch(MTLSizeMake(splits, num_heads, m), MTLSizeMake(128, 1, 1));
+        }
         stream->barrier();
         if (splits > 1u) {
           stream->set_pipeline(psos.attn_reduce);
@@ -309,117 +368,117 @@ void UnivEngineImpl::run_target_forward(
         }
       }
 
-      // 2e. Optional sigmoid output gate (Muse Glimmer): attn_out *= sigmoid(gate_proj(x_norm))
+      // 2e. Optional sigmoid output gate (Muse Glimmer) + fused prescale before o_proj!
       if (ly.attn_gate_proj.present) {
-        UnivElemParamsHost gp{m, num_heads * head_dim, 0u, 0u};
+        const std::uint32_t q_cols = num_heads * head_dim;
+        UnivElemParamsHost gp{m, q_cols, 0u, use_shared_prescale ? 1u : 0u};
         stream->set_pipeline(psos.gated_elem);
         stream->set_buffer(attn_out, 0);
         stream->set_buffer(attn_gate, 1);
         stream->set_buffer(attn_out, 2);
-        stream->set_bytes(&gp, sizeof(gp), 3);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
+        stream->set_buffer(x_mma, 3);
+        stream->set_buffer(x_unscale, 4);
+        stream->set_bytes(&gp, sizeof(gp), 5);
+        if (use_shared_prescale) {
+          stream->dispatch(MTLSizeMake(1, dispatch_m, 1), MTLSizeMake(256, 1, 1));
+        } else {
+          stream->dispatch(MTLSizeMake((q_cols + 255u) / 256u, m, 1), MTLSizeMake(256, 1, 1));
+        }
+        stream->barrier();
+      } else if (use_shared_prescale) {
+        encode_prescale_x(
+            *stream, attn_out, x_mma, x_unscale, m, static_cast<std::uint32_t>(q_dim), false);
         stream->barrier();
       }
 
-      // 2f. o_proj -> optional post_attention_layernorm + residual add
+      // 2f. o_proj -> FUSED (post_attention_layernorm + residual) + pre_ffn_norm + prescale!
+      encode_univ_linear(*stream, *arena, attn_out, ly.o_proj, proj_out, m, px_ptr, pu_ptr);
+      stream->barrier();
       {
-        const BufRef* o_px = nullptr;
-        const BufRef* o_pu = nullptr;
-        if (use_shared_prescale) {
-          encode_prescale_x(
-              *stream, attn_out, x_mma, x_unscale, m, static_cast<std::uint32_t>(q_dim), false);
-          stream->barrier();
-          o_px = &x_mma;
-          o_pu = &x_unscale;
-        }
-        encode_univ_linear(*stream, *arena, attn_out, ly.o_proj, proj_out, m, o_px, o_pu);
-        stream->barrier();
-      }
-      {
-        // Note: on standard Llama/Qwen3 (no pre_ffn_norm), `post_attention_layernorm` in HF is
-        // actually the pre-MLP norm (`pre_ffn_norm` is populated by loader for both cases;
-        // `ly.post_attn_norm` is ONLY set for Gemma/Glimmer sandwich post-attention norm!).
-        UnivRmsParamsHost rp{
-            m, hidden_size, post_norm_eps, zc, 0u,
-            ly.post_attn_norm.is_f16 ? 1u : 0u, 1u,
-            ly.post_attn_norm.present ? 0u : 1u};
-        stream->set_pipeline(psos.rmsnorm);
+        UnivPostPreParamsHost pp{
+            m, hidden_size, post_norm_eps, rms_norm_eps,
+            zc, ly.post_attn_norm.is_f16 ? 1u : 0u, ly.post_attn_norm.present ? 1u : 0u,
+            zc, ly.pre_ffn_norm.is_f16 ? 1u : 0u, 1u,
+            use_shared_prescale ? 1u : 0u, 0u};
+        stream->set_pipeline(psos.post_res_prenorm);
         stream->set_buffer(proj_out, 0);
         stream->set_buffer(ly.post_attn_norm.present ? ly.post_attn_norm.buf : proj_out, 1);
         stream->set_buffer(cur_h, 2);
         stream->set_buffer(tmp_h, 3);
-        stream->set_bytes(&rp, sizeof(rp), 4);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
+        stream->set_buffer(ly.pre_ffn_norm.buf, 4);
+        stream->set_buffer(x_norm, 5);
+        stream->set_buffer(x_mma, 6);
+        stream->set_buffer(x_unscale, 7);
+        stream->set_bytes(&pp, sizeof(pp), 8);
+        stream->dispatch(MTLSizeMake(1, dispatch_m, 1), MTLSizeMake(256, 1, 1));
         stream->barrier();
       }
       std::swap(cur_h, tmp_h);
 
-      // 2g. pre_feedforward_layernorm + MLP gate/up + activation + down_proj
-      {
-        UnivRmsParamsHost rp{
-            m, hidden_size, rms_norm_eps, zc, 0u,
-            ly.pre_ffn_norm.is_f16 ? 1u : 0u, 0u, 0u};
-        stream->set_pipeline(psos.rmsnorm);
-        stream->set_buffer(cur_h, 0);
-        stream->set_buffer(ly.pre_ffn_norm.buf, 1);
-        stream->set_buffer(cur_h, 2);
-        stream->set_buffer(x_norm, 3);
-        stream->set_bytes(&rp, sizeof(rp), 4);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
+      // 2g. MLP gate/up + activation (1-kernel fused Q4 M=1 SwiGLU/GELU or 2-kernel MMA) + down_proj
+      if (m == 1u && ly.gate_proj.bits == 4u && ly.up_proj.bits == 4u &&
+          ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
+          (hidden_size & 255u) == 0u) {
+        const std::uint32_t f_flags =
+            (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
+        encode_q4_m1_swiglu(
+            *stream, x_norm,
+            ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
+            ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
+            mlp_gate, intermediate_size, hidden_size, ly.gate_proj.gs, f_flags);
         stream->barrier();
-      }
-      {
-        const BufRef* px_ptr = nullptr;
-        const BufRef* pu_ptr = nullptr;
-        if (use_shared_prescale) {
-          encode_prescale_x(*stream, x_norm, x_mma, x_unscale, m, hidden_size, false);
-          stream->barrier();
-          px_ptr = &x_mma;
-          pu_ptr = &x_unscale;
-        }
+      } else {
         encode_univ_linear(*stream, *arena, x_norm, ly.gate_proj, mlp_gate, m, px_ptr, pu_ptr);
         encode_univ_linear(*stream, *arena, x_norm, ly.up_proj, mlp_up, m, px_ptr, pu_ptr);
         stream->barrier();
-      }
-      {
-        UnivElemParamsHost ap{m, intermediate_size, use_gelu_tanh ? 2u : 1u, 0u};
-        stream->set_pipeline(psos.gated_elem);
-        stream->set_buffer(mlp_gate, 0);
-        stream->set_buffer(mlp_up, 1);
-        stream->set_buffer(mlp_gate, 2);
-        stream->set_bytes(&ap, sizeof(ap), 3);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
-        stream->barrier();
-      }
-      {
-        const BufRef* d_px = nullptr;
-        const BufRef* d_pu = nullptr;
-        if (use_shared_prescale) {
-          encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, m, intermediate_size, false);
+        {
+          UnivElemParamsHost ap{
+              m, intermediate_size, use_gelu_tanh ? 2u : 1u, use_shared_prescale ? 1u : 0u};
+          stream->set_pipeline(psos.gated_elem);
+          stream->set_buffer(mlp_gate, 0);
+          stream->set_buffer(mlp_up, 1);
+          stream->set_buffer(mlp_gate, 2);
+          stream->set_buffer(x_mma, 3);
+          stream->set_buffer(x_unscale, 4);
+          stream->set_bytes(&ap, sizeof(ap), 5);
+          if (use_shared_prescale) {
+            stream->dispatch(MTLSizeMake(1, dispatch_m, 1), MTLSizeMake(256, 1, 1));
+          } else {
+            stream->dispatch(MTLSizeMake((intermediate_size + 255u) / 256u, m, 1), MTLSizeMake(256, 1, 1));
+          }
           stream->barrier();
-          d_px = &x_mma;
-          d_pu = &x_unscale;
         }
-        encode_univ_linear(*stream, *arena, mlp_gate, ly.down_proj, proj_out, m, d_px, d_pu);
-        stream->barrier();
       }
+      encode_univ_linear(*stream, *arena, mlp_gate, ly.down_proj, proj_out, m, px_ptr, pu_ptr);
+      stream->barrier();
       {
-        UnivRmsParamsHost rp{
-            m, hidden_size, post_norm_eps, zc, 0u,
-            ly.post_ffn_norm.is_f16 ? 1u : 0u, 1u,
-            ly.post_ffn_norm.present ? 0u : 1u};
-        stream->set_pipeline(psos.rmsnorm);
+        const bool has_next_ly = (li + 1u < num_layers);
+        const bool do_next = has_next_ly || fuse_final_norm;
+        const bool do_pre = has_next_ly ? use_shared_prescale : (fuse_final_norm && final_emit_prescale);
+        const UnivGpuNorm& next_n = has_next_ly ? layers[li + 1u].input_norm : final_norm;
+        const std::uint32_t next_zc = has_next_ly ? zc : (final_norm_zero_centered ? 1u : 0u);
+        UnivPostPreParamsHost pp{
+            m, hidden_size, post_norm_eps, rms_norm_eps,
+            zc, ly.post_ffn_norm.is_f16 ? 1u : 0u, ly.post_ffn_norm.present ? 1u : 0u,
+            next_zc, next_n.is_f16 ? 1u : 0u, do_next ? 1u : 0u,
+            do_pre ? 1u : 0u, 0u};
+        stream->set_pipeline(psos.post_res_prenorm);
         stream->set_buffer(proj_out, 0);
         stream->set_buffer(ly.post_ffn_norm.present ? ly.post_ffn_norm.buf : proj_out, 1);
         stream->set_buffer(cur_h, 2);
         stream->set_buffer(tmp_h, 3);
-        stream->set_bytes(&rp, sizeof(rp), 4);
-        stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
+        stream->set_buffer(do_next ? next_n.buf : proj_out, 4);
+        stream->set_buffer(x_norm, 5);
+        stream->set_buffer(x_mma, 6);
+        stream->set_buffer(x_unscale, 7);
+        stream->set_bytes(&pp, sizeof(pp), 8);
+        stream->dispatch(MTLSizeMake(1, do_pre ? m_pad : m, 1), MTLSizeMake(256, 1, 1));
         stream->barrier();
       }
       std::swap(cur_h, tmp_h);
 
-      // 2h. Optional DFlash-2 target hidden-state tap (exact layer output post-residual!).
+      // 2h. Optional DFlash-2 target hidden-state tap (runs concurrently with next layer QKV/lm_head
+      // since `cur_h -> tap_buf` is disjoint from `x_norm/x_mma -> q/k/v/lm_head`!).
       if (capture_taps && dflash.enabled) {
         for (std::uint32_t ti = 0u; ti < dflash.target_layer_ids.size(); ++ti) {
           if (dflash.target_layer_ids[ti] == li) {
@@ -429,47 +488,47 @@ void UnivEngineImpl::run_target_forward(
             stream->set_buffer(OxilArena::wrap(dflash.tap_buf, 0, dflash.tap_buf.length), 1);
             stream->set_bytes(&tp, sizeof(tp), 2);
             stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
-            stream->barrier();
             break;
           }
         }
       }
     }
 
-    // 3. Final RMSNorm (`final_norm_zero_centered == false` for Muse Glimmer / Llama / Qwen3!)
-    const bool need_head = (out_argmax != nullptr || return_logits);
+    // 3. Final RMSNorm (skipped when already fused into last layer's post_res_and_prenorm!)
+    const std::uint32_t head_m = only_last_head ? 1u : m;
     if (need_head) {
-      const std::uint32_t head_m = (out_argmax != nullptr && !return_logits && m > 16u) ? 1u : m;
-      const BufRef head_src = (head_m == 1u && m > 1u)
-          ? BufRef{cur_h.mtl_buf, cur_h.offset + std::uint64_t(m - 1u) * H * 2ULL, H * 2ULL}
-          : cur_h;
-      {
+      if (!fuse_final_norm) {
+        const BufRef head_src = (only_last_head && m > 1u)
+            ? BufRef{cur_h.mtl_buf, cur_h.offset + std::uint64_t(m - 1u) * H * 2ULL, H * 2ULL}
+            : cur_h;
         UnivRmsParamsHost rp{
             head_m, hidden_size, rms_norm_eps,
             final_norm_zero_centered ? 1u : 0u, 0u,
-            final_norm.is_f16 ? 1u : 0u, 0u, 0u};
+            final_norm.is_f16 ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         stream->set_pipeline(psos.rmsnorm);
         stream->set_buffer(head_src, 0);
         stream->set_buffer(final_norm.buf, 1);
         stream->set_buffer(head_src, 2);
         stream->set_buffer(x_norm, 3);
-        stream->set_bytes(&rp, sizeof(rp), 4);
+        stream->set_buffer(x_mma, 4);
+        stream->set_buffer(x_unscale, 5);
+        stream->set_bytes(&rp, sizeof(rp), 6);
         stream->dispatch(MTLSizeMake(1, head_m, 1), MTLSizeMake(256, 1, 1));
         stream->barrier();
       }
       if (!return_logits && lm_head.bits > 0u) {
-        // Ultra-fast 2-stage fused lm_head + argmax (zero 800 KB logits transfer!).
-        // Note: `output_multiplier > 0` and `softcap * tanh(x / softcap)` are strictly monotone!
+        const BufRef* h_px = (fuse_final_norm && final_emit_prescale) ? &x_mma : nullptr;
+        const BufRef* h_pu = (fuse_final_norm && final_emit_prescale) ? &x_unscale : nullptr;
         encode_lm_head_argmax(
             *stream, *arena, x_norm, lm_head.w, lm_head.s, lm_head.b,
             head_m, vocab_size, hidden_size, lm_head.bits, lm_head.gs,
-            argmax_shared, lm_head.is_f16 ? 2u : 0u);
+            argmax_shared, lm_head.is_f16 ? 2u : 0u, h_px, h_pu);
       } else {
         const BufRef l_bf = OxilArena::wrap(logits_bf16_buf, 0, std::uint64_t(head_m) * vocab_size * 2ULL);
         const BufRef l_f32 = OxilArena::wrap(logits_f32_buf, 0, std::uint64_t(head_m) * vocab_size * 4ULL);
-        const BufRef* h_px = nullptr;
-        const BufRef* h_pu = nullptr;
-        if (use_shared_prescale && head_m > 2u) {
+        const BufRef* h_px = (fuse_final_norm && final_emit_prescale) ? &x_mma : nullptr;
+        const BufRef* h_pu = (fuse_final_norm && final_emit_prescale) ? &x_unscale : nullptr;
+        if (!fuse_final_norm && use_shared_prescale && head_m > 2u) {
           encode_prescale_x(*stream, x_norm, x_mma, x_unscale, head_m, hidden_size, false);
           stream->barrier();
           h_px = &x_mma;
@@ -496,7 +555,6 @@ void UnivEngineImpl::run_target_forward(
     }
 
     if (need_head) {
-      const std::uint32_t head_m = (out_argmax != nullptr && !return_logits && m > 16u) ? 1u : m;
       if (!return_logits && lm_head.bits > 0u) {
         const auto* ids = static_cast<const std::uint32_t*>(arena->shared_ptr(0u));
         for (std::uint32_t r = 0u; r < head_m; ++r) out_argmax[r] = ids[r];
@@ -521,6 +579,41 @@ void UnivEngineImpl::run_target_forward(
   }
 }
 
+void warmup_univ_engine(UnivEngineImpl& eng) {
+  @autoreleasepool {
+    if (eng.num_layers == 0u) return;
+    // 1. Pre-compile active QGEMM/QMV/argmax PSOs into the binary archive before first HTTP request.
+    const auto& ly0 = eng.layers[0];
+    warmup_qgemm_psos(ly0.q_proj.bits, ly0.q_proj.gs);
+    if (eng.lm_head.bits != ly0.q_proj.bits || eng.lm_head.gs != ly0.q_proj.gs) {
+      warmup_qgemm_psos(eng.lm_head.bits, eng.lm_head.gs);
+    }
+    if (eng.dflash.enabled && !eng.dflash.layers.empty()) {
+      const auto& dly0 = eng.dflash.layers[0];
+      if (dly0.q_proj.bits != ly0.q_proj.bits || dly0.q_proj.gs != ly0.q_proj.gs) {
+        warmup_qgemm_psos(dly0.q_proj.bits, dly0.q_proj.gs);
+      }
+    }
+    OxilContext::instance().flush_binary_archive();
+
+    // 2. Execute 1-token dummy residency touch (warms Metal residency sets & page tables) and reset!
+    std::uint32_t tok0 = 0u;
+    std::uint32_t out0 = 0u;
+    eng.run_target_forward(&tok0, 1u, eng.dflash.enabled, true, false, nullptr, &out0);
+    if (eng.dflash.enabled) {
+      eng.scatter_dflash_taps(1u, 0);
+      std::uint32_t dummy_draft[16] = {};
+      const std::uint32_t b = std::min(eng.dflash.block_size, 8u);
+      eng.run_dflash_draft(0u, std::max(2u, b), dummy_draft);
+    }
+    eng.kv_pos = 0u;
+    eng.dflash.ctx_len = 0u;
+    eng.dflash.write_head = 0u;
+    eng.dflash.ctx_pos = 0;
+    eng.dflash.last_tap_tokens = 0u;
+  }
+}
+
 std::uint32_t oxil_metal_univ_prefill(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> token_ids,
@@ -531,7 +624,7 @@ std::uint32_t oxil_metal_univ_prefill(
   if (return_logits && out_logits.size() < eng.vocab_size) {
     throw std::runtime_error("oxil-metal univ: out_logits buffer too small");
   }
-  constexpr std::uint32_t kChunk = 256u;
+  constexpr std::uint32_t kChunk = 512u;
   const std::uint32_t total = static_cast<std::uint32_t>(token_ids.size());
   std::uint32_t next_tok = 0u;
 
@@ -540,20 +633,15 @@ std::uint32_t oxil_metal_univ_prefill(
     const bool is_last = (off + len == total);
     // Only capture DFlash taps for the tail window that fits inside DFlash's ring buffer!
     const bool capture = eng.dflash.enabled && (total - off <= eng.dflash.max_ctx + kChunk);
-    if (is_last && return_logits) {
-      // Run last chunk up to last-1 without logits, then last token with logits (or full last chunk if len == 1).
-      if (len > 1u) {
-        eng.run_target_forward(token_ids.data() + off, len - 1u, capture, false, nullptr, nullptr);
-        if (capture) eng.scatter_dflash_taps(len - 1u, eng.dflash.last_tap_start_pos);
-      }
+    if (is_last) {
       eng.run_target_forward(
-          token_ids.data() + off + len - 1u, 1u, capture, true, out_logits.data(), &next_tok);
-      if (capture) eng.scatter_dflash_taps(1u, eng.dflash.last_tap_start_pos);
+          token_ids.data() + off, len, capture, true, return_logits,
+          return_logits ? out_logits.data() : nullptr, &next_tok);
     } else {
       eng.run_target_forward(
-          token_ids.data() + off, len, capture, false, nullptr, is_last ? &next_tok : nullptr);
-      if (capture) eng.scatter_dflash_taps(len, eng.dflash.last_tap_start_pos);
+          token_ids.data() + off, len, capture, true, false, nullptr, nullptr);
     }
+    if (capture) eng.scatter_dflash_taps(len, eng.dflash.last_tap_start_pos);
   }
   return next_tok;
 }
@@ -575,8 +663,8 @@ rust::Vec<std::uint32_t> oxil_metal_univ_decode_step(
   argmax.reserve(m);
   for (std::uint32_t i = 0u; i < m; ++i) argmax.push_back(0u);
   eng.run_target_forward(
-      token_ids.data(), m, eng.dflash.enabled, return_logits,
-      return_logits ? out_logits.data() : nullptr, argmax.data());
+      token_ids.data(), m, eng.dflash.enabled, false, return_logits,
+      return_logits ? out_logits.data() : nullptr, return_logits ? nullptr : argmax.data());
   // For standard M=1 decode with DFlash enabled, caller commits via dflash_commit(n_accepted).
   return argmax;
 }

@@ -20,6 +20,7 @@ English | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-T
 <p align="center">
   <a href="https://oxil.dev"><strong>oxil.dev</strong></a> ·
   <a href="https://oxil.dev/benchmarks">Interactive Benchmarks</a> ·
+  <a href="https://oxil.dev/leaderboard">Mac Leaderboard</a> ·
   <a href="https://oxil.dev/compatibility">Mac Compatibility</a> ·
   <a href="https://oxil.dev/community">Community Reports</a> ·
   <a href="https://huggingface.co/oxil-engine">Hugging Face</a>
@@ -46,7 +47,7 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 **OXIL** addresses all three natively on Apple Silicon: **`102-135 tok/s`** lossless coding decode, **`717 tok/s`** prefill, native **photo + video vision**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (with **`24.1 s`** cold server-restart NVMe SSD resume) on a 2021 Apple M1 Max (64 GB).
 
-> **Current scope (`v0.1.9`)**: OXIL runs both **`Qwen4-35B-A3B`** (hybrid GDN + QSA MoE, `1M` `TQ4` context, `PLE` `mmap`, Vision, `MTP`, `DFlash2`, `B=1..32` continuous batching on Direct Metal 4) and **`Mistral 5 Nano 95B-A7B`** (`NemoChonk`: pure Direct Metal 4 end-to-end, `MXFP4+FP8` / `OXIL Q3-Mixed` / `FITQ t2..t6`, `MTP depth=3`, `HYPIC-M5`, `HotSessionPool`, `M5S1 NVMe`, lazy `30`-block Vision ViT, `B=1..32` batching, and native Anthropic `/v1/messages` + OpenAI SSE).
+> **Current scope (`v0.2.0`)**: OXIL runs **`Mistral 5 Nano 95B-A7B`** (Pure Direct Metal 4 end-to-end, including the new **`34.94 GiB` `OXIL-Q2.5-FITQ-MTP`** pack for **48 GB Macs**, `OXIL-Q3-MTP` for 64 GB, `MXFP4+FP8+ViT` for 96 GB+, `MTP depth=3`, `HYPIC-M5`, `M5S1 NVMe`, `B=1..32` batching), **`Qwen4-35B-A3B`** (`1M` `TQ4` context, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), our new **Universal Direct Metal 4 Engine** (**`Meta Muse Glimmer 1.5 30B + DFlash2`** and **`Qwen3-4B`**, zero `libmlx`, `TQ4` 128K/1M), **Native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` (`912 MB`, `0.00%` WER EN/FR)** for end-to-end **video-with-audio & audio** analysis, **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), and the **`oxil quantize`** Metal 4 GPU quantizer CLI.
 
 ---
 
@@ -103,28 +104,40 @@ Measured on the same 4-bit checkpoint as Section 1 (`dsif2012/Qwen4-35B-A3B-Unce
 | Turn 2/3 follow-up (`hot_live`) | **`107.5 ms`** (`hot=True`) | **`87.3 - 95.0 ms`** (`hot=True`) | **`128.6 ms`** (`18.7K` ctx, `hot=True`) | `0 ms` CPU decode & `0 ms` ViT (`MediaCache`) |
 | 3-second MP4 video (`video_url`) | `1,061 ms` TTFT · `79.1 tok/s` | **`770 ms`** TTFT · **`75.2 tok/s`** | *(same `vision_tower` pipeline)* | Off-worker `ffmpeg` + batched `EvalBatch` frames |
 
-### 3. Mistral 5 Nano `95B-A7B` (Pure Direct Metal 4) & Continuous Batching (`v0.1.9`)
+### 3. Mistral 5 Nano `95B-A7B` (Pure Direct Metal 4, `48 GB` FITQ & `64 GB` Q3) & Batching (`v0.2.0`)
 
-Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`)** running [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP) (`44.17 GiB`, pure Direct Metal 4 with zero `libmlx` dependency and built-in `MTP depth=3`):
+Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`, zero `libmlx`, built-in `MTP depth=3`)** running [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP) (`34.94 GiB`, 48 GB+ Macs) and [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP) (`44.17 GiB`, 64 GB+ Macs):
 
-| Mistral 5 Nano `95B-A7B` Gate (`OXIL-Q3-MTP`, M1 Max 64 GB) | Measured Result | KV / Memory | Notes |
+| Mistral 5 Nano `95B-A7B` Gate (M1 Max 64 GB, Pure Direct Metal 4) | `OXIL-Q2.5-FITQ-MTP` (`34.94 GiB`, 48 GB+) | `OXIL-Q3-MTP` (`44.17 GiB`, 64 GB+) | Notes |
 | :--- | :---: | :---: | :--- |
-| Numerical Parity vs Native `MXFP4` / CPU FP32 Oracle | **`KL = 3.22e-7`** / `5.63e-7` | `44.17 GiB` mmap | `top1 = match`, `5/5` top-5 |
-| Cold Load (`mmap` zero-copy) | **`1.24 s`** | `44.17 GiB` mmap | **`14x`** vs Python MLX, `0.0 MB` swap |
-| Official **HumanEval** (`164/164`, `effort=low`, `temp=0.0`) | **`160 / 164` (`97.56% pass@1`)** | `0.0 MB` swap | `36.86 tok/s` mean (`67,288` tok) |
-| Short Coding Decode (`B=1`, `MTP depth=3`, thinking off / on) | **`61.1 tok/s`** / **`42.2 - 52.3 tok/s`** | `14.8 MiB` KV | `0` leaked think tokens when `off` |
-| Cold Prefill (`16K` / `128K`, `T=512` grouped MMA) | **`223.3 tok/s`** / **`171.0 tok/s`** | `59.1` / `860.1 MiB` | `0.0 MB` swap |
-| **NIAH `128K`** (`131,211` tok, `oxil bench --long --context 128k`) | **`2/2` (`100%`) · `43.0 tok/s` decode** | `860.1 MiB` KV | **`595.6 ms`** Turn-2 `HotSession`, `0.0 MB` swap |
-| **NIAH `268K` Cold Restart (`M5S1` NVMe SSD)** (`268,473` tok) | **`2/2` · `21.5 s` TTFT (`83x` vs cold)** | `1,278.4 MiB` KV | `32.8 tok/s` decode (`66` NVMe chunks) |
-| **NIAH `268K` `HYPIC-M5` Mid-Edit** (`221,760` tok GPU stitched) | **`2/2` · `73.6 s` TTFT (`24.4x` vs cold)** | `1,278 MiB/slot` | `35.0 tok/s` decode (patched + stitched keys) |
-| **NIAH `524K`** (`524,194` tok) | **`2/2` (`100%`) · `20.6 tok/s` decode** | **`1.85 GiB`** `TQ4` | `103.1 tok/s` prefill, `0.0 MB` swap |
+| Deterministic `--eval` Quality Suite (`code`, `math`, `tool`, `NIAH`) | **`4/4 QUALITY VERIFIED`** | **`4/4 QUALITY VERIFIED`** | `0.0 MB` swap · SHA-256 verified |
+| Held-Out 4K-Token PPL & FP32 KL vs Native `MXFP4` (`63.33 GiB`) | **`5.165` PPL · `0.0704` KL** (`90.0%` Top-1) | `5.247` PPL · `0.0844` KL (`88.6%` Top-1) | FITQ+LDLQ beats 3-bit affine at **`-9.23 GiB`** RAM |
+| Official `effort=max` Reasoning Parity (`MMLU-Pro` / `AIME25` / `GPQA-D`) | **`85.0%` / `83.3%` / `72.0%`** | — | Completed: `88.5%` / `100%` / `92.3%` (ref: `83%`/`88%`/`81%`) |
+| Coding Decode (`oxil bench`, greedy / `temp=0.6`) | **`54.0` / `57.2 tok/s`** (`+26.5%`) | **`50.4` / `50.4 tok/s`** (`61.1` peak off) | `Q2.5-FITQ` runs `+13.5%` faster sampled than Q3 |
+| Continuous Batching (`B=4` / `B=8` aggregate) | **`81.3` / `83.9 tok/s`** (pure dec) | **`78.8` / `83.7 tok/s`** | `0.0 MB` swap · `SWARM B=3` `69.8–70.3 tok/s` |
+| Cold Prefill (`16K` / `128K`, `T=512` grouped MMA) | **`205–222.8`** / **`184.0–186.7 tok/s`** | **`209–223.3`** / **`186.0 tok/s`** (`+8.8%`) | `1.24 s` cold load (`14x` vs Python MLX) |
+| **NIAH `128K`** (`~131K` tok, `oxil bench --long --context 128k`) | **`2/2` · `45.4–53.3 tok/s`** · **`349 ms`** T2 | **`2/2` · `53.2 tok/s`** (`+24%`) · **`348 ms`** T2 | Turn-2 latency cut **`-41.6%`** vs `v0.1.9`, `0.0 MB` swap |
+| **NIAH `268K` SSD (`M5S1`) & Mid-Edit (`HYPIC-M5`)** | `34.9 ms` `M5S1` · `1.83x` `HYPIC` | **`21.5 s` SSD (`83x`)** · **`73.6 s` HYPIC (`24.4x`)** | `2/2` needles · `32.8–35.0 tok/s` decode |
+| **NIAH `524K`** (`524,194` tok, `kv=tq4`) | **`2/2` · `23.1 tok/s`** (`130.7` prefill) | **`2/2` · `20.6 tok/s`** (`103.1` prefill) | **`1.85 GiB`** `TQ4` KV, **`0.0 MB` swap** |
+
+### 4. Universal Direct Metal 4 Engine (`Muse Glimmer 1.5 30B`, `Qwen3-4B`) & Native Audio/Video (`v0.2.0`)
+
+OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, fused `BQ=64` prefill attention, `TG=128` QMV + SwiGLU fusion, `TQ4` KV cache, and `DFlash2` auto-discovery) plus a **native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` ASR engine (`912 MB`, `0 MiB` idle RAM)** for end-to-end **video-with-audio & audio** analysis:
+
+| Universal Engine / Media Gate (M1 Max 64 GB, Pure Direct Metal 4) | Measured Result | Memory / KV | Quality Verification |
+| :--- | :---: | :---: | :--- |
+| **`Meta Muse Glimmer 1.5 30B`** + `DFlash2` (`oxil models pull glimmer-1.5`) | **`31.6–35.6 tok/s`** (`42.1` tools, `40.2` @ 15K) | `13.6 GiB` RAM · `102 MiB` KV | **`4/4 QUALITY VERIFIED`** · `1,857 ms` cold TTFT (`4.3x` vs pre-warmup) |
+| **`Muse Glimmer 1.5`** Long Context (`26K` / `110K` live `TQ4` NIAH) | **`2/2 PASS`** (`118` @ 15K / `100` @ 26K prefill) | `160.9` / `492.7 MiB` KV | **`0.0 MB` swap** · `836 ms` Turn-2 @ 15K |
+| **`Qwen3-4B-4bit`** (`< 24 GB` / edge Macs, `2.07 s` load) | **`71.0–73.4 tok/s`** · **`313 tok/s`** 17K prefill | `2.78 GiB` RAM · `106 ms` TTFT | **`4/4 QUALITY VERIFIED`** · `462 ms` Turn-2 · `0.0 MB` swap |
+| **`Cohere Transcribe 2.0 Nano`** (`oxil models pull transcribe-nano`) | **`0.00% WER`** (FLEURS `en_us` & `fr_fr`) | **`0 MiB` idle** (`912 MB` lazy) | `0.48–1.42 s` ASR · E2E `video_url` + `input_audio` on Qwen4, Mistral 5 & Glimmer |
 
 #### Continuous Batching (`B=1..8`, Direct Metal 4, M1 Max 64 GB, `0.0 MB` swap)
 
 | Model (Direct Metal 4) | `B=1` Decode | `B=4` Aggregate | `B=8` Aggregate | Peak Footprint / Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| `Swift-Qwen4-35B-A3B` (`4-bit` + `DFlash2`) | `111.3 tok/s` (`oxil bench`) | **`116.9 tok/s`** | **`187.5 tok/s`** | `33.3 GiB` RAM at `B=8` (`+0.0 MB` swap) |
-| `Mistral 5 Nano 95B-A7B` (`OXIL-Q3-MTP`) | `52.3 tok/s` (`MTP-d3`) | **`78.8 tok/s`** | **`83.7 tok/s`** | `69.8 tok/s` `SWARM B=3` (`3,072` reused prefix) |
+| `Swift-Qwen4-35B-A3B` (`4-bit` + `DFlash2`) | **`114.6 / 116.9 tok/s`** (`154.9` code eval) | **`116.9 tok/s`** | **`189.6 tok/s`** | `33.3 GiB` RAM at `B=8` (`+0.0 MB` swap) · **`4/4 QUALITY VERIFIED`** |
+| `Mistral 5 Nano 95B-A7B` (`OXIL-Q2.5-FITQ-MTP`) | **`54.0 / 57.2 tok/s`** (`MTP-d3`) | **`81.3 tok/s`** | **`83.9 tok/s`** | `34.94 GiB` 48 GB+ pack · **`4/4 QUALITY VERIFIED`** |
+| `Mistral 5 Nano 95B-A7B` (`OXIL-Q3-MTP`) | **`61.1 tok/s`** (`off`) / `50.4` (`bench`) | **`78.8 tok/s`** | **`83.7 tok/s`** | `69.8 tok/s` `SWARM B=3` · **`4/4 QUALITY VERIFIED`** |
 
 ---
 
@@ -210,10 +223,10 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **`96–128 GB+`**<br>*(Mac Studio / Ultra / M2–M5 Max MBP)* | `studio` | [`mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp`](https://huggingface.co/mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp)<br>*Near-lossless 8-bit + Vision + MTP, 500K–1M exact `TQ4`* | `~59 GiB` | `ram` | `oxil models pull swift-qwen4-8bit`<br>Qwen4 alt: `swift-qwen4-6bit` (`~45 GiB`) or `swift-qwen4` (`32.1 GiB`)<br>**Mistral 5 95B**: `oxil models pull mistral5-native` (`59 GiB`, `MXFP4+FP8+ViT`, `KL=0`) |
 | **`64 GB`**<br>*(M1–M5 Max)* | `full` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Peak speed (`140.8 tok/s` HE, `89.6%`), `606K+` exact in `39.2 GiB`* | `32.1 GiB`<br>*(measured)* | `ram` | `oxil models pull swift-qwen4` *(auto-bundles `dflash2`)*<br>Qwen4 alt: `swift-qwen4-6bit` (`~30 GiB`) or `swift-qwen4-8bit` (`~37 GiB`) via `ple_offload mmap`<br>**Mistral 5 95B**: `oxil models pull mistral5-q3` (`44.2 GiB`, `97.56%` HE, `0 MB` swap) |
-| **`48 GB`**<br>*(M3/M4 Pro/Max)* | `high` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*4-bit bit-exact (`89.6%` HE, `139.4 tok/s`), 500K–1M exact `TQ4`* | `21.3 GiB`<br>*(measured)* | `mmap` | `oxil models pull swift-qwen4 && oxil config set ple_offload mmap`<br>6-bit: `swift-qwen4-6bit` w/ `mmap` (`~30 GiB`)<br>Zero SSD: `swift-qwen4` w/ `ram` (`32.1 GiB`, 64K–128K) |
-| **`32–36 GB`**<br>*(M1–M4 Pro/Max)* | `balanced` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*Lowest KL, `89.6%` HE, `139.4 tok/s`, 64K–128K (`32K–64K` on 32 GB)* | `21.3 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `#1`: `swift-qwen4` (`21.3 GiB`, lowest KL)<br>`#2`: `qwen4-oq3e` (`17.3 GiB`, `90.9%` HE, `131 tok/s`, `256K–1M` intact)<br>`#3`: `qwen4-oq2.5e` (`14.5 GiB`, `90.9%` HE, `136 tok/s`, max RAM free) |
-| **`24 GB`**<br>*(Air / mini / M4 Pro)* | `compact` | [`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp)<br>*2.5-bit imatrix + fused `2b/3b` Metal + `DFlash2` (`90.9%` HE, `136 tok/s`), `64K–128K` in `18.1 GiB`* | `14.5 GiB`<br>*(measured)* | `auto`<br>(`mmap`) | `oxil models pull qwen4-oq2.5e && oxil models pull dflash2`<br>No DFlash2 (`~14.0 GiB`): `oxil config set no_dflash true` |
-| **`< 24 GB`**<br>*(8 / 16 / 18 GB)* | `edge` | *Smaller `4B–14B` native MLX architectures planned for `v0.2`* | `4–10 GiB` | — | See [ADR 0002](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) |
+| **`48 GB`**<br>*(M3/M4/M5 Pro/Max)* | `high` | [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP) or [`Swift-Qwen4 4-bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)<br>*`34.94 GiB` Mistral 5 FITQ (`54–57 tok/s`, `128K–524K`, `0 swap`) or Qwen4 (`139 tok/s`, `1M`)* | `34.9 GiB` / `21.3 GiB` | `mmap` | **Mistral 5 95B**: `oxil models pull mistral5-q2.5` (`34.94 GiB`, `0 MB` swap)<br>**Qwen4 35B**: `oxil models pull swift-qwen4` (or `swift-qwen4-6bit` w/ `mmap`) |
+| **`32–36 GB`**<br>*(M1–M5 Pro/Max)* | `balanced` | [`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit) or **`Muse Glimmer 1.5 30B`**<br>*Lowest KL Qwen4 (`21.3 GiB`) or Pure Metal 4 `glimmer-1.5` (`13.6 GiB` + `DFlash2`)* | `21.3 GiB` / `13.6 GiB` | `auto`<br>(`mmap`) | `#1`: `swift-qwen4` (`21.3 GiB`) · `#2`: `glimmer-1.5` (`13.6 GiB`, `110K+` `TQ4`)<br>`#3`: `qwen4-oq3e` (`17.3 GiB`, `256K–1M`) · `#4`: `qwen4-oq2.5e` (`14.5 GiB`) |
+| **`24 GB`**<br>*(Air / mini / M4 Pro)* | `compact` | [`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp) or **`Muse Glimmer 1.5 30B`**<br>*2.5-bit Qwen4 (`14.5 GiB`) or `glimmer-1.5` (`13.6 GiB`, `0` swap)* | `14.5 GiB` / `13.6 GiB` | `auto`<br>(`mmap`) | `oxil models pull qwen4-oq2.5e && oxil models pull dflash2`<br>Or Pure Metal 4: `oxil models pull glimmer-1.5` |
+| **`8–18 GB`**<br>*(MacBook Air / Base)* | `edge` | **`Qwen3-4B-4bit`** *(Universal Direct Metal 4 — shipped in `v0.2.0`!)*<br>*`71–73 tok/s`, `313 tok/s` prefill, `4/4` eval verified, `0` swap* | `2.8 GiB`<br>*(measured)* | `n/a` | `oxil models pull qwen3-4b` (plus `oxil models pull transcribe-nano` `912 MB` ASR) |
 
 *(Measured Boot RAM includes `oxil-server` runtime + `DFlash2` + `MTP` overhead via Darwin `phys_footprint`. On tight-memory Macs, `oxil config set no_mtp true` runs `DFlash2`-only mode and saves up to `1.58 GiB` RAM on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding speed.)*
 
@@ -241,18 +254,21 @@ make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 
 ```bash
 oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and Memory Advisor
-oxil setup                      # interactive profile picker (Qwen4 Swift + Mistral 5 95B on 64/96+ GB)
-oxil models pull swift-qwen4    # Qwen4 default (~2x speed w/ auto-bundled DFlash2)
-oxil models pull mistral5-q3    # Mistral 5 Nano 95B on 64 GB Macs (or `mistral5-native` on 96+ GB)
+oxil setup                      # interactive profile picker (Mistral 5 48/64/96+, Qwen4, Glimmer 1.5, Qwen3)
+oxil models pull mistral5-q2.5  # Mistral 5 Nano 95B for 48 GB+ Macs (34.94 GiB FITQ+LDLQ, 0 swap)
+oxil models pull mistral5-q3    # Mistral 5 Nano 95B for 64 GB+ Macs (or `mistral5-native` on 96+ GB)
+oxil models pull swift-qwen4    # Qwen4 35B default (~2x speed w/ auto-bundled DFlash2)
+oxil models pull glimmer-1.5    # Meta Muse Glimmer 1.5 30B + DFlash2 (Universal Direct Metal 4)
+oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB) for video/audio input
 ```
 
-> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`111.3 tok/s` greedy / `105.7 tok/s` sampled / `187.5 tok/s` `B=8` on M1 Max 64 GB, native Vision + bundled `MTP` + auto-bundled `DFlash2`). Pull it directly with `oxil models pull swift-qwen4`.
->
-> **Mistral 5 Nano 95B-A7B on Pure Direct Metal 4 (`v0.1.9`)**: Run `NemoChonk-Nano-95B-A7B` locally with zero `libmlx` dependency, built-in `MTP depth=3`, `TQ4` 1M context, `HotSessionPool` + `Esc` rewind, `M5S1` NVMe SSD store, `HYPIC-M5` mid-edit stitching, `B=1..32` continuous batching, and native Anthropic `/v1/messages` (Claude Code). On **64 GB Macs**, pull [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP) (`44.17 GiB`, Text / Code / Reasoning / Tools without the `3.11 GiB` ViT to maximize 64 GB context headroom: `61.1 tok/s` thinking off, `42-52 tok/s` thinking on, `83.7 tok/s` `B=8`, `43.0 tok/s` @ `128K`, `21.5 s` SSD resume @ `268K`, `97.56%` HumanEval, `KL = 3.22e-7`) via `oxil models pull mistral5-q3 && oxil start`; on **96+ GB Macs** (or when native 30-block Vision ViT is needed), pull official `MXFP4+FP8+Vision` via `oxil models pull mistral5-native && oxil start`.
->
-> **Direct Metal 4 Everywhere + Continuous Batching (`v0.1.9`)**: Metal 4 queues (`MTL4CommandQueue`, `MTL4ArgumentTable`, persistent `MTLResidencySet`) are now active by default across **all Apple Silicon Macs (M1 to M6) on macOS 26/27**, with `B=1..32` continuous batching on both Qwen4 and Mistral 5, plus fixes for the Apple9 7.3K-12K cliff, 24 GB OOM guard, and empty tool-call returns. See [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md).
->
-> **Opt-in Trellis Quantization (`FITQ v1.0` & `oQh v2`)**: OXIL ships a clean-room Metal trellis engine (`t2`..`t6` + `plain8` + GPU trellis encoder `oxil-bench fitq-quant`) alongside affine MLX. Try opt-in Qwen4 presets via `oxil models pull qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, or `qwen4-fitq-4bpw`. Legacy `oQh v1` is rejected with an upgrade hint. See [ADR 0003](docs/adr/0003-universal-fitq-trellis-engine.md).
+> **What's New in `v0.2.0`**:
+> - **Mistral 5 Nano on 48 GB Macs (`OXIL-Q2.5-FITQ-MTP`, `34.94 GiB`)**: Compressed with OXIL's Metal 4 GPU **FITQ Trellis + QTIP Block-16 LDLQ** quantizer (`5.165` PPL / `0.0704` KL — higher fidelity than 3-bit affine at `9.23 GiB` less RAM), `54–57 tok/s` B=1, `83.9 tok/s` B=8, `128K–524K` `2/2` NIAH at `0.0 MB` swap, and verified official `effort=max` reasoning parity (`85.0%` MMLU-Pro, `83.3%` AIME 2025, `72.0%` GPQA-Diamond).
+> - **Universal Direct Metal 4 Engine**: Run **`Meta Muse Glimmer 1.5 30B + DFlash2`** (`13.6 GiB`, `31.6–42.1 tok/s`, `110K+` `TQ4`) and **`Qwen3-4B`** (`2.8 GiB`, `71–73 tok/s`, `313 tok/s` prefill) natively in Pure Rust + Direct Metal 4 with zero `libmlx`.
+> - **Native Metal 4 Audio & Video-with-Audio (`Cohere Transcribe 2.0 Nano`, `912 MB`)**: Local `0.00% WER` (EN/FR) transcription with `0 MiB` idle RAM, automatically paired with `video_url` frame extraction and `input_audio` across Qwen4, Mistral 5, and Muse Glimmer.
+> - **Verified Quality Evals + Shareable Mac Leaderboard**: Run `oxil bench --eval` (4 deterministic code/math/tool/NIAH gates with SHA-256 output proof) and opt-in `--share` to [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard) (`--dry-run` previews exact JSON; zero paths or PII).
+> - **User-Facing `oxil quantize` CLI**: Quantize local Mistral 5 / Qwen4 checkpoints directly on Apple Silicon Metal 4 GPU (`oxil quantize --preset m5-q2.5-fitq` / `m5-q3-mixed`, `--dry-run` supported).
+> - **Wave 4C/4E Metal 4 Speedups**: Coalesced 64-key/TG DSA indexer + 8-head MQA split-K cut Mistral 5 128K Turn-2 latency by `-41.6%` (`596 -> 348 ms`) and boosted 128K decode by `+24%` (`43.0 -> 53.2 tok/s`), while `BQ=64` prefill attention + boot warmup cut Universal Cold TTFT by `4.0–4.3x`.
 
 *(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
@@ -272,8 +288,9 @@ oxil models use oq4e          # switch checkpoint & restart server cleanly
 oxil config                   # view & edit model, cache, and sampling defaults
 oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --restart`)
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
-oxil bench --markdown         # standardized Apple Silicon benchmark card (or --quick)
+oxil bench --eval --share     # speed + 4 verified quality gates + opt-in oxil.dev/leaderboard submit
 oxil bench --long             # adaptive 32K-256K TQ4 long-context + NIAH + HotSession card (or --context 128k)
+oxil quantize --dry-run       # Metal 4 GPU FITQ+LDLQ / Q3-Mixed quantizer CLI
 oxil stats                    # TTFT, decode tok/s, hot-session hit rate
 oxil upgrade                  # check GitHub Releases & upgrade Homebrew install (restarts server)
 oxil stop                     # graceful shutdown + NVMe SSD cache flush
@@ -506,8 +523,8 @@ Runs `cargo fmt --check`, `./scripts/check_line_limits.sh` (warns `> 400`, block
 ## Roadmap & Documentation
 
 - **Planned next**:
-  1. Compact **Mistral 5 `FITQ` trellis packs (`t2.5` / `t2`)** for `36-48 GB` Macs (built with OXIL's native Metal GPU trellis encoder).
-  2. Multi-architecture support (`Qwen3`, `Llama`, `DeepSeek` MLA) — see [Adding a New Model Architecture](CONTRIBUTING.md#adding-a-new-model-architecture).
+  1. Expanding the Universal Direct Metal 4 runtime to additional MoE and MLA architectures (`DeepSeek` MLA, `Llama 4`, `Gemma 3`) — see [Adding a New Model Architecture](CONTRIBUTING.md#adding-a-new-model-architecture).
+  2. Continuous batching (`B=1..32`) and HYPIC NVMe SSD persistence on the Universal Direct Metal 4 runtime.
   3. Lightweight QSA-only persistence for `< 1K` intermediate chat turns so interleaved multi-turn conversations maintain an unbroken `ExactPrefixBoundary` SSD chain across cold restarts.
-  4. Full `HumanEval+` (EvalPlus extended test suite) harness integration.
-- **Website & Docs**: [oxil.dev](https://oxil.dev) · [Benchmarks](https://oxil.dev/benchmarks) · [Mac Compatibility](https://oxil.dev/compatibility) · [Community Reports](https://oxil.dev/community) · [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md) · [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [ADR 0003: FITQ Trellis Engine](docs/adr/0003-universal-fitq-trellis-engine.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)
+  4. Native Apple M5+ NAX `FITQ` trellis decode kernels and extended long-context `MMLU-Pro`/`AIME` automated regression harnesses.
+- **Website & Docs**: [oxil.dev](https://oxil.dev) · [Benchmarks](https://oxil.dev/benchmarks) · [Mac Leaderboard](https://oxil.dev/leaderboard) · [Mac Compatibility](https://oxil.dev/compatibility) · [Community Reports](https://oxil.dev/community) · [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md) · [Architecture & Metal Engineering Guide](docs/ARCHITECTURE.md) · [ADR 0001: Adaptive Dual-Drafter](docs/adr/0001-adaptive-dual-drafter-dflash2-mtp.md) · [ADR 0002: PLE Offload & Hardware Profiles](docs/adr/0002-ple-mmap-offload-and-hardware-profiles.md) · [ADR 0003: FITQ Trellis Engine](docs/adr/0003-universal-fitq-trellis-engine.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License (Apache-2.0)](LICENSE)

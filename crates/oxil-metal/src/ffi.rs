@@ -685,6 +685,12 @@ pub(crate) mod raw {
         fn oxil_metal_m5_mtp_draft(handle: u64, first_token: u32, depth: u32)
         -> Result<M5DraftOut>;
         fn oxil_metal_m5_commit_spec(handle: u64, accepted_tokens: &[u32]) -> Result<()>;
+        fn oxil_metal_m5_commit_spec_and_mtp_draft(
+            handle: u64,
+            accepted_tokens: &[u32],
+            first_token: u32,
+            depth: u32,
+        ) -> Result<M5DraftOut>;
         fn oxil_metal_m5_mem_stats(handle: u64) -> Result<M5MemStats>;
         fn oxil_metal_m5_copy_last_hidden(handle: u64, out_hidden: &mut [f32]) -> Result<()>;
 

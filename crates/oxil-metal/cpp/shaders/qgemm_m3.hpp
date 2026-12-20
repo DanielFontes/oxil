@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qgemm_m3_argmax.hpp"
+#include "qgemm_m3_fast_q4.hpp"
 #include "qgemm_m3_qmv.hpp"
 
 #include <string>
@@ -585,8 +586,11 @@ kernel void oxil_qgemm_mma_wn4(
           xd1[0] = bfloat4(0.0bf);
         }
 #else
-        xd1[0] = reinterpret_cast<const device half4*>(
-            x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
+        const uint m_pad = (p.M + 7u) & ~7u;
+        xd1[0] = (m_base + 8u + xr < m_pad)
+            ? reinterpret_cast<const device half4*>(
+                  x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0]
+            : half4(0.0h);
 #endif
 #endif
         if (ok) {
@@ -648,8 +652,11 @@ kernel void oxil_qgemm_mma_wn4(
       xd1[0] = bfloat4(0.0bf);
     }
 #else
-    xd1[0] = reinterpret_cast<const device half4*>(
-        x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+    const uint m_pad = (p.M + 7u) & ~7u;
+    xd1[0] = (m_base + 8u + xr < m_pad)
+        ? reinterpret_cast<const device half4*>(
+              x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0]
+        : half4(0.0h);
 #endif
 #endif
     if (ok) {
@@ -712,6 +719,7 @@ kernel void oxil_qgemm_mma_wn4(
 )";
   hdr += build_qgemm_m3_argmax_source();
   hdr += build_qgemm_m3_qmv_source();
+  if (bits == 4) hdr += build_qgemm_m3_fast_q4_source();
   return hdr;
 }
 

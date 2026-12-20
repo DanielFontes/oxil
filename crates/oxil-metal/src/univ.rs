@@ -168,3 +168,77 @@ impl Drop for DirectUnivEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DirectUnivEngine;
+    use crate::{MetalError, bench_qgemm};
+
+    #[test]
+    fn univ_metal4_shaders_and_math_selftest() {
+        assert!(
+            DirectUnivEngine::selftest(),
+            "Universal Direct Metal 4 shaders and math selftest failed"
+        );
+    }
+
+    #[test]
+    fn q4_auto_dispatch_fp32_parity_all_buckets() -> Result<(), MetalError> {
+        for &(label, m, n, k, gs) in &[
+            ("m1_32l2r_n130_k256", 1u32, 130u32, 256u32, 64u32),
+            ("m1_32l2r_n1024_k768", 1, 1_024, 768, 64),
+            ("m1_2rq_n2050_k512", 1, 2_050, 512, 64),
+            ("m8_wk4_n4100_k256", 5, 4_100, 256, 64),
+            ("m8_4n32_n5130_k256", 5, 5_130, 256, 64),
+            ("m8_yt_n16400_k256", 5, 16_400, 256, 64),
+            ("m16_wn4_m11_n130", 11, 130, 256, 64),
+            ("m16_yt_m16_n16400", 16, 16_400, 256, 64),
+            ("m32_2x4_m19_n130", 19, 130, 256, 64),
+            ("m32_2x4_m32_n192", 32, 192, 256, 64),
+            ("m64_4x4_m51_n130", 51, 130, 256, 64),
+            ("m64_4x4_m64_n192_g32", 64, 192, 256, 32),
+        ] {
+            let err = crate::verify_qgemm_parity(m, n, k, 4, gs, true, 0)?;
+            assert!(err < 8e-3, "{label} parity error too high: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GPU kernel shootout on Muse Glimmer 1.5 and Qwen3-4B exact shapes"]
+    fn bench_glimmer_qgemm_shootout() -> Result<(), MetalError> {
+        let _ = bench_qgemm(1, 9_728, 2_560, 4, 64, 16, true, 0)?;
+        let mut qwen3_sum_auto = 0.0_f64;
+        let mut qwen3_sum_l12 = 0.0_f64;
+        for &(label, mult, m, n, k) in &[
+            ("q3 q    M=1", 36u32, 1u32, 4_096u32, 2_560u32),
+            ("q3 k/v  M=1", 72, 1, 1_024, 2_560),
+            ("q3 o    M=1", 36, 1, 2_560, 4_096),
+            ("q3 g/u  M=1", 72, 1, 9_728, 2_560),
+            ("q3 dn   M=1", 36, 1, 2_560, 9_728),
+            ("q3 lm   M=1", 1, 1, 151_936, 2_560),
+        ] {
+            let r0 = bench_qgemm(m, n, k, 4, 64, 12, true, 0)?;
+            let r3 = bench_qgemm(m, n, k, 4, 64, 12, true, 3)?;
+            let r2 = if n > 100_000 {
+                bench_qgemm(m, n, k, 4, 64, 12, true, 2)?.median_us
+            } else {
+                0.0
+            };
+            qwen3_sum_auto += r0.median_us * f64::from(mult);
+            qwen3_sum_l12 += r3.median_us * f64::from(mult);
+            eprintln!(
+                "  {label} x{mult:2} | auto={:7.1}us ({:5.1} GB/s) l12={:7.1}us ({:5.1} GB/s) argmax={:7.1}us",
+                r0.median_us, r0.achieved_gb_s, r3.median_us, r3.achieved_gb_s, r2
+            );
+        }
+        eprintln!(
+            "  => Qwen3-4B total QMV sum: auto={:.2} ms ({:.1} tok/s) | l12={:.2} ms ({:.1} tok/s)",
+            qwen3_sum_auto / 1000.0,
+            1e6 / qwen3_sum_auto,
+            qwen3_sum_l12 / 1000.0,
+            1e6 / qwen3_sum_l12
+        );
+        Ok(())
+    }
+}
