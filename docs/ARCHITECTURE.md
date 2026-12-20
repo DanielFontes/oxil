@@ -1,6 +1,6 @@
 # OXIL Architecture & Metal Engineering Guide
 
-`oxil` ([oxil.dev](https://oxil.dev)) is a low-level Rust + Direct Metal 4 inference engine for Apple Silicon (`Qwen4-35B-A3B` and `Mistral 5 Nano 95B-A7B` as of `v0.1.9`). See [Direct Metal 3/4 Engine Notes](DIRECT_METAL_ENGINE.md) for the current Metal 4 runtime and [oxil.dev/benchmarks](https://oxil.dev/benchmarks) for live reproducible numbers.
+`oxil` ([oxil.dev](https://oxil.dev)) is a low-level Rust + Direct Metal 4 inference engine for Apple Silicon (`Mistral 5 Nano 95B-A7B`, `Qwen4-35B-A3B`, Universal `Muse Glimmer 1.5 30B` / `Qwen3-4B`, and `Cohere Transcribe 2.0 Nano` ASR as of `v0.2.0`). See [Direct Metal 3/4 Engine Notes](DIRECT_METAL_ENGINE.md) for the Metal 4 runtime and [oxil.dev/benchmarks](https://oxil.dev/benchmarks) for live reproducible numbers.
 
 ---
 
@@ -8,16 +8,17 @@
 
 ```text
 crates/
+├── oxil-metal     Pure Direct Metal 3/4 runtime & shaders (Mistral 5, Universal, Cohere ASR, Qwen4 decode, FITQ GPU)
 ├── oxil-backend   C++20 cxx bridge over libmlx + 21 hand-written Metal kernel modules
-├── oxil-kv        HYPIC-Qwen4 non-prefix KV engine, DriftGuard, Blake3 NVMe SSD LRU store
-├── oxil-models    Qwen4-35B-A3B text/vision loaders, native tokenizers, M-RoPE, DFlash2 & MTP
-├── oxil-engine    Single-stream Metal worker, 4-slot HotSessionPool, Darwin RAM guard, telemetry
+├── oxil-kv        HYPIC-Qwen4 & M5S1 non-prefix KV engines, DriftGuard, Blake3 NVMe SSD LRU store
+├── oxil-models    Qwen4, Mistral 5, Universal (Glimmer 1.5 / Qwen3), Cohere ASR, FITQ LDLQ, DFlash2 & MTP
+├── oxil-engine    Continuous-batching Metal worker (B=1..32), HotSessionPool, Darwin RAM guard, telemetry
 ├── oxil-server    Headless Axum HTTP server (OpenAI /v1/chat/completions + Anthropic /v1/messages)
-├── oxil-cli       Unified `oxil` CLI (daemon lifecycle, auto-discovery, `oxil launch` agent launcher)
-└── oxil-bench     Reproducible parity, KLD, needle recall, and roofline benchmark CLI
+├── oxil-cli       Unified `oxil` CLI (`setup`, `models`, `quantize`, `bench --eval --share/--long`, `launch`)
+└── oxil-bench     Reproducible parity, KLD, needle recall, FITQ encoder, and roofline benchmark CLI
 ```
 
-Every `.rs`, `.cpp`, `.hpp`, and `.metal` source file is CI-gated to `<= 400` lines (`scripts/check_line_limits.sh`) with `clippy::pedantic` and zero `unwrap()` / `expect()` / `panic!()` in production code.
+Every `.rs`, `.cpp`, `.hpp`, and `.metal` source file is CI-gated to `<= 800` lines (`scripts/check_line_limits.sh`, warning above `400`) with `clippy::pedantic` and zero `unwrap()` / `expect()` / `panic!()` in production code.
 
 ---
 
@@ -57,7 +58,7 @@ Hybrid architectures combine recurrent linear attention (`30` `GatedDeltaNet` la
 - **Single-Launch 64-Bin Histogram GPU Top-K (`kernels_sampling.cpp`)**: Tightens logit pruning to the exact `top_k` histogram bin in threadgroup SRAM (with GPU `mx::argpartition` fallback on pathological ties), transferring `~20-80` candidates instead of `248,320` logits even at `temp = 1.0`.
 - **Model-Derived Boot Shader Warmup (`warmup.rs`)**: Pre-compiles Metal PSOs against 3 resident layers (`GDN`, `PLE`, `QSA`) + `lm_head` + active drafters + optional `ViT` at startup (`~110-760 ms`), eliminating Request #1 JIT stalls.
 
-Key `libmlx 0.32.5` hardware invariants enforced in tests:
+Key `libmlx` (`0.32.5–0.33.0`) hardware invariants enforced in tests:
 1. Always invoke `mx::fast::gated_delta_update` at native `Hv % 16 == 0` head counts and slice active heads afterward to stay on the fast Metal kernel path.
 2. Pass 3D `[N, 1, H]` activations with 1D `[N]` sorted indices to `gather_qmm(..., sorted_indices = true)`.
 3. Cast scalar constants (`0.0f`, `1e-6f`) to `input.dtype()` in `bfloat16` GDN/PLE ops to preserve bit-exact numerical parity.

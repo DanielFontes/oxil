@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Low-level LLM &amp; VLM inference engine pushing Apple Silicon to its limits.</strong><br />
-  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M5).
+  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M6).
 </p>
 
 <div align="center">
@@ -45,7 +45,7 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 2. **TTFT wall**: editing a file in the middle of a `500K-1M` conversation, hitting `Esc`, switching between parallel agents, or restarting the server forces multi-minute recomputation.
 3. **Generic dispatch overhead**: off-the-shelf operator graphs leave unified-memory bandwidth and Metal command-buffer headroom unused.
 
-**OXIL** addresses all three natively on Apple Silicon: **`102-135 tok/s`** lossless coding decode, **`717 tok/s`** prefill, native **photo + video vision**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (with **`24.1 s`** cold server-restart NVMe SSD resume) on a 2021 Apple M1 Max (64 GB).
+**OXIL** addresses all three natively on Apple Silicon: **`114-189 tok/s`** lossless Qwen4 coding & batched decode, **`Mistral 5 Nano 95B`** on **48 GB Macs (`34.94 GiB` FITQ, `0 MB` swap)**, a zero-`libmlx` **Universal Direct Metal 4 engine** (`Muse Glimmer 1.5`, `Qwen3-4B`), native **photo + video-with-audio (`Cohere ASR`)**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (`24.1 s` cold SSD resume) on a 2021 Apple M1 Max (64 GB).
 
 > **Current scope (`v0.2.0`)**: OXIL runs **`Mistral 5 Nano 95B-A7B`** (Pure Direct Metal 4 end-to-end, including the new **`34.94 GiB` `OXIL-Q2.5-FITQ-MTP`** pack for **48 GB Macs**, `OXIL-Q3-MTP` for 64 GB, `MXFP4+FP8+ViT` for 96 GB+, `MTP depth=3`, `HYPIC-M5`, `M5S1 NVMe`, `B=1..32` batching), **`Qwen4-35B-A3B`** (`1M` `TQ4` context, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), our new **Universal Direct Metal 4 Engine** (**`Meta Muse Glimmer 1.5 30B + DFlash2`** and **`Qwen3-4B`**, zero `libmlx`, `TQ4` 128K/1M), **Native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` (`912 MB`, `0.00%` WER EN/FR)** for end-to-end **video-with-audio & audio** analysis, **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), and the **`oxil quantize`** Metal 4 GPU quantizer CLI.
 
@@ -53,7 +53,7 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 ## Benchmarks
 
-All numbers below were measured sequentially on the same **2021 Apple M1 Max (64 GB unified memory, 400 GB/s bandwidth, macOS, `libmlx 0.32.5`)**. Community benchmark reports on M2 / M3 / M4 / M5 / M6+ Max and Ultra Macs are welcome via [`scripts/bench_mac.py`](scripts/bench_mac.py).
+All numbers below were measured sequentially on the same **2021 Apple M1 Max (64 GB unified memory, 400 GB/s bandwidth, macOS, Direct Metal 4 / `libmlx 0.32.5–0.33.0`)**. Community benchmark reports on M1 / M2 / M3 / M4 / M5 / M6 Macs can be submitted directly via `oxil bench --eval --share` ([`oxil.dev/leaderboard`](https://oxil.dev/leaderboard)) or [`scripts/bench_mac.py`](scripts/bench_mac.py).
 
 <p align="center">
   <picture>
@@ -203,9 +203,9 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 </p>
 
 - **Tier 1 (`HotSessionPool` RAM)**: Retains concurrent `OpenCode` sessions/sub-agents hot in RAM scaled by unified RAM tier (`1` slot / `1.5 GiB` on 24 GB, `2` slots / `2–3 GiB` on 32–36 GB, `3–4` slots / `4–32 GiB` on 48–512 GB), parks sessions during title side-calls, keeps a `3–4`-checkpoint rewind ring (`0` KV copy) for `< 1 ms` `Esc` recovery, and caches per-turn tokens (`10x` faster tokenization).
-- **Tier 2 (`HYPIC-Qwen4`)**: Composes `Gated DeltaNet` states algebraically (`M_full = M_seam @ M_body`) on long half-life heads, shifts Pre-RoPE QSA keys (`EPIC` `LegoLink` `w = 64` seam), and enforces fail-closed `DriftGuard`.
-- **Tier 3 (`NVMe SSD Store`)**: Streams `.safetensors` chunks asynchronously with zero-copy `mmap`, parallel `Blake3` checks, adaptive chunking, and strict `--ssd-max-gb` LRU eviction.
-- **Custom Metal Core**: `TurboQuant TQ4` (`Block-H64` Walsh-Hadamard + Lloyd-Max 4-bit, `6.20 MB / 1K` total KV + index), 2-stage `Quest-RoPE` Cauchy-Schwarz sparse attention, adaptive lossless `DFlash2` (`L = 8`) <-> `MTP` / `L = 1` switching, 64-bin GPU top-k logit pruning, and hand-written `HC L=8`, `GDN`, `Q6 lm_head`, and `MoE` Metal kernels.
+- **Tier 2 (`HYPIC-Qwen4` & `HYPIC-M5`)**: Composes recurrent linear-attention states (`Gated DeltaNet` / `Gated DeltaProduct`) algebraically (`M_full = M_seam @ M_body`) on long half-life heads, shifts Pre-RoPE QSA/DSA keys (`EPIC` `LegoLink` `w = 64` seam), and enforces fail-closed `DriftGuard` (`2.6 s` @ `8K` Qwen4, `73.6 s` `24.4x` @ `268K` Mistral 5).
+- **Tier 3 (`NVMe SSD Store` & `M5S1`)**: Streams `.safetensors` chunks asynchronously with zero-copy `mmap`, parallel `Blake3` checks, adaptive chunking, and strict `--ssd-max-gb` LRU eviction (`3.3 s` @ `500K` / `24.1 s` @ `~1M` Qwen4; `21.5 s` `83x` @ `268K` Mistral 5).
+- **Direct Metal 4 Core**: `TurboQuant TQ4` (`Block-H64` Walsh-Hadamard + Lloyd-Max 4-bit, `6.20 MB / 1K` Qwen4 · `1.85 GiB` @ `524K` Mistral 5), **FITQ Trellis + QTIP Block-16 LDLQ** GPU quantizer & decoder (`34.94 GiB` Mistral 5 95B on 48 GB Macs), 2-stage `DSA` / `Quest-RoPE` sparse attention, adaptive lossless `DFlash2` (`L = 1..16`) <-> `MTP` switching, continuous batching (`B = 1..32`), zero-`libmlx` **Universal Direct Metal 4** (`Muse Glimmer 1.5`, `Qwen3-4B`), and native Metal 4 **`Cohere Transcribe 2.0 Nano` ASR**.
 
 ---
 
@@ -271,7 +271,7 @@ oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB)
 > - **Wave 4C/4E Metal 4 Speedups**: Coalesced 64-key/TG DSA indexer + 8-head MQA split-K cut Mistral 5 128K Turn-2 latency by `-41.6%` (`596 -> 348 ms`) and boosted 128K decode by `+24%` (`43.0 -> 53.2 tok/s`), while `BQ=64` prefill attention + boot warmup cut Universal Cold TTFT by `4.0–4.3x`.
 > - **Official Provider Sampling & Reasoning Defaults (Qwen4 Loop Fix)**: When clients omit thinking/sampling parameters (e.g. Hermes, Cline, Aider, OpenCode default), OXIL now matches official provider defaults out of the box (`reasoning_effort=high` for Qwen4 & Mistral 5; `generation_config.json` for Universal), and automatically applies Qwen4's official Non-Thinking **`presence_penalty=1.5`** (`temp=0.7, top_p=0.8, top_k=20`) whenever thinking is turned off (`enable_thinking: false` / `reasoning_effort: "off"` / `oxil config set reasoning off`) to prevent repetition & tool-read loops. Explicit `temperature: 0.0` (greedy) and explicit `presence_penalty: 0.0` are always honored verbatim.
 
-*(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
+*(You can also download manually with `hf download` or switch between any local `Qwen4`, `Mistral 5`, `Muse Glimmer 1.5`, or `Qwen3` checkpoint via `oxil models use <name>`. Share your verified Apple Silicon numbers via `oxil bench --eval --share` to [oxil.dev/leaderboard](https://oxil.dev/leaderboard) or in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
 ### 2. Launch agents, inspect, ask & benchmark
 
@@ -471,6 +471,26 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }' | jq -r '.choices[0].message.content'
 ```
 
+### Audio & Video-with-Audio (Native Metal 4 `Cohere Transcribe 2.0 Nano`)
+
+Pull the `912 MB` ASR model once (`oxil models pull transcribe-nano`, `0 MiB` idle RAM): `video_url` clips automatically extract both frames and speech transcripts, and `input_audio` works across Qwen4, Mistral 5, and Muse Glimmer:
+
+```bash
+WAV_B64="$(base64 -i voice_note.wav | tr -d '\n')"
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"model\": \"mistral5\",
+    \"messages\": [{
+      \"role\": \"user\",
+      \"content\": [
+        {\"type\": \"input_audio\", \"input_audio\": {\"data\": \"${WAV_B64}\", \"format\": \"wav\"}},
+        {\"type\": \"text\", \"text\": \"List the action items mentioned in this recording.\"}
+      ]
+    }]
+  }" | jq -r '.choices[0].message.content'
+```
+
 Anthropic `/v1/messages` also natively supports `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}`, adaptive/extended thinking, `/v1/messages/count_tokens`, and `tool_use` / `tool_result`. Local filesystem media paths are permitted only on loopback (`127.0.0.1` / `::1`) unless `--allow-local-media` is explicitly passed.
 
 ---
@@ -504,13 +524,13 @@ python3 scripts/bench_thermal_soak.py --duration-mins 10 --max-tokens 450
 ```text
 oxil/
 ├── crates/
-│   ├── oxil-metal/     # Pure Direct Metal 3/4 runtime & shaders (Qwen4 decode + Mistral 5 full stack + FITQ encoder)
+│   ├── oxil-metal/     # Pure Direct Metal 3/4 runtime & shaders (Qwen4 decode + Mistral 5 + Universal + Cohere ASR + FITQ GPU)
 │   ├── oxil-backend/   # C++20 cxx bridge to libmlx + custom Metal kernels
 │   ├── oxil-kv/        # HYPIC-Qwen4 & M5S1 NVMe mmap stores, DriftGuard, Blake3 LRU tier
-│   ├── oxil-models/    # Qwen4 (GDN/QSA/MoE/PLE/ViT/MTP/DFlash2) & Mistral 5 (GDP/DSA/MoE/ViT/MTP/Tekken) + FITQ
+│   ├── oxil-models/    # Qwen4, Mistral 5 (GDP/DSA/MoE/ViT/MTP/Tekken), Universal (Glimmer/Qwen3), Cohere ASR + FITQ LDLQ
 │   ├── oxil-engine/    # Continuous-batching worker (B=1..32), HotSessionPool, grammar constraints, Darwin RAM guard
-│   ├── oxil-server/    # Axum HTTP server (OpenAI + Anthropic /v1/messages SSE, tool calls, vision/video)
-│   ├── oxil-cli/       # Unified `oxil` CLI (daemon, `doctor`, `setup`, `models`, `cache`, `ask`, `bench --long`, `config`, `launch`)
+│   ├── oxil-server/    # Axum HTTP server (OpenAI + Anthropic /v1/messages SSE, tool calls, vision/video/audio)
+│   ├── oxil-cli/       # Unified `oxil` CLI (`doctor`, `setup`, `models`, `quantize`, `bench --eval --share/--long`, `launch`)
 │   └── oxil-bench/     # Reproducible parity, KLD, needle, batching, FITQ encoder, and roofline harness
 └── scripts/            # bench_mac.py, verify_quality.py, bench_thermal_soak.py, oxil
 ```

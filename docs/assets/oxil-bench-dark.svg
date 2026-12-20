@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" fill="none" role="img" aria-label="OXIL vs oMLX 0.8.5 Benchmarks and 64 GB Memory Gauge (Dark)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" fill="none" role="img" aria-label="OXIL v0.2.0 Direct Metal 4 Benchmarks and 64 GB Memory Gauge (Dark)">
   <defs>
     <pattern id="hatchDark" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <line x1="0" y1="0" x2="0" y2="8" stroke="#525252" stroke-width="1.2"/>
@@ -30,11 +30,11 @@
       <path d="M 944,0 L 1012,0 L 1038,26 L 1038,234 L 1064,260 L 1254,260 L 1280,286 L 1280,330 L 1254,356 L 944,356 L 918,330 L 918,26 Z" />
     </g>
   </g>
-  <text x="160" y="45" class="mono" font-size="12.5" letter-spacing="1.2" fill="#8a8a8a">BENCHMARKS · QWEN4-35B-A3B · M1 MAX 64 GB</text>
+  <text x="160" y="45" class="mono" font-size="12.5" letter-spacing="1.2" fill="#8a8a8a">BENCHMARKS · DIRECT METAL 4 (v0.2.0) · M1 MAX 64 GB</text>
 
   <!-- Legend -->
-  <rect x="936" y="34" width="12" height="12" fill="#f5f5f5"/>
-  <text x="956" y="44" class="mono" font-size="12" fill="#f5f5f5">OXIL</text>
+  <rect x="912" y="34" width="12" height="12" fill="#f5f5f5"/>
+  <text x="932" y="44" class="mono" font-size="12" fill="#f5f5f5">OXIL v0.2</text>
 
   <rect x="1028" y="34" width="12" height="12" fill="url(#hatchDark)" stroke="#666666" stroke-width="1"/>
   <text x="1048" y="44" class="mono" font-size="12" fill="#9a9a9a">oMLX 0.8.5</text>
@@ -43,7 +43,7 @@
   <line x1="600" y1="90" x2="600" y2="366" stroke="#262626" stroke-width="1"/>
 
   <!-- ================= LEFT: PREFILL (max 760 = 360px) ================= -->
-  <text x="44" y="106" class="mono" font-size="11.5" letter-spacing="1.4" fill="#737373">PREFILL (TOK/S)</text>
+  <text x="44" y="106" class="mono" font-size="11.5" letter-spacing="1.4" fill="#737373">PREFILL (TOK/S · QWEN4-35B)</text>
 
   <!-- 16K -->
   <text x="44" y="142" class="sans" font-size="16" font-weight="700" fill="#f5f5f5">16K</text>
@@ -77,37 +77,37 @@
   <rect x="44" y="347" width="360" height="14" stroke="#383838" stroke-dasharray="4 4"/>
   <text x="418" y="359" class="mono" font-size="12" fill="#737373">OOM &gt; 64 GB</text>
 
-  <!-- ================= RIGHT: DECODE (max 105 = 360px) ================= -->
-  <text x="636" y="106" class="mono" font-size="11.5" letter-spacing="1.4" fill="#737373">DECODE (TOK/S · LIVE)</text>
+  <!-- ================= RIGHT: DECODE (max 135 = 360px) ================= -->
+  <text x="636" y="106" class="mono" font-size="11.5" letter-spacing="1.4" fill="#737373">DECODE (TOK/S · LIVE DIRECT METAL 4)</text>
 
-  <!-- Coding -->
+  <!-- Coding greedy -->
   <text x="636" y="142" class="sans" font-size="16" font-weight="700" fill="#f5f5f5">Coding · greedy</text>
-  <text x="1156" y="142" text-anchor="end" class="mono" font-size="12.5" fill="#f5f5f5">2.25x</text>
+  <text x="1156" y="142" text-anchor="end" class="mono" font-size="12.5" fill="#f5f5f5">2.53x</text>
   <rect x="636" y="152" width="360" height="18" fill="#121212"/>
-  <rect x="636" y="152" width="283" height="18" fill="#f5f5f5"/>
-  <text x="1010" y="166" class="mono" font-size="13.5" font-weight="500" fill="#f5f5f5">102.0 tok/s</text>
+  <rect x="636" y="152" width="306" height="18" fill="#f5f5f5"/>
+  <text x="1010" y="166" class="mono" font-size="13.5" font-weight="500" fill="#f5f5f5">114.6 tok/s</text>
 
   <rect x="636" y="175" width="360" height="14" fill="#121212"/>
-  <rect x="636" y="175" width="125" height="14" fill="url(#hatchDark)" stroke="#525252" stroke-width="1"/>
+  <rect x="636" y="175" width="121" height="14" fill="url(#hatchDark)" stroke="#525252" stroke-width="1"/>
   <text x="1010" y="187" class="mono" font-size="12" fill="#8a8a8a">45.3 tok/s</text>
 
-  <!-- 18K hot -->
+  <!-- Coding temp 0.6 -->
   <text x="636" y="228" class="sans" font-size="16" font-weight="700" fill="#f5f5f5">Coding · temp 0.6</text>
   <text x="1156" y="228" text-anchor="end" class="mono" font-size="12.5" fill="#f5f5f5">+82%</text>
   <rect x="636" y="238" width="360" height="18" fill="#121212"/>
-  <rect x="636" y="238" width="337" height="18" fill="#f5f5f5"/>
+  <rect x="636" y="238" width="325" height="18" fill="#f5f5f5"/>
   <text x="1010" y="252" class="mono" font-size="13.5" font-weight="500" fill="#f5f5f5">121.8 tok/s</text>
 
   <rect x="636" y="261" width="360" height="14" fill="#121212"/>
-  <rect x="636" y="261" width="186" height="14" fill="url(#hatchDark)" stroke="#525252" stroke-width="1"/>
+  <rect x="636" y="261" width="179" height="14" fill="url(#hatchDark)" stroke="#525252" stroke-width="1"/>
   <text x="1010" y="273" class="mono" font-size="12" fill="#8a8a8a">67.0 tok/s</text>
 
-  <!-- 131K -->
-  <text x="636" y="314" class="sans" font-size="16" font-weight="700" fill="#f5f5f5">131K</text>
+  <!-- 128K-131K -->
+  <text x="636" y="314" class="sans" font-size="16" font-weight="700" fill="#f5f5f5">128K–131K</text>
   <text x="1156" y="314" text-anchor="end" class="mono" font-size="12.5" fill="#f5f5f5">7.5x smaller KV</text>
   <rect x="636" y="324" width="360" height="18" fill="#121212"/>
-  <rect x="636" y="324" width="153" height="18" fill="#f5f5f5"/>
-  <text x="1010" y="338" class="mono" font-size="13.5" font-weight="500" fill="#f5f5f5">55.2 tok/s</text>
+  <rect x="636" y="324" width="182" height="18" fill="#f5f5f5"/>
+  <text x="1010" y="338" class="mono" font-size="13.5" font-weight="500" fill="#f5f5f5">68.2 tok/s</text>
 
   <rect x="636" y="347" width="360" height="14" fill="#121212" stroke="#2e2e2e"/>
   <rect x="636" y="347" width="4" height="14" fill="#8a8a8a"/>
@@ -116,7 +116,7 @@
   <!-- ================= BOTTOM: SEGMENTED 64 GB MEMORY GAUGE ================= -->
   <line x1="44" y1="388" x2="1156" y2="388" stroke="#262626" stroke-width="1"/>
   <text x="44" y="416" class="mono" font-size="11.5" letter-spacing="1.4" fill="#737373">UNIFIED MEMORY · 64 GB MAC</text>
-  <text x="1156" y="416" text-anchor="end" class="mono" font-size="12" fill="#d4d4d4">~1M (986K) IN 43.2 GB · 4-BIT IN 32.7 GB · 24.1 S COLD SSD</text>
+  <text x="1156" y="416" text-anchor="end" class="mono" font-size="12" fill="#d4d4d4">~1M QWEN4 IN 43.2 GB · MISTRAL 5 95B IN 34.9 GB (48 GB MAC) · 0 SWAP</text>
 
   <!-- Gauge frame: 1112px = 64 GB (43.2 GB = 751px) -->
   <rect x="44" y="430" width="1112" height="28" fill="#0d0d0d" stroke="#3a3a3a" stroke-width="1"/>
@@ -131,7 +131,7 @@
   <text x="976" y="476" text-anchor="middle" class="mono" font-size="11.5" fill="#737373">~21 GB FREE</text>
   <text x="1156" y="476" text-anchor="end" class="mono" font-size="11.5" fill="#737373">64 GB</text>
 
-  <!-- Quality verification footer -->
+  <!-- v0.2.0 ecosystem footer -->
   <line x1="44" y1="504" x2="1156" y2="504" stroke="#262626" stroke-width="1"/>
-  <text x="44" y="534" class="mono" font-size="11.5" fill="#8a8a8a">QUALITY · HumanEval 95.73% xhigh (105 tok/s) · 129/129 bit-exact · 103.9 tok/s 4-bit · KLD 0.053 @ 16K · 5/5 needles @ 986K</text>
+  <text x="44" y="534" class="mono" font-size="11.5" fill="#8a8a8a">v0.2.0 · MISTRAL 5 95B: 54-61 t/s (34.9 GB FITQ, 85% MMLU-Pro) · QWEN4 B=8: 189.6 t/s · GLIMMER 1.5 · QWEN3-4B · COHERE ASR</text>
 </svg>
