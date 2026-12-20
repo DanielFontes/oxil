@@ -79,7 +79,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     println!("\n  Base models (Mistral 5 Direct Metal 4):");
     if m5_paths.is_empty() {
         println!(
-            "    (none found — 64 GB: `oxil models pull mistral5-q3` | 96+ GB: `oxil models pull mistral5-native`)"
+            "    (none found — 48 GB: `oxil models pull mistral5-q2.5` | 64 GB: `oxil models pull mistral5-q3` | 96+ GB: `oxil models pull mistral5-native`)"
         );
     } else {
         println!(

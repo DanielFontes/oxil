@@ -8,8 +8,8 @@ use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir, parse_bit
 use crate::client;
 use crate::discover::{
     find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints,
-    list_mistral5_checkpoints, list_qwen4_checkpoints, macos_version, normalize_checkpoint_path,
-    same_path, sysctl_string, system_cmd, unified_ram_bytes,
+    list_mistral5_checkpoints, list_qwen4_checkpoints, list_universal_checkpoints, macos_version,
+    normalize_checkpoint_path, same_path, sysctl_string, system_cmd, unified_ram_bytes,
 };
 use crate::profiles::{
     HardwareTier, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB,
@@ -165,39 +165,46 @@ fn check_ram() -> CheckRow {
         return CheckRow::warn(
             "Unified RAM",
             "could not read sysctl hw.memsize",
-            "verify your Mac has >= 24 GB unified memory (32 GB+ recommended for 4-bit)",
+            "verify your Mac's unified memory (8+ GB: Qwen3-4B · 24+ GB: Glimmer 1.5/Qwen4 · 48+ GB: Mistral 5 95B)",
         );
     };
     let gib = bytes / (1024 * 1024 * 1024);
     match HardwareTier::from_ram_gib(gib) {
         HardwareTier::Studio => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (96+ GB Studio: 8-bit Swift-Qwen4 full RAM ~59 GiB + 500K-1M ctx)"),
+            format!(
+                "{gib} GB (96+ GB Studio: Mistral 5 native MXFP4+ViT 59 GiB or 8-bit Swift-Qwen4 full RAM + 500K-1M ctx)"
+            ),
         ),
         HardwareTier::Full => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (64 GB sweet spot: 4-bit full RAM or 6-bit/8-bit via PLE mmap)"),
+            format!(
+                "{gib} GB (64 GB sweet spot: Mistral 5 Q3 44.2 GiB, Swift-Qwen4 4-bit full RAM, or 6/8-bit PLE mmap)"
+            ),
         ),
         HardwareTier::High => CheckRow::ok(
             "Unified RAM",
             format!(
-                "{gib} GB (fits 4-bit/6-bit Swift-Qwen4 via PLE mmap ~21-30 GiB, or 4-bit full RAM ~33 GiB)"
+                "{gib} GB (fits Mistral 5 95B Q2.5-FITQ 34.9 GiB or 4/6-bit Swift-Qwen4 via PLE mmap, 0 swap)"
             ),
         ),
         HardwareTier::Balanced => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (fits 4-bit Swift-Qwen4 via auto PLE mmap ~21.3 GiB boot RAM)"),
+            format!(
+                "{gib} GB (fits Swift-Qwen4 4-bit via auto PLE mmap ~21.3 GiB or Muse Glimmer 1.5 30B 13.6 GiB)"
+            ),
         ),
         HardwareTier::Compact => CheckRow::ok(
             "Unified RAM",
             format!(
-                "{gib} GB (fits Qwen4 oQ2.5e + DFlash2 via auto PLE mmap: 14.5 GiB boot, 90.9% HumanEval, 136 tok/s)"
+                "{gib} GB (fits Muse Glimmer 1.5 30B 13.6 GiB + DFlash2 or Qwen4 oQ2.5e via auto PLE mmap ~14.5 GiB)"
             ),
         ),
-        HardwareTier::Limited => CheckRow::fail(
+        HardwareTier::Limited => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (below 24 GB minimum for Qwen4-35B)"),
-            "smaller 16 GB friendly models are next on the v0.2 roadmap (see ADR 0002)",
+            format!(
+                "{gib} GB (8-18 GB Universal Direct Metal 4: Qwen3-4B 2.78 GiB @ 71-73 tok/s + Cohere ASR 912 MB)"
+            ),
         ),
     }
 }
@@ -488,6 +495,7 @@ fn find_libmlx_dylib() -> Option<PathBuf> {
 fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
     let qwen_models = list_qwen4_checkpoints();
     let m5_models = list_mistral5_checkpoints();
+    let univ_models = list_universal_checkpoints();
     let dflash_models = list_dflash_checkpoints();
     let pinned_norm = match &cfg.model_dir {
         Some(raw_pinned) => match normalize_checkpoint_path(raw_pinned) {
@@ -496,7 +504,7 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
                 return CheckRow::fail(
                     "Checkpoints",
                     msg,
-                    "pass a valid Qwen4 (config.json / .fitq) or Mistral 5 (params.json + tekken.json) checkpoint folder",
+                    "pass a valid Qwen4, Mistral 5, or Universal (Muse Glimmer / Qwen3 / Llama / Gemma) checkpoint folder",
                 );
             }
         },
@@ -506,21 +514,25 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
         qwen_models
             .iter()
             .chain(m5_models.iter())
+            .chain(univ_models.iter())
             .any(|p| same_path(Some(p.as_path()), Some(pn)))
     });
-    let total =
-        qwen_models.len() + m5_models.len() + usize::from(pinned_norm.is_some() && !known_pinned);
+    let total = qwen_models.len()
+        + m5_models.len()
+        + univ_models.len()
+        + usize::from(pinned_norm.is_some() && !known_pinned);
     if total == 0 {
         return CheckRow::fail(
             "Checkpoints",
-            "no Qwen4 or Mistral 5 checkpoint found in ~/models or ~/.lmstudio/models",
-            "run `oxil setup` or `oxil models pull swift-qwen4` / `oxil models pull mistral5-q3`",
+            "no Qwen4, Mistral 5, or Universal checkpoint found in ~/models or ~/.lmstudio/models",
+            "run `oxil setup` or `oxil models pull swift-qwen4` / `mistral5-q2.5` / `glimmer-1.5` / `qwen3-4b`",
         );
     }
     let active_dir = pinned_norm
         .as_deref()
         .or_else(|| qwen_models.first().map(PathBuf::as_path))
-        .or_else(|| m5_models.first().map(PathBuf::as_path));
+        .or_else(|| m5_models.first().map(PathBuf::as_path))
+        .or_else(|| univ_models.first().map(PathBuf::as_path));
     let active_name = active_dir
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
@@ -541,6 +553,25 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             };
             let detail = format!(
                 "{total} model(s) (active: {active_name} [{}]) | Direct Metal 4 · {mtp_note}",
+                probe.format.badge()
+            );
+            return CheckRow::ok("Checkpoints", detail);
+        }
+        if probe.format == CheckpointFormat::UniversalAffine {
+            let has_glimmer_df = active_name.to_ascii_lowercase().contains("glimmer")
+                && (cfg.dflash_dir.is_some()
+                    || dflash_models
+                        .iter()
+                        .any(|p| p.to_string_lossy().to_ascii_lowercase().contains("glimmer")));
+            let spec_tag = if cfg.no_dflash {
+                "DFlash2 disabled · B=1..32 batching"
+            } else if has_glimmer_df {
+                "DFlash2 ready · B=1..32 batching"
+            } else {
+                "B=1..32 batching"
+            };
+            let detail = format!(
+                "{total} model(s) (active: {active_name} [{}]) | Universal Direct Metal 4 · zero libmlx · {spec_tag}",
                 probe.format.badge()
             );
             return CheckRow::ok("Checkpoints", detail);

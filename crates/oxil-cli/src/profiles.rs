@@ -202,7 +202,7 @@ const FULL_OPTIONS: &[ProfileOption] = &[
         no_dflash: None,
         pull_dflash: false,
         est_ram: "44.2-46 GiB",
-        trade_off: "Pure Metal 4, 52 t/s B=1, 83.7 B=8, MTP-d3 KL=3e-7",
+        trade_off: "Pure Metal 4, 61.1 t/s B=1, 83.7 B=8, MTP-d3 KL=3e-7",
         action_hint: "oxil models pull mistral5-q3 && oxil start",
         selectable: true,
     },
