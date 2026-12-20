@@ -253,16 +253,42 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     }
 
     const bool q_fp8 = init.quantize_trunk_fp8;
-    // ALL embedding lookups (trunk + MTP) run zero-copy on CPU directly from mmap_ptr.
-    // Saves 1.61 GB of GPU residency across both trunk and MTP residency sets!
+    // ALL embedding lookups (trunk + MTP) run zero-copy on CPU directly from mmap_ptr
+    // (supporting BF16, F16, and MLX Affine Q8/Q4 g=32/64/128 without GPU residency!).
     if (init.tok_embeddings.shard_idx >= eng->shards.size()) {
       throw std::runtime_error("oxil-metal m5: tok_embeddings shard_idx out of range");
     }
     eng->tok_emb_shard = init.tok_embeddings.shard_idx;
     eng->tok_emb_file_off = static_cast<std::size_t>(init.tok_embeddings.byte_offset);
-    const std::size_t emb_bytes = std::size_t(eng->vocab_size) * eng->dim * 2u;
-    if (eng->tok_emb_file_off + emb_bytes > eng->shards[eng->tok_emb_shard].mmap_len) {
-      throw std::runtime_error("oxil-metal m5: tok_embeddings range exceeds mapped shard");
+    eng->tok_emb_bits = init.tok_emb_bits;
+    eng->tok_emb_gs = (init.tok_emb_gs > 0u) ? init.tok_emb_gs : 64u;
+    eng->tok_emb_sb_f16 = init.tok_emb_sb_f16;
+    if (eng->tok_emb_bits == 0u || eng->tok_emb_bits == 16u) {
+      const std::size_t emb_bytes = std::size_t(eng->vocab_size) * eng->dim * 2u;
+      if (eng->tok_emb_file_off + emb_bytes > eng->shards[eng->tok_emb_shard].mmap_len) {
+        throw std::runtime_error("oxil-metal m5: tok_embeddings range exceeds mapped shard");
+      }
+    } else if (eng->tok_emb_bits == 8u || eng->tok_emb_bits == 4u) {
+      if ((eng->dim % eng->tok_emb_gs) != 0u || (eng->tok_emb_gs % 2u) != 0u ||
+          init.tok_emb_scales.shard_idx >= eng->shards.size() ||
+          init.tok_emb_biases.shard_idx >= eng->shards.size()) {
+        throw std::runtime_error("oxil-metal m5: invalid affine tok_embeddings params");
+      }
+      eng->tok_emb_s_shard = init.tok_emb_scales.shard_idx;
+      eng->tok_emb_s_off = static_cast<std::size_t>(init.tok_emb_scales.byte_offset);
+      eng->tok_emb_b_shard = init.tok_emb_biases.shard_idx;
+      eng->tok_emb_b_off = static_cast<std::size_t>(init.tok_emb_biases.byte_offset);
+      const std::size_t q_bytes =
+          std::size_t(eng->vocab_size) * ((std::size_t(eng->dim) * eng->tok_emb_bits) / 8u);
+      const std::size_t sb_bytes =
+          std::size_t(eng->vocab_size) * (eng->dim / eng->tok_emb_gs) * 2u;
+      if (eng->tok_emb_file_off + q_bytes > eng->shards[eng->tok_emb_shard].mmap_len ||
+          eng->tok_emb_s_off + sb_bytes > eng->shards[eng->tok_emb_s_shard].mmap_len ||
+          eng->tok_emb_b_off + sb_bytes > eng->shards[eng->tok_emb_b_shard].mmap_len) {
+        throw std::runtime_error("oxil-metal m5: affine tok_embeddings range exceeds mapped shard");
+      }
+    } else {
+      throw std::runtime_error("oxil-metal m5: unsupported tok_emb_bits");
     }
     std::vector<id<MTLBuffer>> head_bufs;
     eng->wide_readout_logit = m5_resolve_buf_ref(
@@ -426,7 +452,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->next_slot_id = 1u;
     eng->mark_slot_bucket_dirty(0u);
 
-    eng->tok_id_buf = [dev newBufferWithLength:512u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    eng->tok_id_buf = [dev newBufferWithLength:1024u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
         std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
@@ -477,6 +503,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
             if (tmp_rset) {
               [tmp_rset addAllocation:eng->lm_head.w_buf];
               if (eng->lm_head.s_buf) [tmp_rset addAllocation:eng->lm_head.s_buf];
+              if (eng->lm_head.b_buf) [tmp_rset addAllocation:eng->lm_head.b_buf];
               [tmp_rset addAllocation:wq];
               [tmp_rset addAllocation:ws];
               [tmp_rset addAllocation:wb];
@@ -487,9 +514,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           }
         }
 #endif
-        struct M5LmHeadQuantParamsHost { std::uint32_t V, K, is_fp8, pad0; };
+        struct M5LmHeadQuantParamsHost { std::uint32_t V, K, fmt, sb_is_f16; };
         const M5LmHeadQuantParamsHost qp{
-            eng->vocab_size, eng->dim, std::uint32_t(eng->lm_head.is_fp8), 0u};
+            eng->vocab_size, eng->dim, std::uint32_t(eng->lm_head.format),
+            eng->lm_head.sb_is_f16 ? 1u : 0u};
         auto mk_b = [](id<MTLBuffer> b, std::size_t off = 0u) {
           return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
         };
@@ -503,6 +531,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         s.set_buffer(mk_b(ws), 3u);
         s.set_buffer(mk_b(wb), 4u);
         s.set_bytes(&qp, sizeof(qp), 5u);
+        s.set_buffer(
+            eng->lm_head.b_buf ? mk_b(eng->lm_head.b_buf, eng->lm_head.b_off)
+                               : mk_b(eng->lm_head.w_buf, eng->lm_head.w_off),
+            6u);
         s.dispatch(MTLSizeMake((eng->vocab_size + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
         s.commit_and_wait();
 #if OXIL_HAS_METAL32_SDK
@@ -628,7 +660,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.fp8_gemm_mma = get("m5_fp8_gemm_mma_v2", l_src, "oxil_m5_fp8_gemm_mma");
   tbl.fp8_lm_head_argmax = get("m5_fp8_lm_head_argmax_v3", lh_src, "oxil_m5_fp8_lm_head_argmax");
   tbl.bf16_lm_head_argmax = get("m5_bf16_lm_head_argmax_v3", lh_src, "oxil_m5_bf16_lm_head_argmax");
-  tbl.quant_lm_head_q3 = get("m5_quant_lm_head_q3", lh_src, "oxil_m5_quant_lm_head_q3");
+  tbl.quant_lm_head_q3 = get("m5_quant_lm_head_q3_v2", lh_src, "oxil_m5_quant_lm_head_q3");
   tbl.q3_lm_head_argmax = get("m5_q3_lm_head_argmax", lh_src, "oxil_m5_q3_lm_head_argmax");
   tbl.argmax_s1 = get("m5_argmax_s1", l_src, "oxil_m5_argmax_s1");
   tbl.argmax_s2 = get("m5_argmax_s2", l_src, "oxil_m5_argmax_s2");
@@ -665,6 +697,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.gdp_recur_h3_batch = get("m5_gdp_recur_h3_batch", bt_src, "oxil_m5_gdp_recur_h3_batch");
   tbl.bf16_gemm_m8 = get("m5_bf16_gemm_m8", bt_src, "oxil_m5_bf16_gemm_m8");
   tbl.fp8_gemm_m8 = get("m5_fp8_gemm_m8", bt_src, "oxil_m5_fp8_gemm_m8");
+  m5_init_extra_psos(tbl);
   ctx.flush_binary_archive();
   tbl.initialized = true;
   return tbl;

@@ -33,6 +33,33 @@ inline float bf16_to_f32_cpu(std::uint16_t h) {
   return f;
 }
 
+inline std::uint16_t f32_to_bf16_cpu(float f) {
+  std::uint32_t u = 0u;
+  std::memcpy(&u, &f, sizeof(u));
+  return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+inline float f16_to_f32_cpu(std::uint16_t h) {
+  const std::uint32_t sign = (std::uint32_t(h) & 0x8000u) << 16u;
+  const std::uint32_t exp = (h >> 10u) & 0x1Fu;
+  const std::uint32_t mant = h & 0x3FFu;
+  std::uint32_t bits = 0u;
+  if (exp == 0u) {
+    if (mant == 0u) bits = sign;
+    else {
+      float f = std::ldexp(static_cast<float>(mant), -24);
+      return (sign != 0u) ? -f : f;
+    }
+  } else if (exp == 31u) {
+    bits = sign | 0x7F800000u | (mant << 13u);
+  } else {
+    bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
 inline std::uint8_t f32_to_fp8_e4m3_cpu(float v) {
   if (!std::isfinite(v)) return 0u;
   if (v > 448.0f) v = 448.0f;
@@ -114,9 +141,11 @@ ResolvedSlice resolve_slice(
   if (off > sh.mmap_len || byte_len > sh.mmap_len - off) {
     throw std::runtime_error("oxil-metal m5: tensor slice out of shard bounds");
   }
-  // Consolidate tiny non-expert tensors (<= 1 MiB) into a compact slab so reading a 6 KB norm
-  // never drags a 128 MiB expert window from another layer into this stage's residency set!
-  if (allow_small_pack && byte_len <= kSmallCopyLimit) {
+  // Consolidate tiny non-expert tensors (<= 1 MiB) into a 64B-aligned compact slab, AND copy
+  // unaligned medium tensors (<= 64 MiB, e.g. MLX safetensors scales/biases/BF16 weights when
+  // `(8 + header_len) % 16 != 0`) so GPU `ushort*`/`ushort4*` loads are always 16B aligned.
+  if (allow_small_pack &&
+      (byte_len <= kSmallCopyLimit || ((off & 15u) != 0u && byte_len <= (64ULL << 20)))) {
     const void* src = static_cast<const std::uint8_t*>(sh.mmap_ptr) + off;
     return alloc_small_copy(eng, dev, src, byte_len, used_bufs);
   }
@@ -231,6 +260,29 @@ M5BufRef m5_resolve_buf_ref(
     const M5TensorRef& r,
     std::size_t byte_len,
     std::vector<id<MTLBuffer>>& used_bufs) {
+  if (r.dtype == 2u || r.dtype == 1u) {
+    if (r.shard_idx >= eng.shards.size()) {
+      throw std::runtime_error("oxil-metal m5: shard_idx out of range");
+    }
+    const auto& sh = eng.shards[r.shard_idx];
+    const std::size_t n_elems = byte_len / 2u;
+    const std::size_t src_bytes = n_elems * ((r.dtype == 2u) ? 4u : 2u);
+    const std::size_t off = static_cast<std::size_t>(r.byte_offset);
+    if (off > sh.mmap_len || src_bytes > sh.mmap_len - off) {
+      throw std::runtime_error("oxil-metal m5: F32/F16 tensor slice out of shard bounds");
+    }
+    std::vector<std::uint16_t> tmp(n_elems);
+    const auto* raw = static_cast<const std::uint8_t*>(sh.mmap_ptr) + off;
+    if (r.dtype == 2u) {
+      const auto* fsrc = reinterpret_cast<const float*>(raw);
+      for (std::size_t i = 0u; i < n_elems; ++i) tmp[i] = f32_to_bf16_cpu(fsrc[i]);
+    } else {
+      const auto* hsrc = reinterpret_cast<const std::uint16_t*>(raw);
+      for (std::size_t i = 0u; i < n_elems; ++i) tmp[i] = f32_to_bf16_cpu(f16_to_f32_cpu(hsrc[i]));
+    }
+    auto sl = alloc_small_copy(eng, dev, tmp.data(), byte_len, used_bufs);
+    return M5BufRef{sl.buf, sl.off};
+  }
   auto sl = resolve_slice(eng, dev, r.shard_idx, r.byte_offset, byte_len, used_bufs, true);
   return M5BufRef{sl.buf, sl.off};
 }
@@ -267,7 +319,26 @@ M5GpuLinear m5_resolve_linear(
     out.w_off = ws.off;
     out.s_buf = ss.buf;
     out.s_off = ss.off;
-    out.is_fp8 = 1u;
+    out.format = 1u;
+    return out;
+  }
+  if (d.format == 3u || d.format == 4u) {
+    if ((K % 64u) != 0u) {
+      throw std::runtime_error("oxil-metal m5: affine Q8/Q4 linear requires in_dim % 64 == 0");
+    }
+    const std::size_t w_bytes = (d.format == 3u) ? (N * K) : (N * (K / 2u));
+    const std::size_t sb_bytes = N * (K / 64u) * 2u;
+    auto ws = resolve_slice(eng, dev, d.w_shard, d.w_offset, w_bytes, used_bufs, true);
+    auto ss = resolve_slice(eng, dev, d.s_shard, d.s_offset, sb_bytes, used_bufs, true);
+    auto bs = resolve_slice(eng, dev, d.b_shard, d.b_offset, sb_bytes, used_bufs, true);
+    out.w_buf = ws.buf;
+    out.w_off = ws.off;
+    out.s_buf = ss.buf;
+    out.s_off = ss.off;
+    out.b_buf = bs.buf;
+    out.b_off = bs.off;
+    out.format = (d.format == 3u) ? 2u : 3u;
+    out.sb_is_f16 = d.sb_is_f16;
     return out;
   }
   if (d.format == 2u && quantize_bf16_to_fp8 && (d.in_dim % 32u) == 0u) {
@@ -318,13 +389,13 @@ M5GpuLinear m5_resolve_linear(
     out.w_off = 0u;
     out.s_buf = packed;
     out.s_off = s_off;
-    out.is_fp8 = 1u;
+    out.format = 1u;
     return out;
   }
   auto ws = resolve_slice(eng, dev, d.w_shard, d.w_offset, N * K * 2u, used_bufs, true);
   out.w_buf = ws.buf;
   out.w_off = ws.off;
-  out.is_fp8 = 0u;
+  out.format = 0u;
   return out;
 }
 
@@ -386,7 +457,9 @@ M5BufRef m5_build_router_bias_f32(
     std::uint32_t num_experts,
     std::vector<id<MTLBuffer>>& used_bufs) {
   if (r.dtype == 2u) {
-    return m5_resolve_buf_ref(eng, dev, r, num_experts * sizeof(float), used_bufs);
+    auto sl = resolve_slice(
+        eng, dev, r.shard_idx, r.byte_offset, num_experts * sizeof(float), used_bufs, true);
+    return M5BufRef{sl.buf, sl.off};
   }
   if (r.shard_idx >= eng.shards.size() ||
       r.byte_offset + std::size_t(num_experts) * 2u > eng.shards[r.shard_idx].mmap_len) {
@@ -395,7 +468,9 @@ M5BufRef m5_build_router_bias_f32(
   std::vector<float> tmp(num_experts);
   const auto* src = reinterpret_cast<const std::uint16_t*>(
       static_cast<const std::uint8_t*>(eng.shards[r.shard_idx].mmap_ptr) + r.byte_offset);
-  for (std::uint32_t i = 0; i < num_experts; ++i) tmp[i] = bf16_to_f32_cpu(src[i]);
+  for (std::uint32_t i = 0; i < num_experts; ++i) {
+    tmp[i] = (r.dtype == 1u) ? f16_to_f32_cpu(src[i]) : bf16_to_f32_cpu(src[i]);
+  }
   auto sl = alloc_small_copy(eng, dev, tmp.data(), tmp.size() * sizeof(float), used_bufs);
   return M5BufRef{sl.buf, sl.off};
 }

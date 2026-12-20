@@ -23,12 +23,12 @@ struct M5LmHeadArgmaxParams {
 struct M5LmHeadQuantParams {
   uint V;
   uint K;
-  uint is_fp8;
-  uint pad0;
+  uint fmt;       // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Affine Q8 g64, 3 = Affine Q4 g64
+  uint sb_is_f16; // 1 -> affine scales/biases are F16 (else BF16)
 };
 
-// GPU boot-time quantizer: converts FP8 E4M3+UE8M0 OR BF16 `lm_head` [V, K] into Q3 affine (g=64).
-// Grid: {ceil(V/4), 1, 1}, TG: {128, 1, 1} (4 SGs, 1 SG/row).
+// GPU boot-time quantizer: converts BF16, FP8 E4M3+UE8M0, or Affine Q8/Q4 (g=64) `lm_head` [V, K]
+// into Q3 affine (g=64). Grid: {ceil(V/4), 1, 1}, TG: {128, 1, 1} (4 SGs, 1 SG/row).
 kernel void oxil_m5_quant_lm_head_q3(
     const device uint8_t* w_raw [[buffer(0)]],
     const device uint8_t* scales [[buffer(1)]],
@@ -36,6 +36,7 @@ kernel void oxil_m5_quant_lm_head_q3(
     device ushort* out_s [[buffer(3)]],
     device ushort* out_b [[buffer(4)]],
     constant M5LmHeadQuantParams& p [[buffer(5)]],
+    const device ushort* biases [[buffer(6)]],
     uint tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -47,17 +48,33 @@ kernel void oxil_m5_quant_lm_head_q3(
   const uint bit = lane * 3u;
   const device ushort* w_bf = reinterpret_cast<const device ushort*>(w_raw) + size_t(row) * K;
   const device uint8_t* w_f8 = w_raw + size_t(row) * K;
+  const device uint8_t* w_q4 = w_raw + size_t(row) * (K >> 1u);
   const device uint8_t* sc_f8 = scales + size_t(row) * size_t(n_halves);
+  const device ushort* sc_aff = reinterpret_cast<const device ushort*>(scales) + size_t(row) * size_t(n_groups);
+  const device ushort* bi_aff = biases + size_t(row) * size_t(n_groups);
+  const bool w_f16 = (p.sb_is_f16 != 0u);
 
   for (uint grp = 0u; grp < n_groups; ++grp) {
     const uint k0 = (grp << 6u) + lane;
     const uint k1 = k0 + 32u;
     float v0, v1;
-    if (p.is_fp8 != 0u) {
+    if (p.fmt == 1u) {
       const float s0 = m5_ue8m0(sc_f8[grp * 2u]);
       const float s1 = m5_ue8m0(sc_f8[grp * 2u + 1u]);
       v0 = m5_fp8_e4m3(w_f8[k0]) * s0;
       v1 = m5_fp8_e4m3(w_f8[k1]) * s1;
+    } else if (p.fmt == 2u) {
+      const float s = w_f16 ? float(as_type<half>(sc_aff[grp])) : m5_bf16_ld(sc_aff[grp]);
+      const float b = w_f16 ? float(as_type<half>(bi_aff[grp])) : m5_bf16_ld(bi_aff[grp]);
+      v0 = fma(float(w_f8[k0]), s, b);
+      v1 = fma(float(w_f8[k1]), s, b);
+    } else if (p.fmt == 3u) {
+      const float s = w_f16 ? float(as_type<half>(sc_aff[grp])) : m5_bf16_ld(sc_aff[grp]);
+      const float b = w_f16 ? float(as_type<half>(bi_aff[grp])) : m5_bf16_ld(bi_aff[grp]);
+      const uint q0n = (uint(w_q4[k0 >> 1u]) >> ((k0 & 1u) << 2u)) & 0xFu;
+      const uint q1n = (uint(w_q4[k1 >> 1u]) >> ((k1 & 1u) << 2u)) & 0xFu;
+      v0 = fma(float(q0n), s, b);
+      v1 = fma(float(q1n), s, b);
     } else {
       v0 = m5_bf16_ld(w_bf[k0]);
       v1 = m5_bf16_ld(w_bf[k1]);

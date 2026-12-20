@@ -96,23 +96,27 @@ pub(crate) fn load_hf_tokenizer_json(path: &Path) -> Result<HfTokenizerVocab, Mo
     let parsed: HfTokenizerFile = serde_json::from_str(&raw)?;
     let u2b = build_gpt2_unicode_to_byte();
 
+    let mut added_tokens = HashMap::with_capacity(parsed.added_tokens.len());
+    for entry in parsed.added_tokens {
+        added_tokens.insert(entry.id, entry.content);
+    }
+
     let mut encoder = HashMap::with_capacity(parsed.model.vocab.len());
     let mut decoder: Vec<Vec<u8>> = Vec::with_capacity(parsed.model.vocab.len() + 276);
 
     for (sym, rank) in parsed.model.vocab {
-        let bytes = decode_gpt2_byte_level(&sym, &u2b)?;
         let idx = usize::try_from(rank)
             .map_err(|_| ModelError::InvalidShape("tokenizer.json rank overflows usize".into()))?;
+        let bytes = if added_tokens.contains_key(&idx) {
+            sym.into_bytes()
+        } else {
+            decode_gpt2_byte_level(&sym, &u2b)?
+        };
         if idx >= decoder.len() {
             decoder.resize(idx + 1, Vec::new());
         }
         decoder[idx].clone_from(&bytes);
         encoder.insert(bytes, rank);
-    }
-
-    let mut added_tokens = HashMap::with_capacity(parsed.added_tokens.len());
-    for entry in parsed.added_tokens {
-        added_tokens.insert(entry.id, entry.content);
     }
 
     let pretok_str = parsed

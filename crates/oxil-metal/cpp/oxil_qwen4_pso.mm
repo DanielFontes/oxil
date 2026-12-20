@@ -3,6 +3,7 @@
 #import "shaders/qwen4_hc_fused.hpp"
 #import "shaders/qwen4_hc_ple.hpp"
 #import "shaders/qwen4_moe.hpp"
+#import "shaders/qwen4_moe_nax.hpp"
 #import "shaders/qwen4_qsa_attn.hpp"
 #import "shaders/qwen4_qsa_prep.hpp"
 #import "shaders/qwen4_qsa_select.hpp"
@@ -177,6 +178,34 @@ id<MTLComputePipelineState> get_q4_moe_pso(
   return pso;
 }
 
+id<MTLComputePipelineState> get_q4_moe_nax_pso(
+    const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
+    std::uint32_t bs, std::uint32_t gs) {
+  const std::uint64_t salt = (act_is_f16 ? 1ULL : 0ULL)
+      | (static_cast<std::uint64_t>(br) << 4u)
+      | (static_cast<std::uint64_t>(gr) << 12u)
+      | (static_cast<std::uint64_t>(bs) << 24u)
+      | (static_cast<std::uint64_t>(gs) << 32u)
+      | 0x7000000000000000ULL;
+  const std::uint64_t h = hash_pso_tag(fn, salt);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const std::string key = std::string("q4moenax1_") + fn + (act_is_f16 ? "_f16" : "_bf16")
+      + "_r" + std::to_string(br) + "_" + std::to_string(gr)
+      + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_moe_nax_source(
+        act_is_f16, static_cast<int>(br), static_cast<int>(gr),
+        static_cast<int>(bs), static_cast<int>(gs));
+    pso = ctx.get_pipeline(key, src.c_str(), fn, 40u);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
 bool oxil_metal_qwen4_selftest() {
   try {
     @autoreleasepool {
@@ -240,6 +269,12 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_moe_pso("oxil_q4_moe_down_small", f16, 0u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_big", f16, 0u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_big16", f16, 0u, 64u, 4u, 64u)) return false;
+          if (OxilContext::instance().caps().has_metal4_nax) {
+            for (const char* fn : {"oxil_q4_moe_gu_big_nax", "oxil_q4_moe_gu_big16_nax",
+                                   "oxil_q4_moe_down_big_nax", "oxil_q4_moe_down_big16_nax"}) {
+              if (!get_q4_moe_nax_pso(fn, f16, 4u, 64u, 4u, 64u)) return false;
+            }
+          }
         }
         if (!oxil_metal_fitq_selftest()) return false;
         OxilContext::instance().flush_binary_archive();

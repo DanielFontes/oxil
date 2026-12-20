@@ -114,11 +114,12 @@ void encode_qgemm_impl(
 
   if (m <= 2u && (variant == 0u || variant == 3u || variant == 4u)) {
     const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u) && ((k & 255u) == 0u);
-    stream.set_pipeline(get_qgemm_pso("oxil_qmv_vec_l12", bits, gs));
+    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % 16u) == 0u);
+    stream.set_pipeline(get_qgemm_pso(use_m2 ? "oxil_qmv_m2_fast" : "oxil_qmv_vec_l12", bits, gs));
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
     stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
-    const std::uint32_t rows_tg = (m == 1u) ? (fast_qmv ? 16u : 8u) : 4u;
-    stream.dispatch(MTLSizeMake(1, (n + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(64, 1, 1));
+    const std::uint32_t rows_tg = use_m2 ? 32u : ((m == 1u) ? (fast_qmv ? 16u : 8u) : 4u);
+    stream.dispatch(MTLSizeMake(1, (n + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(use_m2 ? 128u : 64u, 1, 1));
     return;
   }
 
@@ -284,11 +285,12 @@ void encode_lm_head_argmax_impl(
   QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
 
   if (m <= 2u) {
-    stream.set_pipeline(get_qgemm_pso("oxil_lm_head_argmax_f32_stage1", bits, gs));
+    const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u) && ((k & 255u) == 0u);
+    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % 16u) == 0u);
+    stream.set_pipeline(get_qgemm_pso(use_m2 ? "oxil_lm_head_argmax_m2_stage1" : "oxil_lm_head_argmax_f32_stage1", bits, gs));
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2); stream.set_buffer(b, 3);
     stream.set_buffer(tile_vals, 4); stream.set_buffer(tile_ids, 5); stream.set_bytes(&params, sizeof(params), 6);
-    const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u) && ((k & 255u) == 0u);
-    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake((m == 1u && fast_qmv) ? 64u : 128u, 1, 1));
+    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake((fast_qmv && (m == 1u || use_m2)) ? 64u : 128u, 1, 1));
   } else if (variant == 8u && qgemm_skinny_eligible(m, k, bits, gs)) {
     n_tiles = encode_lm_head_argmax_skinny_stage1(stream, x, w, s, b, tile_vals, tile_ids, params);
   } else {
@@ -380,7 +382,9 @@ bool oxil_metal_selftest() {
         auto pm1a = get_qgemm_pso("oxil_qmv_q4_m1_2rq", 4, 64);
         auto pm1b = get_qgemm_pso("oxil_qmv_q4_m1_32l2r", 4, 64);
         auto pm1s = get_qgemm_pso("oxil_qmv_q4_m1_swiglu", 4, 64);
-        if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn || !pdw || !pm1a || !pm1b || !pm1s) return false;
+        auto pm2a = get_qgemm_pso("oxil_qmv_m2_fast", 4, 64);
+        auto pm2b = get_qgemm_pso("oxil_lm_head_argmax_m2_stage1", 8, 64);
+        if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn || !pdw || !pm1a || !pm1b || !pm1s || !pm2a || !pm2b) return false;
         if (!ctx.caps().has_metal32_bfloat) {
           for (const char* fn : {"oxil_qgemm_q4_yt_m8_n64",
                                  "oxil_qgemm_q4_m8_wk4", "oxil_qgemm_q4_m32_2x4",

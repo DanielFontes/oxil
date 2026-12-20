@@ -3,6 +3,7 @@
 #include "oxil-metal/src/ffi.rs.h"
 #include "shaders/mistral5_fitq_mma.hpp"
 #include "shaders/mistral5_fitq_moe.hpp"
+#include "shaders/mistral5_fitq_nax.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -97,9 +98,9 @@ struct M5FitqExecPsos {
 std::mutex g_m5_fitq_pso_mu;
 M5FitqBasePsos g_m5_fitq_base;
 // Index [0..6] = homogeneous codes t2..t6, [7] = mixed;
-// mode 0 = T==1 lean decode (chunk=1, hw1/hw0), mode 1 = T>=16 MMA grouped prefill,
-// mode 2 = T=2..15 pair-chunked decode/batch (chunk=2, hw1/hw0), mode 3 = generic runtime fallback.
-M5FitqExecPsos g_m5_fitq_exec[8][4];
+// mode 0 = T==1 decode, mode 1 = T>=16 MMA prefill, mode 2 = T=2..15 decode/batch,
+// mode 3 = generic fallback, mode 4 = Apple10/M5 Metal 4.0 NAX prefill (`BM=32, BN=128, BK=64`).
+M5FitqExecPsos g_m5_fitq_exec[8][5];
 
 const M5FitqBasePsos& get_fitq_base_psos() {
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
@@ -116,19 +117,24 @@ const M5FitqBasePsos& get_fitq_base_psos() {
 
 const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
   const int slot = (code_or_mixed >= 0 && code_or_mixed < 7) ? code_or_mixed : 7;
-  const int m = (mode >= 0 && mode < 4) ? mode : 0;
+  const int m = (mode >= 0 && mode < 5) ? mode : 0;
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
   auto& entry = g_m5_fitq_exec[slot][m];
   if (!entry.w1 || !entry.w2) {
     auto& ctx = OxilContext::instance();
     const bool is_mixed = (slot == 7);
     const int code = is_mixed ? 0 : slot;
-    const bool use_mma = (m == 1);
+    const bool use_mma = (m == 1 || m == 4);
     id<MTLComputePipelineState> p1 = nil;
     id<MTLComputePipelineState> p2 = nil;
     const std::size_t req_tg = use_mma ? 128u : 256u;
     const std::string ctag = is_mixed ? "mix" : ("c" + std::to_string(code));
-    if (use_mma) {
+    if (m == 4) {
+      const std::string src = build_mistral5_fitq_nax_source(is_mixed, code);
+      const std::string tag = ctag + "_nax_v1";
+      p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_nax", 40u);
+      p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_nax", 40u);
+    } else if (m == 1) {
       const std::string src = build_mistral5_fitq_mma_source(is_mixed, code);
       const std::string tag = ctag + "_mma_v5";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_mma", 31u);
@@ -252,9 +258,10 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
   out_w1_code = c1_homog;
   out_w2_code = c2_homog;
   out_shared_w1_isign = shared_w1_isign;
-  // Pre-warm ALL used decode (`false`) & MMA prefill (`true`) PSOs during model load (binary-archive cached!).
+  // Pre-warm ALL used decode & MMA/NAX prefill PSOs during model load (binary-archive cached!).
   (void)get_fitq_base_psos();
-  for (int m : {0, 1, 2}) {
+  const int prefill_m = OxilContext::instance().caps().has_metal4_nax ? 4 : 1;
+  for (int m : {0, prefill_m, 2}) {
     (void)get_fitq_exec_psos(c1_homog, m);
     if (c2_homog != c1_homog) (void)get_fitq_exec_psos(c2_homog, m);
   }
@@ -280,7 +287,8 @@ void m5_encode_fitq_moe_routed_tail(
   const std::uint32_t w1_slot_div = shared_w1_isign ? e.moe_top_k : 1u;
 
   const bool std_hw = (((e.moe_latent_dim >> 4u) & 31u) == 16u) && (((e.moe_inter_dim >> 4u) & 31u) == 0u);
-  const int exec_mode = use_mma ? 1 : (!std_hw ? 3 : ((T >= 2u) ? 2 : 0));
+  const bool use_nax = use_mma && s.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const int exec_mode = use_nax ? 4 : (use_mma ? 1 : (!std_hw ? 3 : ((T >= 2u) ? 2 : 0)));
   const auto& base_psos = get_fitq_base_psos();
   const auto& w1_psos = get_fitq_exec_psos(w1_code, exec_mode);
   const auto& w2_psos = (w2_code == w1_code) ? w1_psos : get_fitq_exec_psos(w2_code, exec_mode);
@@ -644,13 +652,14 @@ void oxil_metal_m5_verify_fitq_moe(
     id<MTLBuffer> out_buf = mk_shared(nullptr, std::size_t(t) * latent_dim * 2u);
 
     const bool std_hw = (((latent_dim >> 4u) & 31u) == 16u) && (((inter_dim >> 4u) & 31u) == 0u);
-    const int exec_mode = use_mma ? 1 : (!std_hw ? 3 : ((t >= 2u) ? 2 : 0));
+    const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
+    const bool use_nax = use_mma && prefer_m4 && ctx.caps().has_metal4_nax;
+    const int exec_mode = use_nax ? 4 : (use_mma ? 1 : (!std_hw ? 3 : ((t >= 2u) ? 2 : 0)));
     const auto& psos = mistral5_psos();
     const auto& base_psos = get_fitq_base_psos();
     const auto& w1_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w1_code), exec_mode);
     const auto& w2_psos = get_fitq_exec_psos(force_mixed ? -1 : int(w2_code), exec_mode);
 
-    const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
     OxilCommandStream s(prefer_m4, false);
     s.begin();
 #if OXIL_HAS_METAL32_SDK

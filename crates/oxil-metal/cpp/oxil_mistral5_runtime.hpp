@@ -50,9 +50,12 @@ struct M5GpuLinear {
   std::size_t w_off = 0;
   id<MTLBuffer> s_buf = nil;
   std::size_t s_off = 0;
+  id<MTLBuffer> b_buf = nil;
+  std::size_t b_off = 0;
   std::uint32_t out_dim = 0;
   std::uint32_t in_dim = 0;
-  std::uint8_t is_fp8 = 0;  // 0 = BF16, 1 = FP8 E4M3 + UE8M0 uint8 block-32
+  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Affine Q8 g64, 3 = Affine Q4 g64
+  bool sb_is_f16 = false;
 };
 
 struct M5BufRef {
@@ -209,6 +212,30 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> gdp_recur_h3_batch = nil;
   id<MTLComputePipelineState> bf16_gemm_m8 = nil;
   id<MTLComputePipelineState> fp8_gemm_m8 = nil;
+  // MLX Affine Q8 / Q4 (g=64, BF16 or F16 scales/biases) trunk & lm_head pipelines
+  id<MTLComputePipelineState> q8_gemv = nil;
+  id<MTLComputePipelineState> q8_gemv_t4 = nil;
+  id<MTLComputePipelineState> q8_gemm_m8 = nil;
+  id<MTLComputePipelineState> q8_gemm_mma = nil;
+  id<MTLComputePipelineState> q8_lm_head_argmax = nil;
+  id<MTLComputePipelineState> q4_gemv = nil;
+  id<MTLComputePipelineState> q4_gemv_t4 = nil;
+  id<MTLComputePipelineState> q4_gemm_m8 = nil;
+  id<MTLComputePipelineState> q4_gemm_mma = nil;
+  id<MTLComputePipelineState> q4_lm_head_argmax = nil;
+  // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`matmul2d` NAX)
+  id<MTLComputePipelineState> bf16_gemm_nax = nil;
+  id<MTLComputePipelineState> bf16_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> moe_w1_mxfp4_grp_nax = nil;
+  id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
+  id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
+  id<MTLComputePipelineState> moe_w2_q3_grp_nax = nil;
 };
 
 Mistral5PsoTable& mistral5_psos();
@@ -253,6 +280,13 @@ struct Mistral5EngineImpl {
   // Model weights
   std::uint32_t tok_emb_shard = 0;
   std::size_t tok_emb_file_off = 0;
+  std::uint32_t tok_emb_bits = 0;  // 0 = BF16, 16 = F16, 8 = Affine Q8, 4 = Affine Q4
+  std::uint32_t tok_emb_gs = 64;
+  bool tok_emb_sb_f16 = false;
+  std::uint32_t tok_emb_s_shard = 0;
+  std::size_t tok_emb_s_off = 0;
+  std::uint32_t tok_emb_b_shard = 0;
+  std::size_t tok_emb_b_off = 0;
   M5BufRef tok_embeddings;
   M5BufRef wide_readout_logit;
   M5BufRef final_norm;
@@ -468,6 +502,19 @@ void m5_ensure_exact_scratch(
     bool is_batch_decode = false);
 
 // Helper dispatchers shared between ops/exec/selftest
+void m5_init_extra_psos(Mistral5PsoTable& tbl);
+
+void m5_fill_cpu_embeds(
+    const Mistral5EngineImpl& eng,
+    const std::uint32_t* tokens,
+    std::uint32_t T,
+    std::uint32_t tok_shift,
+    const std::uint32_t* mm_pos,
+    const std::uint16_t* mm_bf16,
+    std::size_t mm_count,
+    std::uint32_t repeat_streams,
+    void* dst_bf16);
+
 void m5_encode_linear(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,

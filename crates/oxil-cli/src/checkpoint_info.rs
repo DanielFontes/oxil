@@ -107,7 +107,18 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
-    if dir.join("params.json").is_file() && dir.join("tekken.json").is_file() {
+    if (dir.join("params.json").is_file() && dir.join("tekken.json").is_file())
+        || fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|v| {
+                v.get("model_type").and_then(Value::as_str) == Some("mistral_large5")
+                    || v.get("text_config")
+                        .and_then(|t| t.get("model_type"))
+                        .and_then(Value::as_str)
+                        == Some("mistral_large5")
+            })
+    {
         return inspect_mistral5_dir(dir, folder_name);
     }
     let config_val = fs::read_to_string(dir.join("config.json"))
@@ -142,18 +153,25 @@ fn inspect_mistral5_dir(dir: &Path, folder_name: &str) -> CheckpointProbe {
     let params = fs::read_to_string(dir.join("params.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let idx = fs::read_to_string(dir.join("consolidated.safetensors.index.json")).ok();
+    let cfg = fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let idx = fs::read_to_string(dir.join("consolidated.safetensors.index.json"))
+        .ok()
+        .or_else(|| fs::read_to_string(dir.join("model.safetensors.index.json")).ok());
     let lower = folder_name.to_ascii_lowercase();
+    let is_mlx_switch = idx.as_deref().is_some_and(|s| s.contains(".switch_mlp."));
     let format = if idx.as_deref().is_some_and(|s| s.contains(".tq_words\""))
         || lower.contains("fitq")
         || lower.contains("-t2")
         || lower.contains("-t3")
     {
         CheckpointFormat::Mistral5Fitq
-    } else if idx
-        .as_deref()
-        .is_some_and(|s| s.contains(".biases\"") || s.contains("oxil_q3"))
-        || lower.contains("q3")
+    } else if !is_mlx_switch
+        && (idx
+            .as_deref()
+            .is_some_and(|s| s.contains(".biases\"") || s.contains("oxil_q3"))
+            || lower.contains("q3"))
     {
         CheckpointFormat::Mistral5Q3Mixed
     } else {
@@ -172,15 +190,25 @@ fn inspect_mistral5_dir(dir: &Path, folder_name: &str) -> CheckpointProbe {
     });
     let has_vision = idx
         .as_deref()
-        .is_some_and(|s| s.contains("vision_encoder."))
+        .is_some_and(|s| s.contains("vision_encoder.") || s.contains("vision_tower."))
         || (idx.is_none()
-            && params
+            && (params
                 .as_ref()
-                .is_some_and(|v| v.get("vision_encoder").is_some_and(Value::is_object)));
+                .is_some_and(|v| v.get("vision_encoder").is_some_and(Value::is_object))
+                || cfg
+                    .as_ref()
+                    .is_some_and(|v| v.get("vision_config").is_some_and(Value::is_object))));
     let has_mtp = params
         .as_ref()
         .is_some_and(|v| v.get("mtp").is_some_and(Value::is_object))
-        || idx.as_deref().is_some_and(|s| s.contains("\"mtp."));
+        || cfg.as_ref().is_some_and(|v| {
+            v.get("text_config")
+                .and_then(|t| t.get("mtp_config"))
+                .is_some_and(Value::is_object)
+        })
+        || idx
+            .as_deref()
+            .is_some_and(|s| s.contains("\"mtp.") || s.contains(".mtp."));
     CheckpointProbe {
         format,
         bits_label,

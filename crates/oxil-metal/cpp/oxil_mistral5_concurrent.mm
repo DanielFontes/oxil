@@ -316,15 +316,7 @@ namespace {
 
 inline void m5_fill_cpu_embeds_conc(
     const Mistral5EngineImpl& eng, const std::uint32_t* tokens, std::uint32_t T, void* dst_bf16) {
-  const std::size_t row_b = std::size_t(eng.dim) * 2u;
-  const auto* emb_base =
-      static_cast<const std::uint8_t*>(eng.shards[eng.tok_emb_shard].mmap_ptr) +
-      eng.tok_emb_file_off;
-  auto* dst = static_cast<std::uint8_t*>(dst_bf16);
-  for (std::uint32_t t = 0u; t < T; ++t) {
-    const std::size_t tok = std::min<std::size_t>(tokens[t], eng.vocab_size - 1u);
-    std::memcpy(dst + std::size_t(t) * row_b, emb_base + tok * row_b, row_b);
-  }
+  m5_fill_cpu_embeds(eng, tokens, T, 0u, nullptr, nullptr, 0u, 1u, dst_bf16);
 }
 
 void m5_encode_draft_argmax(

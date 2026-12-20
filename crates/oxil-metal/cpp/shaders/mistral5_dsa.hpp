@@ -484,7 +484,8 @@ kernel void oxil_m5_dsa_attn_splitk(
   const uint h0 = tgp.y * 8u + sg * 2u;
   const uint h1 = h0 + 1u;
   const uint t = tgp.z;
-  if (h0 >= p.n_heads || t >= p.T) return;
+  if (t >= p.T) return;
+  const bool ok0 = (h0 < p.n_heads);
   const bool ok1 = (h1 < p.n_heads);
 
   const uint causal_len = p.pos_start + t + 1u;
@@ -495,11 +496,14 @@ kernel void oxil_m5_dsa_attn_splitk(
   const uint k_end = metal::min(n_keys, k_begin + chunk);
   const device int* t_idx = sparse ? (topk_idx + size_t(t) * size_t(p.topk)) : nullptr;
 
-  const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
-  const ushort4 q0u0 = reinterpret_cast<const device ushort4*>(q_in + q0_off)[0];
-  const ushort4 q0u1 = reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u)[0];
-  const float4 qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
-  const float4 qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+  float4 qa0 = float4(0.0f), qa1 = float4(0.0f);
+  if (ok0) {
+    const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
+    const ushort4 q0u0 = reinterpret_cast<const device ushort4*>(q_in + q0_off)[0];
+    const ushort4 q0u1 = reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u)[0];
+    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
+    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+  }
 
   float4 qb0 = float4(0.0f), qb1 = float4(0.0f);
   if (ok1) {
@@ -537,7 +541,7 @@ kernel void oxil_m5_dsa_attn_splitk(
       if (valid_s[b] == 0u) continue;
       const float4 k0 = K_s[b][0][lane], k1 = K_s[b][1][lane];
       const float4 v0 = V_s[b][0][lane], v1 = V_s[b][1][lane];
-      {
+      if (ok0) {
         const float sc = simd_sum(metal::dot(qa0, k0) + metal::dot(qa1, k1));
         const float mn = metal::max(ma, sc);
         const float al = (la == 0.0f) ? 0.0f : metal::precise::exp(ma - mn);
@@ -561,11 +565,13 @@ kernel void oxil_m5_dsa_attn_splitk(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const size_t slot0 = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * size_t(p.split_k) + size_t(sk);
-  if (lane == 0u) { part_m[slot0] = ma; part_l[slot0] = la; }
-  device float* po0 = part_o + slot0 * 256u + lane * 8u;
-  reinterpret_cast<device float4*>(po0)[0] = oa0;
-  reinterpret_cast<device float4*>(po0 + 4u)[0] = oa1;
+  if (ok0) {
+    const size_t slot0 = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * size_t(p.split_k) + size_t(sk);
+    if (lane == 0u) { part_m[slot0] = ma; part_l[slot0] = la; }
+    device float* po0 = part_o + slot0 * 256u + lane * 8u;
+    reinterpret_cast<device float4*>(po0)[0] = oa0;
+    reinterpret_cast<device float4*>(po0 + 4u)[0] = oa1;
+  }
   if (ok1) {
     const size_t slot1 = (size_t(t) * size_t(p.n_heads) + size_t(h1)) * size_t(p.split_k) + size_t(sk);
     if (lane == 0u) { part_m[slot1] = mb; part_l[slot1] = lb; }
@@ -623,7 +629,8 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
   const uint h0 = tgp.x * 8u + sg * 2u;
   const uint h1 = h0 + 1u;
   const uint t = tgp.y;
-  if (h0 >= p.n_heads || t >= p.T) return;
+  if (t >= p.T) return;
+  const bool ok0 = (h0 < p.n_heads);
   const bool ok1 = (h1 < p.n_heads);
 
   const uint causal_len = p.pos_start + t + 1u;
@@ -631,11 +638,14 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
   const uint n_keys = sparse ? p.topk : causal_len;
   const device int* t_idx = sparse ? (topk_idx + size_t(t) * size_t(p.topk)) : nullptr;
 
-  const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
-  const ushort4 q0u0 = *reinterpret_cast<const device ushort4*>(q_in + q0_off);
-  const ushort4 q0u1 = *reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u);
-  const float4 qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
-  const float4 qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+  float4 qa0 = float4(0.0f), qa1 = float4(0.0f);
+  if (ok0) {
+    const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
+    const ushort4 q0u0 = *reinterpret_cast<const device ushort4*>(q_in + q0_off);
+    const ushort4 q0u1 = *reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u);
+    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
+    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+  }
 
   float4 qb0 = float4(0.0f), qb1 = float4(0.0f);
   if (ok1) {
@@ -674,7 +684,7 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
       if (valid_s[b] == 0u) continue;
       const float4 k0 = K_s[b][0][lane], k1 = K_s[b][1][lane];
       const float4 v0 = V_s[b][0][lane], v1 = V_s[b][1][lane];
-      {
+      if (ok0) {
         const float sc = simd_sum(metal::dot(qa0, k0) + metal::dot(qa1, k1));
         const float mn = metal::max(ma, sc);
         const float al = (la == 0.0f) ? 0.0f : metal::precise::exp(ma - mn);
@@ -698,11 +708,13 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const float inv_a = (la > 0.0f) ? (1.0f / la) : 0.0f;
-  oa0 *= inv_a; oa1 *= inv_a;
-  device ushort* dst0 = out_bf16 + (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
-  *reinterpret_cast<device ushort4*>(dst0) = ushort4(m5_bf16_st(oa0.x), m5_bf16_st(oa0.y), m5_bf16_st(oa0.z), m5_bf16_st(oa0.w));
-  *reinterpret_cast<device ushort4*>(dst0 + 4u) = ushort4(m5_bf16_st(oa1.x), m5_bf16_st(oa1.y), m5_bf16_st(oa1.z), m5_bf16_st(oa1.w));
+  if (ok0) {
+    const float inv_a = (la > 0.0f) ? (1.0f / la) : 0.0f;
+    oa0 *= inv_a; oa1 *= inv_a;
+    device ushort* dst0 = out_bf16 + (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
+    *reinterpret_cast<device ushort4*>(dst0) = ushort4(m5_bf16_st(oa0.x), m5_bf16_st(oa0.y), m5_bf16_st(oa0.z), m5_bf16_st(oa0.w));
+    *reinterpret_cast<device ushort4*>(dst0 + 4u) = ushort4(m5_bf16_st(oa1.x), m5_bf16_st(oa1.y), m5_bf16_st(oa1.z), m5_bf16_st(oa1.w));
+  }
   if (ok1) {
     const float inv_b = (lb > 0.0f) ? (1.0f / lb) : 0.0f;
     ob0 *= inv_b; ob1 *= inv_b;

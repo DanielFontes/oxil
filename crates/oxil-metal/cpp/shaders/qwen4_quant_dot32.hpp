@@ -97,6 +97,50 @@ inline float q4_reg16_dot(
   }
 }
 
+// Single-weight-read 16-element dual-token dot (`count == 2` MoE `down_ni512_fast`).
+template <int BITS>
+inline void q4_reg16_dot_m2(
+    const device uint8_t* wp,
+    float4 p0, float4 p1, float4 p2, float4 p3,
+    float4 q0, float4 q1, float4 q2, float4 q3,
+    thread float& r0, thread float& r1, bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    const float4 w0 = q4_w16_ld4(wp, wf16), w1 = q4_w16_ld4(wp + 8u, wf16);
+    const float4 w2 = q4_w16_ld4(wp + 16u, wf16), w3 = q4_w16_ld4(wp + 24u, wf16);
+    r0 = (dot(w0, p0) + dot(w1, p1)) + (dot(w2, p2) + dot(w3, p3));
+    r1 = (dot(w0, q0) + dot(w1, q1)) + (dot(w2, q2) + dot(w3, q3));
+  } else if constexpr (BITS == 4) {
+    const uint2 wv = ((const device uint2*)wp)[0];
+    r0 = q4_nibble_dot8_pre(wv.x, p0, p1) + q4_nibble_dot8_pre(wv.y, p2, p3);
+    r1 = q4_nibble_dot8_pre(wv.x, q0, q1) + q4_nibble_dot8_pre(wv.y, q2, q3);
+  } else if constexpr (BITS == 8) {
+    const uint4 wv = ((const device uint4*)wp)[0];
+    const float4 w0 = float4(as_type<uchar4>(wv.x)), w1 = float4(as_type<uchar4>(wv.y));
+    const float4 w2 = float4(as_type<uchar4>(wv.z)), w3 = float4(as_type<uchar4>(wv.w));
+    r0 = (dot(w0, p0) + dot(w1, p1)) + (dot(w2, p2) + dot(w3, p3));
+    r1 = (dot(w0, q0) + dot(w1, q1)) + (dot(w2, q2) + dot(w3, q3));
+  } else if constexpr (BITS == 6) {
+    const device uint32_t* up = (const device uint32_t*)wp;
+    const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+    const uint32_t t1 = (a0 >> 24u) | (a1 << 8u), t2 = (a1 >> 16u) | (a2 << 16u), t3 = a2 >> 8u;
+    r0 = (q4_six_dot4_pre(a0, p0) + q4_six_dot4_pre(t1, p1)) + (q4_six_dot4_pre(t2, p2) + q4_six_dot4_pre(t3, p3));
+    r1 = (q4_six_dot4_pre(a0, q0) + q4_six_dot4_pre(t1, q1)) + (q4_six_dot4_pre(t2, q2) + q4_six_dot4_pre(t3, q3));
+  } else if constexpr (BITS == 3) {
+    const device uint16_t* u = (const device uint16_t*)wp;
+    const uint32_t u0 = u[0], u1 = u[1], u2 = u[2];
+    const uint32_t v0 = u0 | ((u1 & 0xFFu) << 16u), v1 = (u1 >> 8u) | (u2 << 8u);
+    r0 = q4_tri_dot8_pre(v0, p0, p1) + q4_tri_dot8_pre(v1, p2, p3);
+    r1 = q4_tri_dot8_pre(v0, q0, q1) + q4_tri_dot8_pre(v1, q2, q3);
+  } else if constexpr (BITS == 2) {
+    const uint32_t w = ((const device uint32_t*)wp)[0];
+    r0 = q4_two_dot8_pre(w, p0, p1) + q4_two_dot8_pre(w >> 16u, p2, p3);
+    r1 = q4_two_dot8_pre(w, q0, q1) + q4_two_dot8_pre(w >> 16u, q2, q3);
+  } else {
+    r0 = q4_reg16_dot<BITS>(wp, p0, p1, p2, p3, wf16);
+    r1 = q4_reg16_dot<BITS>(wp, q0, q1, q2, q3, wf16);
+  }
+}
+
 // 32-element coalesced dual-row dot product (`BITS in {0(dense), 2, 3, 4, 6, 8}`, 2x activation reuse!).
 template <int BITS>
 inline void q4_dot32_2x1(

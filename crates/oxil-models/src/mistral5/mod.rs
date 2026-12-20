@@ -6,15 +6,21 @@
 
 pub mod batch;
 mod builder;
+mod builder_mlx;
 mod chat_template;
 pub mod chunking;
 mod config;
+mod config_mlx;
 #[cfg(test)]
 mod fitq_tests;
 pub mod hot_pool;
 mod hot_pool_route;
 pub mod hypic;
 mod loader;
+#[cfg(test)]
+mod mlx_test_fixtures;
+#[cfg(test)]
+mod mlx_tests;
 mod sampling;
 mod session_decode;
 mod session_exec;
@@ -350,7 +356,7 @@ impl Mistral5Model {
         if prompt_tokens.is_empty() {
             return Err(ModelError::InvalidShape("empty prompt".to_owned()));
         }
-        let base_chunk = chunk_size.clamp(1, 512);
+        let base_chunk = chunk_size.clamp(1, 1024);
         let t0 = Instant::now();
         let mut last_tok = 0u32;
         let mut logits = if need_logits {

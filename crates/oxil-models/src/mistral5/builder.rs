@@ -79,9 +79,12 @@ fn linear_desc(shards: &Mistral5ShardSet, prefix: &str) -> Result<M5LinearDesc, 
         w_offset: w.file_offset as u64,
         s_shard,
         s_offset,
+        b_shard: 0,
+        b_offset: 0,
         out_dim: to_u32(out_dim, "out_dim")?,
         in_dim: to_u32(in_dim, "in_dim")?,
         format,
+        sb_is_f16: false,
     })
 }
 
@@ -212,13 +215,17 @@ fn collect_experts(
     Ok((u8::from(is_q3), out, Vec::new()))
 }
 
-/// Constructs a complete zero-copy [`M5EngineInitDesc`] for `oxil-metal`.
+/// Constructs a complete zero-copy [`M5EngineInitDesc`] for `oxil-metal`
+/// (supporting both official consolidated Megatron/OXIL shards and MLX `mistral_large5` shards).
 pub fn build_engine_init_desc(
     cfg: &Mistral5Config,
     shards: &Mistral5ShardSet,
     opts: Mistral5LoadOptions,
 ) -> Result<M5EngineInitDesc, ModelError> {
     validate_no_oqh_v1_keys(shards.tensors.keys().map(String::as_str))?;
+    if super::builder_mlx::is_mlx_shard_layout(shards) {
+        return super::builder_mlx::build_mlx_engine_init_desc(cfg, shards, opts);
+    }
     let shard_paths: Vec<String> = shards
         .shard_paths
         .iter()
@@ -438,6 +445,15 @@ pub fn build_engine_init_desc(
         wide_max_forget: cfg.wide_residual_max_forget,
         moe_routed_scale: cfg.moe_routed_scale,
         tok_embeddings,
+        tok_emb_scales: M5TensorRef::default(),
+        tok_emb_biases: M5TensorRef::default(),
+        tok_emb_bits: if tok_embed_loc.dtype == M5DType::F16 {
+            16
+        } else {
+            0
+        },
+        tok_emb_gs: 64,
+        tok_emb_sb_f16: false,
         wide_readout_logit,
         final_norm,
         lm_head,

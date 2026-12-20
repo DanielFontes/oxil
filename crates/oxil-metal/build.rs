@@ -30,11 +30,13 @@ fn main() {
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
         "cpp/oxil_v019_qsa_verify.mm",
+        "cpp/oxil_v021_verify.mm",
         "cpp/oxil_mistral5.hpp",
         "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_vision.hpp",
         "cpp/oxil_mistral5_runtime.hpp",
         "cpp/oxil_mistral5_init.mm",
+        "cpp/oxil_mistral5_linear_ops.mm",
         "cpp/oxil_mistral5_state.mm",
         "cpp/oxil_mistral5_hypic.mm",
         "cpp/oxil_mistral5_vision.mm",
@@ -50,6 +52,8 @@ fn main() {
         "cpp/shaders/fitq_encode.hpp",
         "cpp/shaders/mistral5_common.hpp",
         "cpp/shaders/mistral5_linear.hpp",
+        "cpp/shaders/mistral5_affine_linear.hpp",
+        "cpp/shaders/mistral5_nax.hpp",
         "cpp/shaders/mistral5_lm_head.hpp",
         "cpp/shaders/mistral5_gdp.hpp",
         "cpp/shaders/mistral5_gdp_hypic.hpp",
@@ -59,12 +63,14 @@ fn main() {
         "cpp/shaders/mistral5_moe.hpp",
         "cpp/shaders/mistral5_moe_dedup.hpp",
         "cpp/shaders/mistral5_fitq_mma.hpp",
+        "cpp/shaders/mistral5_fitq_nax.hpp",
         "cpp/shaders/mistral5_fitq_moe.hpp",
         "cpp/shaders/mistral5_moe_grouped.hpp",
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_fast_q4.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
+        "cpp/shaders/qgemm_m3_qmv_m2.hpp",
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
         "cpp/shaders/dflash_1cb.hpp",
@@ -81,6 +87,7 @@ fn main() {
         "cpp/shaders/qwen4_moe_fast.hpp",
         "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
+        "cpp/shaders/qwen4_moe_nax.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
         "cpp/shaders/qwen4_fitq_linear.hpp",
         "cpp/shaders/qwen4_fitq_moe.hpp",
@@ -125,7 +132,9 @@ fn main() {
     .file("cpp/oxil_v018_verify.mm")
     .file("cpp/oxil_v019_verify.mm")
     .file("cpp/oxil_v019_qsa_verify.mm")
+    .file("cpp/oxil_v021_verify.mm")
     .file("cpp/oxil_mistral5_init.mm")
+    .file("cpp/oxil_mistral5_linear_ops.mm")
     .file("cpp/oxil_mistral5_state.mm")
     .file("cpp/oxil_mistral5_hypic.mm")
     .file("cpp/oxil_mistral5_vision.mm")

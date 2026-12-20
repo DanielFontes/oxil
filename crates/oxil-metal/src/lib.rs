@@ -482,6 +482,12 @@ pub fn verify_v019_kernels() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_verify_v019_kernels()?)
 }
 
+/// Verifies `v0.2.1` Apple10/M5 Metal 4.0 NAX compilation (Mistral 5 + FITQ + Qwen4 MoE)
+/// and GPU-vs-CPU parity for Mistral 5 Affine Q8/Q4 and Qwen4 M=2 QMV kernels.
+pub fn verify_v021_kernels() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_v021_kernels()?)
+}
+
 /// Encodes a batch of canonical `16x16` FITQ v1.0 trellis tiles (`256` targets, `64` step weights
 /// per tile) directly on Apple Silicon Metal GPU across all 7 codes (`code_id = 0..=6`) and effort
 /// presets (`effort_id = 0` Fast, `1` Standard, `2` High).
@@ -744,5 +750,10 @@ mod tests {
     #[test]
     fn v019_coup2_kernel_parity_and_compile() -> Result<(), MetalError> {
         verify_v019_kernels()
+    }
+
+    #[test]
+    fn v021_nax_compile_and_affine_kernel_parity() -> Result<(), MetalError> {
+        verify_v021_kernels()
     }
 }

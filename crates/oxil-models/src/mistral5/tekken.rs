@@ -330,9 +330,16 @@ pub struct TekkenTokenizer {
 }
 
 impl TekkenTokenizer {
-    /// Loads `tekken.json` from `model_dir`.
+    /// Loads `tekken.json` (or falls back to HuggingFace `tokenizer.json` for MLX `mistral_large5`
+    /// checkpoints) from `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
         let path = model_dir.join("tekken.json");
+        if !path.is_file() {
+            let hf_path = model_dir.join("tokenizer.json");
+            if hf_path.is_file() {
+                return Self::load_from_hf_tokenizer_json(&hf_path);
+            }
+        }
         let raw =
             fs::read_to_string(&path).map_err(|source| ModelError::ConfigIo { path, source })?;
         let parsed: TekkenFile = serde_json::from_str(&raw)?;
@@ -369,6 +376,48 @@ impl TekkenTokenizer {
 
         let num_special_u32 = u32::try_from(num_special)
             .map_err(|_| ModelError::InvalidShape("num_special overflows u32".into()))?;
+        Ok(Self {
+            bpe_ranks,
+            decoder,
+            is_control,
+            num_special_tokens: num_special_u32,
+            special_map,
+        })
+    }
+
+    fn load_from_hf_tokenizer_json(path: &Path) -> Result<Self, ModelError> {
+        let hf = crate::tokenizer_hf::load_hf_tokenizer_json(path)?;
+        let mut vocab_size = hf.decoder.len();
+        for &id in hf.added_tokens.keys() {
+            vocab_size = vocab_size.max(id + 1);
+        }
+        let mut decoder = hf.decoder;
+        if decoder.len() < vocab_size {
+            decoder.resize(vocab_size, Vec::new());
+        }
+        let mut is_control = vec![false; vocab_size];
+        let mut special_map = HashMap::with_capacity(hf.added_tokens.len());
+        for (&id, content) in &hf.added_tokens {
+            if id < vocab_size {
+                decoder[id] = content.as_bytes().to_vec();
+                is_control[id] = true;
+            }
+            if let Ok(id_u32) = u32::try_from(id) {
+                special_map.insert(content.clone(), TokenId(id_u32));
+            }
+        }
+        // Detect Tekken leading special offset (`1000` on v15) from byte `0x00`'s token ID.
+        let num_special_u32 = hf.encoder.get(&vec![0u8]).copied().unwrap_or(0u32);
+        let mut bpe_ranks = HashMap::with_capacity(hf.encoder.len());
+        for (bytes, id) in hf.encoder {
+            let idx = id as usize;
+            if idx < is_control.len() && is_control[idx] {
+                continue;
+            }
+            if let Some(rank) = id.checked_sub(num_special_u32) {
+                bpe_ranks.insert(bytes, rank);
+            }
+        }
         Ok(Self {
             bpe_ranks,
             decoder,

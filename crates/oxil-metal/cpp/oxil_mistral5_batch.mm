@@ -378,20 +378,9 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
     }
 
     // Zero-copy CPU embedding fill directly from mmap_ptr -> L.streams [B, 3, D] BF16.
-    {
-      const std::size_t row_b = std::size_t(eng->dim) * 2u;
-      const auto* emb_base =
-          static_cast<const std::uint8_t*>(eng->shards[eng->tok_emb_shard].mmap_ptr) +
-          eng->tok_emb_file_off;
-      auto* dst = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.streams;
-      for (std::uint32_t r = 0u; r < B; ++r) {
-        const std::size_t tok = std::min<std::size_t>(tokens[r], eng->vocab_size - 1u);
-        const auto* src_row = emb_base + tok * row_b;
-        for (std::uint32_t rs = 0u; rs < eng->num_residuals; ++rs) {
-          std::memcpy(dst + (std::size_t(r) * eng->num_residuals + rs) * row_b, src_row, row_b);
-        }
-      }
-    }
+    m5_fill_cpu_embeds(
+        *eng, tokens.data(), B, 0u, nullptr, nullptr, 0u, eng->num_residuals,
+        static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.streams);
 
     auto& s = *eng->stream;
     const auto& psos = mistral5_psos();

@@ -20,11 +20,6 @@ inline std::size_t align256(std::size_t n) {
   return (n + 255u) & ~std::size_t(255u);
 }
 
-struct M5LinearParamsHost {
-  std::uint32_t T, N, K, apply_relu2, out_f32, scale_is_f32;
-  float clamp_scale, inv_clamp_scale;
-};
-
 struct M5EmbedParamsHost {
   std::uint32_t T, D, num_streams, pad0;
 };
@@ -36,10 +31,6 @@ struct M5NormParamsHost {
 
 struct M5ArgmaxParamsHost {
   std::uint32_t T, V, n_blocks, pad0;
-};
-
-struct M5LmHeadArgmaxParamsHost {
-  std::uint32_t T, V, K, n_blocks;
 };
 
 struct M5GdpParamsHost {
@@ -174,68 +165,6 @@ void m5_ensure_exact_scratch(
   }
 }
 
-void m5_encode_linear(
-    OxilCommandStream& s,
-    const Mistral5PsoTable& psos,
-    id<MTLBuffer> x_buf, std::size_t x_off,
-    const M5GpuLinear& lin,
-    id<MTLBuffer> y_buf, std::size_t y_off,
-    std::uint32_t T,
-    bool apply_relu2,
-    bool out_f32,
-    float clamp_scale) {
-  const M5LinearParamsHost lp{
-      T, lin.out_dim, lin.in_dim,
-      apply_relu2 ? 1u : 0u,
-      out_f32 ? 1u : 0u,
-      0u,
-      clamp_scale,
-      (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f,
-  };
-  if (T <= 4u) {
-    if (lin.is_fp8 == 0u) {
-      s.set_pipeline((T == 1u) ? psos.bf16_gemv : psos.bf16_gemv_t4);
-      s.set_buffer(mk_buf(x_buf, x_off), 0u);
-      s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
-      s.set_buffer(mk_buf(y_buf, y_off), 2u);
-      s.set_bytes(&lp, sizeof(lp), 3u);
-    } else {
-      s.set_pipeline((T == 1u) ? psos.fp8_gemv : psos.fp8_gemv_t4);
-      s.set_buffer(mk_buf(x_buf, x_off), 0u);
-      s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
-      s.set_buffer(mk_buf(lin.s_buf, lin.s_off), 2u);
-      s.set_buffer(mk_buf(y_buf, y_off), 3u);
-      s.set_bytes(&lp, sizeof(lp), 4u);
-    }
-    const bool bf16_t4 = (lin.is_fp8 == 0u && T > 1u);
-    const std::uint32_t rows_per_tg = bf16_t4 ? 16u : 8u;
-    const std::uint32_t tg_threads = bf16_t4 ? 256u : 128u;
-    s.dispatch(
-        MTLSizeMake((lin.out_dim + rows_per_tg - 1u) / rows_per_tg, 1u, 1u),
-        MTLSizeMake(tg_threads, 1u, 1u));
-  } else {
-    const bool skinny = (T <= 15u);
-    if (lin.is_fp8 == 0u) {
-      s.set_pipeline(skinny ? psos.bf16_gemm_m8 : psos.bf16_gemm_mma);
-      s.set_buffer(mk_buf(x_buf, x_off), 0u);
-      s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
-      s.set_buffer(mk_buf(y_buf, y_off), 2u);
-      s.set_bytes(&lp, sizeof(lp), 3u);
-    } else {
-      s.set_pipeline(skinny ? psos.fp8_gemm_m8 : psos.fp8_gemm_mma);
-      s.set_buffer(mk_buf(x_buf, x_off), 0u);
-      s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
-      s.set_buffer(mk_buf(lin.s_buf, lin.s_off), 2u);
-      s.set_buffer(mk_buf(y_buf, y_off), 3u);
-      s.set_bytes(&lp, sizeof(lp), 4u);
-    }
-    const std::uint32_t bm = skinny ? 8u : 32u;
-    s.dispatch(
-        MTLSizeMake((lin.out_dim + 63u) / 64u, (T + bm - 1u) / bm, 1u),
-        MTLSizeMake(128u, 1u, 1u));
-  }
-}
-
 void m5_encode_rmsnorm(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
@@ -274,49 +203,6 @@ void m5_encode_argmax(
   s.dispatch(MTLSizeMake(n_blocks, T, 1u), MTLSizeMake(256u, 1u, 1u));
   s.barrier();
 
-  s.set_pipeline(psos.argmax_s2);
-  s.set_buffer(mk_buf(blk_v), 0u);
-  s.set_buffer(mk_buf(blk_i), 1u);
-  s.set_buffer(mk_buf(out_ids, out_ids_off), 2u);
-  s.set_bytes(&ap, sizeof(ap), 3u);
-  s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-  s.barrier();
-}
-
-void m5_encode_lm_head_argmax(
-    OxilCommandStream& s,
-    const Mistral5PsoTable& psos,
-    id<MTLBuffer> x_buf, std::size_t x_off,
-    const M5GpuLinear& lm_head,
-    id<MTLBuffer> blk_v,
-    id<MTLBuffer> blk_i,
-    id<MTLBuffer> out_ids,
-    std::size_t out_ids_off,
-    std::uint32_t T,
-    std::uint32_t V_scan) {
-  const std::uint32_t n_blocks = 256u;
-  const std::uint32_t eff_v = std::min<std::uint32_t>(V_scan, lm_head.out_dim);
-  const M5LmHeadArgmaxParamsHost lhp{T, eff_v, lm_head.in_dim, n_blocks};
-  if (lm_head.is_fp8 != 0u) {
-    s.set_pipeline(psos.fp8_lm_head_argmax);
-    s.set_buffer(mk_buf(x_buf, x_off), 0u);
-    s.set_buffer(mk_buf(lm_head.w_buf, lm_head.w_off), 1u);
-    s.set_buffer(mk_buf(lm_head.s_buf, lm_head.s_off), 2u);
-    s.set_buffer(mk_buf(blk_v), 3u);
-    s.set_buffer(mk_buf(blk_i), 4u);
-    s.set_bytes(&lhp, sizeof(lhp), 5u);
-  } else {
-    s.set_pipeline(psos.bf16_lm_head_argmax);
-    s.set_buffer(mk_buf(x_buf, x_off), 0u);
-    s.set_buffer(mk_buf(lm_head.w_buf, lm_head.w_off), 1u);
-    s.set_buffer(mk_buf(blk_v), 2u);
-    s.set_buffer(mk_buf(blk_i), 3u);
-    s.set_bytes(&lhp, sizeof(lhp), 4u);
-  }
-  s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
-  s.barrier();
-
-  const M5ArgmaxParamsHost ap{T, eff_v, n_blocks, 0u};
   s.set_pipeline(psos.argmax_s2);
   s.set_buffer(mk_buf(blk_v), 0u);
   s.set_buffer(mk_buf(blk_i), 1u);
@@ -596,7 +482,12 @@ void m5_encode_moe_routed_tail(
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
   if (T >= 16u) {
-    // Grouped MMA expert-bucketed MoE prefill: BM=16 slots/expert, BN=64, BK=64!
+    // Grouped expert-bucketed MoE prefill: Apple10/M5 Metal 4.0 NAX (`BM=32, BN=64, BK=64`)
+    // or Metal 3/4 `simdgroup_matrix` MMA (`BM=16, BN=64, BK=64`)!
+    const bool use_moe_nax =
+        s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+        (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
+        psos.moe_w1_mxfp4_grp_nax != nil;
     s.set_pipeline(psos.moe_bucket_slots);
     s.set_buffer(mk_buf(sc, L.ws9), 0u);
     s.set_buffer(mk_buf(sc, L.ws11), 1u);
@@ -605,7 +496,10 @@ void m5_encode_moe_routed_tail(
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3_grp : psos.moe_w1_mxfp4_grp);
+    s.set_pipeline(
+        use_moe_nax
+            ? (experts_is_q3 ? psos.moe_w1_q3_grp_nax : psos.moe_w1_mxfp4_grp_nax)
+            : (experts_is_q3 ? psos.moe_w1_q3_grp : psos.moe_w1_mxfp4_grp));
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
     s.set_buffer(mk_buf(sc, L.ws11), 1u);
     s.set_buffer(mk_buf(sc, L.ws12), 2u);
@@ -615,7 +509,10 @@ void m5_encode_moe_routed_tail(
     s.dispatch(MTLSizeMake((e.moe_inter_dim + 63u) / 64u, e.moe_num_experts, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_grp : psos.moe_w2_mxfp4_grp);
+    s.set_pipeline(
+        use_moe_nax
+            ? (experts_is_q3 ? psos.moe_w2_q3_grp_nax : psos.moe_w2_mxfp4_grp_nax)
+            : (experts_is_q3 ? psos.moe_w2_q3_grp : psos.moe_w2_mxfp4_grp));
     s.set_buffer(mk_buf(sc, L.ws2), 0u);
     s.set_buffer(mk_buf(sc, L.ws10), 1u);
     s.set_buffer(mk_buf(sc, L.ws11), 2u);

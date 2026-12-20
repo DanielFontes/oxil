@@ -1,0 +1,295 @@
+#pragma once
+
+#include <string>
+
+namespace oxil::metal {
+
+// High-bandwidth single-weight-read M=2 QMV & fused M=2 lm_head+argmax kernels (Qwen4 MTP-only!).
+// Reads each quantized weight word ONCE from DRAM and accumulates dot products for BOTH input
+// tokens (x0, x1) in registers — halving DRAM weight traffic across 2/3/4/6/8-bit affine layers!
+inline std::string build_qgemm_m3_qmv_m2_source() {
+  return R"(
+#if OXIL_BITS == 2 || OXIL_BITS == 3 || OXIL_BITS == 4 || OXIL_BITS == 6 || OXIL_BITS == 8
+inline void oxil_qmv_dot32_pair_m2(
+    const device uint8_t* wp0, const device uint8_t* wp1,
+    const device ushort4* xp0, const device ushort4* xp1, bool x_f16,
+    float sc0, float bi0, float sc1, float bi1,
+    thread float& a00, thread float& a10, thread float& a01, thread float& a11) {
+  float q00 = 0.0f, q10 = 0.0f, q01 = 0.0f, q11 = 0.0f;
+  float xs0 = 0.0f, xs1 = 0.0f;
+#if OXIL_BITS == 4
+  const uint4 wv0 = ((const device uint4*)wp0)[0], wv1 = ((const device uint4*)wp1)[0];
+  const uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
+  const uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t a_lo = wa[j], a_hi = a_lo >> 16u, b_lo = wb[j], b_hi = b_lo >> 16u;
+    const float4 fa0 = float4(float(a_lo & 0x000Fu), float(a_lo & 0x00F0u), float(a_lo & 0x0F00u), float(a_lo & 0xF000u));
+    const float4 fa1 = float4(float(a_hi & 0x000Fu), float(a_hi & 0x00F0u), float(a_hi & 0x0F00u), float(a_hi & 0xF000u));
+    const float4 fb0 = float4(float(b_lo & 0x000Fu), float(b_lo & 0x00F0u), float(b_lo & 0x0F00u), float(b_lo & 0xF000u));
+    const float4 fb1 = float4(float(b_hi & 0x000Fu), float(b_hi & 0x00F0u), float(b_hi & 0x0F00u), float(b_hi & 0xF000u));
+    constexpr float4 kS4 = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+    {
+      const float4 v0 = oxil_ld16x4(xp0[j * 2], x_f16), v1 = oxil_ld16x4(xp0[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs0 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS4, p1 = v1 * kS4;
+      q00 += dot(p0, fa0) + dot(p1, fa1);
+      q10 += dot(p0, fb0) + dot(p1, fb1);
+    }
+    {
+      const float4 v0 = oxil_ld16x4(xp1[j * 2], x_f16), v1 = oxil_ld16x4(xp1[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs1 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS4, p1 = v1 * kS4;
+      q01 += dot(p0, fa0) + dot(p1, fa1);
+      q11 += dot(p0, fb0) + dot(p1, fb1);
+    }
+  }
+#elif OXIL_BITS == 8
+  const device uint4* ua = (const device uint4*)wp0;
+  const device uint4* ub = (const device uint4*)wp1;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint4 wa = ua[h], wb = ub[h];
+    const float4 a0 = float4(as_type<uchar4>(wa.x)), a1 = float4(as_type<uchar4>(wa.y));
+    const float4 a2 = float4(as_type<uchar4>(wa.z)), a3 = float4(as_type<uchar4>(wa.w));
+    const float4 b0 = float4(as_type<uchar4>(wb.x)), b1 = float4(as_type<uchar4>(wb.y));
+    const float4 b2 = float4(as_type<uchar4>(wb.z)), b3 = float4(as_type<uchar4>(wb.w));
+    {
+      const float4 v0 = oxil_ld16x4(xp0[h * 4 + 0], x_f16), v1 = oxil_ld16x4(xp0[h * 4 + 1], x_f16);
+      const float4 v2 = oxil_ld16x4(xp0[h * 4 + 2], x_f16), v3 = oxil_ld16x4(xp0[h * 4 + 3], x_f16);
+      const float4 sv = (v0 + v1) + (v2 + v3); xs0 += (sv.x + sv.y) + (sv.z + sv.w);
+      q00 += (dot(a0, v0) + dot(a1, v1)) + (dot(a2, v2) + dot(a3, v3));
+      q10 += (dot(b0, v0) + dot(b1, v1)) + (dot(b2, v2) + dot(b3, v3));
+    }
+    {
+      const float4 v0 = oxil_ld16x4(xp1[h * 4 + 0], x_f16), v1 = oxil_ld16x4(xp1[h * 4 + 1], x_f16);
+      const float4 v2 = oxil_ld16x4(xp1[h * 4 + 2], x_f16), v3 = oxil_ld16x4(xp1[h * 4 + 3], x_f16);
+      const float4 sv = (v0 + v1) + (v2 + v3); xs1 += (sv.x + sv.y) + (sv.z + sv.w);
+      q01 += (dot(a0, v0) + dot(a1, v1)) + (dot(a2, v2) + dot(a3, v3));
+      q11 += (dot(b0, v0) + dot(b1, v1)) + (dot(b2, v2) + dot(b3, v3));
+    }
+  }
+#elif OXIL_BITS == 6
+  constexpr float4 kS6 = float4(1.0f, 1.0f / 64.0f, 1.0f / 4096.0f, 1.0f / 262144.0f);
+  const device uint32_t* ua = (const device uint32_t*)wp0;
+  const device uint32_t* ub = (const device uint32_t*)wp1;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t a0 = ua[h * 3], a1 = ua[h * 3 + 1], a2 = ua[h * 3 + 2];
+    const uint32_t b0 = ub[h * 3], b1 = ub[h * 3 + 1], b2 = ub[h * 3 + 2];
+    const uint32_t ta[4] = {a0, (a0 >> 24u) | (a1 << 8u), (a1 >> 16u) | (a2 << 16u), a2 >> 8u};
+    const uint32_t tb[4] = {b0, (b0 >> 24u) | (b1 << 8u), (b1 >> 16u) | (b2 << 16u), b2 >> 8u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t t0 = ta[i], t1 = tb[i];
+      const float4 fa = float4(float(t0 & 0x3Fu), float(t0 & 0xFC0u), float(t0 & 0x3F000u), float(t0 & 0xFC0000u));
+      const float4 fb = float4(float(t1 & 0x3Fu), float(t1 & 0xFC0u), float(t1 & 0x3F000u), float(t1 & 0xFC0000u));
+      const float4 v0 = oxil_ld16x4(xp0[h * 4 + i], x_f16);
+      xs0 += (v0.x + v0.y) + (v0.z + v0.w);
+      const float4 p0 = v0 * kS6;
+      q00 += dot(p0, fa); q10 += dot(p0, fb);
+      const float4 v1 = oxil_ld16x4(xp1[h * 4 + i], x_f16);
+      xs1 += (v1.x + v1.y) + (v1.z + v1.w);
+      const float4 p1 = v1 * kS6;
+      q01 += dot(p1, fa); q11 += dot(p1, fb);
+    }
+  }
+#elif OXIL_BITS == 3
+  constexpr float4 kS3 = float4(1.0f, 1.0f / 8.0f, 1.0f / 64.0f, 1.0f / 512.0f);
+  const device uint32_t* ua = (const device uint32_t*)wp0;
+  const device uint32_t* ub = (const device uint32_t*)wp1;
+  const uint32_t a0w = ua[0], a1w = ua[1], a2w = ua[2], b0w = ub[0], b1w = ub[1], b2w = ub[2];
+  const uint32_t wa[4] = {a0w, (a0w >> 24u) | ((a1w & 0xFFFFu) << 8u), (a1w >> 16u) | ((a2w & 0xFFu) << 16u), a2w >> 8u};
+  const uint32_t wb[4] = {b0w, (b0w >> 24u) | ((b1w & 0xFFFFu) << 8u), (b1w >> 16u) | ((b2w & 0xFFu) << 16u), b2w >> 8u};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t a_lo = wa[j], a_hi = a_lo >> 12u, b_lo = wb[j], b_hi = b_lo >> 12u;
+    const float4 fa0 = float4(float(a_lo & 0x007u), float(a_lo & 0x038u), float(a_lo & 0x1C0u), float(a_lo & 0xE00u));
+    const float4 fa1 = float4(float(a_hi & 0x007u), float(a_hi & 0x038u), float(a_hi & 0x1C0u), float(a_hi & 0xE00u));
+    const float4 fb0 = float4(float(b_lo & 0x007u), float(b_lo & 0x038u), float(b_lo & 0x1C0u), float(b_lo & 0xE00u));
+    const float4 fb1 = float4(float(b_hi & 0x007u), float(b_hi & 0x038u), float(b_hi & 0x1C0u), float(b_hi & 0xE00u));
+    {
+      const float4 v0 = oxil_ld16x4(xp0[j * 2], x_f16), v1 = oxil_ld16x4(xp0[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs0 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS3, p1 = v1 * kS3;
+      q00 += dot(p0, fa0) + dot(p1, fa1); q10 += dot(p0, fb0) + dot(p1, fb1);
+    }
+    {
+      const float4 v0 = oxil_ld16x4(xp1[j * 2], x_f16), v1 = oxil_ld16x4(xp1[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs1 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS3, p1 = v1 * kS3;
+      q01 += dot(p0, fa0) + dot(p1, fa1); q11 += dot(p0, fb0) + dot(p1, fb1);
+    }
+  }
+#elif OXIL_BITS == 2
+  constexpr float4 kS2 = float4(1.0f, 0.25f, 1.0f / 16.0f, 1.0f / 64.0f);
+  const uint2 wv0 = ((const device uint2*)wp0)[0], wv1 = ((const device uint2*)wp1)[0];
+  const uint32_t wa[4] = {wv0.x, wv0.x >> 16u, wv0.y, wv0.y >> 16u};
+  const uint32_t wb[4] = {wv1.x, wv1.x >> 16u, wv1.y, wv1.y >> 16u};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t a_lo = wa[j], a_hi = a_lo >> 8u, b_lo = wb[j], b_hi = b_lo >> 8u;
+    const float4 fa0 = float4(float(a_lo & 0x03u), float(a_lo & 0x0Cu), float(a_lo & 0x30u), float(a_lo & 0xC0u));
+    const float4 fa1 = float4(float(a_hi & 0x03u), float(a_hi & 0x0Cu), float(a_hi & 0x30u), float(a_hi & 0xC0u));
+    const float4 fb0 = float4(float(b_lo & 0x03u), float(b_lo & 0x0Cu), float(b_lo & 0x30u), float(b_lo & 0xC0u));
+    const float4 fb1 = float4(float(b_hi & 0x03u), float(b_hi & 0x0Cu), float(b_hi & 0x30u), float(b_hi & 0xC0u));
+    {
+      const float4 v0 = oxil_ld16x4(xp0[j * 2], x_f16), v1 = oxil_ld16x4(xp0[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs0 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS2, p1 = v1 * kS2;
+      q00 += dot(p0, fa0) + dot(p1, fa1); q10 += dot(p0, fb0) + dot(p1, fb1);
+    }
+    {
+      const float4 v0 = oxil_ld16x4(xp1[j * 2], x_f16), v1 = oxil_ld16x4(xp1[j * 2 + 1], x_f16);
+      const float4 sv = v0 + v1; xs1 += (sv.x + sv.y) + (sv.z + sv.w);
+      const float4 p0 = v0 * kS2, p1 = v1 * kS2;
+      q01 += dot(p0, fa0) + dot(p1, fa1); q11 += dot(p0, fb0) + dot(p1, fb1);
+    }
+  }
+#endif
+  a00 = fma(sc0, q00, fma(bi0, xs0, a00));
+  a10 = fma(sc1, q10, fma(bi1, xs0, a10));
+  a01 = fma(sc0, q01, fma(bi0, xs1, a01));
+  a11 = fma(sc1, q11, fma(bi1, xs1, a11));
+}
+
+// Single-weight-read M == 2 QMV: 4 SGs x 4 quarters x 2 rows = 32 rows/TG, TG={128,1,1}.
+// Grid: {1, ceil(N / 32), 1}. Requires (K & 255) == 0.
+kernel void oxil_qmv_m2_fast(
+    const device OxilStorageT* x [[buffer(0)]],
+    const device uint8_t* w [[buffer(1)]],
+    const device OxilStorageT* scales [[buffer(2)]],
+    const device OxilStorageT* biases [[buffer(3)]],
+    device OxilStorageT* y [[buffer(4)]],
+    constant QgemmParams& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const bool x_f16 = ((p.flags & 1u) != 0u);
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  const bool y_f16 = ((p.flags & 4u) != 0u);
+  const uint q_id = lane >> 3u, q_lane = lane & 7u;
+  const uint r0 = tgp.y * 32u + sg * 8u + q_id * 2u;
+  const bool ok0 = (r0 < p.N), ok1 = (r0 + 1u < p.N);
+  const size_t s0 = ok0 ? size_t(oxil_map_row(r0, p)) : 0u;
+  const size_t s1 = ok1 ? size_t(oxil_map_row(r0 + 1u, p)) : s0;
+  const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
+  const size_t n_groups = size_t(p.K / uint(OXIL_GS));
+  constexpr size_t B32 = size_t(OXIL_BITS) * 4u;
+  constexpr size_t B256 = size_t(OXIL_BITS) * 32u;
+  const device uint8_t* wp0 = w + s0 * w_row_bytes + size_t(q_lane) * B32;
+  const device uint8_t* wp1 = w + s1 * w_row_bytes + size_t(q_lane) * B32;
+  const device OxilStorageT* sp0 = scales + s0 * n_groups, *bp0 = biases + s0 * n_groups;
+  const device OxilStorageT* sp1 = scales + s1 * n_groups, *bp1 = biases + s1 * n_groups;
+  const device ushort4* xp0 = (const device ushort4*)(x + size_t(q_lane) * 32u);
+  const device ushort4* xp1 = (const device ushort4*)(x + size_t(p.K) + size_t(q_lane) * 32u);
+  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+
+  float a00 = 0.0f, a10 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+  for (uint k_base = 0u; k_base < p.K; k_base += 256u) {
+    const uint g = (k_base + q_lane * 32u) >> G_SHIFT;
+    oxil_qmv_dot32_pair_m2(
+        wp0, wp1, xp0, xp1, x_f16,
+        oxil_ld16(sp0[g], w_f16), oxil_ld16(bp0[g], w_f16),
+        oxil_ld16(sp1[g], w_f16), oxil_ld16(bp1[g], w_f16), a00, a10, a01, a11);
+    wp0 += B256; wp1 += B256; xp0 += 64u; xp1 += 64u;
+  }
+  a00 += simd_shuffle_down(a00, 4); a00 += simd_shuffle_down(a00, 2); a00 += simd_shuffle_down(a00, 1);
+  a10 += simd_shuffle_down(a10, 4); a10 += simd_shuffle_down(a10, 2); a10 += simd_shuffle_down(a10, 1);
+  a01 += simd_shuffle_down(a01, 4); a01 += simd_shuffle_down(a01, 2); a01 += simd_shuffle_down(a01, 1);
+  a11 += simd_shuffle_down(a11, 4); a11 += simd_shuffle_down(a11, 2); a11 += simd_shuffle_down(a11, 1);
+  if (q_lane == 0u) {
+    const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+    const size_t y_col_off = size_t(p.y_col_off);
+    if (ok0) {
+      y[y_col_off + size_t(r0)] = oxil_st16(a00, y_f16);
+      y[y_stride + y_col_off + size_t(r0)] = oxil_st16(a01, y_f16);
+    }
+    if (ok1) {
+      y[y_col_off + size_t(r0 + 1u)] = oxil_st16(a10, y_f16);
+      y[y_stride + y_col_off + size_t(r0 + 1u)] = oxil_st16(a11, y_f16);
+    }
+  }
+}
+
+// Single-weight-read M == 2 fused lm_head + stage-1 tile argmax (16 vocab rows/TG, TG={64,1,1}).
+// Grid: {1, ceil(N / 16), 1}. Requires (K & 255) == 0.
+kernel void oxil_lm_head_argmax_m2_stage1(
+    const device OxilStorageT* x [[buffer(0)]],
+    const device uint8_t* w [[buffer(1)]],
+    const device OxilStorageT* scales [[buffer(2)]],
+    const device OxilStorageT* biases [[buffer(3)]],
+    device float* tile_vals [[buffer(4)]],
+    device uint* tile_ids [[buffer(5)]],
+    constant QgemmParams& p [[buffer(6)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint tile_idx = tgp.y;
+  const uint n_tg = tile_idx * 16u;
+  const bool x_f16 = ((p.flags & 1u) != 0u);
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  const uint q_id = lane >> 3u, q_lane = lane & 7u;
+  const uint r0 = n_tg + sg * 8u + q_id * 2u;
+  const bool ok0 = (r0 < p.N), ok1 = (r0 + 1u < p.N);
+  const size_t s0 = ok0 ? size_t(r0) : 0u;
+  const size_t s1 = ok1 ? size_t(r0 + 1u) : s0;
+  const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
+  const size_t n_groups = size_t(p.K / uint(OXIL_GS));
+  constexpr size_t B32 = size_t(OXIL_BITS) * 4u;
+  constexpr size_t B256 = size_t(OXIL_BITS) * 32u;
+  const device uint8_t* wp0 = w + s0 * w_row_bytes + size_t(q_lane) * B32;
+  const device uint8_t* wp1 = w + s1 * w_row_bytes + size_t(q_lane) * B32;
+  const device OxilStorageT* sp0 = scales + s0 * n_groups, *bp0 = biases + s0 * n_groups;
+  const device OxilStorageT* sp1 = scales + s1 * n_groups, *bp1 = biases + s1 * n_groups;
+  const device ushort4* xp0 = (const device ushort4*)(x + size_t(q_lane) * 32u);
+  const device ushort4* xp1 = (const device ushort4*)(x + size_t(p.K) + size_t(q_lane) * 32u);
+  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+
+  float a00 = 0.0f, a10 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+  for (uint k_base = 0u; k_base < p.K; k_base += 256u) {
+    const uint g = (k_base + q_lane * 32u) >> G_SHIFT;
+    oxil_qmv_dot32_pair_m2(
+        wp0, wp1, xp0, xp1, x_f16,
+        oxil_ld16(sp0[g], w_f16), oxil_ld16(bp0[g], w_f16),
+        oxil_ld16(sp1[g], w_f16), oxil_ld16(bp1[g], w_f16), a00, a10, a01, a11);
+    wp0 += B256; wp1 += B256; xp0 += 64u; xp1 += 64u;
+  }
+  a00 += simd_shuffle_down(a00, 4); a00 += simd_shuffle_down(a00, 2); a00 += simd_shuffle_down(a00, 1);
+  a10 += simd_shuffle_down(a10, 4); a10 += simd_shuffle_down(a10, 2); a10 += simd_shuffle_down(a10, 1);
+  a01 += simd_shuffle_down(a01, 4); a01 += simd_shuffle_down(a01, 2); a01 += simd_shuffle_down(a01, 1);
+  a11 += simd_shuffle_down(a11, 4); a11 += simd_shuffle_down(a11, 2); a11 += simd_shuffle_down(a11, 1);
+
+  threadgroup float out_s[2 * 16];
+  if (q_lane == 0u) {
+    const uint idx = sg * 8u + q_id * 2u;
+    out_s[idx] = ok0 ? a00 : -FLT_MAX;
+    out_s[idx + 1u] = ok1 ? a10 : -FLT_MAX;
+    out_s[16u + idx] = ok0 ? a01 : -FLT_MAX;
+    out_s[16u + idx + 1u] = ok1 ? a11 : -FLT_MAX;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint n_tiles = (p.N + 15u) / 16u;
+    const uint sub = lane >> 4u;
+    const uint col_l = lane & 15u;
+    const uint col = n_tg + col_l;
+    const bool valid = (col < p.N);
+    float v = valid ? out_s[sub * 16u + col_l] : -FLT_MAX;
+    uint id = valid ? col : 0xFFFFFFFFu;
+    for (ushort d = 8; d >= 1; d >>= 1) {
+      const float ov = simd_shuffle_down(v, d);
+      const uint oi = simd_shuffle_down(id, d);
+      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    if (col_l == 0u) {
+      tile_vals[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = v;
+      tile_ids[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = id;
+    }
+  }
+}
+#endif
+)";
+}
+
+}  // namespace oxil::metal

@@ -142,8 +142,7 @@ inline void m5_mxfp4_unpack16_rowmajor64(
   const uint blk = (g << 1u) + (q >> 1u);
   const float sc = m5_ue8m0(s[size_t(gn) * size_t(n_blocks) + size_t(blk)]);
   const size_t byte_off = size_t(gn) * size_t(cols >> 1u) + size_t(g << 5u) + size_t(q << 3u);
-  const device uchar4* wp = reinterpret_cast<const device uchar4*>(w + byte_off);
-  const uchar4 p0 = wp[0], p1 = wp[1];
+  const uchar4 p0 = m5_ld_uchar4_safe(w + byte_off), p1 = m5_ld_uchar4_safe(w + byte_off + 4u);
   dst[0] = half4(kM5Fp4Lut[p0.x & 15u] * sc, kM5Fp4Lut[p0.x >> 4u] * sc,
                  kM5Fp4Lut[p0.y & 15u] * sc, kM5Fp4Lut[p0.y >> 4u] * sc);
   dst[1] = half4(kM5Fp4Lut[p0.z & 15u] * sc, kM5Fp4Lut[p0.z >> 4u] * sc,

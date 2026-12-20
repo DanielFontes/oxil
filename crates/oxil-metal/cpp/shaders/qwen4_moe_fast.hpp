@@ -139,14 +139,15 @@ inline void q4_moe_down_ni512_fast(
     for (uint r = 0u; r < 16u; ++r) {
       if (h_base + r >= H) break;
       const device uint8_t* wpr = wp + size_t(r) * RB;
-      float d0, d1;
+      float d0, d1, r0, r1;
+      q4_reg16_dot_m2<BITS>(wpr, p0, p1, p2, p3, q0, q1, q2, q3, r0, r1, wf16);
       if constexpr (BITS == 0) {
-        d0 = simd_sum(q4_reg16_dot<0>(wpr, p0, p1, p2, p3, wf16));
-        d1 = simd_sum(q4_reg16_dot<0>(wpr, q0, q1, q2, q3, wf16));
+        d0 = simd_sum(r0);
+        d1 = simd_sum(r1);
       } else {
         const float sc = w16_ld(sp[size_t(r) * ng], wf16), bi = w16_ld(bp[size_t(r) * ng], wf16);
-        d0 = simd_sum(fma(sc, q4_reg16_dot<BITS>(wpr, p0, p1, p2, p3), bi * sx0));
-        d1 = simd_sum(fma(sc, q4_reg16_dot<BITS>(wpr, q0, q1, q2, q3), bi * sx1));
+        d0 = simd_sum(fma(sc, r0, bi * sx0));
+        d1 = simd_sum(fma(sc, r1, bi * sx1));
       }
       if (lane == 0u) { dst0[r] = act_st(d0); dst1[r] = act_st(d1); }
     }

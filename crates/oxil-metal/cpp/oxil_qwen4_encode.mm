@@ -587,8 +587,14 @@ void encode_q4_moe_block(
   stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(64, 1, 1));
   oxil_stage_prof_mark(stream, kProfMoeGuS, 2);
 
+  const bool nax_hw = stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const auto nax_bits = [](std::uint32_t b) noexcept { return b == 0u || b == 4u || b == 6u || b == 8u; };
+  const bool gu_nax = nax_hw && ((H % 64u) == 0u) && nax_bits(br) && nax_bits(bs) &&
+      (rt_gu_w.offset % 16u) == 0u && (sh_gu_w.offset % 16u) == 0u;
   if (L >= 3u) {
-    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big", f16, br, gr, bs, gs));
+    stream.set_pipeline(gu_nax
+        ? get_q4_moe_nax_pso("oxil_q4_moe_gu_big_nax", f16, br, gr, bs, gs)
+        : get_q4_moe_pso("oxil_q4_moe_gu_big", f16, br, gr, bs, gs));
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_mma, 0);
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_unscale, 1);
     stream.set_buffer(rt_gu_w, 2);
@@ -604,7 +610,9 @@ void encode_q4_moe_block(
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 12ULL, 12}, MTLSizeMake(128, 1, 1));
   }
   if (L > 8u && bf16_hw) {
-    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, br, gr, bs, gs));
+    stream.set_pipeline(gu_nax
+        ? get_q4_moe_nax_pso("oxil_q4_moe_gu_big16_nax", f16, br, gr, bs, gs)
+        : get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, br, gr, bs, gs));
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_mma, 0);
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_unscale, 1);
     stream.set_buffer(rt_gu_w, 2);
@@ -665,8 +673,12 @@ void encode_q4_moe_block(
   stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 24ULL, 12}, MTLSizeMake(64, 1, 1));
   oxil_stage_prof_mark(stream, kProfMoeDnS, 2);
 
+  const bool dn_nax = nax_hw && ((m.intermediate_size % 64u) == 0u) && nax_bits(dbr) && nax_bits(dbs) &&
+      (rt_dn_w.offset % 16u) == 0u && (sh_dn_w.offset % 16u) == 0u;
   if (L >= 3u) {
-    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big", f16, dbr, dgr, dbs, dgs));
+    stream.set_pipeline(dn_nax
+        ? get_q4_moe_nax_pso("oxil_q4_moe_down_big_nax", f16, dbr, dgr, dbs, dgs)
+        : get_q4_moe_pso("oxil_q4_moe_down_big", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
     stream.set_buffer(rt_dn_w, 1);
     stream.set_buffer(rt_dn_s, 2);
@@ -680,7 +692,9 @@ void encode_q4_moe_block(
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 36ULL, 12}, MTLSizeMake(128, 1, 1));
   }
   if (L > 8u && bf16_hw) {
-    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big16", f16, dbr, dgr, dbs, dgs));
+    stream.set_pipeline(dn_nax
+        ? get_q4_moe_nax_pso("oxil_q4_moe_down_big16_nax", f16, dbr, dgr, dbs, dgs)
+        : get_q4_moe_pso("oxil_q4_moe_down_big16", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
     stream.set_buffer(rt_dn_w, 1);
     stream.set_buffer(rt_dn_s, 2);

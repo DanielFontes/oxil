@@ -75,6 +75,22 @@ inline half4 m5_fp8_e4m3_h4(uchar4 q) {
       s | as_type<ushort4>(as_type<half4>(ushort4(0x2400u | (em << 7u))) - half4(0.015625h)));
   return select(select(f_norm, f_sub, em < 8u), half4(0.0h), em == 0x7Fu);
 }
+
+// Alignment-safe zero-copy vector loads (0% overhead when 4B/8B/16B aligned; exact byte fallback
+// for unaligned MLX `save_safetensors` shards whose `8 + header_len` is not 16B aligned).
+inline uchar4 m5_ld_uchar4_safe(const device uint8_t* p) {
+  if ((ulong(p) & 3ULL) == 0ULL) return *reinterpret_cast<const device uchar4*>(p);
+  return uchar4(p[0], p[1], p[2], p[3]);
+}
+inline uint2 m5_ld_uint2_safe(const device uint8_t* p) {
+  if ((ulong(p) & 7ULL) == 0ULL) return *reinterpret_cast<const device uint2*>(p);
+  return uint2(as_type<uint>(m5_ld_uchar4_safe(p)), as_type<uint>(m5_ld_uchar4_safe(p + 4u)));
+}
+inline uint4 m5_ld_uint4_safe(const device uint8_t* p) {
+  if ((ulong(p) & 15ULL) == 0ULL) return *reinterpret_cast<const device uint4*>(p);
+  return uint4(as_type<uint>(m5_ld_uchar4_safe(p)), as_type<uint>(m5_ld_uchar4_safe(p + 4u)),
+               as_type<uint>(m5_ld_uchar4_safe(p + 8u)), as_type<uint>(m5_ld_uchar4_safe(p + 12u)));
+}
 )";
 }
 

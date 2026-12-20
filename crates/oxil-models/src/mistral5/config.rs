@@ -358,25 +358,36 @@ const fn default_rope_theta() -> f32 {
 }
 
 impl Mistral5Config {
-    /// Returns `true` when `model_dir` contains a Mistral 5 (`params.json` with `hybrid_layer_pattern` + `gdp`).
+    /// Returns `true` when `model_dir` contains a native Mistral 5 (`params.json` with
+    /// `hybrid_layer_pattern` + `gdp`) or MLX-converted `mistral_large5` (`config.json`).
     #[must_use]
     pub fn is_mistral5_dir(model_dir: &Path) -> bool {
         let p = model_dir.join("params.json");
-        let Ok(raw) = fs::read_to_string(p) else {
-            return false;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return false;
-        };
-        val.get("hybrid_layer_pattern").is_some() && val.get("gdp").is_some()
+        if let Ok(raw) = fs::read_to_string(p)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val.get("hybrid_layer_pattern").is_some()
+            && val.get("gdp").is_some()
+        {
+            return true;
+        }
+        super::config_mlx::is_mlx_mistral5_dir(model_dir)
     }
 
-    /// Loads and validates `params.json` (plus optional standalone `omlx_oqh.json`) from `model_dir`.
+    /// Loads and validates `params.json` (or MLX `mistral_large5` `config.json`, plus optional
+    /// standalone `omlx_oqh.json`) from `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
         let path = model_dir.join("params.json");
-        let raw =
-            fs::read_to_string(&path).map_err(|source| ModelError::ConfigIo { path, source })?;
-        let mut cfg = Self::from_json_str(&raw)?;
+        let mut cfg = if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|source| ModelError::ConfigIo { path, source })?;
+            Self::from_json_str(&raw)?
+        } else if super::config_mlx::is_mlx_mistral5_dir(model_dir) {
+            super::config_mlx::load_mlx_config_json(model_dir)?
+        } else {
+            let raw = fs::read_to_string(&path)
+                .map_err(|source| ModelError::ConfigIo { path, source })?;
+            Self::from_json_str(&raw)?
+        };
         let oqh_path = model_dir.join("omlx_oqh.json");
         if oqh_path.is_file() {
             let oqh_raw = fs::read_to_string(&oqh_path).map_err(|source| ModelError::ConfigIo {

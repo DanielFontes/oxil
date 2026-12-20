@@ -180,10 +180,29 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// Returns `true` when `dir` is a Mistral 5 (`NemoChonk`) checkpoint directory (`params.json` + `tekken.json`).
+/// Returns `true` when `dir` is a Mistral 5 (`NemoChonk`) checkpoint directory
+/// (`params.json` + `tekken.json` OR MLX `mistral_large5` `config.json`).
 #[must_use]
 pub fn is_mistral5_dir(dir: &Path) -> bool {
-    dir.join("params.json").is_file() && dir.join("tekken.json").is_file()
+    if dir.join("params.json").is_file() && dir.join("tekken.json").is_file() {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let root_mt = val
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let text_mt = val
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    root_mt == "mistral_large5" || text_mt == "mistral_large5"
 }
 
 /// Resolves the target base checkpoint (`Qwen4`, `Mistral 5`, or `Universal`) from CLI flag, env, or standard roots.

@@ -27,42 +27,6 @@ inline std::size_t align64_exec(std::size_t n) {
   return (n + 63u) & ~std::size_t(63u);
 }
 
-inline void m5_fill_embeds_mm(
-    const Mistral5EngineImpl& eng,
-    const std::uint32_t* tokens,
-    std::uint32_t T,
-    std::uint32_t tok_shift,
-    const std::uint32_t* mm_pos,
-    const std::uint16_t* mm_bf16,
-    std::size_t mm_count,
-    std::uint32_t repeat_streams,
-    void* dst_bf16) {
-  const std::size_t row_b = std::size_t(eng.dim) * 2u;
-  const auto* emb_base =
-      static_cast<const std::uint8_t*>(eng.shards[eng.tok_emb_shard].mmap_ptr) +
-      eng.tok_emb_file_off;
-  auto* dst = static_cast<std::uint8_t*>(dst_bf16);
-  for (std::uint32_t t = 0u; t < T; ++t) {
-    const std::size_t tok = std::min<std::size_t>(tokens[t], eng.vocab_size - 1u);
-    const auto* src_row = emb_base + tok * row_b;
-    for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
-      std::memcpy(dst + (std::size_t(t) * repeat_streams + rs) * row_b, src_row, row_b);
-    }
-  }
-  if (mm_pos && mm_bf16 && mm_count > 0u) {
-    const auto* mm_bytes = reinterpret_cast<const std::uint8_t*>(mm_bf16);
-    for (std::size_t i = 0u; i < mm_count; ++i) {
-      const std::uint32_t p = mm_pos[i];
-      if (p < tok_shift || p - tok_shift >= T) continue;
-      const std::uint32_t dst_t = p - tok_shift;
-      const auto* src_row = mm_bytes + i * row_b;
-      for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
-        std::memcpy(dst + (std::size_t(dst_t) * repeat_streams + rs) * row_b, src_row, row_b);
-      }
-    }
-  }
-}
-
 struct M5WideReadParamsHost {
   std::uint32_t T, D, num_streams, has_read2;
   float eps, pad0;
@@ -106,8 +70,8 @@ M5StepOut m5_forward_core(
       throw std::runtime_error("oxil-metal m5: mm_embeds_bf16 count mismatch vs img_token_id count");
     }
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
-    if (T == 0u || T > 512u) {
-      throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=512");
+    if (T == 0u || T > 1024u) {
+      throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=1024");
     }
     if (save_spec_snapshots && T > 4u) {
       throw std::runtime_error("oxil-metal m5: save_spec_snapshots requires T <= 4");
@@ -140,7 +104,7 @@ M5StepOut m5_forward_core(
 
     // Zero-copy CPU embedding fill directly from mmap_ptr -> scratch L.streams [T, 3, D] BF16,
     // with optional multimodal BF16 row injection at `mm_pos`.
-    m5_fill_embeds_mm(
+    m5_fill_cpu_embeds(
         *eng, tokens.data(), T, 0u, mm_pos, mm_bf16, mm_count, eng->num_residuals,
         static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.streams);
 
@@ -430,7 +394,7 @@ M5StepOut m5_forward_core(
         s.begin();
         eng->sync_residency_and_attach_mtp(s);
         if (pos_start == 0u && T >= 2u) {
-          m5_fill_embeds_mm(
+          m5_fill_cpu_embeds(
               *eng, tokens.data() + 1u, T - 1u, 1u, mm_pos, mm_bf16, mm_count, 1u, ws3_ptr);
           m5_encode_mtp_layer(
               s, psos, *eng,
@@ -438,7 +402,7 @@ M5StepOut m5_forward_core(
               sc, L.final_h,
               sc, L.upd1, L, T - 1u, 0u);
         } else {
-          m5_fill_embeds_mm(
+          m5_fill_cpu_embeds(
               *eng, tokens.data(), T, 0u, mm_pos, mm_bf16, mm_count, 1u, ws3_ptr);
           m5_encode_mtp_layer(
               s, psos, *eng,

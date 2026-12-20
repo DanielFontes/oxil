@@ -295,6 +295,9 @@ id<MTLComputePipelineState> get_q4_qsa_attn_pso(const char* fn, bool act_is_f16)
 id<MTLComputePipelineState> get_q4_moe_pso(
     const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
     std::uint32_t bs, std::uint32_t gs);
+id<MTLComputePipelineState> get_q4_moe_nax_pso(
+    const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
+    std::uint32_t bs, std::uint32_t gs);
 id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16);
 
 std::uint32_t fitq_trellis_split_k(std::uint32_t n_rows, std::uint32_t k_cols);

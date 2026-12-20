@@ -545,6 +545,10 @@ impl Mistral5SessionManager {
                 128
             } else if pos >= 262_144 {
                 256
+            } else if pos < 131_072
+                && oxil_metal::probe_caps().recommended_working_set_bytes >= (36u64 << 30)
+            {
+                1024
             } else {
                 512
             };

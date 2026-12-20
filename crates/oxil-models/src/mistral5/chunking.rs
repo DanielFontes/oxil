@@ -61,6 +61,7 @@ pub fn compute_m5_model_fingerprint(
 
     for name in [
         "params.json",
+        "config.json",
         "omlx_oqh.json",
         "consolidated.safetensors.index.json",
         "model.safetensors.index.json",

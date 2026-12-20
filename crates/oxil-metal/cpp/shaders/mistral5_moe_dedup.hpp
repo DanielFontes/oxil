@@ -186,8 +186,8 @@ inline void m5_q3_dot32_pair_1or2(
 
 // Inline 28-reg MXFP4 dual-row dot32 for 1 OR 2 slots!
 inline void m5_mxfp4_dot32_pair_1or2(
-    const device uchar4* wa,
-    const device uchar4* wb,
+    const device uint8_t* wa,
+    const device uint8_t* wb,
     const device ushort4* xp0,
     const device ushort4* xp1,
     bool has2,
@@ -197,7 +197,7 @@ inline void m5_mxfp4_dot32_pair_1or2(
   float sa0 = 0.0f, sb0 = 0.0f, sa1 = 0.0f, sb1 = 0.0f;
 #pragma unroll
   for (uint j = 0u; j < 4u; ++j) {
-    const uchar4 qa = wa[j], qb = wb[j];
+    const uchar4 qa = m5_ld_uchar4_safe(wa + j * 4u), qb = m5_ld_uchar4_safe(wb + j * 4u);
     const float4 wa0 = float4(kM5Fp4Lut[qa.x & 15u], kM5Fp4Lut[qa.x >> 4u], kM5Fp4Lut[qa.y & 15u], kM5Fp4Lut[qa.y >> 4u]);
     const float4 wa1 = float4(kM5Fp4Lut[qa.z & 15u], kM5Fp4Lut[qa.z >> 4u], kM5Fp4Lut[qa.w & 15u], kM5Fp4Lut[qa.w >> 4u]);
     const float4 wb0 = float4(kM5Fp4Lut[qb.x & 15u], kM5Fp4Lut[qb.x >> 4u], kM5Fp4Lut[qb.y & 15u], kM5Fp4Lut[qb.y >> 4u]);
@@ -393,8 +393,8 @@ kernel void oxil_m5_moe_w1_mxfp4_dedup(
       if (blk < n_blocks) {
         const float sc0 = m5_ue8m0(s1p[size_t(r0) * size_t(n_blocks) + size_t(blk)]);
         const float sc1 = m5_ue8m0(s1p[size_t(sr1) * size_t(n_blocks) + size_t(blk)]);
-        const device uchar4* wa = reinterpret_cast<const device uchar4*>(w1 + size_t(r0) * row_w_b + size_t(blk << 4u));
-        const device uchar4* wb = reinterpret_cast<const device uchar4*>(w1 + size_t(sr1) * row_w_b + size_t(blk << 4u));
+        const device uint8_t* wa = w1 + size_t(r0) * row_w_b + size_t(blk << 4u);
+        const device uint8_t* wb = w1 + size_t(sr1) * row_w_b + size_t(blk << 4u);
         const device ushort4* xp0 = reinterpret_cast<const device ushort4*>(x0 + (blk << 5u));
         const device ushort4* xp1 = reinterpret_cast<const device ushort4*>(x1 + (blk << 5u));
         m5_mxfp4_dot32_pair_1or2(wa, wb, xp0, xp1, has2, sc0, sc1, a0, b0, a1, b1);
@@ -442,8 +442,8 @@ kernel void oxil_m5_moe_w2_mxfp4_dedup(
     for (uint blk = lane; blk < n_blocks; blk += 32u) {
       const float sc0 = m5_ue8m0(s2[size_t(r0) * size_t(n_blocks) + size_t(blk)]);
       const float sc1 = m5_ue8m0(s2[size_t(sr1) * size_t(n_blocks) + size_t(blk)]);
-      const device uchar4* wa = reinterpret_cast<const device uchar4*>(w2 + size_t(r0) * row_w_b + size_t(blk << 4u));
-      const device uchar4* wb = reinterpret_cast<const device uchar4*>(w2 + size_t(sr1) * row_w_b + size_t(blk << 4u));
+      const device uint8_t* wa = w2 + size_t(r0) * row_w_b + size_t(blk << 4u);
+      const device uint8_t* wb = w2 + size_t(sr1) * row_w_b + size_t(blk << 4u);
       const device ushort4* xp0 = reinterpret_cast<const device ushort4*>(x0 + (blk << 5u));
       const device ushort4* xp1 = reinterpret_cast<const device ushort4*>(x1 + (blk << 5u));
       m5_mxfp4_dot32_pair_1or2(wa, wb, xp0, xp1, has2, sc0, sc1, a0, b0, a1, b1);

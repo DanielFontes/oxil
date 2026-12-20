@@ -310,9 +310,12 @@ pub(crate) mod raw {
         w_offset: u64,
         s_shard: u32,
         s_offset: u64,
+        b_shard: u32,
+        b_offset: u64,
         out_dim: u32,
         in_dim: u32,
         format: u32,
+        sb_is_f16: bool,
     }
 
     #[derive(Clone, Default)]
@@ -475,6 +478,11 @@ pub(crate) mod raw {
         wide_max_forget: f32,
         moe_routed_scale: f32,
         tok_embeddings: M5TensorRef,
+        tok_emb_scales: M5TensorRef,
+        tok_emb_biases: M5TensorRef,
+        tok_emb_bits: u32,
+        tok_emb_gs: u32,
+        tok_emb_sb_f16: bool,
         wide_readout_logit: M5TensorRef,
         final_norm: M5TensorRef,
         lm_head: M5LinearDesc,
@@ -667,6 +675,7 @@ pub(crate) mod raw {
 
         fn oxil_metal_verify_v018_kernels() -> Result<()>;
         fn oxil_metal_verify_v019_kernels() -> Result<()>;
+        fn oxil_metal_verify_v021_kernels() -> Result<()>;
 
         fn oxil_metal_m5_selftest() -> bool;
         fn oxil_metal_m5_create(init: &M5EngineInitDesc) -> Result<u64>;

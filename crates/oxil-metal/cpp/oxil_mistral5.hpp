@@ -23,6 +23,10 @@ struct M5MemStats;
 /// self-verification kernels for MXFP4, FP8, Q3, Wide Residual, GDP H=3, DSA, and MoE.
 bool oxil_metal_m5_selftest();
 
+/// Verifies v0.2.1 Metal 4.0 M5 NAX shader compilation (Mistral 5 + FITQ + Qwen4 MoE)
+/// and exact GPU-vs-CPU parity for Mistral 5 Affine Q8/Q4 linear/lm_head & Qwen4 M=2 QMV.
+void oxil_metal_verify_v021_kernels();
+
 /// Creates a pure Direct Metal 4 Mistral 5 engine backed by zero-copy mmap'd safetensors shards.
 std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init);
 
