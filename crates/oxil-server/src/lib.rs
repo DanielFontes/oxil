@@ -132,6 +132,13 @@ mod tests {
     fn qwen4_default_sampling_prevents_implicit_greedy_and_honors_explicit_zero() {
         use oxil_models::ReasoningEffort;
         let defs = ServerDefaults::default();
+        // Official Qwen4 default when client omits thinking controls is `High`.
+        assert_eq!(defs.resolve_effort(None, None), ReasoningEffort::High);
+        assert_eq!(
+            crate::anthropic::resolve_anthropic_effort(None, None, None),
+            ReasoningEffort::High
+        );
+
         let think = defs.resolve_sampling(
             ReasoningEffort::High,
             None,
@@ -146,19 +153,77 @@ mod tests {
         assert_eq!(think.top_k, 20);
         assert!((think.presence_penalty - 0.0).abs() < 1e-6);
 
-        let direct = defs.resolve_sampling(
+        // Non-Thinking mode automatically applies official Qwen4 `presence_penalty = 1.5`
+        // when sampling (`temp > 0`) and caller omits `presence_penalty`.
+        let direct_auto = defs.resolve_sampling(
             ReasoningEffort::Off,
             None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!((direct_auto.temperature - 0.7).abs() < 1e-6);
+        assert!((direct_auto.top_p - 0.8).abs() < 1e-6);
+        assert_eq!(direct_auto.top_k, 20);
+        assert!((direct_auto.presence_penalty - 1.5).abs() < 1e-6);
+
+        // Explicit `presence_penalty: 0.0` in non-thinking mode is honored verbatim.
+        let direct_zero_pen = defs.resolve_sampling(
+            ReasoningEffort::Off,
+            None,
+            None,
+            None,
+            None,
+            Some(0.0),
+            Vec::new(),
+        );
+        assert!((direct_zero_pen.presence_penalty - 0.0).abs() < 1e-6);
+
+        // Greedy (`temperature: 0.0`) with omitted `presence_penalty` stays `0.0` even when `Off`.
+        let direct_greedy = defs.resolve_sampling(
+            ReasoningEffort::Off,
+            Some(0.0),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!((direct_greedy.temperature - 0.0).abs() < 1e-6);
+        assert!((direct_greedy.presence_penalty - 0.0).abs() < 1e-6);
+
+        // Explicit `presence_penalty` with greedy `temperature: 0.0` is still honored.
+        let direct_greedy_pen = defs.resolve_sampling(
+            ReasoningEffort::Off,
+            Some(0.0),
             None,
             None,
             None,
             Some(1.5),
             Vec::new(),
         );
-        assert!((direct.temperature - 0.7).abs() < 1e-6);
-        assert!((direct.top_p - 0.8).abs() < 1e-6);
-        assert_eq!(direct.top_k, 20);
-        assert!((direct.presence_penalty - 1.5).abs() < 1e-6);
+        assert!((direct_greedy_pen.temperature - 0.0).abs() < 1e-6);
+        assert!((direct_greedy_pen.presence_penalty - 1.5).abs() < 1e-6);
+
+        // Explicit server overrides beat built-in Qwen4 presets.
+        let custom_defs = ServerDefaults {
+            reasoning_effort: Some(ReasoningEffort::Off),
+            presence_penalty: Some(0.5),
+            ..ServerDefaults::default()
+        };
+        assert_eq!(custom_defs.resolve_effort(None, None), ReasoningEffort::Off);
+        let custom_samp = custom_defs.resolve_sampling(
+            ReasoningEffort::Off,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!((custom_samp.presence_penalty - 0.5).abs() < 1e-6);
 
         let greedy = defs.resolve_sampling(
             ReasoningEffort::High,

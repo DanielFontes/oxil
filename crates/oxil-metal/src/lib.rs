@@ -696,10 +696,10 @@ mod tests {
             (8, 128, 256, 32),
             (8, 128, 256, 128),
         ] {
-            for &bits in &[3u32, 4, 5, 6, 8] {
+            for &bits in &[2u32, 3, 4, 5, 6, 8] {
                 let err_auto = verify_qgemm_parity(m, n, k, bits, gs, false, 0)?;
                 let err_wn4 = verify_qgemm_parity(m, n, k, bits, gs, false, 1)?;
-                let err_sk = if m >= 3 && bits != 6 {
+                let err_sk = if m >= 3 && bits != 2 && bits != 6 {
                     verify_qgemm_parity(m, n, k, bits, gs, false, 7)?
                 } else {
                     0.0
@@ -717,7 +717,7 @@ mod tests {
                     err_wn4 < 6e-3,
                     "wn4 Q{bits} m={m} n={n} k={k} gs={gs}: {err_wn4}"
                 );
-                if m >= 3 && bits != 6 {
+                if m >= 3 && bits != 2 && bits != 6 {
                     assert!(
                         err_sk < 6e-3,
                         "skinny Q{bits} m={m} n={n} k={k} gs={gs}: {err_sk}"
@@ -726,10 +726,10 @@ mod tests {
             }
         }
         // Also verify L=1 FP32 argmax (`var=2`), L=8 MMA argmax (`var=2`), & L=8 skinny argmax (`var=8`).
-        for &bits in &[3u32, 4, 5, 6, 8] {
+        for &bits in &[2u32, 3, 4, 5, 6, 8] {
             let _ = verify_qgemm_parity(1, 256, 256, bits, 64, false, 2)?;
             let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 2)?;
-            if bits != 6 {
+            if bits != 2 && bits != 6 {
                 let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 8)?;
             }
         }

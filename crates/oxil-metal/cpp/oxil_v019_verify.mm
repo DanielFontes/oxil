@@ -304,17 +304,19 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
 }
 
 void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
-  constexpr std::uint32_t L = 16u, H = 256u, NI = 512u, E = 8u, TOPK = 2u, GS = 64u;
+  constexpr std::uint32_t L = 16u, H = 256u, NI = 512u, E = 8u, TOPK = 2u;
   struct Q4MoeP { std::uint32_t L, H, NI, E, topk, has_packed_sg, rt_f16, sh_f16, norm_topk_prob, gu_q4_fast, dn_q4_fast, pad0; };
-  for (std::uint32_t bits : {4u, 8u}) {
+  struct MoeSpec { std::uint32_t br, gr, bs, gs; };
+  for (MoeSpec sp : std::array<MoeSpec, 4>{{{4u, 64u, 4u, 64u}, {8u, 64u, 8u, 64u}, {2u, 64u, 8u, 128u}, {3u, 64u, 8u, 128u}}}) {
+    const std::uint32_t br = sp.br, gr = sp.gr, bs = sp.bs, gs = sp.gs;
     OxilArena arena(dev, 64ULL << 10, 16ULL << 20);
     OxilCommandStream stream(false, /*attach_weights=*/false);
     SharedBump shb;
     const std::uint64_t b_x = std::uint64_t(L) * H * 2u;
-    const std::uint64_t b_gur = std::uint64_t(E) * 2u * NI * (H * bits / 8u), b_gurs = std::uint64_t(E) * 2u * NI * (H / GS) * 2u;
-    const std::uint64_t b_gus = std::uint64_t(2u * NI) * (H * bits / 8u), b_guss = std::uint64_t(2u * NI) * (H / GS) * 2u;
-    const std::uint64_t b_dnr = std::uint64_t(E) * H * (NI * bits / 8u), b_dnrs = std::uint64_t(E) * H * (NI / GS) * 2u;
-    const std::uint64_t b_dns = std::uint64_t(H) * (NI * bits / 8u), b_dnss = std::uint64_t(H) * (NI / GS) * 2u;
+    const std::uint64_t b_gur = std::uint64_t(E) * 2u * NI * (H * br / 8u), b_gurs = std::uint64_t(E) * 2u * NI * (H / gr) * 2u;
+    const std::uint64_t b_gus = std::uint64_t(2u * NI) * (H * bs / 8u), b_guss = std::uint64_t(2u * NI) * (H / gs) * 2u;
+    const std::uint64_t b_dnr = std::uint64_t(E) * H * (NI * br / 8u), b_dnrs = std::uint64_t(E) * H * (NI / gr) * 2u;
+    const std::uint64_t b_dns = std::uint64_t(H) * (NI * bs / 8u), b_dnss = std::uint64_t(H) * (NI / gs) * 2u;
     const std::uint64_t b_act = 288ULL * NI * 2u, b_sl = 288ULL * H * 2u;
 
     const auto o_x = shb.alloc(b_x), o_xmma = shb.alloc(b_x), o_xun = shb.alloc(128u);
@@ -351,7 +353,7 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
     const BufRef x_src = bf16_hw ? arena.shared_ref(o_x, b_x) : arena.shared_ref(o_xmma, b_x);
     const BufRef x_un = bf16_hw ? arena.shared_ref(o_x, b_x) : arena.shared_ref(o_xun, 128u);
     auto enc_gu = [&](const char* fn, std::uint64_t om, std::uint64_t bm, std::uint32_t gz) {
-      stream.set_pipeline(get_q4_moe_pso(fn, false, bits, GS, bits, GS));
+      stream.set_pipeline(get_q4_moe_pso(fn, false, br, gr, bs, gs));
       stream.set_buffer(x_src, 0); stream.set_buffer(x_un, 1);
       stream.set_buffer(arena.shared_ref(o_gur, b_gur), 2); stream.set_buffer(arena.shared_ref(o_gurs, b_gurs), 3);
       stream.set_buffer(arena.shared_ref(o_gurb, b_gurs), 4); stream.set_buffer(arena.shared_ref(o_gus, b_gus), 5);
@@ -361,7 +363,7 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
       stream.dispatch(MTLSizeMake(1, (NI + 15u) / 16u, gz), MTLSizeMake(128, 1, 1));
     };
     auto enc_dn = [&](const char* fn, std::uint64_t om, std::uint64_t bm, std::uint32_t gz) {
-      stream.set_pipeline(get_q4_moe_pso(fn, false, bits, GS, bits, GS));
+      stream.set_pipeline(get_q4_moe_pso(fn, false, br, gr, bs, gs));
       stream.set_buffer(arena.shared_ref(o_act, b_act), 0); stream.set_buffer(arena.shared_ref(o_dnr, b_dnr), 1);
       stream.set_buffer(arena.shared_ref(o_dnrs, b_dnrs), 2); stream.set_buffer(arena.shared_ref(o_dnrb, b_dnrs), 3);
       stream.set_buffer(arena.shared_ref(o_dns, b_dns), 4); stream.set_buffer(arena.shared_ref(o_dnss, b_dnss), 5);
@@ -396,19 +398,20 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
     struct GC { std::uint32_t exp, start, cnt; };
     for (auto gc : std::array<GC, 3>{{{2u, 0u, 5u}, {5u, 5u, 12u}, {0xFFFFFFFFu, 256u, 16u}}}) {
       const bool sh = (gc.exp == 0xFFFFFFFFu);
+      const std::uint32_t bw = sh ? bs : br, gw = sh ? gs : gr;
       for (std::uint32_t m = 0; m < gc.cnt; ++m) {
         const std::uint32_t slot = gc.start + m, tk = sh ? m : si[slot * 2u];
         for (std::uint32_t r = 0; r < NI; r += 7u) {
           const std::uint32_t rb = sh ? 0u : (gc.exp * 2u * NI);
-          const float g = dot_q_bf16(sh ? gus : gur, sh ? guss : gurs, sh ? gusb : gurb, xp + tk * H, rb + r, H, bits, GS);
-          const float u = dot_q_bf16(sh ? gus : gur, sh ? guss : gurs, sh ? gusb : gurb, xp + tk * H, rb + NI + r, H, bits, GS);
+          const float g = dot_q_bf16(sh ? gus : gur, sh ? guss : gurs, sh ? gusb : gurb, xp + tk * H, rb + r, H, bw, gw);
+          const float u = dot_q_bf16(sh ? gus : gur, sh ? guss : gurs, sh ? gusb : gurb, xp + tk * H, rb + NI + r, H, bw, gw);
           const float ref = silu_f32(g) * u;
           const double e = double(bf16_to_f32_v(act_got[slot * NI + r]) - ref);
           d_gu += e * e; r_gu += double(ref) * ref;
         }
         for (std::uint32_t c = 0; c < H; c += 5u) {
           const std::uint32_t rb = sh ? 0u : (gc.exp * H);
-          const float ref = dot_q_bf16(sh ? dns : dnr, sh ? dnss : dnrs, sh ? dnsb : dnrb, act_got + slot * NI, rb + c, NI, bits, GS);
+          const float ref = dot_q_bf16(sh ? dns : dnr, sh ? dnss : dnrs, sh ? dnsb : dnrb, act_got + slot * NI, rb + c, NI, bw, gw);
           const double e = double(bf16_to_f32_v(sl_got[slot * H + c]) - ref);
           d_dn += e * e; r_dn += double(ref) * ref;
         }
@@ -418,7 +421,8 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
     const double rel_dn = std::sqrt(d_dn) / (std::sqrt(r_dn) + 1e-12);
     if (rel_gu >= 6e-3 || rel_dn >= 6e-3) {
       throw std::runtime_error(
-          "Coup2 MoE 3-bucket parity failed (Q" + std::to_string(bits)
+          "Coup2 MoE 3-bucket parity failed (rQ" + std::to_string(br) + "g" + std::to_string(gr)
+          + "/sQ" + std::to_string(bs) + "g" + std::to_string(gs)
           + "): gu=" + std::to_string(rel_gu) + " dn=" + std::to_string(rel_dn));
     }
   }

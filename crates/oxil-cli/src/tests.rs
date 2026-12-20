@@ -250,6 +250,7 @@ fn opencode_connect_and_disconnect_restores_original_user_config() {
     assert!(connected.contains("oxil/Qwen4-35B-A3B-MLX-4bit"));
     assert!(connected.contains("1048576"));
     assert!(connected.contains("Anthropic"));
+    assert!(connected.contains("\"presence_penalty\": 1.5"));
 
     let kilo_path = setup_kilo(&ep);
     assert!(kilo_path.is_ok_and(|p| p.is_file()));
@@ -294,15 +295,24 @@ fn user_config_set_load_unset_and_reset_roundtrip() {
     assert_eq!(crate::user_config::load().reasoning.as_deref(), Some("max"));
     assert!(crate::user_config::cmd_set("reasoning", "high").is_ok());
     assert!(crate::user_config::cmd_set("temperature", "0.85").is_ok());
+    assert!(crate::user_config::cmd_set("presence_penalty", "1.5").is_ok());
+    assert!(crate::user_config::cmd_set("presence_penalty", "5.0").is_err());
     assert!(crate::user_config::cmd_set("kv_quant", "invalid").is_err());
 
     let loaded = crate::user_config::load();
     assert_eq!(loaded.kv_quant.as_deref(), Some("bf16"));
     assert_eq!(loaded.reasoning.as_deref(), Some("high"));
     assert!(loaded.temperature.is_some_and(|t| (t - 0.85).abs() < 1e-5));
+    assert!(
+        loaded
+            .presence_penalty
+            .is_some_and(|p| (p - 1.5).abs() < 1e-5)
+    );
 
     assert!(crate::user_config::cmd_unset("temperature").is_ok());
+    assert!(crate::user_config::cmd_unset("presence_penalty").is_ok());
     assert!(crate::user_config::load().temperature.is_none());
+    assert!(crate::user_config::load().presence_penalty.is_none());
 
     assert!(crate::user_config::cmd_reset().is_ok());
     assert!(!tmp.exists());

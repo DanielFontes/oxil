@@ -56,6 +56,8 @@ pub struct ServerConfig {
     pub default_top_p: Option<f32>,
     /// Optional default `top_k` override.
     pub default_top_k: Option<usize>,
+    /// Optional default `presence_penalty` override.
+    pub default_presence_penalty: Option<f32>,
 }
 
 impl ServerConfig {
@@ -144,6 +146,9 @@ impl ServerConfig {
         let default_top_k = env_str("OXIL_DEFAULT_TOP_K")
             .and_then(|s| s.parse().ok())
             .or(saved.top_k);
+        let default_presence_penalty = env_str("OXIL_DEFAULT_PRESENCE_PENALTY")
+            .and_then(|s| s.parse().ok())
+            .or(saved.presence_penalty);
         Self {
             host,
             port,
@@ -164,6 +169,7 @@ impl ServerConfig {
             default_temperature,
             default_top_p,
             default_top_k,
+            default_presence_penalty,
         }
     }
 
@@ -498,6 +504,9 @@ pub(crate) fn build_server_args(
     if let Some(k) = cfg.default_top_k {
         args.extend(["--default-top-k".to_owned(), k.to_string()]);
     }
+    if let Some(pp) = cfg.default_presence_penalty {
+        args.extend(["--default-presence-penalty".to_owned(), pp.to_string()]);
+    }
     args.extend(extra_args.iter().cloned());
     Ok(args)
 }
@@ -563,6 +572,14 @@ mod tests {
                 .filter(|a| a.as_str() == "--ssd-cache-dir")
                 .count(),
             1
+        );
+
+        cfg.default_presence_penalty = Some(1.5);
+        let args_pp = build_server_args(&cfg, &[]).unwrap_or_default();
+        assert!(
+            args_pp
+                .windows(2)
+                .any(|w| w == ["--default-presence-penalty", "1.5"])
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -256,7 +256,7 @@ fn build_ai_sdk_model_entry(ep: &ServerEndpoint) -> Value {
         })
     } else {
         json!({
-            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
+            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20, "presence_penalty": 1.5 },
             "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
             "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
             "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }

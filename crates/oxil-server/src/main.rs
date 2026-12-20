@@ -142,11 +142,11 @@ struct Cli {
     #[arg(long)]
     default_top_k: Option<usize>,
 
-    /// Default `presence_penalty` when requests omit `presence_penalty` (default: 0.0).
+    /// Default `presence_penalty` when requests omit `presence_penalty` (default: Qwen4 official 0.0 thinking / 1.5 direct).
     #[arg(long, allow_hyphen_values = true)]
     default_presence_penalty: Option<f32>,
 
-    /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags.
+    /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags (default: high).
     #[arg(long)]
     default_reasoning: Option<String>,
 
@@ -461,6 +461,23 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
 
     let defaults = build_server_defaults(&cli);
+    info!(
+        default_reasoning = defaults
+            .reasoning_effort
+            .map_or("high (official default)", |e| {
+                match e {
+                    ReasoningEffort::Off => "off",
+                    ReasoningEffort::Low => "low",
+                    ReasoningEffort::High => "high",
+                    ReasoningEffort::XHigh => "xhigh",
+                }
+            }),
+        default_presence_penalty = defaults.presence_penalty.map_or_else(
+            || "auto (0.0 think / 1.5 direct)".to_owned(),
+            |v| format!("{v:.2}")
+        ),
+        "configured sampling & reasoning defaults"
+    );
 
     let state = Arc::new(AppState {
         model_dir: oxil_models::split_fitq_file_path(&model_root)

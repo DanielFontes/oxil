@@ -26,9 +26,12 @@ use crate::sse::unix_timestamp_secs;
 
 /// Default sampling and reasoning presets applied when a client omits optional fields.
 ///
-/// When left unset (`None`), `oxil-server` applies the official `Qwen4-35B-A3B` sampling presets
-/// (`temperature=1.0, top_p=0.95, top_k=20` with thinking enabled; `0.7 / 0.8 / 20` without),
-/// avoiding greedy repetition loops while still honoring explicit client `temperature: 0.0`.
+/// When left unset (`None`), `oxil-server` applies the official provider presets:
+/// - `reasoning_effort = High` (matching `Qwen4` `encoding_qwen4.py` and `Mistral 5` defaults)
+/// - `Qwen4` Thinking (`effort != Off`): `temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0`
+/// - `Qwen4` Non-Thinking (`effort == Off`, `temp > 0`): `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`
+///   (official `Qwen4` setting preventing repetition loops in direct/agentic mode), while still
+///   honoring explicit client `temperature: 0.0` (greedy) and explicit `presence_penalty: 0.0`.
 #[derive(Debug, Clone, Default)]
 pub struct ServerDefaults {
     /// Optional default sampling temperature override.
@@ -37,9 +40,9 @@ pub struct ServerDefaults {
     pub top_p: Option<f32>,
     /// Optional default `top_k` override.
     pub top_k: Option<usize>,
-    /// Optional default `presence_penalty` override (`0.0` when unset).
+    /// Optional default `presence_penalty` override (`0.0` thinking / `1.5` non-thinking when unset).
     pub presence_penalty: Option<f32>,
-    /// Optional default reasoning effort when client sends neither `enable_thinking` nor `reasoning_effort`.
+    /// Optional default reasoning effort when client sends neither `enable_thinking` nor `reasoning_effort` (`High` when unset).
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -52,7 +55,7 @@ impl ServerDefaults {
         req_effort: Option<ReasoningEffort>,
     ) -> ReasoningEffort {
         match (enable_thinking, req_effort) {
-            (None, None) => self.reasoning_effort.unwrap_or(ReasoningEffort::Off),
+            (None, None) => self.reasoning_effort.unwrap_or(ReasoningEffort::High),
             (Some(true), None) => self
                 .reasoning_effort
                 .filter(|&e| e != ReasoningEffort::Off)
@@ -77,12 +80,18 @@ impl ServerDefaults {
         let thinking = effort != ReasoningEffort::Off;
         let qwen_temp = if thinking { 1.0 } else { 0.7 };
         let qwen_top_p = if thinking { 0.95 } else { 0.8 };
+        let resolved_temp = temperature.or(self.temperature).unwrap_or(qwen_temp);
+        let qwen_penalty = if !thinking && resolved_temp > 0.0 {
+            1.5
+        } else {
+            0.0
+        };
         let penalty = presence_penalty
             .filter(|v| v.is_finite())
             .or_else(|| self.presence_penalty.filter(|v| v.is_finite()))
-            .unwrap_or(0.0);
+            .unwrap_or(qwen_penalty);
         oxil_engine::SamplingParams {
-            temperature: temperature.or(self.temperature).unwrap_or(qwen_temp),
+            temperature: resolved_temp,
             top_p: top_p.or(self.top_p).unwrap_or(qwen_top_p),
             top_k: top_k.or(self.top_k).unwrap_or(20),
             seed,

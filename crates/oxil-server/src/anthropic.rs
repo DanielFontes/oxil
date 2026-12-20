@@ -174,7 +174,7 @@ pub(crate) fn resolve_anthropic_effort(
     let Some(th) = thinking else {
         return explicit_effort
             .or(default_effort)
-            .unwrap_or(ReasoningEffort::Off);
+            .unwrap_or(ReasoningEffort::High);
     };
     if th.budget_tokens == Some(0)
         || !matches!(

@@ -269,6 +269,7 @@ oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB)
 > - **Verified Quality Evals + Shareable Mac Leaderboard**: Run `oxil bench --eval` (4 deterministic code/math/tool/NIAH gates with SHA-256 output proof) and opt-in `--share` to [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard) (`--dry-run` previews exact JSON; zero paths or PII).
 > - **User-Facing `oxil quantize` CLI**: Quantize local Mistral 5 / Qwen4 checkpoints directly on Apple Silicon Metal 4 GPU (`oxil quantize --preset m5-q2.5-fitq` / `m5-q3-mixed`, `--dry-run` supported).
 > - **Wave 4C/4E Metal 4 Speedups**: Coalesced 64-key/TG DSA indexer + 8-head MQA split-K cut Mistral 5 128K Turn-2 latency by `-41.6%` (`596 -> 348 ms`) and boosted 128K decode by `+24%` (`43.0 -> 53.2 tok/s`), while `BQ=64` prefill attention + boot warmup cut Universal Cold TTFT by `4.0–4.3x`.
+> - **Official Provider Sampling & Reasoning Defaults (Qwen4 Loop Fix)**: When clients omit thinking/sampling parameters (e.g. Hermes, Cline, Aider, OpenCode default), OXIL now matches official provider defaults out of the box (`reasoning_effort=high` for Qwen4 & Mistral 5; `generation_config.json` for Universal), and automatically applies Qwen4's official Non-Thinking **`presence_penalty=1.5`** (`temp=0.7, top_p=0.8, top_k=20`) whenever thinking is turned off (`enable_thinking: false` / `reasoning_effort: "off"` / `oxil config set reasoning off`) to prevent repetition & tool-read loops. Explicit `temperature: 0.0` (greedy) and explicit `presence_penalty: 0.0` are always honored verbatim.
 
 *(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
@@ -298,10 +299,11 @@ oxil stop                     # graceful shutdown + NVMe SSD cache flush
 
 ### 3. Inspect & customize defaults (`oxil config`)
 
-When an API client omits sampling fields (common in Claude Code, OpenWork, and chat UIs), `oxil-server` automatically applies the official architecture defaults instead of greedy decoding:
-- **Qwen4**: `temperature=1.0, top_p=0.95, top_k=20` with thinking enabled, and `temperature=0.7, top_p=0.8, top_k=20` when thinking is off.
+When an API client omits reasoning or sampling fields (common in Hermes, Cline, Claude Code, OpenWork, and chat UIs), `oxil-server` automatically applies the official architecture defaults instead of greedy or unpenalized non-thinking decoding:
+- **Qwen4**: `reasoning_effort=high`, `temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0` by default (official Thinking Mode); when thinking is explicitly disabled (`enable_thinking: false`, `reasoning_effort: "off"`, or `oxil config set reasoning off`), OXIL automatically applies Qwen4's official Non-Thinking preset **`temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`** to eliminate repetition and tool-read loops.
 - **Mistral 5 Nano**: `reasoning_effort=high`, `temperature=1.0, top_p=1.0, min_p=0.005, top_k=0` (and clean `[THINK][/THINK]` when `enable_thinking: false` / `reasoning_effort: "off"`).
-- Passing an explicit `"temperature": 0.0` in a request (e.g., deterministic benchmarks) is always honored.
+- **Universal (`Muse Glimmer 1.5`, `Qwen3`, etc.)**: `reasoning_effort=high` + checkpoint `generation_config.json` sampling defaults.
+- Passing an explicit `"temperature": 0.0` (deterministic benchmarks) or an explicit `"presence_penalty": 0.0` in a request is always honored verbatim.
 
 Persist your preferred model path, cache budget, or sampling defaults in `~/.config/oxil/config.json` (precedence: CLI flags > `OXIL_*` env > `config.json` > auto defaults):
 
@@ -311,7 +313,8 @@ oxil config set model_dir ~/models/Qwen4-35B-A3B-MLX-4bit
 oxil config set ple_offload auto           # auto (mmap <= 40 GB, ram > 40 GB) | ram | mmap
 oxil config set vision auto                # auto/lazy (-893 MB at boot, loads on first image) | eager | off
 oxil config set no_mtp true                # optional: DFlash2-only mode (-0.5..1.6 GiB RAM, peak code speed)
-oxil config set reasoning high             # off | low | medium | high | xhigh | max
+oxil config set reasoning off              # default: high; `off` auto-applies Qwen4 presence_penalty=1.5
+oxil config set presence_penalty 1.5       # override default presence_penalty (range: -2.0..2.0)
 oxil config set kv_quant tq4               # tq4 | bf16
 oxil config set ssd_max_gb 64              # NVMe cache cap
 oxil config set check_updates true         # optional: opt-in daily GitHub Releases check (offline by default)
@@ -398,7 +401,7 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
           "reasoning": true,
           "limit": { "context": 1048576, "output": 65536 },
           "variants": {
-            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
+            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20, "presence_penalty": 1.5 },
             "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
             "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
             "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }

@@ -74,6 +74,9 @@ pub struct UserConfig {
     /// Default `top_k` override (`None` = Qwen4 official `20`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<usize>,
+    /// Default `presence_penalty` override (`None` = Qwen4 official `0.0` think / `1.5` direct).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
     /// Opt-in daily GitHub Releases check in interactive `oxil` CLI commands (default: `false` / offline).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
@@ -262,7 +265,7 @@ fn build_sampling_rows(
     let reason = active
         .default_reasoning
         .clone()
-        .unwrap_or_else(|| "off (client-controlled)".to_owned());
+        .unwrap_or_else(|| "high (official default; client-controlled)".to_owned());
     let temp = active.default_temperature.map_or_else(
         || "auto (Qwen4: 1.0 think / 0.7 direct)".to_owned(),
         |v| format!("{v:.2}"),
@@ -274,6 +277,10 @@ fn build_sampling_rows(
     let top_k = active
         .default_top_k
         .map_or_else(|| "auto (Qwen4: 20)".to_owned(), |v| v.to_string());
+    let presence_penalty = active.default_presence_penalty.map_or_else(
+        || "auto (Qwen4: 0.0 think / 1.5 direct)".to_owned(),
+        |v| format!("{v:.2}"),
+    );
     vec![
         (
             "reasoning",
@@ -294,6 +301,14 @@ fn build_sampling_rows(
             "top_k",
             top_k,
             src("OXIL_DEFAULT_TOP_K", file_cfg.top_k.is_some()),
+        ),
+        (
+            "presence_penalty",
+            presence_penalty,
+            src(
+                "OXIL_DEFAULT_PRESENCE_PENALTY",
+                file_cfg.presence_penalty.is_some(),
+            ),
         ),
     ]
 }
@@ -360,6 +375,13 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
             cfg.top_p = Some(v);
         }
         "top_k" => cfg.top_k = Some(parse_num(value, "top_k")?),
+        "presence_penalty" => {
+            let v: f32 = parse_num(value, "presence_penalty")?;
+            if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+                return Err("presence_penalty must be in [-2.0, 2.0]".to_owned());
+            }
+            cfg.presence_penalty = Some(v);
+        }
         "check_updates" => cfg.check_updates = Some(parse_bool(value)?),
         _ => {
             return Err(format!(
@@ -369,6 +391,13 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
     }
     save(&cfg)?;
     println!("Saved {k} = {value} in {}", config_path().display());
+    if k == "reasoning" && cfg.reasoning.as_deref() == Some("off") && cfg.presence_penalty.is_none()
+    {
+        println!(
+            "Note: Qwen4 non-thinking mode automatically applies presence_penalty = 1.5 \
+             (official Qwen4 default to prevent repetition loops). Override via `oxil config set presence_penalty <val>`."
+        );
+    }
     Ok(())
 }
 
@@ -396,6 +425,7 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "temperature" => cfg.temperature = None,
         "top_p" => cfg.top_p = None,
         "top_k" => cfg.top_k = None,
+        "presence_penalty" => cfg.presence_penalty = None,
         "check_updates" => cfg.check_updates = None,
         _ => {
             return Err(format!(
