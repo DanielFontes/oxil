@@ -102,7 +102,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     println!("\n  Base models (Universal Metal 4 — Muse Glimmer / Llama / Qwen3 / Gemma3):");
     if univ_paths.is_empty() {
         println!(
-            "    (none found — 32+ GB: `oxil models pull glimmer-1.5` for Meta Muse Glimmer 1.5 30B + DFlash2)"
+            "    (none found — 32+ GB: `oxil models pull glimmer-1.5`, 8-18 GB: `oxil models pull qwen3-4b`)"
         );
     } else {
         println!(
@@ -141,7 +141,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
         "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
     );
     println!(
-        "Universal Metal 4: `glimmer-1.5` (Meta Muse Glimmer 1.5 30B + DFlash2, 32+ GB) | `glimmer-dflash2`"
+        "Universal Metal 4: `glimmer-1.5` (Meta Muse Glimmer 1.5 30B + DFlash2, 24+ GB) | `qwen3-4b` (2.8 GiB, 8+ GB) | `glimmer-dflash2`"
     );
     println!(
         "Opt-in trellis (oQh v2 / FITQ v1.0): `oxil models pull qwen4-oq3h|qwen4-oq2.5h|qwen4-oq4h|qwen4-fitq-4bpw`"
@@ -480,6 +480,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         "glimmer-dflash2" | "glimmer-dflash" | "muse-glimmer-dflash2" => {
             "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
         }
+        "qwen3-4b" | "qwen3" | "qwen3-4b-4bit" => "mlx-community/Qwen3-4B-4bit",
         "transcribe-nano" | "cohere-transcribe" | "cohere-transcribe-2-nano" | "asr" => {
             "CohereLabs/cohere-transcribe-2.0-nano"
         }
@@ -493,7 +494,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 

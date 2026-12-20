@@ -162,4 +162,14 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
     assert!(!should_bundle_dflash(&r_gl, &f_gl, false, Some(24), false));
     let (r_gdf, _) = resolve_pull_spec("glimmer-dflash2").unwrap_or_default();
     assert_eq!(r_gdf, "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit");
+    let (r_q3_4b, f_q3_4b) = resolve_pull_spec("qwen3-4b").unwrap_or_default();
+    assert_eq!(r_q3_4b, "mlx-community/Qwen3-4B-4bit");
+    assert_eq!(f_q3_4b, "Qwen3-4B-4bit");
+    assert!(!should_bundle_dflash(
+        &r_q3_4b,
+        &f_q3_4b,
+        false,
+        Some(16),
+        false
+    ));
 }

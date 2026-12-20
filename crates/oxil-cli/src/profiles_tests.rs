@@ -112,7 +112,7 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
     assert!(table_24.contains("qwen4-oq2.5e"));
     assert!(!table_24.contains("qwen4-3bit-text"));
     assert!(!table_24.contains("qwen4-oq3e"));
-    assert!(table_24.contains("Planned for v0.2"));
+    assert!(table_24.contains("glimmer-1.5") && table_24.contains("qwen3-4b"));
 
     let table_128 = render_memory_advisor(128, "Apple M3 Ultra");
     assert!(table_128.contains("studio (96+ GB)"));
@@ -120,7 +120,7 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
 
     let table_16 = render_memory_advisor(16, "Apple M3");
     assert!(table_16.contains("edge (< 24 GB)"));
-    assert!(table_16.contains("v0.2"));
+    assert!(table_16.contains("qwen3-4b"));
 
     // Verify every ASCII border & cell row across all 6 tiers has identical exact width
     // and never recommends uncensored / abliterated fine-tunes.
@@ -180,20 +180,22 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     assert_eq!(parse_choice_input(2, "3\n", &valid), Ok(3));
     assert!(parse_choice_input(4, "abc\n", &valid).is_err());
 
-    // All 3 Balanced choices (Swift 4-bit, oQ3e, oQ2.5e) are ready today;
-    // Choice 3 is planned v0.2 on Compact (smaller models under 15.3 GiB guard).
+    // All Compact (24 GB) & Limited (8-18 GB) options are selectable in v0.2.0.
     assert!(select_profile_option(HardwareTier::Balanced.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
     assert!(select_profile_option(HardwareTier::Compact.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
-    let compact_3_err = select_profile_option(HardwareTier::Compact.options(), 3)
+    assert!(select_profile_option(HardwareTier::Compact.options(), 3).is_ok());
+    assert!(select_profile_option(HardwareTier::Compact.options(), 4).is_ok());
+    assert!(select_profile_option(HardwareTier::Limited.options(), 1).is_ok());
+    // Non-selectable placeholder option still returns a clear error naming only ready choices.
+    let mut mock_opts = HardwareTier::Compact.options()[..3].to_vec();
+    mock_opts[2].selectable = false;
+    let unavail = select_profile_option(&mock_opts, 3)
         .err()
         .unwrap_or_default();
-    assert!(
-        compact_3_err.contains("--choice 1 or --choice 2") && !compact_3_err.contains("--choice 3"),
-        "Compact option 3 error must suggest only ready choices 1/2, got: {compact_3_err}"
-    );
+    assert!(unavail.contains("--choice 1 or --choice 2") && !unavail.contains("--choice 3"));
     // Verify Compact choice 1 enables DFlash2 and choice 2 disables DFlash2 in UserConfig.
     let mut cfg = user_config::UserConfig::default();
     if let Ok(opt2) = select_profile_option(HardwareTier::Compact.options(), 2) {

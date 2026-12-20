@@ -46,8 +46,10 @@ pub struct QuantizeOpts {
 /// Parses `--preset` into a validated [`QuantPreset`].
 pub fn parse_preset(raw: &str) -> Result<QuantPreset, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "48gb" | "q2.5" | "q2.5-fitq" | "fitq-48gb" => Ok(QuantPreset::Fitq48Gb),
-        "q3" | "q3-mixed" | "64gb" => Ok(QuantPreset::Q3Mixed),
+        "48gb" | "q2.5" | "q2.5-fitq" | "fitq-48gb" | "m5-q2.5-fitq" | "fitq-2.5" => {
+            Ok(QuantPreset::Fitq48Gb)
+        }
+        "q3" | "q3-mixed" | "64gb" | "m5-q3-mixed" => Ok(QuantPreset::Q3Mixed),
         "fitq" | "trellis" | "custom" => Ok(QuantPreset::FitqCustom),
         other => Err(format!(
             "unknown --preset '{other}'. Use `48gb` (FITQ+LDLQ ~35 GiB), `q3` (Q3-Mixed ~44 GiB), or `fitq` (custom --code)."
@@ -271,7 +273,10 @@ mod tests {
     fn preset_and_code_parsers_cover_aliases() {
         assert_eq!(parse_preset("48gb"), Ok(QuantPreset::Fitq48Gb));
         assert_eq!(parse_preset("q2.5-fitq"), Ok(QuantPreset::Fitq48Gb));
+        assert_eq!(parse_preset("m5-q2.5-fitq"), Ok(QuantPreset::Fitq48Gb));
+        assert_eq!(parse_preset("fitq-2.5"), Ok(QuantPreset::Fitq48Gb));
         assert_eq!(parse_preset("q3"), Ok(QuantPreset::Q3Mixed));
+        assert_eq!(parse_preset("m5-q3-mixed"), Ok(QuantPreset::Q3Mixed));
         assert_eq!(parse_preset("fitq"), Ok(QuantPreset::FitqCustom));
         assert!(parse_preset("bogus").is_err());
 

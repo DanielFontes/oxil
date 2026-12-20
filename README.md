@@ -267,7 +267,7 @@ oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB)
 > - **Universal Direct Metal 4 Engine**: Run **`Meta Muse Glimmer 1.5 30B + DFlash2`** (`13.6 GiB`, `31.6–42.1 tok/s`, `110K+` `TQ4`) and **`Qwen3-4B`** (`2.8 GiB`, `71–73 tok/s`, `313 tok/s` prefill) natively in Pure Rust + Direct Metal 4 with zero `libmlx`.
 > - **Native Metal 4 Audio & Video-with-Audio (`Cohere Transcribe 2.0 Nano`, `912 MB`)**: Local `0.00% WER` (EN/FR) transcription with `0 MiB` idle RAM, automatically paired with `video_url` frame extraction and `input_audio` across Qwen4, Mistral 5, and Muse Glimmer.
 > - **Verified Quality Evals + Shareable Mac Leaderboard**: Run `oxil bench --eval` (4 deterministic code/math/tool/NIAH gates with SHA-256 output proof) and opt-in `--share` to [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard) (`--dry-run` previews exact JSON; zero paths or PII).
-> - **User-Facing `oxil quantize` CLI**: Quantize local Mistral 5 / Qwen4 checkpoints directly on Apple Silicon Metal 4 GPU (`oxil quantize --preset m5-q2.5-fitq` / `m5-q3-mixed`, `--dry-run` supported).
+> - **User-Facing `oxil quantize` CLI**: Quantize local Mistral 5 / Qwen4 checkpoints directly on Apple Silicon Metal 4 GPU (`oxil quantize <INPUT> <OUTPUT> --preset 48gb` / `q3`, `--dry-run` supported).
 > - **Wave 4C/4E Metal 4 Speedups**: Coalesced 64-key/TG DSA indexer + 8-head MQA split-K cut Mistral 5 128K Turn-2 latency by `-41.6%` (`596 -> 348 ms`) and boosted 128K decode by `+24%` (`43.0 -> 53.2 tok/s`), while `BQ=64` prefill attention + boot warmup cut Universal Cold TTFT by `4.0–4.3x`.
 > - **Official Provider Sampling & Reasoning Defaults (Qwen4 Loop Fix)**: When clients omit thinking/sampling parameters (e.g. Hermes, Cline, Aider, OpenCode default), OXIL now matches official provider defaults out of the box (`reasoning_effort=high` for Qwen4 & Mistral 5; `generation_config.json` for Universal), and automatically applies Qwen4's official Non-Thinking **`presence_penalty=1.5`** (`temp=0.7, top_p=0.8, top_k=20`) whenever thinking is turned off (`enable_thinking: false` / `reasoning_effort: "off"` / `oxil config set reasoning off`) to prevent repetition & tool-read loops. Explicit `temperature: 0.0` (greedy) and explicit `presence_penalty: 0.0` are always honored verbatim.
 
@@ -291,7 +291,7 @@ oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
 oxil bench --eval --share     # speed + 4 verified quality gates + opt-in oxil.dev/leaderboard submit
 oxil bench --long             # adaptive 32K-256K TQ4 long-context + NIAH + HotSession card (or --context 128k)
-oxil quantize --dry-run       # Metal 4 GPU FITQ+LDLQ / Q3-Mixed quantizer CLI
+oxil quantize <in> <out> --dry-run # Metal 4 GPU FITQ+LDLQ (`48gb`) / Q3-Mixed (`q3`) quantizer CLI
 oxil stats                    # TTFT, decode tok/s, hot-session hit rate
 oxil upgrade                  # check GitHub Releases & upgrade Homebrew install (restarts server)
 oxil stop                     # graceful shutdown + NVMe SSD cache flush
