@@ -123,7 +123,9 @@ fn fitq_moe_decode_and_prefill_homogeneous_and_mixed_zero_ulp_l8()
 
     for &is_mixed in &[false, true] {
         let codes: Vec<TrellisCode> = if is_mixed {
-            (0..ne).map(|e| TrellisCode::ALL[e % 7]).collect()
+            (0..ne)
+                .map(|e| TrellisCode::ALL[e % TrellisCode::ALL.len()])
+                .collect()
         } else {
             vec![TrellisCode::T3p5; ne]
         };

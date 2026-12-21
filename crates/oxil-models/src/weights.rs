@@ -16,6 +16,7 @@ use crate::fitq::{
     TrellisSwitchLinear, TrellisWarmupSig, deduce_oqh_v2_spec, validate_no_oqh_v1_keys,
 };
 use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
+use crate::mmap_vq::MmapVqTable;
 use crate::mmap_weights::MmapQuantizedTable;
 pub use crate::weights_embed::EmbeddingWeights;
 pub use crate::weights_fuse::SwitchLinearWeights;
@@ -499,6 +500,25 @@ impl WeightStore {
             .with_preserve_f16(self.native_f16))
     }
 
+    /// Opens a zero-copy mmap Vector-Quantized (`VQ`) 2D embedding shard (`vq_codes`, `vq_codebook`).
+    pub fn open_mmap_vq_table(&mut self, prefix: &str) -> Result<MmapVqTable, ModelError> {
+        let codes = self.open_mmap_view_2d(&format!("{prefix}.vq_codes"))?;
+        let sc_key = format!("{prefix}.vq_scales");
+        let scales = self
+            .contains(&sc_key)
+            .then(|| self.open_mmap_view_2d(&sc_key))
+            .transpose()?;
+        let cb_key = format!("{prefix}.vq_codebook");
+        let f16 = self.native_f16;
+        let shard = self.open_mmap_shard_for_key(&cb_key)?;
+        let shape = shard
+            .meta(&cb_key)
+            .ok_or_else(|| ModelError::MissingWeight(cb_key.clone()))?
+            .shape
+            .clone();
+        MmapVqTable::from_raw_codebook(codes, scales, shard.tensor_bytes(&cb_key)?, &shape, f16)
+    }
+
     fn open_mmap_shard_for_key(&mut self, key: &str) -> Result<&SafetensorsMmap, ModelError> {
         let shard_name = self
             .weight_map
@@ -762,20 +782,15 @@ impl LinearWeights {
     }
 }
 
-/// Detects `mlx-lm` pre-sanitized Qwen4 checkpoints (`model.layers.*`, per-head PLE tables,
-/// pre-fused `input_mix_weight_down`) where `1.0 + w` is already folded into the 8 zero-centered
-/// RMSNorm tensors.
+/// Detects `mlx-lm` pre-sanitized Qwen4 checkpoints (`model.layers.*`) with pre-folded RMSNorms.
 pub(crate) fn detect_pre_folded_norms(weight_map: &HashMap<String, String>) -> bool {
-    let has_qwen4_hc = weight_map
+    weight_map
         .keys()
-        .any(|k| k.ends_with(".attn_hyper_connection.hc_norm.weight"));
-    if !has_qwen4_hc {
-        return false;
-    }
-    !weight_map.keys().any(|k| {
-        k.starts_with("language_model.")
-            || k.starts_with("model.language_model.")
-            || k.contains(".ngram_embedding.shards.")
-            || k.ends_with(".block_inject_weight.weight")
-    })
+        .any(|k| k.ends_with(".attn_hyper_connection.hc_norm.weight"))
+        && !weight_map.keys().any(|k| {
+            k.starts_with("language_model.")
+                || k.starts_with("model.language_model.")
+                || k.contains(".ngram_embedding.shards.")
+                || k.ends_with(".block_inject_weight.weight")
+        })
 }

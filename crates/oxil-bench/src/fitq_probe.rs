@@ -285,7 +285,12 @@ pub fn run_fitq_probe(
         let w_refs: Vec<&[f32]> = w1_mats.iter().map(Vec::as_slice).collect();
         let o_refs: Vec<&[u8]> = souts.iter().map(Vec::as_slice).collect();
 
-        for code in [TrellisCode::T2, TrellisCode::T2p5] {
+        let ab_codes = if target_trunk_gib <= 25.5 {
+            [TrellisCode::T1p5, TrellisCode::T2]
+        } else {
+            [TrellisCode::T2, TrellisCode::T2p5]
+        };
+        for code in ab_codes {
             // Baseline FITQ (H = I) with both F16 and F32 row scales
             let mut b16_db = 0.0_f64;
             let mut b32_db = 0.0_f64;
@@ -379,7 +384,7 @@ pub fn run_fitq_probe(
                 ldlq_r_dbs[di] = sum_r / nf;
                 let delta = ldlq_dbs[di] - b32_db;
                 damp_votes[di] += delta;
-                if code == TrellisCode::T2 {
+                if code == ab_codes[0] {
                     gain_t2_by_damp[di] += delta;
                 } else {
                     gain_t2p5_by_damp[di] += delta;
@@ -390,7 +395,7 @@ pub fn run_fitq_probe(
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .unwrap_or((1, &ldlq_dbs[1]));
-            if code == TrellisCode::T2 {
+            if code == ab_codes[0] {
                 gain_t2_n += 1;
             } else {
                 gain_t2p5_n += 1;
@@ -455,6 +460,18 @@ pub fn run_fitq_probe(
         let h_rot = rotate_hessian_in(&blk.h_w1, d_lat, rot_in_w1, &sin_w1)?;
         let plan = compute_block16_ldlt(&h_rot, d_lat, recommended_damp)?;
 
+        let ultra_mode = target_trunk_gib <= 25.5;
+        let (w1_lo, w1_hi) = if ultra_mode {
+            (TrellisCode::T1p5, TrellisCode::T2)
+        } else {
+            (TrellisCode::T2, TrellisCode::T2p5)
+        };
+        let (w2_lo, w2_hi) = if ultra_mode {
+            (TrellisCode::T2, TrellisCode::T2p5)
+        } else {
+            (TrellisCode::T2p5, TrellisCode::T3)
+        };
+
         let mut w1_t2_err = 0.0_f64;
         let mut w1_t2p5_err = 0.0_f64;
         let mut w2_t2p5_err = 0.0_f64;
@@ -475,10 +492,7 @@ pub fn run_fitq_probe(
                 .collect();
             let y_true = matmul_x_wt(&mid_true, n_eval, &w2, d_lat, d_int)?;
 
-            for (code, acc) in [
-                (TrellisCode::T2, &mut w1_t2_err),
-                (TrellisCode::T2p5, &mut w1_t2p5_err),
-            ] {
+            for (code, acc) in [(w1_lo, &mut w1_t2_err), (w1_hi, &mut w1_t2p5_err)] {
                 let enc = if recommended_use_ldlq {
                     encode_batch_packed_ldlq(
                         &[w1.as_slice()],
@@ -520,10 +534,7 @@ pub fn run_fitq_probe(
                 *acc += r2s * rel_err_l2(&y_true, &y_q);
             }
 
-            for (code, acc) in [
-                (TrellisCode::T2p5, &mut w2_t2p5_err),
-                (TrellisCode::T3, &mut w2_t3_err),
-            ] {
+            for (code, acc) in [(w2_lo, &mut w2_t2p5_err), (w2_hi, &mut w2_t3_err)] {
                 let enc = encode_packed_matrix(
                     &w2,
                     d_lat,
@@ -554,8 +565,8 @@ pub fn run_fitq_probe(
         layer_specs.push(M5LayerFitqSpec {
             block_idx: blk.block_idx,
             mixer_sublayer: sub,
-            w1_code: "t2".to_owned(),
-            w2_code: "t2p5".to_owned(),
+            w1_code: w1_lo.as_str().to_owned(),
+            w2_code: w2_lo.as_str().to_owned(),
             routed_to_stream_rms: r2s,
             w1_err_t2: w1_t2_err,
             w1_err_t2p5: w1_t2p5_err,
@@ -565,16 +576,27 @@ pub fn run_fitq_probe(
     }
 
     // ── PART 3: Exact Marginal-Rate-Distortion Knapsack to fit `target_trunk_gib` ──
+    let ultra_mode = target_trunk_gib <= 25.5;
     let gib = 1024.0_f64 * 1024.0 * 1024.0;
-    let non_expert_trunk_gib = 2.88_f64;
-    let final_shard_gib = 3.17_f64;
+    let non_expert_trunk_gib = if ultra_mode { 3.44_f64 } else { 2.88_f64 };
+    let final_shard_gib = if ultra_mode { 1.26_f64 } else { 3.17_f64 };
     let tiles_per_mat = (d_int / 16) * (d_lat / 16);
-    let w1_t2_bytes = tiles_per_mat * TrellisCode::T2.tile_words() * 4
-        + d_int * 4
-        + (d_lat / 32 + d_int / 32) * 4;
-    let w2_t2p5_bytes = tiles_per_mat * TrellisCode::T2p5.tile_words() * 4
-        + d_lat * 4
-        + (d_int / 32 + d_lat / 32) * 4;
+    let w1_base_code = if ultra_mode {
+        TrellisCode::T1p5
+    } else {
+        TrellisCode::T2
+    };
+    let w2_base_code = if ultra_mode {
+        TrellisCode::T2
+    } else {
+        TrellisCode::T2p5
+    };
+    let w1_up_str = if ultra_mode { "t2" } else { "t2p5" };
+    let w2_up_str = if ultra_mode { "t2p5" } else { "t3" };
+    let w1_t2_bytes =
+        tiles_per_mat * w1_base_code.tile_words() * 4 + d_int * 4 + (d_lat / 32 + d_int / 32) * 4;
+    let w2_t2p5_bytes =
+        tiles_per_mat * w2_base_code.tile_words() * 4 + d_lat * 4 + (d_int / 32 + d_lat / 32) * 4;
     let base_experts_gib =
         (layer_specs.len() * cfg.moe_num_experts * (w1_t2_bytes + w2_t2p5_bytes)) as f64 / gib;
     let step_gib = (cfg.moe_num_experts * tiles_per_mat * 16) as f64 / gib;
@@ -595,15 +617,16 @@ pub fn run_fitq_probe(
             break;
         }
         if is_w1 {
-            "t2p5".clone_into(&mut layer_specs[idx].w1_code);
+            w1_up_str.clone_into(&mut layer_specs[idx].w1_code);
         } else {
-            "t3".clone_into(&mut layer_specs[idx].w2_code);
+            w2_up_str.clone_into(&mut layer_specs[idx].w2_code);
         }
         trunk_gib += step_gib;
         upgrades += 1;
     }
 
-    let avg_bpw = 2.25 + (upgrades as f64 / (layer_specs.len().max(1) * 2) as f64) * 0.5;
+    let base_bpw = if ultra_mode { 1.75 } else { 2.25 };
+    let avg_bpw = base_bpw + (upgrades as f64 / (layer_specs.len().max(1) * 2) as f64) * 0.5;
     let profile = M5FitqProfile {
         target_trunk_gib,
         estimated_trunk_gib: trunk_gib,

@@ -44,7 +44,7 @@ impl FitqEffort {
             (Self::Fast, _)
             | (Self::Standard, TrellisCode::T2p5)
             | (Self::High, TrellisCode::T3) => 16,
-            (Self::Standard, TrellisCode::T3p5) | (Self::High, _) => 64,
+            (Self::Standard, TrellisCode::T1p5 | TrellisCode::T3p5) | (Self::High, _) => 64,
             (Self::Standard, _) => 32,
         }
     }

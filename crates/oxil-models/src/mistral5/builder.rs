@@ -45,15 +45,75 @@ fn loc_to_ref(loc: &M5TensorLoc) -> Result<M5TensorRef, ModelError> {
 /// - `format = 0`: BF16 (`<prefix>.weight`)
 /// - `format = 1`: pre-packed FP8 E4M3 (`<prefix>.weight` U8/F8_E4M3 + `<prefix>.weight_scale` U8)
 /// - `format = 2`: BF16 + FP32 `<prefix>.qscale_weight` (quantized on load to FP8 + UE8M0)
+/// - `format = 3`: Affine Q8 `gs=64` (`<prefix>.weight` U32/U8 + `.scales` + `.biases`)
+/// - `format = 4`: Affine Q4 `gs=64` (`<prefix>.weight` U32/U8 + `.scales` + `.biases`)
 fn linear_desc(shards: &Mistral5ShardSet, prefix: &str) -> Result<M5LinearDesc, ModelError> {
     let weight_key = format!("{prefix}.weight");
     let w = shards.require(&weight_key)?;
-    let &[out_dim, in_dim] = w.shape.as_slice() else {
+    let &[out_dim, w_cols] = w.shape.as_slice() else {
         return Err(ModelError::InvalidShape(format!(
             "expected 2D linear weight for {weight_key}, got {:?}",
             w.shape
         )));
     };
+    if let (Some(sc), Some(bi)) = (
+        shards.get(&format!("{prefix}.scales")),
+        shards.get(&format!("{prefix}.biases")),
+    ) {
+        let &[s_rows, n_groups] = sc.shape.as_slice() else {
+            return Err(ModelError::InvalidShape(format!(
+                "expected 2D affine scales for {prefix}.scales, got {:?}",
+                sc.shape
+            )));
+        };
+        if s_rows != out_dim || bi.shape != sc.shape || n_groups == 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "affine scales/biases shape mismatch for {prefix}: {:?} vs {:?}",
+                sc.shape, bi.shape
+            )));
+        }
+        let in_dim = n_groups * 64;
+        let w_row_bytes = match w.dtype {
+            M5DType::U32 => w_cols * 4,
+            M5DType::U8 => w_cols,
+            other => {
+                return Err(ModelError::UnsupportedFormat(format!(
+                    "unsupported affine weight dtype {other:?} for {weight_key}"
+                )));
+            }
+        };
+        let format = if w_row_bytes == in_dim {
+            3u32
+        } else if w_row_bytes * 2 == in_dim {
+            4u32
+        } else {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "affine linear {prefix} unsupported row_bytes={w_row_bytes} for in_dim={in_dim}"
+            )));
+        };
+        let sb_is_f16 = match sc.dtype {
+            M5DType::Bf16 => false,
+            M5DType::F16 => true,
+            other => {
+                return Err(ModelError::UnsupportedFormat(format!(
+                    "unsupported affine scales dtype {other:?} for {prefix}.scales"
+                )));
+            }
+        };
+        return Ok(M5LinearDesc {
+            w_shard: to_u32(w.shard_idx, "w_shard")?,
+            w_offset: w.file_offset as u64,
+            s_shard: to_u32(sc.shard_idx, "s_shard")?,
+            s_offset: sc.file_offset as u64,
+            b_shard: to_u32(bi.shard_idx, "b_shard")?,
+            b_offset: bi.file_offset as u64,
+            out_dim: to_u32(out_dim, "out_dim")?,
+            in_dim: to_u32(in_dim, "in_dim")?,
+            format,
+            sb_is_f16,
+        });
+    }
+    let in_dim = w_cols;
     let scale_key = format!("{prefix}.weight_scale");
     let qscale_key = format!("{prefix}.qscale_weight");
 
@@ -232,11 +292,54 @@ pub fn build_engine_init_desc(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    let tok_embed_loc = shards
-        .get("tok_embeddings.weight")
-        .or_else(|| shards.get("mm_embeddings.tok_embeddings.weight"))
-        .ok_or_else(|| ModelError::MissingWeight("tok_embeddings.weight".to_owned()))?;
+    let (emb_prefix, tok_embed_loc) = if let Some(loc) = shards.get("tok_embeddings.weight") {
+        ("tok_embeddings", loc)
+    } else if let Some(loc) = shards.get("mm_embeddings.tok_embeddings.weight") {
+        ("mm_embeddings.tok_embeddings", loc)
+    } else {
+        return Err(ModelError::MissingWeight(
+            "tok_embeddings.weight".to_owned(),
+        ));
+    };
     let tok_embeddings = loc_to_ref(tok_embed_loc)?;
+    let (tok_emb_scales, tok_emb_biases, tok_emb_bits, tok_emb_gs, tok_emb_sb_f16) =
+        if let (Some(sc), Some(bi)) = (
+            shards.get(&format!("{emb_prefix}.scales")),
+            shards.get(&format!("{emb_prefix}.biases")),
+        ) {
+            let n_groups = sc.shape.get(1).copied().unwrap_or(0);
+            let gs = if n_groups > 0 && cfg.dim.is_multiple_of(n_groups) {
+                cfg.dim / n_groups
+            } else {
+                64
+            };
+            let w_row_bytes = match tok_embed_loc.dtype {
+                M5DType::U32 => tok_embed_loc.shape.get(1).copied().unwrap_or(0) * 4,
+                M5DType::U8 => tok_embed_loc.shape.get(1).copied().unwrap_or(0),
+                _ => cfg.dim,
+            };
+            let bits = (w_row_bytes * 8) / cfg.dim.max(1);
+            (
+                loc_to_ref(sc)?,
+                loc_to_ref(bi)?,
+                to_u32(bits, "tok_emb_bits")?,
+                to_u32(gs, "tok_emb_gs")?,
+                sc.dtype == M5DType::F16,
+            )
+        } else {
+            let bits = if tok_embed_loc.dtype == M5DType::F16 {
+                16
+            } else {
+                0
+            };
+            (
+                M5TensorRef::default(),
+                M5TensorRef::default(),
+                bits,
+                64,
+                false,
+            )
+        };
     let wide_readout_logit = tref(shards, "wide_residual_readout.read_logit")?;
     let final_norm = tref(shards, "norm.weight")?;
     let lm_head = linear_desc(shards, "output")?;
@@ -445,15 +548,11 @@ pub fn build_engine_init_desc(
         wide_max_forget: cfg.wide_residual_max_forget,
         moe_routed_scale: cfg.moe_routed_scale,
         tok_embeddings,
-        tok_emb_scales: M5TensorRef::default(),
-        tok_emb_biases: M5TensorRef::default(),
-        tok_emb_bits: if tok_embed_loc.dtype == M5DType::F16 {
-            16
-        } else {
-            0
-        },
-        tok_emb_gs: 64,
-        tok_emb_sb_f16: false,
+        tok_emb_scales,
+        tok_emb_biases,
+        tok_emb_bits,
+        tok_emb_gs,
+        tok_emb_sb_f16,
         wide_readout_logit,
         final_norm,
         lm_head,

@@ -498,7 +498,8 @@ kernel void oxil_q4_fitq_embed_packedrow(
         case 3u: d = fitq_ring_step_d<3>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<3>(); break;
         case 4u: d = fitq_ring_step_d<4>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<4>(); break;
         case 5u: d = fitq_ring_step_d<5>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<5>(); break;
-        default: d = fitq_ring_step_d<6>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<6>(); break;
+        case 6u: d = fitq_ring_step_d<6>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<6>(); break;
+        default: d = fitq_ring_step_d<7>(rp, n_vals, t_in_ring); cen = fitq_centre_f32<7>(); break;
       }
       qf = (float4(as_type<uchar4>(d)) - float4(cen)) * sc;
     }

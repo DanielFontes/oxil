@@ -254,6 +254,7 @@ pub fn compute_block16_ldlt(
 
 const fn ldlq_overload_span_sigma(code: TrellisCode) -> f64 {
     match code {
+        TrellisCode::T1p5 => 2.15 * 1.60,
         TrellisCode::T2 => 2.374 * 1.60,
         TrellisCode::T2p5 => 2.595 * 1.60,
         TrellisCode::T3 => 2.641 * 1.60,

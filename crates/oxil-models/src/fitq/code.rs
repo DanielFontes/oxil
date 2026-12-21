@@ -26,9 +26,11 @@ pub const STEP_K0: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_442
 /// Secondary coarse multipliers for the `Q3` split-trellis codes (`t4`, `t5`, `t6`; FITQ §6.3).
 pub const STEP_K1: [u32; 4] = [0xCA26_0199, 0xE0A3_BAE7, 0x3054_1CA5, 0x6764_AA37];
 
-/// The seven trellis code types defined by FITQ Specification v1.0 §6.
+/// The eight trellis code types (`t1p5` OXIL 1.5-bpw extension + seven FITQ v1.0 codes `t2..t6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrellisCode {
+    /// 1.5 bpw monolithic 24-bit `SyAv` trellis (`12` u32 words / tile, `code_id = 7`).
+    T1p5,
     /// 2.0 bpw monolithic `SyAv` trellis (`16` u32 words / tile).
     T2,
     /// 2.5 bpw monolithic `SyAv` trellis (`20` u32 words / tile).
@@ -46,8 +48,9 @@ pub enum TrellisCode {
 }
 
 impl TrellisCode {
-    /// All seven FITQ v1.0 trellis codes in ascending bit-rate order.
-    pub const ALL: [Self; 7] = [
+    /// All eight trellis codes in ascending bit-rate order (`t1p5` + FITQ v1.0 `t2..t6`).
+    pub const ALL: [Self; 8] = [
+        Self::T1p5,
         Self::T2,
         Self::T2p5,
         Self::T3,
@@ -57,10 +60,11 @@ impl TrellisCode {
         Self::T6,
     ];
 
-    /// Parses a canonical FITQ code identifier (`"t2"`, `"t2p5"`, ..., `"t6"`).
+    /// Parses a canonical FITQ code identifier (`"t1p5"`, `"t2"`, `"t2p5"`, ..., `"t6"`).
     #[must_use]
     pub fn from_str_name(name: &str) -> Option<Self> {
         match name {
+            "t1p5" => Some(Self::T1p5),
             "t2" => Some(Self::T2),
             "t2p5" => Some(Self::T2p5),
             "t3" => Some(Self::T3),
@@ -76,6 +80,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn from_tile_words(words: usize) -> Option<Self> {
         match words {
+            12 => Some(Self::T1p5),
             16 => Some(Self::T2),
             20 => Some(Self::T2p5),
             24 => Some(Self::T3),
@@ -87,10 +92,11 @@ impl TrellisCode {
         }
     }
 
-    /// Canonical FITQ code string (`"t2"`..`"t6"`).
+    /// Canonical FITQ code string (`"t1p5"`, `"t2"`..`"t6"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::T1p5 => "t1p5",
             Self::T2 => "t2",
             Self::T2p5 => "t2p5",
             Self::T3 => "t3",
@@ -101,7 +107,7 @@ impl TrellisCode {
         }
     }
 
-    /// Canonical integer code identifier passed to Metal kernels (`0=t2` .. `6=t6`).
+    /// Canonical integer code identifier passed to Metal kernels (`0=t2` .. `6=t6`, `7=t1p5`).
     #[must_use]
     pub const fn code_id(self) -> i32 {
         match self {
@@ -112,13 +118,15 @@ impl TrellisCode {
             Self::T4 => 4,
             Self::T5 => 5,
             Self::T6 => 6,
+            Self::T1p5 => 7,
         }
     }
 
-    /// Nominal bits per weight (`2.0` .. `6.0`).
+    /// Nominal bits per weight (`1.5` .. `6.0`).
     #[must_use]
     pub const fn bits_per_weight(self) -> f32 {
         match self {
+            Self::T1p5 => 1.5,
             Self::T2 => 2.0,
             Self::T2p5 => 2.5,
             Self::T3 => 3.0,
@@ -129,11 +137,11 @@ impl TrellisCode {
         }
     }
 
-    /// Trellis state window width `L` in bits (`24` for `t3p5`, `32` for all others).
+    /// Trellis state window width `L` in bits (`24` for `t1p5` & `t3p5`, `32` for all others).
     #[must_use]
     pub const fn window_bits(self) -> usize {
         match self {
-            Self::T3p5 => 24,
+            Self::T1p5 | Self::T3p5 => 24,
             _ => 32,
         }
     }
@@ -142,6 +150,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn step_bits(self) -> usize {
         match self {
+            Self::T1p5 => 6,
             Self::T2 => 8,
             Self::T2p5 => 10,
             Self::T3 => 12,
@@ -158,7 +167,7 @@ impl TrellisCode {
         match self {
             Self::T2p5 => 10,
             Self::T3 => 12,
-            Self::T3p5 => 6,
+            Self::T1p5 | Self::T3p5 => 6,
             Self::T2 | Self::T4 | Self::T5 | Self::T6 => 8,
         }
     }
@@ -167,7 +176,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn fine_bits(self) -> usize {
         match self {
-            Self::T2 | Self::T2p5 | Self::T3 => 0,
+            Self::T1p5 | Self::T2 | Self::T2p5 | Self::T3 => 0,
             Self::T3p5 | Self::T4 => 2,
             Self::T5 => 3,
             Self::T6 => 4,
@@ -178,6 +187,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn tile_words(self) -> usize {
         match self {
+            Self::T1p5 => 12,
             Self::T2 => 16,
             Self::T2p5 => 20,
             Self::T3 => 24,
@@ -194,7 +204,7 @@ impl TrellisCode {
         match self {
             Self::T2p5 => 20,
             Self::T3 => 24,
-            Self::T3p5 => 12,
+            Self::T1p5 | Self::T3p5 => 12,
             Self::T2 | Self::T4 | Self::T5 | Self::T6 => 16,
         }
     }
@@ -223,7 +233,7 @@ impl TrellisCode {
         match self {
             Self::T3p5 | Self::T4 => 1,
             Self::T5 | Self::T6 => 4,
-            Self::T2 | Self::T2p5 | Self::T3 => 0,
+            Self::T1p5 | Self::T2 | Self::T2p5 | Self::T3 => 0,
         }
     }
 
@@ -234,7 +244,7 @@ impl TrellisCode {
             Self::T3p5 | Self::T4 => 4,
             Self::T5 => 7,
             Self::T6 => 3,
-            Self::T2 | Self::T2p5 | Self::T3 => 0,
+            Self::T1p5 | Self::T2 | Self::T2p5 | Self::T3 => 0,
         }
     }
 
@@ -242,7 +252,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn centre_256(self) -> u32 {
         match self {
-            Self::T2 | Self::T2p5 | Self::T3 => 32_347,
+            Self::T1p5 | Self::T2 | Self::T2p5 | Self::T3 => 32_347,
             Self::T3p5 => 5_376,
             Self::T4 => 7_296,
             Self::T5 => 29_312,
@@ -261,7 +271,7 @@ impl TrellisCode {
     #[must_use]
     pub const fn default_unit(self) -> f32 {
         match self {
-            Self::T2 => f32::from_bits(0x3C99_E99B),
+            Self::T1p5 | Self::T2 => f32::from_bits(0x3C99_E99B),
             Self::T2p5 => f32::from_bits(0x3CA8_4241),
             Self::T3 => f32::from_bits(0x3CAB_35F1),
             Self::T3p5 => f32::from_bits(0x3E14_F4B8),
@@ -590,6 +600,7 @@ pub fn q_to_rotated_weight(q: u8, code: TrellisCode, unit: f32, s_row: f32) -> f
 
 // Intra-tile word permutation mapping `repacked_idx -> canonical_fitq_idx` so each of the four
 // 4-row quad groups begins with 4 contiguous leading words (`uint4` coalesced Metal load).
+const ORDER_T1P5: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const ORDER_T2: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const ORDER_T2P5: [usize; 20] = [
     0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 4, 9, 14, 19,
@@ -618,6 +629,7 @@ const ORDER_T6: [usize; 48] = [
 #[must_use]
 pub const fn tile_word_order(code: TrellisCode) -> &'static [usize] {
     match code {
+        TrellisCode::T1p5 => &ORDER_T1P5,
         TrellisCode::T2 => &ORDER_T2,
         TrellisCode::T2p5 => &ORDER_T2P5,
         TrellisCode::T3 => &ORDER_T3,

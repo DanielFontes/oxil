@@ -368,8 +368,7 @@ impl Mistral5Model {
         let mut pos = 0usize;
         while pos < total {
             let end = (pos + base_chunk).min(total);
-            let is_last = end == total;
-            if !is_last {
+            if end < total {
                 self.engine
                     .forward_no_head(&prompt_tokens[pos..end], sync_mtp && self.mtp_enabled)
                     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;

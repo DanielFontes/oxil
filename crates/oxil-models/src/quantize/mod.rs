@@ -4,6 +4,10 @@ mod cal;
 mod fitq_driver;
 mod m5_fitq;
 mod m5_q3;
+mod m5_ultra;
+mod m5_ultra_ops;
+mod qwen4_ultra;
+mod qwen4_ultra_vq;
 mod shard_io;
 
 pub use cal::{

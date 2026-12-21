@@ -344,6 +344,7 @@ fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, fo
 #[test]
 fn mistral5_fitq_all_7_codes_decode_dedup_prefill_parity() {
     let all_codes = [
+        TrellisCode::T1p5,
         TrellisCode::T2,
         TrellisCode::T2p5,
         TrellisCode::T3,
@@ -356,11 +357,11 @@ fn mistral5_fitq_all_7_codes_decode_dedup_prefill_parity() {
         let prep = prepare_fitq_experts(4, 256, 256, code, 256, 256, true);
         run_fitq_moe_parity_on(&prep, 1, 2, false);
         run_fitq_moe_parity_on(&prep, 4, 2, false);
-        if code == TrellisCode::T2p5 {
+        if code == TrellisCode::T1p5 || code == TrellisCode::T2p5 {
             // Prefill in-place BF16 (T=16, chunk=4).
             run_fitq_moe_parity_on(&prep, 16, 2, false);
         }
-        if code == TrellisCode::T3 {
+        if code == TrellisCode::T1p5 || code == TrellisCode::T3 {
             // Mixed-code dispatch path.
             run_fitq_moe_parity_on(&prep, 4, 2, true);
         }

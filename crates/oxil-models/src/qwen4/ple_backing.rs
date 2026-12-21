@@ -7,6 +7,9 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor};
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::{MmapFitqTable, gather_sharded_fitq_rows_shaped};
+use crate::mmap_vq::{
+    MmapVqTable, gather_sharded_vq_rows_inline_u16, gather_sharded_vq_rows_shaped,
+};
 use crate::mmap_weights::{
     MmapQuantizedTable, gather_sharded_rows_shaped, try_gather_sharded_rows_inline_u16,
 };
@@ -34,6 +37,12 @@ pub(super) enum PleBacking {
         cache: Mutex<QuantizedRowCache>,
         per_head_layout: bool,
     },
+    MmapVq {
+        shard_offsets: Vec<usize>,
+        tables: Vec<MmapVqTable>,
+        cache: Mutex<QuantizedRowCache>,
+        per_head_layout: bool,
+    },
 }
 
 impl PleBacking {
@@ -48,6 +57,36 @@ impl PleBacking {
         row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
         let (prefixes, per_head_layout) = resolve_table_prefixes(store, emb_prefix, config)?;
+        if !store.is_fitq()
+            && prefixes
+                .iter()
+                .all(|p| store.contains(&format!("{p}.vq_codes")))
+        {
+            let mut tables = Vec::with_capacity(prefixes.len());
+            let mut shard_offsets = Vec::with_capacity(prefixes.len() + 1);
+            shard_offsets.push(0usize);
+            let mut running = 0usize;
+            for prefix in &prefixes {
+                let tbl = store.open_mmap_vq_table(prefix)?;
+                running = running
+                    .checked_add(tbl.num_rows())
+                    .ok_or_else(|| ModelError::InvalidShape("PLE total rows overflow".into()))?;
+                shard_offsets.push(running);
+                tables.push(tbl);
+            }
+            let max_row_bytes = tables
+                .iter()
+                .map(MmapVqTable::packed_row_bytes)
+                .max()
+                .unwrap_or(0);
+            let cache = QuantizedRowCache::new(row_cache_bytes, max_row_bytes);
+            return Ok(Self::MmapVq {
+                shard_offsets,
+                tables,
+                cache: Mutex::new(cache),
+                per_head_layout,
+            });
+        }
         if backing == ResolvedPleBacking::Mmap {
             if store.is_fitq() {
                 let all_fitq_quant = prefixes.iter().all(|p| store.is_fitq_mmap_table(p));
@@ -149,14 +188,18 @@ impl PleBacking {
     }
 
     pub(super) const fn is_mmap(&self) -> bool {
-        matches!(self, Self::Mmap { .. } | Self::MmapFitq { .. })
+        matches!(
+            self,
+            Self::Mmap { .. } | Self::MmapFitq { .. } | Self::MmapVq { .. }
+        )
     }
 
     pub(super) fn total_rows(&self) -> usize {
         let offsets = match self {
             Self::Ram { shard_offsets, .. }
             | Self::Mmap { shard_offsets, .. }
-            | Self::MmapFitq { shard_offsets, .. } => shard_offsets,
+            | Self::MmapFitq { shard_offsets, .. }
+            | Self::MmapVq { shard_offsets, .. } => shard_offsets,
         };
         offsets.last().copied().unwrap_or(0)
     }
@@ -178,6 +221,11 @@ impl PleBacking {
                 per_head_layout: true,
                 ..
             } => Some(tables.iter().map(MmapFitqTable::num_rows).collect()),
+            Self::MmapVq {
+                tables,
+                per_head_layout: true,
+                ..
+            } => Some(tables.iter().map(MmapVqTable::num_rows).collect()),
             _ => None,
         }
     }
@@ -185,7 +233,9 @@ impl PleBacking {
     pub(super) fn cache_stats(&self) -> Option<RowCacheStats> {
         match self {
             Self::Ram { .. } => None,
-            Self::Mmap { cache, .. } | Self::MmapFitq { cache, .. } => {
+            Self::Mmap { cache, .. }
+            | Self::MmapFitq { cache, .. }
+            | Self::MmapVq { cache, .. } => {
                 let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 Some(guard.stats())
             }
@@ -230,6 +280,24 @@ impl PleBacking {
                 )
             }
             Self::MmapFitq { .. } => Ok(None),
+            Self::MmapVq {
+                shard_offsets,
+                tables,
+                cache,
+                ..
+            } => {
+                let mut lookups = Vec::with_capacity(flat_ids.len());
+                for &global_id in flat_ids {
+                    lookups.push(resolve_shard_slot(shard_offsets, tables.len(), global_id)?);
+                }
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok(Some(gather_sharded_vq_rows_inline_u16(
+                    tables,
+                    &lookups,
+                    Some(&mut guard),
+                    expected_elems,
+                )?))
+            }
         }
     }
 
@@ -297,6 +365,28 @@ impl PleBacking {
                     Some(&shape),
                 )
             }
+            Self::MmapVq {
+                shard_offsets,
+                tables,
+                cache,
+                ..
+            } => {
+                let mut lookups = Vec::with_capacity(flat_ids.len());
+                for &global_id in flat_ids {
+                    let (tid, local_id) =
+                        resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
+                    lookups.push((tid, local_id));
+                }
+                let shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                gather_sharded_vq_rows_shaped(
+                    backend,
+                    tables,
+                    &lookups,
+                    Some(&mut guard),
+                    Some(&shape),
+                )
+            }
         }
     }
 }
@@ -307,7 +397,9 @@ fn resolve_table_prefixes(
     config: &Qwen4MoeTextConfig,
 ) -> Result<(Vec<String>, bool), ModelError> {
     let has_table = |base: &str| {
-        store.contains(&format!("{base}.weight")) || (store.is_fitq() && store.contains(base))
+        store.contains(&format!("{base}.weight"))
+            || store.contains(&format!("{base}.vq_codes"))
+            || (store.is_fitq() && store.contains(base))
     };
     let sharded_0 = format!("{emb_prefix}.ngram_embedding.shards.0");
     if has_table(&sharded_0) {

@@ -203,10 +203,39 @@ pub fn run_fitq_quant(opts: &FitqQuantOpts) -> Result<(), Box<dyn Error>> {
         "mistral5" => {
             super::m5_fitq::run_mistral5_fitq_production(opts, code, effort, backend, t0)?
         }
+        "mistral5-ultra" => super::m5_ultra::run_mistral5_ultra26(opts, code, effort, backend, t0)?,
+        "qwen4-ple-ablate-e8" => super::qwen4_ultra::run_qwen4_ultra11(
+            opts,
+            super::qwen4_ultra::Qwen4UltraMode::PleAblateE8,
+            effort,
+            backend,
+            t0,
+        )?,
+        "qwen4-ple-ablate-4d32" => super::qwen4_ultra::run_qwen4_ultra11(
+            opts,
+            super::qwen4_ultra::Qwen4UltraMode::PleAblate4d32,
+            effort,
+            backend,
+            t0,
+        )?,
+        "qwen4-ultra-e8" => super::qwen4_ultra::run_qwen4_ultra11(
+            opts,
+            super::qwen4_ultra::Qwen4UltraMode::FullE8,
+            effort,
+            backend,
+            t0,
+        )?,
+        "qwen4-ultra-4d32" => super::qwen4_ultra::run_qwen4_ultra11(
+            opts,
+            super::qwen4_ultra::Qwen4UltraMode::Full4d32,
+            effort,
+            backend,
+            t0,
+        )?,
         "qwen4" | "muse_glimmer" | "universal" => run_qwen4_fitq(opts, code, effort, backend, t0)?,
         other => {
             return Err(format!(
-                "unsupported --arch {other:?} (expected mistral5, qwen4, muse_glimmer, or universal)"
+                "unsupported --arch {other:?} (expected mistral5, mistral5-ultra, qwen4, muse_glimmer, or universal)"
             )
             .into());
         }

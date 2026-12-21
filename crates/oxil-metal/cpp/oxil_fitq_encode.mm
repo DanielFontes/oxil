@@ -26,6 +26,7 @@ std::size_t tile_words_for_code(std::uint32_t code_id) {
     case 4: return 32;
     case 5: return 40;
     case 6: return 48;
+    case 7: return 12;
     default:
       throw std::runtime_error("oxil_metal_fitq_encode_tiles: invalid code_id");
   }
@@ -83,7 +84,7 @@ void oxil_metal_fitq_encode_tiles(
     rust::Slice<const float> targets,
     rust::Slice<const float> weights,
     rust::Slice<std::uint32_t> out_words) {
-  if (code_id > 6 || effort_id > 2) {
+  if (code_id > 7 || effort_id > 2) {
     throw std::runtime_error("oxil_metal_fitq_encode_tiles: invalid code_id or effort_id");
   }
   const std::size_t tw = tile_words_for_code(code_id);
@@ -119,7 +120,7 @@ void oxil_metal_fitq_encode_tiles(
     const std::string fn_name =
         "oxil_fitq_encode_c" + std::to_string(code_id) + (use_high ? "_high" : "_std");
     const std::string key =
-        "fitq_encode_c" + std::to_string(code_id) + (use_high ? "_high_v8" : "_std_v8");
+        "fitq_encode_c" + std::to_string(code_id) + (use_high ? "_high_v9" : "_std_v9");
     id<MTLComputePipelineState> pso =
         ctx.get_pipeline(key, shaders::kFitqEncodeShader, fn_name.c_str(), 31);
     if (!pso) {

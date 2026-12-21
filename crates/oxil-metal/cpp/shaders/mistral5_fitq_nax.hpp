@@ -100,7 +100,8 @@ inline void m5_fitq_nax_unpack_bs_dispatch(
     case 3u: m5_fitq_nax_unpack_bs<3>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
     case 4u: m5_fitq_nax_unpack_bs<4>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
     case 5u: m5_fitq_nax_unpack_bs<5>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
-    default: m5_fitq_nax_unpack_bs<6>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
+    case 6u: m5_fitq_nax_unpack_bs<6>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
+    default: m5_fitq_nax_unpack_bs<7>(w_exp, tr_base, k_tiles, kb, tid, Bs); break;
   }
 #endif
 }

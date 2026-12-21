@@ -15,6 +15,9 @@ namespace {
 const std::string kRepackHeader = R"(
 using namespace metal;
 
+constant uchar ORDER_T1P5[12] = {
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+};
 constant uchar ORDER_T2[16] = {
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 };
@@ -50,7 +53,8 @@ inline uchar fitq_perm(uint idx) {
   else if constexpr (CODE == 3) return ORDER_T3P5[idx];
   else if constexpr (CODE == 4) return ORDER_T4[idx];
   else if constexpr (CODE == 5) return ORDER_T5[idx];
-  else return ORDER_T6[idx];
+  else if constexpr (CODE == 6) return ORDER_T6[idx];
+  else return ORDER_T1P5[idx];
 }
 )";
 
@@ -63,7 +67,8 @@ const std::string kRepackSrc = R"(
   if (tc_abs >= k_tiles || tr >= n_tiles) return;
 
   constexpr uint W = (CODE == 0) ? 16u : ((CODE == 1) ? 20u : ((CODE == 2) ? 24u :
-                     ((CODE == 3) ? 28u : ((CODE == 4) ? 32u : ((CODE == 5) ? 40u : 48u)))));
+                     ((CODE == 3) ? 28u : ((CODE == 4) ? 32u : ((CODE == 5) ? 40u :
+                     ((CODE == 6) ? 48u : 12u))))));
   constexpr uint QG = W / 4u;
 
   const uint tile_off = tc_abs & ~31u;
@@ -242,12 +247,12 @@ inline uint32_t fitq_ring_step_d(
     const device uint32_t* ring, uint n_vals, uint t) {
   const uint n_steps = n_vals >> 2u;
   const uint p = t & 3u;
-  constexpr uint KS_C = (CODE == 1) ? 10u : ((CODE == 2) ? 12u : ((CODE == 3) ? 6u : 8u));
-  constexpr uint L_BITS = (CODE == 3) ? 24u : 32u;
+  constexpr uint KS_C = (CODE == 1) ? 10u : ((CODE == 2) ? 12u : ((CODE == 3 || CODE == 7) ? 6u : 8u));
+  constexpr uint L_BITS = (CODE == 3 || CODE == 7) ? 24u : 32u;
   const uint b_c = n_steps * KS_C;
   const uint w_c = (b_c + 31u) >> 5u;
   const uint32_t win = fitq_ring_window(ring, w_c, b_c, KS_C, L_BITS, t);
-  if constexpr (CODE <= 2) {
+  if constexpr (CODE <= 2 || CODE == 7) {
     const uint32_t r1 = win * FITQ_SYAV_K[p];
     const uint32_t y = r1 & 0x87878787u;
     return (y + (y << 4u)) + r1;

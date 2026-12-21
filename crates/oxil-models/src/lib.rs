@@ -10,6 +10,7 @@ mod media_audio;
 mod media_video;
 pub mod mistral5;
 mod mmap_file;
+mod mmap_vq;
 mod mmap_weights;
 mod pretokenize;
 pub mod quantize;
@@ -63,6 +64,7 @@ pub use mistral5::{
     encode_mistral5_chat_multimodal, parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
+pub use mmap_vq::{MmapVqTable, VqMode};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{

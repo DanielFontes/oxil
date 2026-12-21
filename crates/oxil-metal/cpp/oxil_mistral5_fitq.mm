@@ -73,8 +73,8 @@ struct M5FitqWideFusedParamsHost {
 };
 
 inline std::size_t fitq_tile_words_host(std::uint32_t code) {
-  static constexpr std::size_t kWords[7] = {16u, 20u, 24u, 28u, 32u, 40u, 48u};
-  if (code >= 7u) throw std::runtime_error("oxil-metal m5 fitq: invalid trellis code");
+  static constexpr std::size_t kWords[8] = {16u, 20u, 24u, 28u, 32u, 40u, 48u, 12u};
+  if (code >= 8u) throw std::runtime_error("oxil-metal m5 fitq: invalid trellis code");
   return kWords[code];
 }
 
@@ -88,10 +88,10 @@ inline void validate_fitq_rot_in(std::uint32_t rot_in, std::size_t dim) {
 
 std::mutex g_m5_fitq_pso_mu;
 M5FitqBasePsos g_m5_fitq_base;
-// Index [0..6] = homogeneous codes t2..t6, [7] = mixed;
+// Index [0..7] = homogeneous codes t2..t6, t1p5; [8] = mixed;
 // mode 0 = T==1 decode, mode 1 = T>=16 MMA prefill, mode 2 = T=2..15 decode/batch,
 // mode 3 = generic fallback, mode 4 = Apple10/M5 Metal 4.0 NAX prefill (`BM=32, BN=128, BK=64`).
-M5FitqExecPsos g_m5_fitq_exec[8][5];
+M5FitqExecPsos g_m5_fitq_exec[9][5];
 
 const M5FitqBasePsos& get_fitq_base_psos() {
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
@@ -107,13 +107,13 @@ const M5FitqBasePsos& get_fitq_base_psos() {
 }
 
 const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
-  const int slot = (code_or_mixed >= 0 && code_or_mixed < 7) ? code_or_mixed : 7;
+  const int slot = (code_or_mixed >= 0 && code_or_mixed < 8) ? code_or_mixed : 8;
   const int m = (mode >= 0 && mode < 5) ? mode : 0;
   std::lock_guard<std::mutex> lk(g_m5_fitq_pso_mu);
   auto& entry = g_m5_fitq_exec[slot][m];
   if (!entry.w1 || !entry.w2) {
     auto& ctx = OxilContext::instance();
-    const bool is_mixed = (slot == 7);
+    const bool is_mixed = (slot == 8);
     const int code = is_mixed ? 0 : slot;
     const bool use_mma = (m == 1 || m == 4);
     id<MTLComputePipelineState> p1 = nil;
@@ -122,24 +122,24 @@ const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
     const std::string ctag = is_mixed ? "mix" : ("c" + std::to_string(code));
     if (m == 4) {
       const std::string src = build_mistral5_fitq_nax_source(is_mixed, code);
-      const std::string tag = ctag + "_nax_v1";
+      const std::string tag = ctag + "_nax_v2";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_nax", 40u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_nax", 40u);
     } else if (m == 1) {
       const std::string src = build_mistral5_fitq_mma_source(is_mixed, code);
-      const std::string tag = ctag + "_mma_v5";
+      const std::string tag = ctag + "_mma_v6";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_mma", 31u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_mma", 31u);
     } else if (m == 0 || m == 2) {
       const int ch = (m == 2) ? 2 : 1;
       const std::string s1 = build_mistral5_fitq_moe_exec_source(is_mixed, code, ch, 1);
       const std::string s2 = build_mistral5_fitq_moe_exec_source(is_mixed, code, ch, 0);
-      const std::string tag = ctag + "_d" + std::to_string(ch) + "_v6";
+      const std::string tag = ctag + "_d" + std::to_string(ch) + "_v7";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag + "_hw1").c_str(), s1.c_str(), "oxil_m5_fitq_moe_w1", 31u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag + "_hw0").c_str(), s2.c_str(), "oxil_m5_fitq_moe_w2", 31u);
     } else {
       const std::string src = build_mistral5_fitq_moe_exec_source(is_mixed, code, 2, -1);
-      const std::string tag = ctag + "_d2_gen_v6";
+      const std::string tag = ctag + "_d2_gen_v7";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1", 31u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2", 31u);
     }

@@ -201,9 +201,10 @@ fn fitq_pad_bits_and_unused_sign_bits_are_rejected() -> Result<(), Box<dyn Error
     assert!(unpack_signs(&[0x0000_FFFF], 16).is_ok());
     assert!(unpack_signs(&[0x0001_0000], 16).is_err());
 
-    // Unknown code string rejected.
+    // Unknown code string / word count rejected (`12` is now `T1p5`).
     assert!(TrellisCode::from_str_name("t7").is_none());
-    assert!(TrellisCode::from_tile_words(12).is_none());
+    assert_eq!(TrellisCode::from_tile_words(12), Some(TrellisCode::T1p5));
+    assert!(TrellisCode::from_tile_words(14).is_none());
     Ok(())
 }
 

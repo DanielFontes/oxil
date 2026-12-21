@@ -353,6 +353,41 @@ impl HypicStore {
         evicted
     }
 
+    /// Evicts least-recently-used RAM chunks (and unregisters them from the matcher) when running
+    /// pure in-memory (`--no-ssd-cache`), keeping pure-RAM `HYPIC` footprint `<= max_ram_bytes`
+    /// during 256K–500K+ chunked prefill so macOS never balloons swap.
+    pub fn evict_pure_ram_to_budget(&mut self, max_ram_bytes: u64) -> usize {
+        if self.nvme.is_some() {
+            return self.evict_ram_to_budget(max_ram_bytes);
+        }
+        let mut evicted_chunks = Vec::new();
+        let mut evicted_bounds = Vec::new();
+        while self.total_bytes() > max_ram_bytes {
+            let Some((&oldest_hash, _)) = self.lru_stamp.iter().min_by_key(|&(_, &ts)| ts) else {
+                for &ch in self.prefix_snapshots.keys() {
+                    evicted_bounds.push(ch);
+                }
+                self.prefix_snapshots.clear();
+                break;
+            };
+            self.chunks.remove(&oldest_hash);
+            self.lru_stamp.remove(&oldest_hash);
+            evicted_chunks.push(oldest_hash);
+            self.prefix_snapshots.retain(|&ch, snap| {
+                let keep = snap.terminal_chunk_hash != oldest_hash;
+                if !keep {
+                    evicted_bounds.push(ch);
+                }
+                keep
+            });
+        }
+        if !evicted_chunks.is_empty() || !evicted_bounds.is_empty() {
+            self.matcher
+                .unregister_chunks(&evicted_chunks, &evicted_bounds);
+        }
+        evicted_chunks.len()
+    }
+
     /// Returns `true` if `hash` is already indexed in RAM or on the `NVMe` SSD tier.
     #[must_use]
     pub fn has_chunk(&self, hash: ChunkHash) -> bool {

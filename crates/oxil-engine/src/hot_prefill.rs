@@ -187,10 +187,18 @@ pub(crate) fn run_adaptive_prefill(
             mtp,
             dflash,
             |st| {
+                const PURE_RAM_HYPIC_CAP: u64 = 2 * 1024 * 1024 * 1024;
+                if !st.has_ssd_tier() && st.total_bytes() > PURE_RAM_HYPIC_CAP {
+                    let _ = st.evict_pure_ram_to_budget(PURE_RAM_HYPIC_CAP);
+                    backend.clear_cache();
+                }
                 let gpu = backend.memory_stats().active;
                 gpu_active_bytes.store(gpu.as_bytes(), Ordering::Relaxed);
                 let phys = current_phys_footprint();
-                if memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok {
+                let ws = backend.recommended_working_set_bytes().as_bytes();
+                let over_ws_soft =
+                    ws >= 16 * 1024 * 1024 * 1024 && gpu.as_bytes() > (ws / 100).saturating_mul(85);
+                if memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok || over_ws_soft {
                     if st.has_ssd_tier() {
                         let _ = st.evict_ram_to_budget(0);
                     } else {

@@ -311,7 +311,8 @@ inline void fitq_moe_qg_dispatch(
       case 3: fitq_moe_qg_run<3, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
       case 4: fitq_moe_qg_run<4, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
       case 5: fitq_moe_qg_run<5, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
-      default: fitq_moe_qg_run<6, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      case 6: fitq_moe_qg_run<6, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
+      default: fitq_moe_qg_run<7, MAX_CNT>(w_exp, tr, g, k_tiles, n_col_groups, x_h4, x_stride_v4, x_rows, cnt, lane, rs_row, smem, loc_base); break;
     }
   }
 }

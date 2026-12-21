@@ -442,7 +442,8 @@ inline void m5_fitq_qg_dispatch(
     case 3u: m5_fitq_qg_chunk<3>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
     case 4u: m5_fitq_qg_chunk<4>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
     case 5u: m5_fitq_qg_chunk<5>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
-    default: m5_fitq_qg_chunk<6>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
+    case 6u: m5_fitq_qg_chunk<6>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
+    default: m5_fitq_qg_chunk<7>(w_exp, tr, g, k_tiles, cg0, cg1, x_h4, x_stride_v4, nb, sl0, sl1, lane, rs_row, sm, loc_base); break;
   }
 #endif
 }
@@ -463,7 +464,8 @@ inline void m5_fitq_qg_dispatch_hw(
     case 3u: m5_fitq_qg_chunk_hw<3>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
     case 4u: m5_fitq_qg_chunk_hw<4>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
     case 5u: m5_fitq_qg_chunk_hw<5>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
-    default: m5_fitq_qg_chunk_hw<6>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
+    case 6u: m5_fitq_qg_chunk_hw<6>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
+    default: m5_fitq_qg_chunk_hw<7>(w_exp, tr, g, k_tiles, x_h4, x_stride_v4, nb, sl0, sl1, h_lane, rs_row, sm, loc_base); break;
   }
 #endif
 }

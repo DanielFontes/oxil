@@ -18,7 +18,8 @@ inline int code_tile_words(int code_id) {
     case 4: return 32;  // t4
     case 5: return 40;  // t5
     case 6: return 48;  // t6
-    default: throw std::invalid_argument("invalid FITQ trellis code_id (expected 0..=6)");
+    case 7: return 12;  // t1p5
+    default: throw std::invalid_argument("invalid FITQ trellis code_id (expected 0..=7)");
   }
 }
 
@@ -30,8 +31,8 @@ inline int packed_row_words(int cols, int code_id) {
   int tail_w = 0;
   if (rem > 0) {
     const int n_steps = rem / 4;
-    if (code_id <= 2) {
-      const int step_bits = (code_id == 0) ? 8 : ((code_id == 1) ? 10 : 12);
+    if (code_id <= 2 || code_id == 7) {
+      const int step_bits = (code_id == 0) ? 8 : ((code_id == 1) ? 10 : ((code_id == 2) ? 12 : 6));
       tail_w = (n_steps * step_bits + 31) / 32;
     } else {
       const int coarse_bits = (code_id == 3) ? 6 : 8;
@@ -195,12 +196,13 @@ inline constexpr int fitq_tile_words() {
   else if constexpr (CODE == 3) return 28;
   else if constexpr (CODE == 4) return 32;
   else if constexpr (CODE == 5) return 40;
-  else return 48;
+  else if constexpr (CODE == 6) return 48;
+  else return 12;
 }
 
 template <int CODE>
 inline constexpr float fitq_centre_f32() {
-  if constexpr (CODE <= 2) return 126.35546875f;  // 32347 / 256 exact
+  if constexpr (CODE <= 2 || CODE == 7) return 126.35546875f;  // 32347 / 256 exact
   else if constexpr (CODE == 3) return 21.0f;
   else if constexpr (CODE == 4) return 28.5f;
   else if constexpr (CODE == 5) return 114.5f;
@@ -210,19 +212,19 @@ inline constexpr float fitq_centre_f32() {
 // Exact IEEE-754 half-representable center C0 so `half(q) - half(C0)` has 0-ULP error for all q in 0..255.
 template <int CODE>
 inline constexpr float fitq_c0_f32() {
-  if constexpr (CODE <= 2) return 126.375f;
+  if constexpr (CODE <= 2 || CODE == 7) return 126.375f;
   else return fitq_centre_f32<CODE>();
 }
 
-// Residual `C0 - CENTRE` applied once in FP32 (`+0.01953125 * sum(x_rot)` for t2/t2p5/t3, 0 otherwise).
+// Residual `C0 - CENTRE` applied once in FP32 (`+0.01953125 * sum(x_rot)` for SyAv, 0 otherwise).
 template <int CODE>
 inline constexpr float fitq_delta_c_f32() {
-  if constexpr (CODE <= 2) return 0.01953125f;
+  if constexpr (CODE <= 2 || CODE == 7) return 0.01953125f;
   else return 0.0f;
 }
 
 inline float fitq_centre_dyn(int code) {
-  if (code <= 2) return 126.35546875f;
+  if (code <= 2 || code == 7) return 126.35546875f;
   if (code == 3) return 21.0f;
   if (code == 4) return 28.5f;
   if (code == 5) return 114.5f;
@@ -230,15 +232,15 @@ inline float fitq_centre_dyn(int code) {
 }
 
 inline float fitq_c0_dyn(int code) {
-  return (code <= 2) ? 126.375f : fitq_centre_dyn(code);
+  return (code <= 2 || code == 7) ? 126.375f : fitq_centre_dyn(code);
 }
 
 inline float fitq_delta_c_dyn(int code) {
-  return (code <= 2) ? 0.01953125f : 0.0f;
+  return (code <= 2 || code == 7) ? 0.01953125f : 0.0f;
 }
 
 inline int fitq_tile_words_dyn(int code) {
-  constexpr int tbl[7] = {16, 20, 24, 28, 32, 40, 48};
+  constexpr int tbl[8] = {16, 20, 24, 28, 32, 40, 48, 12};
   return tbl[code];
 }
 
@@ -253,6 +255,25 @@ struct FitqGroupWords {
 template <int CODE>
 inline void fitq_load_group_words(
     const device uint4* grp_u4, uint gw, uint tc, uint g, thread FitqGroupWords& w) {
+  if constexpr (CODE == 7) {
+    if (g == 0u) {
+      const uint4 c0 = grp_u4[0u * size_t(gw) + size_t(tc)];
+      const device uint32_t* c2p = (const device uint32_t*)(grp_u4 + 2u * size_t(gw) + size_t(tc));
+      w.c[0] = c2p[3]; w.c[1] = c0.x; w.c[2] = c0.y; w.c[3] = c0.z;
+    } else if (g == 1u) {
+      const uint4 c0 = grp_u4[0u * size_t(gw) + size_t(tc)];
+      const uint4 c1 = grp_u4[1u * size_t(gw) + size_t(tc)];
+      w.c[0] = c0.z; w.c[1] = c0.w; w.c[2] = c1.x; w.c[3] = c1.y;
+    } else if (g == 2u) {
+      const uint4 c1 = grp_u4[1u * size_t(gw) + size_t(tc)];
+      const uint4 c2 = grp_u4[2u * size_t(gw) + size_t(tc)];
+      w.c[0] = c1.y; w.c[1] = c1.z; w.c[2] = c1.w; w.c[3] = c2.x;
+    } else {
+      const uint4 c2 = grp_u4[2u * size_t(gw) + size_t(tc)];
+      w.c[0] = c2.x; w.c[1] = c2.y; w.c[2] = c2.z; w.c[3] = c2.w;
+    }
+    return;
+  }
   const uint4 lead = grp_u4[size_t(g) * size_t(gw) + size_t(tc)];
   if constexpr (CODE == 0) {
     // t2 (W=16): qg 0..3 hold coarse[4g..+3]; prev = word 4*((g+3)&3)+3
@@ -410,6 +431,16 @@ inline uint32_t fitq_step_d(thread const FitqGroupWords& w, uint s) {
     else if (m == 6u) fv = ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
     else fv = ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
     return (cv << 2u) + ((fv << 3u) - fv);
+  } else if constexpr (CODE == 7) {
+    const uint bit = 8u + 6u * (s + 1u);
+    const uint wi = bit >> 5u;
+    const uint sh = bit & 31u;
+    const uint32_t win = (sh <= 8u)
+        ? ((w.c[wi] >> (8u - sh)) & 0x00FFFFFFu)
+        : (((w.c[wi] << sh) | (w.c[wi + 1u] >> (32u - sh))) >> 8u);
+    const uint32_t r1 = win * FITQ_SYAV_K[p];
+    const uint32_t y = r1 & 0x87878787u;
+    return (y + (y << 4u)) + r1;
   } else {
     const uint wi = (s + 1u) >> 2u;
     const uint sh = ((s + 1u) & 3u) * 8u;
@@ -432,7 +463,8 @@ inline void fitq_load_group_words_dyn(
     case 3: fitq_load_group_words<3>(grp_u4, gw, tc, g, w); break;
     case 4: fitq_load_group_words<4>(grp_u4, gw, tc, g, w); break;
     case 5: fitq_load_group_words<5>(grp_u4, gw, tc, g, w); break;
-    default: fitq_load_group_words<6>(grp_u4, gw, tc, g, w); break;
+    case 6: fitq_load_group_words<6>(grp_u4, gw, tc, g, w); break;
+    default: fitq_load_group_words<7>(grp_u4, gw, tc, g, w); break;
   }
 }
 
@@ -444,7 +476,8 @@ inline uint32_t fitq_step_d_dyn(int code, thread const FitqGroupWords& w, uint s
     case 3: return fitq_step_d<3>(w, s);
     case 4: return fitq_step_d<4>(w, s);
     case 5: return fitq_step_d<5>(w, s);
-    default: return fitq_step_d<6>(w, s);
+    case 6: return fitq_step_d<6>(w, s);
+    default: return fitq_step_d<7>(w, s);
   }
 }
 

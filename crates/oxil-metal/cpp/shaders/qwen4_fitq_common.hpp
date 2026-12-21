@@ -28,12 +28,13 @@ inline constexpr int fitq_tile_words() {
   else if constexpr (CODE == 3) return 28;
   else if constexpr (CODE == 4) return 32;
   else if constexpr (CODE == 5) return 40;
-  else return 48;
+  else if constexpr (CODE == 6) return 48;
+  else return 12;
 }
 
 template <int CODE>
 inline constexpr float fitq_centre_f32() {
-  if constexpr (CODE <= 2) return 126.35546875f;
+  if constexpr (CODE <= 2 || CODE == 7) return 126.35546875f;
   else if constexpr (CODE == 3) return 21.0f;
   else if constexpr (CODE == 4) return 28.5f;
   else if constexpr (CODE == 5) return 114.5f;
@@ -41,7 +42,7 @@ inline constexpr float fitq_centre_f32() {
 }
 
 inline int fitq_tile_words_dyn(int code) {
-  constexpr int tbl[7] = {16, 20, 24, 28, 32, 40, 48};
+  constexpr int tbl[8] = {16, 20, 24, 28, 32, 40, 48, 12};
   return tbl[code];
 }
 
@@ -53,6 +54,27 @@ struct FitqGroupWords {
 template <int CODE>
 inline void fitq_load_group_words(
     const device uint4* grp_u4, uint gw, uint tc, uint g, thread FitqGroupWords& w) {
+  if constexpr (CODE == 7) {
+    // t1p5 (W=12): qg 0..2 hold coarse[0..11]; NEVER read grp_u4[3*gw+tc]!
+    if (g == 0u) {
+      const uint4 c0 = grp_u4[0u * size_t(gw) + size_t(tc)];
+      const device uint32_t* c2p =
+          reinterpret_cast<const device uint32_t*>(grp_u4 + 2u * size_t(gw) + size_t(tc));
+      w.c[0] = c2p[3]; w.c[1] = c0.x; w.c[2] = c0.y; w.c[3] = c0.z;
+    } else if (g == 1u) {
+      const uint4 c0 = grp_u4[0u * size_t(gw) + size_t(tc)];
+      const uint4 c1 = grp_u4[1u * size_t(gw) + size_t(tc)];
+      w.c[0] = c0.z; w.c[1] = c0.w; w.c[2] = c1.x; w.c[3] = c1.y;
+    } else if (g == 2u) {
+      const uint4 c1 = grp_u4[1u * size_t(gw) + size_t(tc)];
+      const uint4 c2 = grp_u4[2u * size_t(gw) + size_t(tc)];
+      w.c[0] = c1.y; w.c[1] = c1.z; w.c[2] = c1.w; w.c[3] = c2.x;
+    } else {
+      const uint4 c2 = grp_u4[2u * size_t(gw) + size_t(tc)];
+      w.c[0] = c2.x; w.c[1] = c2.y; w.c[2] = c2.z; w.c[3] = c2.w;
+    }
+    return;
+  }
   const uint4 lead = grp_u4[size_t(g) * size_t(gw) + size_t(tc)];
   if constexpr (CODE == 0) {
     const uint prev_g = (g + 3u) & 3u;
@@ -202,6 +224,16 @@ inline uint32_t fitq_step_d(thread const FitqGroupWords& w, uint s) {
     else if (m == 6u) fv = ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
     else fv = ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
     return (cv << 2u) + ((fv << 3u) - fv);
+  } else if constexpr (CODE == 7) {
+    const uint bit = 8u + 6u * (s + 1u);
+    const uint wi = bit >> 5u;
+    const uint sh = bit & 31u;
+    const uint32_t win = (sh <= 8u)
+        ? ((w.c[wi] >> (8u - sh)) & 0x00FFFFFFu)
+        : (((w.c[wi] << sh) | (w.c[wi + 1u] >> (32u - sh))) >> 8u);
+    const uint32_t r1 = win * FITQ_SYAV_K[p];
+    const uint32_t y = r1 & 0x87878787u;
+    return (y + (y << 4u)) + r1;
   } else {
     const uint wi = (s + 1u) >> 2u;
     const uint sh = ((s + 1u) & 3u) * 8u;
@@ -297,12 +329,12 @@ template <int CODE>
 inline uint32_t fitq_ring_step_d(const device uint32_t* ring, uint n_vals, uint t) {
   const uint n_steps = n_vals >> 2u;
   const uint p = t & 3u;
-  constexpr uint KS_C = (CODE == 1) ? 10u : ((CODE == 2) ? 12u : ((CODE == 3) ? 6u : 8u));
-  constexpr uint L_BITS = (CODE == 3) ? 24u : 32u;
+  constexpr uint KS_C = (CODE == 1) ? 10u : ((CODE == 2) ? 12u : ((CODE == 3 || CODE == 7) ? 6u : 8u));
+  constexpr uint L_BITS = (CODE == 3 || CODE == 7) ? 24u : 32u;
   const uint b_c = n_steps * KS_C;
   const uint w_c = (b_c + 31u) >> 5u;
   const uint32_t win = fitq_ring_window(ring, w_c, b_c, KS_C, L_BITS, t);
-  if constexpr (CODE <= 2) {
+  if constexpr (CODE <= 2 || CODE == 7) {
     const uint32_t r1 = win * FITQ_SYAV_K[p];
     const uint32_t y = r1 & 0x87878787u;
     return (y + (y << 4u)) + r1;

@@ -112,7 +112,7 @@ id<MTLComputePipelineState> get_fitq_qmv_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4fqmv_") + (out_is_f16 ? "f16" : (bf16 ? "bf9" : "bf7"))
+  const std::string key = std::string("q4fqmv2_") + (out_is_f16 ? "f16" : (bf16 ? "bf9" : "bf7"))
       + "_c" + std::to_string(code) + "_l" + std::to_string(l_tile)
       + (direct_out ? "_d1" : "_d0");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
@@ -161,7 +161,7 @@ id<MTLComputePipelineState> get_fitq_moe_exec_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4fme2_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4fme3_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + (is_mixed ? "_mx" : ("_c" + std::to_string(eff_code)))
       + (shared_isign ? "_si1" : "_si0")
       + (has_osign ? "_so1" : "_so0")
@@ -192,8 +192,8 @@ void validate_fitq_dims(
       (k % rot_in) != 0u || (n % rot_out) != 0u) {
     throw std::invalid_argument("oxil-metal fitq invalid rotation or matrix dimensions");
   }
-  if (trellis && ((!is_mixed && code_id > 6u) || (n % 16u) != 0u || (k % 16u) != 0u)) {
-    throw std::invalid_argument("oxil-metal fitq trellis requires code_id<=6 and 16-aligned N,K");
+  if (trellis && ((!is_mixed && code_id > 7u) || (n % 16u) != 0u || (k % 16u) != 0u)) {
+    throw std::invalid_argument("oxil-metal fitq trellis requires code_id<=7 and 16-aligned N,K");
   }
 }
 
@@ -207,7 +207,7 @@ id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16) {
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4faux2_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4faux3_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_fitq_aux_source(bf16, out_is_f16);
@@ -346,8 +346,8 @@ void encode_q4_fitq_embed(
     std::uint32_t HC,
     const BufRef& dst,
     bool out_is_f16) {
-  if (emb.kind == 5u && (emb.code_id > 6u || emb.row_words == 0u || (H % 32u) != 0u)) {
-    throw std::invalid_argument("oxil-metal fitq packedrow embed requires code_id<=6, row_words>0, H%32==0");
+  if (emb.kind == 5u && (emb.code_id > 7u || emb.row_words == 0u || (H % 32u) != 0u)) {
+    throw std::invalid_argument("oxil-metal fitq packedrow embed requires code_id<=7, row_words>0, H%32==0");
   }
   Q4FitqEmbedParams ep{};
   const std::uint32_t n_copy = std::min<std::uint32_t>(L, 32u);
