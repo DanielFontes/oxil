@@ -160,6 +160,7 @@ struct M5DsaLayerCache {
 struct Mistral5PsoTable {
   bool initialized = false;
   id<MTLComputePipelineState> embed_init = nil;
+  id<MTLComputePipelineState> embed_from_id = nil;
   id<MTLComputePipelineState> wide_read_norm = nil;
   id<MTLComputePipelineState> wide_write = nil;
   id<MTLComputePipelineState> wide_write_read_norm = nil;
@@ -179,6 +180,8 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> argmax_s1 = nil;
   id<MTLComputePipelineState> argmax_s2 = nil;
   id<MTLComputePipelineState> gdp_prep = nil;
+  id<MTLComputePipelineState> gdp_prep_prefill = nil;
+  id<MTLComputePipelineState> gdp_conv_commit = nil;
   id<MTLComputePipelineState> gdp_recur_h3 = nil;
   id<MTLComputePipelineState> gdp_commit_replay = nil;
   id<MTLComputePipelineState> gdp_gated_rmsnorm = nil;
@@ -186,6 +189,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> dsa_idx_k_write = nil;
   id<MTLComputePipelineState> dsa_kv_write = nil;
   id<MTLComputePipelineState> dsa_idx_scores = nil;
+  id<MTLComputePipelineState> dsa_idx_scores_mma = nil;
   id<MTLComputePipelineState> dsa_topk_select = nil;
   id<MTLComputePipelineState> dsa_attn_splitk = nil;
   id<MTLComputePipelineState> dsa_attn_reduce = nil;
@@ -193,8 +197,10 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_router = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4 = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4 = nil;
+  id<MTLComputePipelineState> moe_w2_mxfp4_par = nil;
   id<MTLComputePipelineState> moe_w1_q3 = nil;
   id<MTLComputePipelineState> moe_w2_q3 = nil;
+  id<MTLComputePipelineState> moe_w2_q3_par = nil;
   id<MTLComputePipelineState> moe_bucket_compact = nil;
   id<MTLComputePipelineState> moe_w1_q3_dedup = nil;
   id<MTLComputePipelineState> moe_w2_q3_dedup = nil;
@@ -288,6 +294,9 @@ struct Mistral5EngineImpl {
   std::uint32_t tok_emb_b_shard = 0;
   std::size_t tok_emb_b_off = 0;
   M5BufRef tok_embeddings;
+  M5BufRef tok_emb_s_ref;
+  M5BufRef tok_emb_b_ref;
+  bool tok_emb_gpu_ready = false;
   M5BufRef wide_readout_logit;
   M5BufRef final_norm;
   M5GpuLinear lm_head;
@@ -452,6 +461,61 @@ void m5_encode_fitq_moe_routed_tail(
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T);
+
+struct M5FitqBasePsos {
+  id<MTLComputePipelineState> rot_pairs = nil;
+};
+
+struct M5FitqExecPsos {
+  id<MTLComputePipelineState> w1 = nil;
+  id<MTLComputePipelineState> w2 = nil;
+};
+
+const M5FitqBasePsos& m5_fitq_base_psos();
+const M5FitqExecPsos& m5_fitq_exec_psos(int code_or_mixed, int mode);
+
+struct M5DsaMoeConcDesc {
+  bool is_mtp = false;
+  bool has_indexer = true;
+  bool use_sparse = true;
+  const M5GpuLinear& dsa_wq;
+  const M5GpuLinear& dsa_wk;
+  const M5GpuLinear& dsa_wv;
+  const M5GpuLinear& dsa_wo;
+  const M5BufRef& idx_q_ln_w;
+  const M5BufRef& idx_q_ln_b;
+  const M5BufRef& idx_k_ln_w;
+  const M5BufRef& idx_k_ln_b;
+  const M5GpuLinear& idx_wq_b;
+  const M5GpuLinear& idx_wk;
+  const M5GpuLinear& idx_w_proj;
+  const M5DsaLayerCache& cache;
+  const M5BufRef& attn_write_logit;
+  const M5BufRef& attn_ret_logit;
+  const M5BufRef& ffn_read_logit;
+  const M5BufRef& ffn_norm;
+  const M5GpuLinear& moe_gate;
+  const M5BufRef& moe_router_bias_f32;
+  const M5GpuLinear& moe_down;
+  const M5GpuLinear& moe_up;
+  const M5BufRef& moe_latent_norm;
+  const M5GpuLinear& shared_w1;
+  const M5GpuLinear& shared_w2;
+  id<MTLBuffer> expert_ptrs_buf = nil;
+  std::uint8_t expert_format = 0;
+  int fitq_w1_code = -1;
+  int fitq_w2_code = -1;
+  bool fitq_shared_w1_isign = false;
+};
+
+void m5_encode_dsa_and_moe_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5DsaMoeConcDesc& d,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    std::uint32_t pos_start);
 
 void m5_encode_gdp_and_fitq_moe_concurrent(
     OxilCommandStream& s,

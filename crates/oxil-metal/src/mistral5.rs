@@ -123,6 +123,17 @@ impl Mistral5MetalEngine {
         )?)
     }
 
+    /// Runs an intermediate prefill chunk (`1..=1024` tokens) skipping the wasted `lm_head` +
+    /// argmax while still computing `final_h`, updating KV/GDP state, and syncing MTP prefill.
+    pub fn forward_no_head(
+        &self,
+        tokens: &[u32],
+        sync_mtp_prefill: bool,
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_forward_no_head(self.handle, tokens, sync_mtp_prefill)?;
+        Ok(())
+    }
+
     /// Runs a multimodal forward pass substituting `mm_embeds_bf16` at every `tokens[t] == img_token_id`
     /// position in BOTH trunk Wide Residual streams and `sync_mtp_prefill`, returning last argmax token ID.
     #[allow(clippy::too_many_arguments)]

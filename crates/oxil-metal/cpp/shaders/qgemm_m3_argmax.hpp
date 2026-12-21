@@ -303,8 +303,8 @@ kernel void oxil_lm_head_argmax_stage2(
   }
 }
 
-#if OXIL_BITS == 4 && !OXIL_USE_BF16_HW
-// Apple7/8 M=3..8 100%-transpose=false Q4 fused lm_head + 64-col tile-argmax (`BM=8, BN=64, BK=64`).
+#if OXIL_BITS == 4
+// Apple7/8/9 M=3..8 100%-transpose=false Q4 fused lm_head + 64-col tile-argmax (`BM=8, BN=64, BK=64`).
 // Matches `oxil_qgemm_q4_yt_m8_n64` speed (148 GB/s vs 133 GB/s wn4) with 2x fewer stage-2 tiles!
 kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
     const device OxilMmaT* x_in [[buffer(0)]],
@@ -354,8 +354,10 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
 
   for (uint k_base = 0u; k_base < p.K; k_base += 64u) {
     threadgroup OxilMmaT* cur_xs = x_s + buf * (64u * X_STRIDE);
-    const half4 h = reinterpret_cast<const device half4*>(
-        x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+    const vec<OxilMmaT, 4> h = (m_base + xr < p.M)
+        ? reinterpret_cast<const device vec<OxilMmaT, 4>*>(
+            x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0]
+        : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     cur_xs[(xc4 + 0u) * X_STRIDE + xr] = h.x;
     cur_xs[(xc4 + 1u) * X_STRIDE + xr] = h.y;
     cur_xs[(xc4 + 2u) * X_STRIDE + xr] = h.z;
@@ -370,7 +372,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
       wp += 32u;
     } else {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) wd[i] = half4(0.0h);
+      for (int i = 0; i < 8; ++i) wd[i] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -402,7 +404,11 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
     const uint tok = sg + it * 4u;
     if (tok < m_lo) {
       const uint gtok = m_base + tok;
+#if OXIL_USE_BF16_HW
+      const float u0 = 1.0f;
+#else
       const float u0 = x_unscale[gtok];
+#endif
       const float v0 = (gcol0 < p.N) ? (out_s[c0 * 8u + tok] * u0) : -FLT_MAX;
       const float v1 = (gcol1 < p.N) ? (out_s[c1 * 8u + tok] * u0) : -FLT_MAX;
       float v = (v1 > v0) ? v1 : v0;

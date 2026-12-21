@@ -62,6 +62,7 @@ M5StepOut m5_forward_core(
     bool copy_all_logits,
     bool save_spec_snapshots,
     bool sync_mtp_prefill,
+    bool skip_lm_head,
     rust::Slice<float> out_logits) {
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
@@ -111,9 +112,13 @@ M5StepOut m5_forward_core(
     const auto t0 = std::chrono::steady_clock::now();
     auto& s = *eng->stream;
     const char* cal_dir = (T >= 16u && !save_spec_snapshots) ? m5_cal_dump_dir() : nullptr;
-    const bool prof = []() {
+    static const bool prof = []() {
       const char* p = std::getenv("OXIL_M5_PROFILE");
       return p && p[0] != '0' && p[0] != '\0';
+    }();
+    static const bool dbg_on = []() {
+      const char* d = std::getenv("OXIL_M5_DEBUG");
+      return d && d[0] != '0' && d[0] != '\0';
     }();
     double prof_gdp = 0.0, prof_dsa = 0.0, prof_dense = 0.0;
     double prof_moe_rs = 0.0, prof_moe_rt = 0.0, prof_head = 0.0;
@@ -162,14 +167,28 @@ M5StepOut m5_forward_core(
         const auto& b = eng->blocks[bi];
         const bool hypic_active_here =
             eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;
-        if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
+        if (!prof && T <= 4u && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
             !hypic_active_here) {
-          if (b.expert_format == 2u) {
-            m5_encode_gdp_and_fitq_moe_concurrent(
-                s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+          if (!b.is_dsa) {
+            if (b.expert_format == 2u) {
+              m5_encode_gdp_and_fitq_moe_concurrent(
+                  s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+            } else {
+              m5_encode_gdp_and_moe_concurrent(
+                  s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+            }
           } else {
-            m5_encode_gdp_and_moe_concurrent(
-                s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+            const M5DsaMoeConcDesc desc{
+                false, b.has_indexer, b.use_sparse,
+                b.dsa_wq, b.dsa_wk, b.dsa_wv, b.dsa_wo,
+                b.idx_q_ln_w, b.idx_q_ln_b, b.idx_k_ln_w, b.idx_k_ln_b,
+                b.idx_wq_b, b.idx_wk, b.idx_w_proj,
+                slot.dsa_caches[b.dsa_idx],
+                b.attn_write_logit, b.attn_ret_logit, b.ffn_read_logit, b.ffn_norm,
+                b.moe_gate, b.moe_router_bias_f32, b.moe_down, b.moe_up, b.moe_latent_norm,
+                b.shared_w1, b.shared_w2, b.expert_ptrs_buf, b.expert_format,
+                b.fitq_w1_code, b.fitq_w2_code, b.fitq_shared_w1_isign};
+            m5_encode_dsa_and_moe_concurrent(s, psos, *eng, desc, L, T, pos_start);
           }
           m5_encode_wide_write_read_next(
               s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
@@ -357,19 +376,21 @@ M5StepOut m5_forward_core(
           s.barrier();
         }
 
-        const std::size_t lm_x_off =
-            score_all ? L.final_h : (L.final_h + std::size_t(T - 1u) * eng->dim * 2u);
-        if (!need_logits_buf) {
-          m5_encode_lm_head_argmax(
-              s, psos, sc, lm_x_off, eng->lm_head,
-              eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
-              T_lm, eng->vocab_size);
-        } else {
-          m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
-          s.barrier();
-          m5_encode_argmax(
-              s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-              eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+        if (!skip_lm_head) {
+          const std::size_t lm_x_off =
+              score_all ? L.final_h : (L.final_h + std::size_t(T - 1u) * eng->dim * 2u);
+          if (!need_logits_buf) {
+            m5_encode_lm_head_argmax(
+                s, psos, sc, lm_x_off, eng->lm_head,
+                eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
+                T_lm, eng->vocab_size);
+          } else {
+            m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
+            s.barrier();
+            m5_encode_argmax(
+                s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
+                eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+          }
         }
       }
 
@@ -417,7 +438,7 @@ M5StepOut m5_forward_core(
     const double wall_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
 
-    if (const char* dbg = std::getenv("OXIL_M5_DEBUG"); dbg && dbg[0] != '0' && dbg[0] != '\0') {
+    if (dbg_on) {
       auto rms_bf16 = [](const void* ptr, std::size_t n) {
         const auto* p = static_cast<const std::uint16_t*>(ptr);
         double ss = 0.0;
@@ -467,28 +488,30 @@ M5StepOut m5_forward_core(
     }
 
     rust::Vec<std::uint32_t> argmax_out;
-    argmax_out.reserve(T_lm);
-    const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
-    bool saw_high = false;
-    for (std::uint32_t i = 0u; i < T_lm; ++i) {
-      argmax_out.push_back(am[i]);
-      if (am[i] >= 65536u) saw_high = true;
-    }
-    if (saw_high) {
-      eng->mtp_recent_high_tok = 8u;
-    } else if (eng->mtp_recent_high_tok > 0u) {
-      eng->mtp_recent_high_tok -= 1u;
-    }
+    if (!skip_lm_head) {
+      argmax_out.reserve(T_lm);
+      const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
+      bool saw_high = false;
+      for (std::uint32_t i = 0u; i < T_lm; ++i) {
+        argmax_out.push_back(am[i]);
+        if (am[i] >= 65536u) saw_high = true;
+      }
+      if (saw_high) {
+        eng->mtp_recent_high_tok = 8u;
+      } else if (eng->mtp_recent_high_tok > 0u) {
+        eng->mtp_recent_high_tok -= 1u;
+      }
 
-    if (!out_logits.empty()) {
-      const auto* lg = static_cast<const float*>(eng->logits_buf.contents);
-      if (copy_all_logits && out_logits.size() >= std::size_t(T_lm) * eng->vocab_size) {
-        std::memcpy(out_logits.data(), lg, std::size_t(T_lm) * eng->vocab_size * sizeof(float));
-      } else if (copy_last_logits && out_logits.size() >= eng->vocab_size) {
-        std::memcpy(
-            out_logits.data(),
-            lg + std::size_t(T_lm - 1u) * eng->vocab_size,
-            std::size_t(eng->vocab_size) * sizeof(float));
+      if (!out_logits.empty()) {
+        const auto* lg = static_cast<const float*>(eng->logits_buf.contents);
+        if (copy_all_logits && out_logits.size() >= std::size_t(T_lm) * eng->vocab_size) {
+          std::memcpy(out_logits.data(), lg, std::size_t(T_lm) * eng->vocab_size * sizeof(float));
+        } else if (copy_last_logits && out_logits.size() >= eng->vocab_size) {
+          std::memcpy(
+              out_logits.data(),
+              lg + std::size_t(T_lm - 1u) * eng->vocab_size,
+              std::size_t(eng->vocab_size) * sizeof(float));
+        }
       }
     }
 
@@ -510,7 +533,17 @@ M5StepOut oxil_metal_m5_forward(
     rust::Slice<float> out_logits) {
   return m5_forward_core(
       handle, tokens, nullptr, nullptr, 0u, 0u, copy_last_logits, copy_all_logits,
-      save_spec_snapshots, sync_mtp_prefill, out_logits);
+      save_spec_snapshots, sync_mtp_prefill, false, out_logits);
+}
+
+void oxil_metal_m5_forward_no_head(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool sync_mtp_prefill) {
+  rust::Slice<float> empty_logits;
+  (void)m5_forward_core(
+      handle, tokens, nullptr, nullptr, 0u, 0u, false, false,
+      false, sync_mtp_prefill, true, empty_logits);
 }
 
 std::uint32_t oxil_metal_m5_forward_mm(
@@ -531,7 +564,7 @@ std::uint32_t oxil_metal_m5_forward_mm(
   M5StepOut out = m5_forward_core(
       handle, tokens, m > 0u ? mm_pos.data() : nullptr,
       m > 0u ? mm_embeds_bf16.data() : nullptr, m, mm_embeds_bf16.size(),
-      copy_last_logits, false, false, sync_mtp_prefill, out_logits);
+      copy_last_logits, false, false, sync_mtp_prefill, false, out_logits);
   return out.argmax_tokens.empty() ? 0u : out.argmax_tokens.back();
 }
 

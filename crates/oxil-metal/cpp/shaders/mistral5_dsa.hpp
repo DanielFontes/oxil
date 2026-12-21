@@ -29,8 +29,8 @@ struct M5DsaParams {
   float idx_w_scale; // 128^-0.5 * 4^-0.5 = 0.0441941738
   float ln_eps;      // 1e-6
   uint split_k;      // number of Split-K partitions for decode attention
-  uint pad0;
-  uint pad1;
+  uint t_off;        // starting token offset within [0, T) for sub-tiled indexer/topk
+  uint t_sub;        // active sub-tile length (0 -> T)
 };
 
 // Encode FP32 value to exact OCP FP8 E4M3fn byte (RTNE, clamped to [-448, 448]).
@@ -256,9 +256,11 @@ kernel void oxil_m5_dsa_idx_scores(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+  const uint t_off = p.t_off;
+  const uint t_sub = (p.t_sub != 0u) ? p.t_sub : p.T;
   const uint t0 = tgp.y * 4u;
-  if (t0 >= p.T) return;
-  const uint nt = metal::min(4u, p.T - t0);
+  if (t0 >= t_sub) return;
+  const uint nt = metal::min(4u, t_sub - t0);
   const uint j_base = tgp.x * 64u;
   if (j_base >= p.total_kv) return;
   const uint j_end = metal::min(p.total_kv, j_base + 64u);
@@ -266,14 +268,14 @@ kernel void oxil_m5_dsa_idx_scores(
   threadgroup float qs[4][4][128];
   threadgroup float ws[4][4];
   const uint q_elems = nt * 512u;
-  const device ushort* q_base = q_idx + size_t(t0) * 512u;
+  const device ushort* q_base = q_idx + size_t(t_off + t0) * 512u;
   for (uint i = tid; i < q_elems; i += 128u) {
     const uint ti = i >> 9u;
     const uint rem = i & 511u;
     qs[ti][rem >> 7u][rem & 127u] = m5_bf16_ld(q_base[i]);
   }
   if (tid < nt * 4u) {
-    ws[tid >> 2u][tid & 3u] = w_idx[size_t(t0) * 4u + size_t(tid)];
+    ws[tid >> 2u][tid & 3u] = w_idx[size_t(t_off + t0) * 4u + size_t(tid)];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -284,9 +286,10 @@ kernel void oxil_m5_dsa_idx_scores(
     const uchar4 kb = reinterpret_cast<const device uchar4*>(krow)[lane];
     const float4 kf = float4(m5_fp8_e4m3_h4(kb)) * k_sc;
     for (uint ti = 0u; ti < nt; ++ti) {
-      const uint t = t0 + ti;
-      if (j > p.pos_start + t) {
-        if (lane == 0u) scores_out[size_t(t) * size_t(p.total_kv) + size_t(j)] = -1e30f;
+      const uint t_loc = t0 + ti;
+      const uint t_glob = t_off + t_loc;
+      if (j > p.pos_start + t_glob) {
+        if (lane == 0u) scores_out[size_t(t_loc) * size_t(p.total_kv) + size_t(j)] = -1e30f;
         continue;
       }
       const float4 q0 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][0][c0]);
@@ -298,7 +301,7 @@ kernel void oxil_m5_dsa_idx_scores(
       const float d2 = simd_sum(metal::dot(kf, q2));
       const float d3 = simd_sum(metal::dot(kf, q3));
       if (lane == 0u) {
-        scores_out[size_t(t) * size_t(p.total_kv) + size_t(j)] =
+        scores_out[size_t(t_loc) * size_t(p.total_kv) + size_t(j)] =
             ws[ti][0] * metal::max(0.0f, d0) + ws[ti][1] * metal::max(0.0f, d1) +
             ws[ti][2] * metal::max(0.0f, d2) + ws[ti][3] * metal::max(0.0f, d3);
       }
@@ -311,20 +314,21 @@ inline uint m5_f2u_order(float v) {
   return ((b & 0x80000000u) != 0u) ? ~b : (b ^ 0x80000000u);
 }
 
-// Fast exact-threshold histogram top-k selector for DSA (`topk = 2048` out of `total_kv` up to 1M!).
-// Uses a 256-bin coarse-to-fine float-order histogram over `scores[t, 0..total_kv)` in threadgroup
-// memory (ZERO host sync, O(total_kv) in 1 single kernel launch per query token!).
-// Grid: {T, 1, 1}, TG: {256, 1, 1}.
+// Fast exact-threshold 11-bit 2-pass SRAM radix top-k selector for DSA (`topk = 2048` up to 1M!).
+// Uses 2048-bin (8 KB SRAM) 11-bit passes with automatic early exit -> 2x fewer radix DRAM passes!
+// Grid: {t_sub, 1, 1}, TG: {256, 1, 1}.
 kernel void oxil_m5_dsa_topk_select(
-    const device float* scores [[buffer(0)]],     // [T, total_kv]
+    const device float* scores [[buffer(0)]],     // [t_sub, total_kv]
     device int* topk_idx [[buffer(1)]],           // [T, topk]
     constant M5DsaParams& p [[buffer(2)]],
     uint tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+  const uint t_off = p.t_off;
+  const uint t_sub = (p.t_sub != 0u) ? p.t_sub : p.T;
   const uint t = tgp;
-  if (t >= p.T) return;
-  const uint causal_len = p.pos_start + t + 1u;
-  device int* out = topk_idx + size_t(t) * size_t(p.topk);
+  if (t >= t_sub) return;
+  const uint causal_len = p.pos_start + t_off + t + 1u;
+  device int* out = topk_idx + size_t(t_off + t) * size_t(p.topk);
   if (causal_len <= p.topk) {
     for (uint i = tid; i < p.topk; i += 256u) {
       out[i] = (i < causal_len) ? int(i) : -1;
@@ -333,25 +337,33 @@ kernel void oxil_m5_dsa_topk_select(
   }
 
   const device float* row = scores + size_t(t) * size_t(p.total_kv);
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[2048];
   threadgroup uint prefix_lo;
   threadgroup uint prefix_hi;
   threadgroup uint k_rem;
+  threadgroup uint done_flag;
 
-  if (tid == 0u) { prefix_lo = 0u; prefix_hi = 0xFFFFFFFFu; k_rem = p.topk; }
+  if (tid == 0u) { prefix_lo = 0u; prefix_hi = 0xFFFFFFFFu; k_rem = p.topk; done_flag = 0u; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 4 radix passes (8 bits each, MSB -> LSB) pinpoint the exact 32-bit threshold key!
-  for (uint pass = 0u; pass < 4u; ++pass) {
-    const uint shift = 24u - pass * 8u;
-    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  // 11-bit + 11-bit + conditional 10-bit radix (usually finishes in 2 passes, bit-exact 32-bit!).
+  const uint shifts[3] = {21u, 10u, 0u};
+  const uint bins_n[3] = {2048u, 2048u, 1024u};
+  for (uint pass = 0u; pass < 3u; ++pass) {
+    if (done_flag != 0u) break;
+    const uint shift = shifts[pass];
+    const uint nb = bins_n[pass];
+    const uint bmask = nb - 1u;
+    for (uint b = tid; b < nb; b += 256u) {
+      atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint lo = prefix_lo;
     const uint hi = prefix_hi;
     for (uint j = tid; j < causal_len; j += 256u) {
       const uint key = m5_f2u_order(row[j]);
       if (key >= lo && key <= hi) {
-        const uint bin = (key >> shift) & 0xFFu;
+        const uint bin = (key >> shift) & bmask;
         atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
       }
     }
@@ -359,18 +371,21 @@ kernel void oxil_m5_dsa_topk_select(
     if (tid == 0u) {
       uint acc = 0u;
       uint chosen = 0u;
-      for (int b = 255; b >= 0; --b) {
+      uint chosen_c = 0u;
+      for (int b = int(nb) - 1; b >= 0; --b) {
         const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
         if (acc + c >= k_rem) {
           chosen = uint(b);
+          chosen_c = c;
           k_rem -= acc;
           break;
         }
         acc += c;
       }
-      const uint mask = 0xFFu << shift;
+      const uint mask = bmask << shift;
       prefix_lo = (lo & ~mask) | (chosen << shift);
-      prefix_hi = prefix_lo | ((1u << shift) - 1u);
+      prefix_hi = (shift > 0u) ? (prefix_lo | ((1u << shift) - 1u)) : prefix_lo;
+      if (chosen_c == k_rem || chosen_c <= 1u) done_flag = 1u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -429,7 +444,45 @@ kernel void oxil_m5_dsa_topk_select(
   }
 }
 
-// Helper: load dequantized K[c..c+3] or V[c..c+3] (`c = lane * 8`, 8 floats per lane = 256 total!).
+// Helper: fast FP16-trick nibble unpack (`0x64006400u - 1024.0h`) for 4 unsigned nibbles in 2 bytes.
+inline float4 m5_tq4_unpack4(uint packed16, float sc, float lo) {
+  const uint p0 = ((packed16 & 0x000Fu) | ((packed16 & 0x00F0u) << 12u)) | 0x64006400u;
+  const uint p1 = (((packed16 >> 8u) & 0x000Fu) | ((packed16 & 0xF000u) << 4u)) | 0x64006400u;
+  const half2 h0 = as_type<half2>(p0) - half2(1024.0h);
+  const half2 h1 = as_type<half2>(p1) - half2(1024.0h);
+  return fma(float4(h0.x, h0.y, h1.x, h1.y), sc, lo);
+}
+
+// Helper: load dequantized K[c..c+7] OR V[c..c+7] (`c = lane * 8`, `is_v = 0` for K, `1` for V).
+inline void m5_load_kv_half(
+    const device uint8_t* kv_cache,
+    uint kv_mode,
+    uint pos,
+    uint lane,
+    uint is_v,
+    thread float4& out0, thread float4& out1) {
+  const uint c = lane * 8u;
+  if (kv_mode == 0u) {
+    const device uint8_t* row = kv_cache + size_t(pos) * 528u;
+    const uint grp = lane >> 4u;
+    const device float* scs = reinterpret_cast<const device float*>(row + 512u);
+    const float sc = scs[is_v * 2u + grp];
+    const uint2 qb = *reinterpret_cast<const device uint2*>(row + is_v * 256u + c);
+    out0 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(qb.x))) * sc;
+    out1 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(qb.y))) * sc;
+  } else {
+    const device uint8_t* row = kv_cache + size_t(pos) * 288u;
+    const uint grp = lane >> 3u;
+    const device half2* meta = reinterpret_cast<const device half2*>(row + 256u);
+    const float sc = float(meta[is_v * 4u + grp].x);
+    const float lo = float(meta[is_v * 4u + grp].y);
+    const uint qb = *reinterpret_cast<const device uint*>(row + is_v * 128u + (c >> 1u));
+    out0 = m5_tq4_unpack4(qb & 0xFFFFu, sc, lo);
+    out1 = m5_tq4_unpack4(qb >> 16u, sc, lo);
+  }
+}
+
+// Helper: load dequantized K[c..c+7] & V[c..c+7] (`c = lane * 8`, 8 floats per lane = 256 total!).
 inline void m5_load_kv_8(
     const device uint8_t* kv_cache,
     uint kv_mode,
@@ -437,32 +490,8 @@ inline void m5_load_kv_8(
     uint lane,
     thread float4& k0, thread float4& k1,
     thread float4& v0, thread float4& v1) {
-  const uint c = lane * 8u;
-  if (kv_mode == 0u) {
-    const device uint8_t* row = kv_cache + size_t(pos) * 528u;
-    const uint grp = lane >> 4u;  // 0 for c<128, 1 for c>=128
-    const device float* scs = reinterpret_cast<const device float*>(row + 512u);
-    const float ksc = scs[grp];
-    const float vsc = scs[2u + grp];
-    const uint2 kb = *reinterpret_cast<const device uint2*>(row + c);
-    const uint2 vb = *reinterpret_cast<const device uint2*>(row + 256u + c);
-    k0 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kb.x))) * ksc;
-    k1 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kb.y))) * ksc;
-    v0 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(vb.x))) * vsc;
-    v1 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(vb.y))) * vsc;
-  } else {
-    const device uint8_t* row = kv_cache + size_t(pos) * 288u;
-    const uint grp = lane >> 3u;  // 0..3 (per 64 dims)
-    const device half2* meta = reinterpret_cast<const device half2*>(row + 256u);
-    const float ksc = float(meta[grp].x), klo = float(meta[grp].y);
-    const float vsc = float(meta[4u + grp].x), vlo = float(meta[4u + grp].y);
-    const uchar4 kb = reinterpret_cast<const device uchar4*>(row + (c >> 1u))[0];
-    const uchar4 vb = reinterpret_cast<const device uchar4*>(row + 128u + (c >> 1u))[0];
-    k0 = float4(float(kb.x & 15u), float(kb.x >> 4u), float(kb.y & 15u), float(kb.y >> 4u)) * ksc + klo;
-    k1 = float4(float(kb.z & 15u), float(kb.z >> 4u), float(kb.w & 15u), float(kb.w >> 4u)) * ksc + klo;
-    v0 = float4(float(vb.x & 15u), float(vb.x >> 4u), float(vb.y & 15u), float(vb.y >> 4u)) * vsc + vlo;
-    v1 = float4(float(vb.z & 15u), float(vb.z >> 4u), float(vb.w & 15u), float(vb.w >> 4u)) * vsc + vlo;
-  }
+  m5_load_kv_half(kv_cache, kv_mode, pos, lane, 0u, k0, k1);
+  m5_load_kv_half(kv_cache, kv_mode, pos, lane, 1u, v0, v1);
 }
 
 // 8-Head MQA SRAM-Shared Split-K Sparse Attention (NoPE, 16 Q heads sharing 1 KV head, D = 256).
@@ -496,13 +525,15 @@ kernel void oxil_m5_dsa_attn_splitk(
   const uint k_end = metal::min(n_keys, k_begin + chunk);
   const device int* t_idx = sparse ? (topk_idx + size_t(t) * size_t(p.topk)) : nullptr;
 
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float q_scale = p.attn_scale * kLog2E;
   float4 qa0 = float4(0.0f), qa1 = float4(0.0f);
   if (ok0) {
     const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
     const ushort4 q0u0 = reinterpret_cast<const device ushort4*>(q_in + q0_off)[0];
     const ushort4 q0u1 = reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u)[0];
-    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
-    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * q_scale;
+    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * q_scale;
   }
 
   float4 qb0 = float4(0.0f), qb1 = float4(0.0f);
@@ -510,8 +541,8 @@ kernel void oxil_m5_dsa_attn_splitk(
     const size_t q1_off = (size_t(t) * size_t(p.n_heads) + size_t(h1)) * 256u + lane * 8u;
     const ushort4 q1u0 = reinterpret_cast<const device ushort4*>(q_in + q1_off)[0];
     const ushort4 q1u1 = reinterpret_cast<const device ushort4*>(q_in + q1_off + 4u)[0];
-    qb0 = float4(m5_bf16_ld(q1u0.x), m5_bf16_ld(q1u0.y), m5_bf16_ld(q1u0.z), m5_bf16_ld(q1u0.w)) * p.attn_scale;
-    qb1 = float4(m5_bf16_ld(q1u1.x), m5_bf16_ld(q1u1.y), m5_bf16_ld(q1u1.z), m5_bf16_ld(q1u1.w)) * p.attn_scale;
+    qb0 = float4(m5_bf16_ld(q1u0.x), m5_bf16_ld(q1u0.y), m5_bf16_ld(q1u0.z), m5_bf16_ld(q1u0.w)) * q_scale;
+    qb1 = float4(m5_bf16_ld(q1u1.x), m5_bf16_ld(q1u1.y), m5_bf16_ld(q1u1.z), m5_bf16_ld(q1u1.w)) * q_scale;
   }
 
   threadgroup float4 K_s[4][2][32];
@@ -544,37 +575,38 @@ kernel void oxil_m5_dsa_attn_splitk(
       if (ok0) {
         const float sc = simd_sum(metal::dot(qa0, k0) + metal::dot(qa1, k1));
         const float mn = metal::max(ma, sc);
-        const float al = (la == 0.0f) ? 0.0f : metal::precise::exp(ma - mn);
-        const float pr = metal::precise::exp(sc - mn);
-        oa0 = oa0 * al + v0 * pr;
-        oa1 = oa1 * al + v1 * pr;
-        la = la * al + pr;
+        const float al = (la == 0.0f) ? 0.0f : metal::fast::exp2(ma - mn);
+        const float pr = metal::fast::exp2(sc - mn);
+        oa0 = fma(v0, pr, oa0 * al);
+        oa1 = fma(v1, pr, oa1 * al);
+        la = fma(la, al, pr);
         ma = mn;
       }
       if (ok1) {
         const float sc = simd_sum(metal::dot(qb0, k0) + metal::dot(qb1, k1));
         const float mn = metal::max(mb, sc);
-        const float al = (lb == 0.0f) ? 0.0f : metal::precise::exp(mb - mn);
-        const float pr = metal::precise::exp(sc - mn);
-        ob0 = ob0 * al + v0 * pr;
-        ob1 = ob1 * al + v1 * pr;
-        lb = lb * al + pr;
+        const float al = (lb == 0.0f) ? 0.0f : metal::fast::exp2(mb - mn);
+        const float pr = metal::fast::exp2(sc - mn);
+        ob0 = fma(v0, pr, ob0 * al);
+        ob1 = fma(v1, pr, ob1 * al);
+        lb = fma(lb, al, pr);
         mb = mn;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  constexpr float kLn2 = 0.6931471805599453f;
   if (ok0) {
     const size_t slot0 = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * size_t(p.split_k) + size_t(sk);
-    if (lane == 0u) { part_m[slot0] = ma; part_l[slot0] = la; }
+    if (lane == 0u) { part_m[slot0] = ma * kLn2; part_l[slot0] = la; }
     device float* po0 = part_o + slot0 * 256u + lane * 8u;
     reinterpret_cast<device float4*>(po0)[0] = oa0;
     reinterpret_cast<device float4*>(po0 + 4u)[0] = oa1;
   }
   if (ok1) {
     const size_t slot1 = (size_t(t) * size_t(p.n_heads) + size_t(h1)) * size_t(p.split_k) + size_t(sk);
-    if (lane == 0u) { part_m[slot1] = mb; part_l[slot1] = lb; }
+    if (lane == 0u) { part_m[slot1] = mb * kLn2; part_l[slot1] = lb; }
     device float* po1 = part_o + slot1 * 256u + lane * 8u;
     reinterpret_cast<device float4*>(po1)[0] = ob0;
     reinterpret_cast<device float4*>(po1 + 4u)[0] = ob1;
@@ -613,10 +645,11 @@ kernel void oxil_m5_dsa_attn_reduce(
   out_bf16[(size_t(t) * size_t(p.n_heads) + size_t(h)) * 256u + tid] = m5_bf16_st(res);
 }
 
-// High-throughput 8-Head MQA-Shared Prefill Attention (`split_k == 1`, `T >= 16`):
-// 4 SGs cooperatively decode 4 KV rows into 8 KB FP32 SRAM (`K_s/V_s`, 0-ULP exact!), then each SG
-// scores 2 Q-heads (8 Q-heads/TG) -> 8x fewer global KV loads & dequants + skips `dsa_attn_reduce`!
-// Grid: {ceil(n_heads / 8), T, 1} = {2, T, 1}, TG: {128, 1, 1}.
+// High-throughput ALL-16-Head MQA-Shared Prefill Attention (`split_k == 1`, `T >= 16`):
+// 8 SGs (256 threads) own all 16 Q heads in ONE TG -> 16x fewer global KV loads & dequants!
+// SG 0..3 decode K[0..3] while SG 4..7 decode V[0..3] in parallel (8 KB FP32 SRAM -> 2+ TGs/core!),
+// and hoisted `attn_scale * LOG2E` enables 1-cycle SFU `fast::exp2` with zero inner-loop overhead!
+// Grid: {ceil(n_heads / 16), T, 1} = {1, T, 1}, TG: {256, 1, 1}.
 kernel void oxil_m5_dsa_attn_mqa_prefill(
     const device ushort* q_in [[buffer(0)]],       // [T, 16, 256]
     const device uint8_t* kv_cache [[buffer(1)]],  // [cap, 528 or 288]
@@ -626,7 +659,7 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint h0 = tgp.x * 8u + sg * 2u;
+  const uint h0 = tgp.x * 16u + sg * 2u;
   const uint h1 = h0 + 1u;
   const uint t = tgp.y;
   if (t >= p.T) return;
@@ -638,13 +671,15 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
   const uint n_keys = sparse ? p.topk : causal_len;
   const device int* t_idx = sparse ? (topk_idx + size_t(t) * size_t(p.topk)) : nullptr;
 
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float q_scale = p.attn_scale * kLog2E;
   float4 qa0 = float4(0.0f), qa1 = float4(0.0f);
   if (ok0) {
     const size_t q0_off = (size_t(t) * size_t(p.n_heads) + size_t(h0)) * 256u + lane * 8u;
     const ushort4 q0u0 = *reinterpret_cast<const device ushort4*>(q_in + q0_off);
     const ushort4 q0u1 = *reinterpret_cast<const device ushort4*>(q_in + q0_off + 4u);
-    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * p.attn_scale;
-    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * p.attn_scale;
+    qa0 = float4(m5_bf16_ld(q0u0.x), m5_bf16_ld(q0u0.y), m5_bf16_ld(q0u0.z), m5_bf16_ld(q0u0.w)) * q_scale;
+    qa1 = float4(m5_bf16_ld(q0u1.x), m5_bf16_ld(q0u1.y), m5_bf16_ld(q0u1.z), m5_bf16_ld(q0u1.w)) * q_scale;
   }
 
   float4 qb0 = float4(0.0f), qb1 = float4(0.0f);
@@ -652,34 +687,39 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
     const size_t q1_off = (size_t(t) * size_t(p.n_heads) + size_t(h1)) * 256u + lane * 8u;
     const ushort4 q1u0 = *reinterpret_cast<const device ushort4*>(q_in + q1_off);
     const ushort4 q1u1 = *reinterpret_cast<const device ushort4*>(q_in + q1_off + 4u);
-    qb0 = float4(m5_bf16_ld(q1u0.x), m5_bf16_ld(q1u0.y), m5_bf16_ld(q1u0.z), m5_bf16_ld(q1u0.w)) * p.attn_scale;
-    qb1 = float4(m5_bf16_ld(q1u1.x), m5_bf16_ld(q1u1.y), m5_bf16_ld(q1u1.z), m5_bf16_ld(q1u1.w)) * p.attn_scale;
+    qb0 = float4(m5_bf16_ld(q1u0.x), m5_bf16_ld(q1u0.y), m5_bf16_ld(q1u0.z), m5_bf16_ld(q1u0.w)) * q_scale;
+    qb1 = float4(m5_bf16_ld(q1u1.x), m5_bf16_ld(q1u1.y), m5_bf16_ld(q1u1.z), m5_bf16_ld(q1u1.w)) * q_scale;
   }
 
   threadgroup float4 K_s[4][2][32];
   threadgroup float4 V_s[4][2][32];
   threadgroup uint valid_s[4];
 
+  const uint load_row = sg & 3u;
+  const uint load_is_v = sg >> 2u;
   float ma = -1e30f, la = 0.0f, mb = -1e30f, lb = 0.0f;
   float4 oa0 = float4(0.0f), oa1 = float4(0.0f), ob0 = float4(0.0f), ob1 = float4(0.0f);
 
   for (uint base = 0u; base < n_keys; base += 4u) {
-    // Each of the 4 SGs cooperatively loads & decodes 1 KV row into SRAM!
-    const uint idx = base + sg;
+    const uint idx = base + load_row;
     uint is_v = 0u;
     if (idx < n_keys) {
       const int pos = sparse ? t_idx[idx] : int(idx);
       if (pos >= 0 && uint(pos) < causal_len) {
-        float4 k0, k1, v0, v1;
-        m5_load_kv_8(kv_cache, p.kv_mode, uint(pos), lane, k0, k1, v0, v1);
-        K_s[sg][0][lane] = k0; K_s[sg][1][lane] = k1;
-        V_s[sg][0][lane] = v0; V_s[sg][1][lane] = v1;
+        float4 d0, d1;
+        m5_load_kv_half(kv_cache, p.kv_mode, uint(pos), lane, load_is_v, d0, d1);
+        if (load_is_v == 0u) {
+          K_s[load_row][0][lane] = d0; K_s[load_row][1][lane] = d1;
+        } else {
+          V_s[load_row][0][lane] = d0; V_s[load_row][1][lane] = d1;
+        }
         is_v = 1u;
       }
     }
-    if (lane == 0u) valid_s[sg] = is_v;
+    if (load_is_v == 0u && lane == 0u) valid_s[load_row] = is_v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#pragma unroll
     for (uint b = 0u; b < 4u; ++b) {
       if (valid_s[b] == 0u) continue;
       const float4 k0 = K_s[b][0][lane], k1 = K_s[b][1][lane];
@@ -687,21 +727,21 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
       if (ok0) {
         const float sc = simd_sum(metal::dot(qa0, k0) + metal::dot(qa1, k1));
         const float mn = metal::max(ma, sc);
-        const float al = (la == 0.0f) ? 0.0f : metal::precise::exp(ma - mn);
-        const float pr = metal::precise::exp(sc - mn);
-        oa0 = oa0 * al + v0 * pr;
-        oa1 = oa1 * al + v1 * pr;
-        la = la * al + pr;
+        const float al = (la == 0.0f) ? 0.0f : metal::fast::exp2(ma - mn);
+        const float pr = metal::fast::exp2(sc - mn);
+        oa0 = fma(v0, pr, oa0 * al);
+        oa1 = fma(v1, pr, oa1 * al);
+        la = fma(la, al, pr);
         ma = mn;
       }
       if (ok1) {
         const float sc = simd_sum(metal::dot(qb0, k0) + metal::dot(qb1, k1));
         const float mn = metal::max(mb, sc);
-        const float al = (lb == 0.0f) ? 0.0f : metal::precise::exp(mb - mn);
-        const float pr = metal::precise::exp(sc - mn);
-        ob0 = ob0 * al + v0 * pr;
-        ob1 = ob1 * al + v1 * pr;
-        lb = lb * al + pr;
+        const float al = (lb == 0.0f) ? 0.0f : metal::fast::exp2(mb - mn);
+        const float pr = metal::fast::exp2(sc - mn);
+        ob0 = fma(v0, pr, ob0 * al);
+        ob1 = fma(v1, pr, ob1 * al);
+        lb = fma(lb, al, pr);
         mb = mn;
       }
     }

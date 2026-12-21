@@ -261,8 +261,7 @@ void encode_q4_hc_block(
         tap_slot, total_taps, tap_mode, eps};
 
     if (L <= 2u) {
-      const bool fast_bd = (bd == 2u || bd == 3u || bd == 4u || bd == 6u || bd == 8u);
-      const std::uint32_t ndg = (L == 2u) ? 16u : (fast_bd ? 4u : 8u);
+      const std::uint32_t ndg = (L == 2u) ? 16u : 8u;
       const std::uint32_t ny = 4u * (ndg + (hc.has_fused_inject ? 1u : 0u));
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", act_f16, bd, gd, bu, gu));
       stream.set_buffer(hyper_in, 0);
@@ -490,8 +489,23 @@ void encode_q4_moe_block(
   const bool sg_need_pre = !m.has_packed_sg && sg_non_fitq && qgemm_needs_prescale(
       stream.using_metal4(), L, m.sh_gate.out_features, m.sh_gate.in_features,
       m.sh_gate.bits, m.sh_gate.group_size, 0u, sg_flags, m.sh_gate.w_off);
+  const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
+  const bool separate_shared =
+      (m.rt_gate_up.kind != 1u || m.rt_down.kind != 1u) ||
+      (m.sh_gate_up.kind != 1u || m.sh_down.kind != 1u) ||
+      (m.sh_gate_up.bits == 0u || m.sh_down.bits == 0u) ||
+      (sh_ni != m.intermediate_size);
+  const bool overlap_sep_sh = separate_shared && m.sh_gate_up.kind <= 1u && m.sh_down.kind <= 1u;
+  const std::uint32_t sh_gu_flags = (f16 ? 5u : 0u) | (m.sh_gate_up.is_f16 ? 2u : 0u);
+  const std::uint32_t sh_dn_flags = (f16 ? 5u : 0u) | (m.sh_down.is_f16 ? 2u : 0u);
+  const bool sh_gu_need_pre = overlap_sep_sh && qgemm_needs_prescale(
+      stream.using_metal4(), L, m.sh_gate_up.out_features, m.sh_gate_up.in_features,
+      m.sh_gate_up.bits, m.sh_gate_up.group_size, 0u, sh_gu_flags, m.sh_gate_up.w_off);
+  const bool sh_dn_need_pre = overlap_sep_sh && qgemm_needs_prescale(
+      stream.using_metal4(), L, m.sh_down.out_features, m.sh_down.in_features,
+      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_flags, m.sh_down.w_off);
   const bool gu_need_pre = (L >= 3u) && !bf16_hw;
-  const bool prescale_moe = gu_need_pre || r_need_pre || sg_need_pre;
+  const bool prescale_moe = gu_need_pre || r_need_pre || sg_need_pre || sh_gu_need_pre;
   if (prescale_moe) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
@@ -512,12 +526,6 @@ void encode_q4_moe_block(
   }
   stream.barrier();
 
-  const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
-  const bool separate_shared =
-      (m.rt_gate_up.kind != 1u || m.rt_down.kind != 1u) ||
-      (m.sh_gate_up.kind != 1u || m.sh_down.kind != 1u) ||
-      (m.sh_gate_up.bits == 0u || m.sh_down.bits == 0u) ||
-      (sh_ni != m.intermediate_size);
   const std::uint32_t br = m.rt_gate_up.bits, gr = m.rt_gate_up.group_size;
   const std::uint32_t bs = separate_shared ? 4u : m.sh_gate_up.bits;
   const std::uint32_t gs = separate_shared ? 64u : m.sh_gate_up.group_size;
@@ -569,6 +577,9 @@ void encode_q4_moe_block(
     }
     encode_q4_linear(stream, arena, sh_row, sc.mixed_in, sc.moe_sh_out, L, sc, f16, f16, prescale_moe);
   }
+  if (overlap_sep_sh) {
+    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, prescale_moe);
+  }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeRoute);
 
@@ -584,7 +595,12 @@ void encode_q4_moe_block(
   stream.set_buffer(sc.moe_meta_s, 8);
   stream.set_buffer(sc.moe_act, 9);
   stream.set_bytes(&mp, sizeof(mp), 10);
-  stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(64, 1, 1));
+  if (L == 1u) {
+    const std::uint32_t gu_ny = (gu_q4 != 0u) ? ((m.intermediate_size + 7u) / 8u) : ((m.intermediate_size + 3u) / 4u);
+    stream.dispatch(MTLSizeMake(1, gu_ny, m.top_k + (separate_shared ? 0u : 1u)), MTLSizeMake(64, 1, 1));
+  } else {
+    stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(64, 1, 1));
+  }
   oxil_stage_prof_mark(stream, kProfMoeGuS, 2);
 
   const bool nax_hw = stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
@@ -626,6 +642,13 @@ void encode_q4_moe_block(
     stream.set_buffer(sc.moe_act, 10);
     stream.set_bytes(&mp, sizeof(mp), 11);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 48ULL, 12}, MTLSizeMake(128, 1, 1));
+  }
+  if (overlap_sep_sh) {
+    stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
+    stream.set_buffer(sc.fitq_moe_sh_gu, 0);
+    stream.set_buffer(sc.fitq_moe_sh_act, 1);
+    stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
+    stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
   }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeGuB);
@@ -707,26 +730,29 @@ void encode_q4_moe_block(
     stream.set_bytes(&mp, sizeof(mp), 9);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 60ULL, 12}, MTLSizeMake(128, 1, 1));
   }
+  const BufRef sh_slot_dst{
+      sc.moe_slots.mtl_buf,
+      sc.moe_slots.offset + 256ULL * static_cast<std::uint64_t>(H) * 2ULL,
+      static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>(H) * 2ULL};
+  if (overlap_sep_sh && !sh_dn_need_pre) {
+    encode_q4_linear(stream, arena, m.sh_down, sc.fitq_moe_sh_act, sh_slot_dst, L, sc, f16, f16, false);
+  }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeDnB);
 
-  if (separate_shared) {
-    // Runs any shared_expert format (`Dense BF16/F16`, `Affine`, `Trellis`, `Plain8`) or arbitrary
-    // `sh_ni != NI` directly into `sc.moe_slots[128..128+L]` consumed by `oxil_q4_moe_combine`.
-    encode_q4_linear(
-        stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc,
-        f16, f16, prescale_moe && (m.sh_gate_up.kind <= 1u));
-    stream.barrier();
-    stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
-    stream.set_buffer(sc.fitq_moe_sh_gu, 0);
-    stream.set_buffer(sc.fitq_moe_sh_act, 1);
-    stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
-    stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
-    stream.barrier();
-    const BufRef sh_slot_dst{
-        sc.moe_slots.mtl_buf,
-        sc.moe_slots.offset + 256ULL * static_cast<std::uint64_t>(H) * 2ULL,
-        static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>(H) * 2ULL};
+  if (separate_shared && (!overlap_sep_sh || sh_dn_need_pre)) {
+    if (!overlap_sep_sh) {
+      encode_q4_linear(
+          stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc,
+          f16, f16, prescale_moe && (m.sh_gate_up.kind <= 1u));
+      stream.barrier();
+      stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
+      stream.set_buffer(sc.fitq_moe_sh_gu, 0);
+      stream.set_buffer(sc.fitq_moe_sh_act, 1);
+      stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
+      stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+      stream.barrier();
+    }
     encode_q4_linear(
         stream, arena, m.sh_down, sc.fitq_moe_sh_act, sh_slot_dst, L, sc, f16, f16, false);
     stream.barrier();

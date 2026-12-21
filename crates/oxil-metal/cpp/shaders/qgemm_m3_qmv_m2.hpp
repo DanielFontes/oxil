@@ -23,25 +23,28 @@ inline void oxil_qmv_dot32_pair_m2(
   const uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const uint32_t a_lo = wa[j], a_hi = a_lo >> 16u, b_lo = wb[j], b_hi = b_lo >> 16u;
-    const float4 fa0 = float4(float(a_lo & 0x000Fu), float(a_lo & 0x00F0u), float(a_lo & 0x0F00u), float(a_lo & 0xF000u));
-    const float4 fa1 = float4(float(a_hi & 0x000Fu), float(a_hi & 0x00F0u), float(a_hi & 0x0F00u), float(a_hi & 0xF000u));
-    const float4 fb0 = float4(float(b_lo & 0x000Fu), float(b_lo & 0x00F0u), float(b_lo & 0x0F00u), float(b_lo & 0xF000u));
-    const float4 fb1 = float4(float(b_hi & 0x000Fu), float(b_hi & 0x00F0u), float(b_hi & 0x0F00u), float(b_hi & 0xF000u));
-    constexpr float4 kS4 = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+    const uint32_t a = wa[j], b = wb[j];
+    const half2 a04 = as_type<half2>((a & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 a15 = as_type<half2>(((a >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 a26 = as_type<half2>(((a >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 a37 = as_type<half2>(((a >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const float4 fa0 = float4(a04.x, a15.x, a26.x, a37.x), fa1 = float4(a04.y, a15.y, a26.y, a37.y);
+    const half2 b04 = as_type<half2>((b & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 b15 = as_type<half2>(((b >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 b26 = as_type<half2>(((b >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 b37 = as_type<half2>(((b >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const float4 fb0 = float4(b04.x, b15.x, b26.x, b37.x), fb1 = float4(b04.y, b15.y, b26.y, b37.y);
     {
       const float4 v0 = oxil_ld16x4(xp0[j * 2], x_f16), v1 = oxil_ld16x4(xp0[j * 2 + 1], x_f16);
       const float4 sv = v0 + v1; xs0 += (sv.x + sv.y) + (sv.z + sv.w);
-      const float4 p0 = v0 * kS4, p1 = v1 * kS4;
-      q00 += dot(p0, fa0) + dot(p1, fa1);
-      q10 += dot(p0, fb0) + dot(p1, fb1);
+      q00 += dot(v0, fa0) + dot(v1, fa1);
+      q10 += dot(v0, fb0) + dot(v1, fb1);
     }
     {
       const float4 v0 = oxil_ld16x4(xp1[j * 2], x_f16), v1 = oxil_ld16x4(xp1[j * 2 + 1], x_f16);
       const float4 sv = v0 + v1; xs1 += (sv.x + sv.y) + (sv.z + sv.w);
-      const float4 p0 = v0 * kS4, p1 = v1 * kS4;
-      q01 += dot(p0, fa0) + dot(p1, fa1);
-      q11 += dot(p0, fb0) + dot(p1, fb1);
+      q01 += dot(v0, fa0) + dot(v1, fa1);
+      q11 += dot(v0, fb0) + dot(v1, fb1);
     }
   }
 #elif OXIL_BITS == 8

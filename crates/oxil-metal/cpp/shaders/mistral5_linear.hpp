@@ -407,7 +407,8 @@ kernel void oxil_m5_fp8_gemv_t4(
 }
 
 // High-throughput `simdgroup_matrix` tiled GEMM for prefill (`T >= 5`) — BF16 weights [N, K].
-// Tile: BM=32, BN=64, BK=32, 4 SGs (2x2 SG layout -> each SG owns 2x4 8x8 FP32 tiles) + ushort4 loads.
+// Tile: BM=32, BN=64, BK=64 (2x fewer barriers!), `Cs` overlaid onto `As+Bs` (`13.5 KB < 16 KB` ->
+// 2 TGs/core on Apple7!), 4 SGs (2x2 layout, each SG owns 2x4 8x8 FP32 tiles) + ushort4 loads.
 // Grid: {ceil(N/64), ceil(T/32), 1}, TG: {128, 1, 1}.
 kernel void oxil_m5_bf16_gemm_mma(
     const device ushort* x [[buffer(0)]],
@@ -417,14 +418,19 @@ kernel void oxil_m5_bf16_gemm_mma(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint BM = 32u, BN = 64u, BK = 32u;
+  constexpr uint BM = 32u, BN = 64u, BK = 64u;
   const uint n0 = tgp.x * BN;
   const uint m0 = tgp.y * BM;
   if (n0 >= p.N || m0 >= p.T) return;
 
-  threadgroup half As[BM][BK + 8u];
-  threadgroup half Bs[BN][BK + 8u];
-  threadgroup float Cs[BM][BN];
+  union M5Bf16MmaSmem {
+    struct {
+      half As[BM][BK + 8u];
+      half Bs[BN][BK + 8u];
+    } ab;
+    float Cs[BM][BN];
+  };
+  threadgroup M5Bf16MmaSmem smem;
 
   const uint sg_m = (sg >> 1u) * 16u;
   const uint sg_n = (sg & 1u) * 32u;
@@ -434,13 +440,13 @@ kernel void oxil_m5_bf16_gemm_mma(
       acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
   for (uint kb = 0u; kb < p.K; kb += BK) {
-    // 256 ushort4 loads for A [32, 32] -> 2 iterations/thread, vectorized half4 store.
+    // 512 ushort4 loads for A [32, 64] -> 4 iters/thread, vectorized half4 store.
     for (uint idx = tid; idx < (BM * (BK >> 2u)); idx += 128u) {
-      const uint r = idx >> 3u;
-      const uint c = (idx & 7u) << 2u;
+      const uint r = idx >> 4u;
+      const uint c = (idx & 15u) << 2u;
       const uint gm = m0 + r;
       const uint gk = kb + c;
-      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&As[r][c]);
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&smem.ab.As[r][c]);
       if (gm < p.T && (gk + 3u) < p.K) {
         const ushort4 v = *reinterpret_cast<const device ushort4*>(x + size_t(gm) * size_t(p.K) + size_t(gk));
         *dst = half4(
@@ -452,13 +458,13 @@ kernel void oxil_m5_bf16_gemm_mma(
         *dst = half4(0.0h);
       }
     }
-    // 512 ushort4 loads for row-major B [64, 32] -> vectorized half4 stores, ZERO bank conflicts!
+    // 1024 ushort4 loads for row-major B [64, 64] -> 8 iters/thread, ZERO bank conflicts!
     for (uint idx = tid; idx < (BN * (BK >> 2u)); idx += 128u) {
-      const uint r = idx >> 3u;
-      const uint c = (idx & 7u) << 2u;
+      const uint r = idx >> 4u;
+      const uint c = (idx & 15u) << 2u;
       const uint gn = n0 + r;
       const uint gk = kb + c;
-      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&Bs[r][c]);
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&smem.ab.Bs[r][c]);
       if (gn < p.N && (gk + 3u) < p.K) {
         const ushort4 v = *reinterpret_cast<const device ushort4*>(w + size_t(gn) * size_t(p.K) + size_t(gk));
         *dst = half4(
@@ -472,12 +478,13 @@ kernel void oxil_m5_bf16_gemm_mma(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#pragma unroll
     for (uint kk = 0u; kk < BK; kk += 8u) {
       simdgroup_half8x8 ma[2], mb[4];
       for (uint i = 0u; i < 2u; ++i)
-        simdgroup_load(ma[i], &As[sg_m + i * 8u][kk], BK + 8u);
+        simdgroup_load(ma[i], &smem.ab.As[sg_m + i * 8u][kk], BK + 8u);
       for (uint j = 0u; j < 4u; ++j)
-        simdgroup_load(mb[j], &Bs[sg_n + j * 8u][kk], BK + 8u, ulong2(0), true);
+        simdgroup_load(mb[j], &smem.ab.Bs[sg_n + j * 8u][kk], BK + 8u, ulong2(0), true);
       for (uint i = 0u; i < 2u; ++i)
         for (uint j = 0u; j < 4u; ++j)
           simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
@@ -487,7 +494,7 @@ kernel void oxil_m5_bf16_gemm_mma(
 
   for (uint i = 0u; i < 2u; ++i)
     for (uint j = 0u; j < 4u; ++j)
-      simdgroup_store(acc[i][j], &Cs[sg_m + i * 8u][sg_n + j * 8u], BN);
+      simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8u][sg_n + j * 8u], BN);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint idx = tid; idx < BM * BN; idx += 128u) {
@@ -496,7 +503,7 @@ kernel void oxil_m5_bf16_gemm_mma(
     const uint gm = m0 + r;
     const uint gn = n0 + c;
     if (gm < p.T && gn < p.N) {
-      float v = Cs[r][c];
+      float v = smem.Cs[r][c];
       if (p.apply_relu2 != 0u) v = m5_clamped_relu2(v, p.clamp_scale, p.inv_clamp_scale);
       if (p.out_f32 != 0u) {
         reinterpret_cast<device float*>(y_raw)[size_t(gm) * size_t(p.N) + size_t(gn)] = v;

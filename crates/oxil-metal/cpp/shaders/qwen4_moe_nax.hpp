@@ -123,8 +123,8 @@ inline void q4n_dequant16_wb(
 template <ushort BM>
 union Q4NaxGuSmem {
   struct {
-    Q4NaxT xs[BM * 64u];
-    Q4NaxT wb[32u * 64u];
+    Q4NaxT xs[2u][BM * 64u];
+    Q4NaxT wb[2u][32u * 64u];
   } ab;
   float cs[BM * 32u];
 };
@@ -162,17 +162,19 @@ inline void q4_moe_gu_nax_impl(
   const ulong row_in_mat = (is_shared ? 0ULL : ulong(expert) * ulong(2u * p.NI))
       + ulong(is_up * p.NI + (col_ok ? col_n : 0u));
   const bool wf16 = (is_shared ? p.sh_f16 : p.rt_f16) != 0u;
-  threadgroup vec<Q4NaxT, 4>* wd =
-      reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(smem.ab.wb + r_loc * uint(BK) + c16 * 16u);
 
-  auto ta = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
-      smem.ab.xs, dextents<int, 2>{int(BK), int(BM)}, array<int, 2>{1, int(BK)});
-  auto tb = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
-      smem.ab.wb, dextents<int, 2>{int(BK), int(TN)}, array<int, 2>{1, int(BK)});
+  auto ta0 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+      smem.ab.xs[0], dextents<int, 2>{int(BK), int(BM)}, array<int, 2>{1, int(BK)});
+  auto ta1 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+      smem.ab.xs[1], dextents<int, 2>{int(BK), int(BM)}, array<int, 2>{1, int(BK)});
+  auto tb0 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+      smem.ab.wb[0], dextents<int, 2>{int(BK), int(TN)}, array<int, 2>{1, int(BK)});
+  auto tb1 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+      smem.ab.wb[1], dextents<int, 2>{int(BK), int(TN)}, array<int, 2>{1, int(BK)});
   constexpr auto desc = matmul2d_descriptor(
       BM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
-  auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(ta0), decltype(tb0), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
@@ -181,12 +183,13 @@ inline void q4_moe_gu_nax_impl(
   const uint xr = tid >> 4u;      // 0..7
   const uint xc4 = (tid & 15u) * 4u;
   constexpr uint X_ITERS = (BM == 16) ? 2u : 1u;
+  uint buf = 0u;
   for (uint k_base = 0u; k_base < p.H; k_base += uint(BK)) {
 #pragma unroll
     for (uint mr = 0u; mr < X_ITERS; ++mr) {
       const uint r_ld = xr + mr * 8u;
       threadgroup vec<Q4NaxT, 4>* xd =
-          reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(smem.ab.xs + r_ld * uint(BK) + xc4);
+          reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(smem.ab.xs[buf] + r_ld * uint(BK) + xc4);
       if (r_ld < count) {
         xd[0] = *reinterpret_cast<const device vec<Q4NaxT, 4>*>(
             x_in + ulong(tg_toks[r_ld]) * ulong(p.H) + ulong(k_base + xc4));
@@ -194,6 +197,8 @@ inline void q4_moe_gu_nax_impl(
         xd[0] = vec<Q4NaxT, 4>(Q4NaxT(0.0f));
       }
     }
+    threadgroup vec<Q4NaxT, 4>* wd =
+        reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(smem.ab.wb[buf] + r_loc * uint(BK) + c16 * 16u);
     if (col_ok) {
       const uint k0 = k_base + c16 * 16u;
       if (is_shared) {
@@ -206,9 +211,10 @@ inline void q4_moe_gu_nax_impl(
       wd[2] = vec<Q4NaxT, 4>(Q4NaxT(0.0f)); wd[3] = vec<Q4NaxT, 4>(Q4NaxT(0.0f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    op.run(ta, tb, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (buf == 0u) op.run(ta0, tb0, acc); else op.run(ta1, tb1, acc);
+    buf ^= 1u;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -256,24 +262,26 @@ inline void q4_moe_down_nax_impl(
   const bool col_ok = (out_col < p.H);
   const ulong row = (is_shared ? 0ULL : ulong(expert) * ulong(p.H)) + ulong(col_ok ? out_col : 0u);
   const bool wf16 = (is_shared ? p.sh_f16 : p.rt_f16) != 0u;
-  threadgroup vec<Q4NaxT, 4>* wd =
-      reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(wb + r_loc * uint(BK) + c16 * 16u);
-
   auto ta = tensor(act + ulong(start) * ulong(p.NI),
                    dextents<int, 2>{int(p.NI), int(count)}, array<int, 2>{1, int(p.NI)});
-  auto tb = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+  auto tb0 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
       wb, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(BK)});
+  auto tb1 = tensor<threadgroup Q4NaxT, dextents<int, 2>, tensor_inline>(
+      wb + 32u * 64u, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(BK)});
   constexpr auto desc = matmul2d_descriptor(
       BM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto a0 = ta.template slice<BK, dynamic_extent>(0, 0);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb), float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb0), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }
 
+  uint buf = 0u;
   for (uint k_base = 0u; k_base < p.NI; k_base += uint(BK)) {
+    threadgroup vec<Q4NaxT, 4>* wd =
+        reinterpret_cast<threadgroup vec<Q4NaxT, 4>*>(wb + buf * (32u * 64u) + r_loc * uint(BK) + c16 * 16u);
     if (col_ok) {
       const uint k0 = k_base + c16 * 16u;
       if (is_shared) {
@@ -287,8 +295,8 @@ inline void q4_moe_down_nax_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto sa = ta.template slice<BK, dynamic_extent>(int(k_base), 0);
-    op.run(sa, tb, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (buf == 0u) op.run(sa, tb0, acc); else op.run(sa, tb1, acc);
+    buf ^= 1u;
   }
 
 #pragma unroll
@@ -338,7 +346,7 @@ kernel void oxil_q4_moe_down_big_nax(
     const device uint* meta_big [[buffer(7)]],
     device Q4NaxT* out_slots [[buffer(8)]], constant Q4MoeParams& p [[buffer(9)]],
     uint3 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup Q4NaxT wb[32u * 64u];
+  threadgroup Q4NaxT wb[2u * 32u * 64u];
   q4_moe_down_nax_impl<8, 95u * 3u>(act, rt_w, rt_s, rt_b, sh_w, sh_s, sh_b, meta_big, out_slots, p, tgp, tid, wb);
 }
 
@@ -349,7 +357,7 @@ kernel void oxil_q4_moe_down_big16_nax(
     const device uint* meta_big16 [[buffer(7)]],
     device Q4NaxT* out_slots [[buffer(8)]], constant Q4MoeParams& p [[buffer(9)]],
     uint3 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup Q4NaxT wb[32u * 64u];
+  threadgroup Q4NaxT wb[2u * 32u * 64u];
   q4_moe_down_nax_impl<16, 35u * 3u>(act, rt_w, rt_s, rt_b, sh_w, sh_s, sh_b, meta_big16, out_slots, p, tgp, tid, wb);
 }
 )";

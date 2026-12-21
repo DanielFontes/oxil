@@ -68,7 +68,7 @@ void m5_encode_gdp_and_moe_concurrent(
   id<MTLBuffer> sc = e.scratch_buf;
   const M5MoeParamsHost mp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
-      e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 1u};
+      e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
   const M5RouterParamsHost rp{
       T, e.moe_num_experts, e.moe_top_k, e.moe_bias_on_score ? 1u : 0u, e.moe_routed_scale, 0u};
 
@@ -184,18 +184,18 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_bytes(&mp, sizeof(mp), 6u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
   } else {
-    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w2_q3 : psos.moe_w2_mxfp4);
+    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
     s.set_buffer(mk_buf(sc, L.mws_mid), 0u);
     s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
     s.set_buffer(mk_buf(sc, L.mws_w), 2u);
     s.set_buffer(mk_buf(b.expert_ptrs_buf), 3u);
-    s.set_buffer(mk_buf(sc, L.mws_routed), 4u);
+    s.set_buffer(mk_buf(sc, L.mws_slot_out), 4u);
     s.set_bytes(&mp, sizeof(mp), 5u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, T, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
   }
   s.barrier();
 
-  // Wave 5: GDP output projection `gdp_wo` + (T>=2 ? moe_w2_dedup : moe_latent_norm).
+  // Wave 5: GDP output projection `gdp_wo` + (T>=2 ? moe_w2_dedup : moe_w2_reduce_rmsnorm).
   m5_encode_linear(s, psos, sc, L.ws12, b.gdp_wo, sc, L.upd1, T, false, false, e.relu2_clamp);
   if (T >= 2u) {
     s.set_pipeline((b.expert_format == 1u) ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
@@ -209,9 +209,13 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_bytes(&mp, sizeof(mp), 7u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
   } else {
-    m5_encode_rmsnorm(
-        s, psos, sc, L.mws_routed, sc, L.mws_routed, b.moe_latent_norm,
-        sc, L.mws_routed_norm, T, e.moe_latent_dim, false, e.norm_eps);
+    struct { std::uint32_t T, top_k, latent_dim; float eps; } rnp{T, e.moe_top_k, e.moe_latent_dim, e.norm_eps};
+    s.set_pipeline(psos.moe_w2_reduce_rmsnorm);
+    s.set_buffer(mk_buf(sc, L.mws_slot_out), 0u);
+    s.set_buffer(mk_ref(b.moe_latent_norm), 1u);
+    s.set_buffer(mk_buf(sc, L.mws_routed_norm), 2u);
+    s.set_bytes(&rnp, sizeof(rnp), 3u);
+    s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
   }
   s.barrier();
 
@@ -321,7 +325,7 @@ inline void m5_fill_cpu_embeds_conc(
 
 void m5_encode_draft_argmax(
     OxilCommandStream& s, const Mistral5PsoTable& psos, const Mistral5EngineImpl& eng,
-    id<MTLBuffer> h_buf, std::size_t h_off) {
+    id<MTLBuffer> h_buf, std::size_t h_off, std::size_t out_ids_off = 0u) {
   if (eng.draft_lm_q3_ready) {
     struct M5LmHeadArgmaxHost { std::uint32_t T, V, K, n_blocks; };
     const M5LmHeadArgmaxHost lhp{1u, eng.vocab_size, eng.dim, 256u};
@@ -340,16 +344,33 @@ void m5_encode_draft_argmax(
     s.set_pipeline(psos.argmax_s2);
     s.set_buffer(mk_buf(eng.argmax_v_buf), 0u);
     s.set_buffer(mk_buf(eng.argmax_i_buf), 1u);
-    s.set_buffer(mk_buf(eng.argmax_out_buf), 2u);
+    s.set_buffer(mk_buf(eng.argmax_out_buf, out_ids_off), 2u);
     s.set_bytes(&ap, sizeof(ap), 3u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
   } else {
     m5_encode_lm_head_argmax(
         s, psos, h_buf, h_off, eng.lm_head,
-        eng.argmax_v_buf, eng.argmax_i_buf, eng.argmax_out_buf, 0u,
+        eng.argmax_v_buf, eng.argmax_i_buf, eng.argmax_out_buf, out_ids_off,
         1u, eng.vocab_size);
   }
+}
+
+void m5_encode_embed_from_id(
+    OxilCommandStream& s, const Mistral5PsoTable& psos, const Mistral5EngineImpl& eng,
+    id<MTLBuffer> tok_id_buf, std::size_t tok_id_off,
+    id<MTLBuffer> dst_buf, std::size_t dst_off) {
+  struct { std::uint32_t D, vocab_size, bits, gs, sb_is_f16, pad0; } ep{
+      eng.dim, eng.vocab_size, eng.tok_emb_bits, eng.tok_emb_gs, eng.tok_emb_sb_f16 ? 1u : 0u, 0u};
+  s.set_pipeline(psos.embed_from_id);
+  s.set_buffer(mk_ref(eng.tok_embeddings), 0u);
+  s.set_buffer(mk_ref(eng.tok_emb_s_ref), 1u);
+  s.set_buffer(mk_ref(eng.tok_emb_b_ref), 2u);
+  s.set_buffer(mk_buf(tok_id_buf, tok_id_off), 3u);
+  s.set_buffer(mk_buf(dst_buf, dst_off), 4u);
+  s.set_bytes(&ep, sizeof(ep), 5u);
+  s.dispatch(MTLSizeMake((eng.dim + 255u) / 256u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+  s.barrier();
 }
 
 void m5_encode_gdp_commit_replay(
@@ -399,19 +420,42 @@ M5DraftOut oxil_metal_m5_mtp_draft(
 
     rust::Vec<std::uint32_t> drafts;
     drafts.reserve(d_clamped);
-    std::uint32_t cur_tok = first_token;
-    for (std::uint32_t step = 0u; step < d_clamped; ++step) {
-      m5_fill_cpu_embeds_conc(*eng, &cur_tok, 1u, ws3_ptr);
-      id<MTLBuffer> h_src = (step == 0u) ? slot.saved_hidden_buf : slot.mtp_work_hidden;
+    if (eng->tok_emb_gpu_ready && d_clamped <= 16u) {
+      // Single-CB GPU-driven multi-step drafting (0 CPU<->GPU round-trips between steps!).
+      m5_fill_cpu_embeds_conc(*eng, &first_token, 1u, ws3_ptr);
       s.begin();
       eng->sync_residency_and_attach_mtp(s);
-      m5_encode_mtp_layer(
-          s, psos, *eng, sc, L.ws3, h_src, 0u, slot.mtp_work_hidden, 0u,
-          L, 1u, slot.mtp_kv_pos + step);
-      m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, 0u);
+      for (std::uint32_t step = 0u; step < d_clamped; ++step) {
+        if (step > 0u) {
+          m5_encode_embed_from_id(
+              s, psos, *eng, eng->argmax_out_buf, std::size_t(step - 1u) * sizeof(std::uint32_t),
+              sc, L.ws3);
+        }
+        id<MTLBuffer> h_src = (step == 0u) ? slot.saved_hidden_buf : slot.mtp_work_hidden;
+        m5_encode_mtp_layer(
+            s, psos, *eng, sc, L.ws3, h_src, 0u, slot.mtp_work_hidden, 0u,
+            L, 1u, slot.mtp_kv_pos + step);
+        m5_encode_draft_argmax(
+            s, psos, *eng, slot.mtp_work_hidden, 0u, std::size_t(step) * sizeof(std::uint32_t));
+      }
       s.commit_and_wait();
-      cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
-      drafts.push_back(cur_tok);
+      const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
+      for (std::uint32_t step = 0u; step < d_clamped; ++step) drafts.push_back(am[step]);
+    } else {
+      std::uint32_t cur_tok = first_token;
+      for (std::uint32_t step = 0u; step < d_clamped; ++step) {
+        m5_fill_cpu_embeds_conc(*eng, &cur_tok, 1u, ws3_ptr);
+        id<MTLBuffer> h_src = (step == 0u) ? slot.saved_hidden_buf : slot.mtp_work_hidden;
+        s.begin();
+        eng->sync_residency_and_attach_mtp(s);
+        m5_encode_mtp_layer(
+            s, psos, *eng, sc, L.ws3, h_src, 0u, slot.mtp_work_hidden, 0u,
+            L, 1u, slot.mtp_kv_pos + step);
+        m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, 0u, 0u);
+        s.commit_and_wait();
+        cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
+        drafts.push_back(cur_tok);
+      }
     }
 
     slot.mtp_step0_synced = (d_clamped >= 1u);
@@ -534,13 +578,28 @@ M5DraftOut oxil_metal_m5_commit_spec_and_mtp_draft(
 
     auto& s = *eng->stream;
     const auto& psos = mistral5_psos();
+    const bool fused_gpu_draft = eng->tok_emb_gpu_ready && d_clamped <= 16u;
     s.begin();
     eng->sync_residency_and_attach_mtp(s);
     m5_encode_gdp_commit_replay(s, psos, *eng, slot, k, snap_idx);
     m5_encode_mtp_layer(
         s, psos, *eng, eng->scratch_buf, L.ws3, eng->scratch_buf, L.final_h,
         slot.mtp_work_hidden, 0u, L, t_sync, slot.mtp_kv_pos + start_i);
-    m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, std::size_t(rem) * row_bytes);
+    m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, std::size_t(rem) * row_bytes, 0u);
+    if (fused_gpu_draft && d_clamped > 1u) {
+      // Steps 1..d-1 chained inside the SAME command buffer via GPU `oxil_m5_embed_from_id`!
+      for (std::uint32_t step = 1u; step < d_clamped; ++step) {
+        m5_encode_embed_from_id(
+            s, psos, *eng, eng->argmax_out_buf, std::size_t(step - 1u) * sizeof(std::uint32_t),
+            eng->scratch_buf, L.ws3);
+        const std::size_t h_off = (step == 1u) ? (std::size_t(rem) * row_bytes) : 0u;
+        m5_encode_mtp_layer(
+            s, psos, *eng, eng->scratch_buf, L.ws3, slot.mtp_work_hidden, h_off,
+            slot.mtp_work_hidden, 0u, L, 1u, slot.mtp_kv_pos + k + step);
+        m5_encode_draft_argmax(
+            s, psos, *eng, slot.mtp_work_hidden, 0u, std::size_t(step) * sizeof(std::uint32_t));
+      }
+    }
     s.commit_and_wait();
 
     slot.kv_pos += k;
@@ -550,25 +609,29 @@ M5DraftOut oxil_metal_m5_commit_spec_and_mtp_draft(
 
     rust::Vec<std::uint32_t> drafts;
     drafts.reserve(d_clamped);
-    std::uint32_t cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
-    drafts.push_back(cur_tok);
-
-    if (d_clamped > 1u) {
-      M5ScratchLayout L1{};
-      m5_ensure_exact_scratch(*eng, 1u, slot.mtp_kv_pos + d_clamped, L1);
-      auto* ws3_ptr = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L1.ws3;
-      for (std::uint32_t step = 1u; step < d_clamped; ++step) {
-        m5_fill_cpu_embeds_conc(*eng, &cur_tok, 1u, ws3_ptr);
-        const std::size_t h_off = (step == 1u) ? (std::size_t(rem) * row_bytes) : 0u;
-        s.begin();
-        eng->sync_residency_and_attach_mtp(s);
-        m5_encode_mtp_layer(
-            s, psos, *eng, eng->scratch_buf, L1.ws3, slot.mtp_work_hidden, h_off,
-            slot.mtp_work_hidden, 0u, L1, 1u, slot.mtp_kv_pos + step);
-        m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, 0u);
-        s.commit_and_wait();
-        cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
-        drafts.push_back(cur_tok);
+    if (fused_gpu_draft) {
+      const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
+      for (std::uint32_t step = 0u; step < d_clamped; ++step) drafts.push_back(am[step]);
+    } else {
+      std::uint32_t cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
+      drafts.push_back(cur_tok);
+      if (d_clamped > 1u) {
+        M5ScratchLayout L1{};
+        m5_ensure_exact_scratch(*eng, 1u, slot.mtp_kv_pos + d_clamped, L1);
+        auto* ws3_ptr = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L1.ws3;
+        for (std::uint32_t step = 1u; step < d_clamped; ++step) {
+          m5_fill_cpu_embeds_conc(*eng, &cur_tok, 1u, ws3_ptr);
+          const std::size_t h_off = (step == 1u) ? (std::size_t(rem) * row_bytes) : 0u;
+          s.begin();
+          eng->sync_residency_and_attach_mtp(s);
+          m5_encode_mtp_layer(
+              s, psos, *eng, eng->scratch_buf, L1.ws3, slot.mtp_work_hidden, h_off,
+              slot.mtp_work_hidden, 0u, L1, 1u, slot.mtp_kv_pos + step);
+          m5_encode_draft_argmax(s, psos, *eng, slot.mtp_work_hidden, 0u, 0u);
+          s.commit_and_wait();
+          cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
+          drafts.push_back(cur_tok);
+        }
       }
     }
 

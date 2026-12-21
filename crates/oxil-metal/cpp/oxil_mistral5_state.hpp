@@ -109,6 +109,13 @@ void oxil_metal_m5_hypic_compose_chunk(
 /// Standalone GPU Metal 4 parity self-test comparing HYPIC `S_in @ A + B` vs exact sequential GDP H=3.
 float oxil_metal_m5_verify_hypic_gdp();
 
+/// Runs a trunk-only prefill chunk (`1..=1024` tokens) skipping the wasted `lm_head` + argmax
+/// while still computing `final_h`, updating GDP/DSA caches, and syncing MTP prefill.
+void oxil_metal_m5_forward_no_head(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool sync_mtp_prefill);
+
 /// Runs a multimodal forward pass substituting `mm_embeds_bf16` at every `tokens[t] == img_token_id`
 /// position (in BOTH trunk `L.streams` AND `sync_mtp_prefill`), returning last argmax token ID.
 std::uint32_t oxil_metal_m5_forward_mm(

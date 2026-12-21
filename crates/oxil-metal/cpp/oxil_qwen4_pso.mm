@@ -61,7 +61,7 @@ id<MTLComputePipelineState> get_q4_hc_fused_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4hcf25_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4hcf26_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + (is_l16 ? "_l16" : "")
       + "_d" + std::to_string(bd) + "_" + std::to_string(gd)
       + "_u" + std::to_string(bu) + "_" + std::to_string(gu);
@@ -120,7 +120,7 @@ id<MTLComputePipelineState> get_q4_qsa_select_pso(const char* fn, bool act_is_f1
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4qs22_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4qs23_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_qsa_select_source(bf16, act_is_f16);
@@ -164,7 +164,7 @@ id<MTLComputePipelineState> get_q4_moe_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4moe27_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4moe28_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + "_r" + std::to_string(br) + "_" + std::to_string(gr)
       + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
@@ -192,7 +192,7 @@ id<MTLComputePipelineState> get_q4_moe_nax_pso(
   auto it = tl_cache.find(h);
   if (it != tl_cache.end()) return it->second;
   auto& ctx = OxilContext::instance();
-  const std::string key = std::string("q4moenax1_") + fn + (act_is_f16 ? "_f16" : "_bf16")
+  const std::string key = std::string("q4moenax2_") + fn + (act_is_f16 ? "_f16" : "_bf16")
       + "_r" + std::to_string(br) + "_" + std::to_string(gr)
       + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);

@@ -28,7 +28,7 @@ std::unique_ptr<UnivSessionSlot> UnivEngineImpl::alloc_slot(
   sl->slot_id = slot_id;
   sl->kv_caches.resize(num_layers);
   sl->kv_pos = 0u;
-  const std::uint32_t cap = std::clamp<std::uint32_t>(initial_kv_cap, 256u, 65536u);
+  const std::uint32_t cap = std::clamp<std::uint32_t>(initial_kv_cap, 256u, 1048576u);
   ensure_slot_kv_capacity(*sl, cap);
   if (with_dflash && dflash.enabled) {
     ensure_slot_dflash_ring(*sl);

@@ -44,6 +44,7 @@ fn main() {
         "cpp/oxil_mistral5_residency.mm",
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_concurrent.mm",
+        "cpp/oxil_mistral5_dsa_concurrent.mm",
         "cpp/oxil_mistral5_fitq.mm",
         "cpp/oxil_mistral5_cal.mm",
         "cpp/oxil_mistral5_exec.mm",
@@ -60,6 +61,7 @@ fn main() {
         "cpp/shaders/mistral5_vision.hpp",
         "cpp/shaders/mistral5_batch.hpp",
         "cpp/shaders/mistral5_dsa.hpp",
+        "cpp/shaders/mistral5_dsa_mma.hpp",
         "cpp/shaders/mistral5_moe.hpp",
         "cpp/shaders/mistral5_moe_dedup.hpp",
         "cpp/shaders/mistral5_fitq_mma.hpp",
@@ -142,6 +144,7 @@ fn main() {
     .file("cpp/oxil_mistral5_residency.mm")
     .file("cpp/oxil_mistral5_ops.mm")
     .file("cpp/oxil_mistral5_concurrent.mm")
+    .file("cpp/oxil_mistral5_dsa_concurrent.mm")
     .file("cpp/oxil_mistral5_fitq.mm")
     .file("cpp/oxil_mistral5_cal.mm")
     .file("cpp/oxil_mistral5_exec.mm")

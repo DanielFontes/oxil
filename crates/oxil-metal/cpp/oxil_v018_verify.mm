@@ -266,7 +266,7 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     if (L <= 2u) {
-      const std::uint32_t ndg = (L == 2u) ? 16u : 4u;
+      const std::uint32_t ndg = (L == 2u) ? 16u : 8u;
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", false, bits, GS, bits, GS));
       stream.set_buffer(arena.shared_ref(o_hin, b_hy), 0);
       stream.set_buffer(arena.shared_ref(o_pbr, b_br), 1);

@@ -358,19 +358,23 @@ inline float q4_half_simd_max(float v) {
   return v;
 }
 
-// High-bandwidth 128B/256B-coalesced Q4 32-element `uint4` dot helpers (pre-scaled `kNib` hoisted!).
-inline float q4_nibble_dot8_pre(uint32_t w, float4 p0, float4 p1) {
-  const uint32_t wh = w >> 16u;
-  return fma(p0.x, float(w & 0x000Fu),
-         fma(p0.y, float(w & 0x00F0u),
-         fma(p0.z, float(w & 0x0F00u), p0.w * float(w & 0xF000u))))
-       + fma(p1.x, float(wh & 0x000Fu),
-         fma(p1.y, float(wh & 0x00F0u),
-         fma(p1.z, float(wh & 0x0F00u), p1.w * float(wh & 0xF000u))));
+// High-bandwidth 128B/256B-coalesced Q4 32-element `uint4` dot helpers (FP16-trick nibble unpack, ZERO I2F/kNib!).
+inline void q4_nibble_unpack8_fp16(uint32_t w, thread float4& q0, thread float4& q1) {
+  const half2 h04 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+  const half2 h15 = as_type<half2>(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+  const half2 h26 = as_type<half2>(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+  const half2 h37 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+  q0 = float4(h04.x, h15.x, h26.x, h37.x);
+  q1 = float4(h04.y, h15.y, h26.y, h37.y);
+}
+
+inline float q4_nibble_dot8_pre(uint32_t w, float4 v0, float4 v1) {
+  float4 q0, q1;
+  q4_nibble_unpack8_fp16(w, q0, q1);
+  return dot(q0, v0) + dot(q1, v1);
 }
 
 inline float q4_q4_dot32_1x1(uint4 wv, const device OxilActT* xp, float sc, float bi) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs = 0.0f, xs = 0.0f;
   uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
@@ -379,7 +383,7 @@ inline float q4_q4_dot32_1x1(uint4 wv, const device OxilActT* xp, float sc, floa
     const float4 v1 = q4_act_ld4(xp + uint(j) * 8u + 4u);
     const float4 sv = v0 + v1;
     xs += (sv.x + sv.y) + (sv.z + sv.w);
-    qs += q4_nibble_dot8_pre(ww[j], v0 * kNib, v1 * kNib);
+    qs += q4_nibble_dot8_pre(ww[j], v0, v1);
   }
   return fma(sc, qs, bi * xs);
 }
@@ -387,21 +391,22 @@ inline float q4_q4_dot32_1x1(uint4 wv, const device OxilActT* xp, float sc, floa
 inline void q4_q4_dot32_1x2(
     uint4 wv, const device OxilActT* xp0, const device OxilActT* xp1,
     float sc, float bi, thread float& a0, thread float& a1) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs0 = 0.0f, qs1 = 0.0f, xs0 = 0.0f, xs1 = 0.0f;
   uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
+    float4 q0, q1;
+    q4_nibble_unpack8_fp16(ww[j], q0, q1);
     const float4 u0 = q4_act_ld4(xp0 + uint(j) * 8u);
     const float4 u1 = q4_act_ld4(xp0 + uint(j) * 8u + 4u);
     const float4 s0 = u0 + u1;
     xs0 += (s0.x + s0.y) + (s0.z + s0.w);
-    qs0 += q4_nibble_dot8_pre(ww[j], u0 * kNib, u1 * kNib);
+    qs0 += dot(q0, u0) + dot(q1, u1);
     const float4 v0 = q4_act_ld4(xp1 + uint(j) * 8u);
     const float4 v1 = q4_act_ld4(xp1 + uint(j) * 8u + 4u);
     const float4 s1 = v0 + v1;
     xs1 += (s1.x + s1.y) + (s1.z + s1.w);
-    qs1 += q4_nibble_dot8_pre(ww[j], v0 * kNib, v1 * kNib);
+    qs1 += dot(q0, v0) + dot(q1, v1);
   }
   a0 = fma(sc, qs0, fma(bi, xs0, a0));
   a1 = fma(sc, qs1, fma(bi, xs1, a1));
@@ -410,7 +415,6 @@ inline void q4_q4_dot32_1x2(
 inline void q4_q4_dot32_2x1(
     uint4 wv0, uint4 wv1, const device OxilActT* xp,
     float sc0, float bi0, float sc1, float bi1, thread float& a0, thread float& a1) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs0 = 0.0f, qs1 = 0.0f, xs = 0.0f;
   uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
   uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
@@ -420,9 +424,8 @@ inline void q4_q4_dot32_2x1(
     const float4 v1 = q4_act_ld4(xp + uint(j) * 8u + 4u);
     const float4 sv = v0 + v1;
     xs += (sv.x + sv.y) + (sv.z + sv.w);
-    const float4 p0 = v0 * kNib, p1 = v1 * kNib;
-    qs0 += q4_nibble_dot8_pre(wa[j], p0, p1);
-    qs1 += q4_nibble_dot8_pre(wb[j], p0, p1);
+    qs0 += q4_nibble_dot8_pre(wa[j], v0, v1);
+    qs1 += q4_nibble_dot8_pre(wb[j], v0, v1);
   }
   a0 = fma(sc0, qs0, fma(bi0, xs, a0));
   a1 = fma(sc1, qs1, fma(bi1, xs, a1));
@@ -432,26 +435,26 @@ inline void q4_q4_dot32_2x2(
     uint4 wv0, uint4 wv1, const device OxilActT* xp0, const device OxilActT* xp1,
     float sc0, float bi0, float sc1, float bi1,
     thread float& a00, thread float& a10, thread float& a01, thread float& a11) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float q00 = 0.0f, q10 = 0.0f, q01 = 0.0f, q11 = 0.0f, xs0 = 0.0f, xs1 = 0.0f;
   uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
   uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
+    float4 qa0, qa1, qb0, qb1;
+    q4_nibble_unpack8_fp16(wa[j], qa0, qa1);
+    q4_nibble_unpack8_fp16(wb[j], qb0, qb1);
     const float4 u0 = q4_act_ld4(xp0 + uint(j) * 8u);
     const float4 u1 = q4_act_ld4(xp0 + uint(j) * 8u + 4u);
     const float4 s0 = u0 + u1;
     xs0 += (s0.x + s0.y) + (s0.z + s0.w);
-    const float4 pu0 = u0 * kNib, pu1 = u1 * kNib;
-    q00 += q4_nibble_dot8_pre(wa[j], pu0, pu1);
-    q10 += q4_nibble_dot8_pre(wb[j], pu0, pu1);
+    q00 += dot(qa0, u0) + dot(qa1, u1);
+    q10 += dot(qb0, u0) + dot(qb1, u1);
     const float4 v0 = q4_act_ld4(xp1 + uint(j) * 8u);
     const float4 v1 = q4_act_ld4(xp1 + uint(j) * 8u + 4u);
     const float4 s1 = v0 + v1;
     xs1 += (s1.x + s1.y) + (s1.z + s1.w);
-    const float4 pv0 = v0 * kNib, pv1 = v1 * kNib;
-    q01 += q4_nibble_dot8_pre(wa[j], pv0, pv1);
-    q11 += q4_nibble_dot8_pre(wb[j], pv0, pv1);
+    q01 += dot(qa0, v0) + dot(qa1, v1);
+    q11 += dot(qb0, v0) + dot(qb1, v1);
   }
   a00 = fma(sc0, q00, fma(bi0, xs0, a00));
   a10 = fma(sc1, q10, fma(bi1, xs0, a10));
@@ -462,7 +465,6 @@ inline void q4_q4_dot32_2x2(
 inline void q4_q4_dot32_tg_2x1(
     uint4 wv0, uint4 wv1, const threadgroup OxilActT* xp,
     float sc0, float bi0, float sc1, float bi1, thread float& a0, thread float& a1) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs0 = 0.0f, qs1 = 0.0f, xs = 0.0f;
   uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
   uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
@@ -472,16 +474,14 @@ inline void q4_q4_dot32_tg_2x1(
     const float4 v1 = q4_tg_ld4(xp + uint(j) * 8u + 4u);
     const float4 sv = v0 + v1;
     xs += (sv.x + sv.y) + (sv.z + sv.w);
-    const float4 p0 = v0 * kNib, p1 = v1 * kNib;
-    qs0 += q4_nibble_dot8_pre(wa[j], p0, p1);
-    qs1 += q4_nibble_dot8_pre(wb[j], p0, p1);
+    qs0 += q4_nibble_dot8_pre(wa[j], v0, v1);
+    qs1 += q4_nibble_dot8_pre(wb[j], v0, v1);
   }
   a0 = fma(sc0, qs0, fma(bi0, xs, a0));
   a1 = fma(sc1, qs1, fma(bi1, xs, a1));
 }
 
 inline float q4_q4_dot32_tg_1x1(uint4 wv, const threadgroup OxilActT* xp, float sc, float bi) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs = 0.0f, xs = 0.0f;
   uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
@@ -490,7 +490,7 @@ inline float q4_q4_dot32_tg_1x1(uint4 wv, const threadgroup OxilActT* xp, float 
     const float4 v1 = q4_tg_ld4(xp + uint(j) * 8u + 4u);
     const float4 sv = v0 + v1;
     xs += (sv.x + sv.y) + (sv.z + sv.w);
-    qs += q4_nibble_dot8_pre(ww[j], v0 * kNib, v1 * kNib);
+    qs += q4_nibble_dot8_pre(ww[j], v0, v1);
   }
   return fma(sc, qs, bi * xs);
 }
@@ -498,21 +498,22 @@ inline float q4_q4_dot32_tg_1x1(uint4 wv, const threadgroup OxilActT* xp, float 
 inline void q4_q4_dot32_tg_1x2(
     uint4 wv, const threadgroup OxilActT* xp0, const threadgroup OxilActT* xp1,
     float sc, float bi, thread float& a0, thread float& a1) {
-  constexpr float4 kNib = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
   float qs0 = 0.0f, qs1 = 0.0f, xs0 = 0.0f, xs1 = 0.0f;
   uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
+    float4 q0, q1;
+    q4_nibble_unpack8_fp16(ww[j], q0, q1);
     const float4 u0 = q4_tg_ld4(xp0 + uint(j) * 8u);
     const float4 u1 = q4_tg_ld4(xp0 + uint(j) * 8u + 4u);
     const float4 s0 = u0 + u1;
     xs0 += (s0.x + s0.y) + (s0.z + s0.w);
-    qs0 += q4_nibble_dot8_pre(ww[j], u0 * kNib, u1 * kNib);
+    qs0 += dot(q0, u0) + dot(q1, u1);
     const float4 v0 = q4_tg_ld4(xp1 + uint(j) * 8u);
     const float4 v1 = q4_tg_ld4(xp1 + uint(j) * 8u + 4u);
     const float4 s1 = v0 + v1;
     xs1 += (s1.x + s1.y) + (s1.z + s1.w);
-    qs1 += q4_nibble_dot8_pre(ww[j], v0 * kNib, v1 * kNib);
+    qs1 += dot(q0, v0) + dot(q1, v1);
   }
   a0 = fma(sc, qs0, fma(bi, xs0, a0));
   a1 = fma(sc, qs1, fma(bi, xs1, a1));

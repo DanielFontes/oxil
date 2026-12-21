@@ -34,7 +34,7 @@ id<MTLComputePipelineState> get_qgemm_pso(
   const bool bf16_mma = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16_mma ? 32u : 31u;
   const std::string key = std::string(fn_name) + "_b" + std::to_string(bits) +
-                          "_g" + std::to_string(gs) + (bf16_mma ? "_a22" : "_a20") +
+                          "_g" + std::to_string(gs) + (bf16_mma ? "_a24" : "_a22") +
                           (is_l16 ? "_l16" : "");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
@@ -50,8 +50,8 @@ namespace {
 
 void validate_qgemm_args(
     std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs) {
-  if (m == 0 || m > 512 || n == 0 || k == 0 || (k % 64u) != 0) {
-    throw std::invalid_argument("oxil-metal qgemm requires 1<=M<=512, N>0, K%64==0");
+  if (m == 0 || m > 1024 || n == 0 || k == 0 || (k % 64u) != 0) {
+    throw std::invalid_argument("oxil-metal qgemm requires 1<=M<=1024, N>0, K%64==0");
   }
   if (!(bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8)) {
     throw std::invalid_argument("oxil-metal qgemm requires bits in {2,3,4,5,6,8}");
@@ -82,26 +82,26 @@ void encode_qgemm_impl(
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u &&
       m >= 3u && nax_q468) {
     const bool x_f16 = ((dtype_flags & 1u) != 0u);
-    const std::uint32_t tm_i = (m <= 8u) ? 0u : ((m <= 16u) ? 1u : 2u);
-    const std::uint32_t tm = (tm_i == 0u) ? 8u : ((tm_i == 1u) ? 16u : 32u);
+    const std::uint32_t tm_i = (m <= 8u) ? 0u : ((m <= 16u) ? 1u : ((m <= 32u) ? 2u : 3u));
+    const std::uint32_t tm = (tm_i == 0u) ? 8u : ((tm_i == 1u) ? 16u : ((tm_i == 2u) ? 32u : 64u));
     const std::uint32_t b_i = (bits == 4u) ? 0u : ((bits == 6u) ? 1u : 2u);
-    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_nax_q_pso[3][2][3] = {};
+    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_nax_q_pso[3][2][4] = {};
     id<MTLComputePipelineState> pso = s_nax_q_pso[b_i][x_f16 ? 1 : 0][tm_i];
     if (!pso) {
       const std::string fn = std::string("oxil_qgemm_q") + std::to_string(bits) +
           (x_f16 ? "_f16_nax_m4" : "_nax_m4") +
-          ((tm == 32u) ? "_l32" : ((tm == 16u) ? "_l16" : ""));
-      pso = ctx.get_pipeline(fn + "_v6", kQgemmM4NaxSource, fn.c_str(), 40u);
+          ((tm == 64u) ? "_l64" : ((tm == 32u) ? "_l32" : ((tm == 16u) ? "_l16" : "")));
+      pso = ctx.get_pipeline(fn + "_v7", kQgemmM4NaxSource, fn.c_str(), 40u);
       s_nax_q_pso[b_i][x_f16 ? 1 : 0][tm_i] = pso;
     }
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
     stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
-    stream.dispatch(MTLSizeMake((m + tm - 1u) / tm, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    stream.dispatch(MTLSizeMake((m + tm - 1u) / tm, (n + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
     return;
   }
 
-  if (m == 1u && bits == 4u && (k & 255u) == 0u && variant == 0u && n <= 32768u) {
+  if (m == 1u && bits == 4u && (k & 255u) == 0u && variant == 0u) {
     const bool wide_k = (n < 4096u);
     const char* fn = wide_k ? "oxil_qmv_q4_m1_32l2r" : "oxil_qmv_q4_m1_2rq";
     const std::uint32_t rtg = wide_k ? 8u : 32u;
@@ -155,7 +155,7 @@ void encode_qgemm_impl(
   std::uint32_t bn = 32u;
   std::uint32_t tg_thr = 128u;
   bool use_l16 = is_l16;
-  if (variant == 0u && bits == 4u && !raw_bf16 && (k % 64u) == 0u && gs >= 32u) {
+  if (variant == 0u && bits == 4u && (k % 64u) == 0u && gs >= 32u && (!raw_bf16 || (dtype_flags & 1u) == 0u)) {
     if (m >= 49u) {
       fn = "oxil_qgemm_q4_m64_4x4"; bm = 64u; bn = 64u; use_l16 = false;
     } else if (m >= 17u) {
@@ -223,21 +223,20 @@ void encode_dense_bf16_auto(
   const bool w_f16 = ((dtype_flags & 2u) != 0u);
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && m >= 3 && n >= 1024u &&
       x_f16 == w_f16 && (k % 64u) == 0u && (w.offset % 128u) == 0u) {
-    const bool l32 = (m > 16u);
-    const std::uint32_t tm = l32 ? 32u : 16u;
-    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_nax_dense_pso[2][2] = {};
-    id<MTLComputePipelineState> pso = s_nax_dense_pso[x_f16 ? 1 : 0][l32 ? 1 : 0];
+    const std::uint32_t d_i = (m <= 16u) ? 0u : ((m <= 32u) ? 1u : 2u);
+    const std::uint32_t tm = (d_i == 0u) ? 16u : ((d_i == 1u) ? 32u : 64u);
+    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_nax_dense_pso[2][3] = {};
+    id<MTLComputePipelineState> pso = s_nax_dense_pso[x_f16 ? 1 : 0][d_i];
     if (!pso) {
-      const char* fn = x_f16
-          ? (l32 ? "oxil_dense_f16_nax_m4_l32" : "oxil_dense_f16_nax_m4")
-          : (l32 ? "oxil_dense_bf16_nax_m4_l32" : "oxil_dense_bf16_nax_m4");
-      pso = ctx.get_pipeline(std::string(fn) + "_v6", kQgemmM4NaxSource, fn, 40u);
-      s_nax_dense_pso[x_f16 ? 1 : 0][l32 ? 1 : 0] = pso;
+      const std::string fn = std::string(x_f16 ? "oxil_dense_f16_nax_m4" : "oxil_dense_bf16_nax_m4") +
+          ((tm == 64u) ? "_l64" : ((tm == 32u) ? "_l32" : ""));
+      pso = ctx.get_pipeline(fn + "_v7", kQgemmM4NaxSource, fn.c_str(), 40u);
+      s_nax_dense_pso[x_f16 ? 1 : 0][d_i] = pso;
     }
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(y, 2);
     stream.set_bytes(&params, sizeof(params), 3);
-    stream.dispatch(MTLSizeMake((m + tm - 1u) / tm, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    stream.dispatch(MTLSizeMake((m + tm - 1u) / tm, (n + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
     return;
   }
   const bool raw_bf16 = ctx.caps().has_metal32_bfloat;
@@ -295,7 +294,8 @@ void encode_lm_head_argmax_impl(
     n_tiles = encode_lm_head_argmax_skinny_stage1(stream, x, w, s, b, tile_vals, tile_ids, params);
   } else {
     const bool raw_bf16 = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_yt64 = (!raw_bf16 && bits == 4u && m <= 8u && (k % 64u) == 0u && gs >= 32u);
+    const bool use_yt64 = (bits == 4u && m <= 8u && (k % 64u) == 0u && gs >= 32u
+        && (!raw_bf16 || (dtype_flags & 1u) == 0u));
     const bool is_l16 = (m > 8u) && raw_bf16;
     const std::uint32_t bm_tg = is_l16 ? 16u : 8u;
     BufRef xm = x, xu = x;
@@ -385,24 +385,22 @@ bool oxil_metal_selftest() {
         auto pm2a = get_qgemm_pso("oxil_qmv_m2_fast", 4, 64);
         auto pm2b = get_qgemm_pso("oxil_lm_head_argmax_m2_stage1", 8, 64);
         if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn || !pdw || !pm1a || !pm1b || !pm1s || !pm2a || !pm2b) return false;
-        if (!ctx.caps().has_metal32_bfloat) {
-          for (const char* fn : {"oxil_qgemm_q4_yt_m8_n64",
-                                 "oxil_qgemm_q4_m8_wk4", "oxil_qgemm_q4_m32_2x4",
-                                 "oxil_qgemm_q4_m64_4x4", "oxil_lm_head_argmax_q4_yt_m8_n64"}) {
-            if (!get_qgemm_pso(fn, 4, 64)) return false;
-          }
+        for (const char* fn : {"oxil_qgemm_q4_yt_m8_n64",
+                               "oxil_qgemm_q4_m8_wk4", "oxil_qgemm_q4_m32_2x4",
+                               "oxil_qgemm_q4_m64_4x4", "oxil_lm_head_argmax_q4_yt_m8_n64"}) {
+          if (!get_qgemm_pso(fn, 4, 64)) return false;
         }
         if (!oxil_metal_skinny_selftest()) return false;
         if (ctx.caps().has_metal4_nax) {
-          for (const char* fn : {"oxil_qgemm_q4_nax_m4", "oxil_qgemm_q4_nax_m4_l16", "oxil_qgemm_q4_nax_m4_l32",
-                                 "oxil_qgemm_q4_f16_nax_m4", "oxil_qgemm_q4_f16_nax_m4_l16", "oxil_qgemm_q4_f16_nax_m4_l32",
-                                 "oxil_qgemm_q6_nax_m4", "oxil_qgemm_q6_nax_m4_l16", "oxil_qgemm_q6_nax_m4_l32",
-                                 "oxil_qgemm_q6_f16_nax_m4", "oxil_qgemm_q6_f16_nax_m4_l16", "oxil_qgemm_q6_f16_nax_m4_l32",
-                                 "oxil_qgemm_q8_nax_m4", "oxil_qgemm_q8_nax_m4_l16", "oxil_qgemm_q8_nax_m4_l32",
-                                 "oxil_qgemm_q8_f16_nax_m4", "oxil_qgemm_q8_f16_nax_m4_l16", "oxil_qgemm_q8_f16_nax_m4_l32",
-                                 "oxil_dense_bf16_nax_m4", "oxil_dense_bf16_nax_m4_l32",
-                                 "oxil_dense_f16_nax_m4", "oxil_dense_f16_nax_m4_l32"}) {
-            if (!ctx.get_pipeline(std::string(fn) + "_v6", kQgemmM4NaxSource, fn, 40u)) return false;
+          for (const char* fn : {"oxil_qgemm_q4_nax_m4", "oxil_qgemm_q4_nax_m4_l16", "oxil_qgemm_q4_nax_m4_l32", "oxil_qgemm_q4_nax_m4_l64",
+                                 "oxil_qgemm_q4_f16_nax_m4", "oxil_qgemm_q4_f16_nax_m4_l16", "oxil_qgemm_q4_f16_nax_m4_l32", "oxil_qgemm_q4_f16_nax_m4_l64",
+                                 "oxil_qgemm_q6_nax_m4", "oxil_qgemm_q6_nax_m4_l16", "oxil_qgemm_q6_nax_m4_l32", "oxil_qgemm_q6_nax_m4_l64",
+                                 "oxil_qgemm_q6_f16_nax_m4", "oxil_qgemm_q6_f16_nax_m4_l16", "oxil_qgemm_q6_f16_nax_m4_l32", "oxil_qgemm_q6_f16_nax_m4_l64",
+                                 "oxil_qgemm_q8_nax_m4", "oxil_qgemm_q8_nax_m4_l16", "oxil_qgemm_q8_nax_m4_l32", "oxil_qgemm_q8_nax_m4_l64",
+                                 "oxil_qgemm_q8_f16_nax_m4", "oxil_qgemm_q8_f16_nax_m4_l16", "oxil_qgemm_q8_f16_nax_m4_l32", "oxil_qgemm_q8_f16_nax_m4_l64",
+                                 "oxil_dense_bf16_nax_m4", "oxil_dense_bf16_nax_m4_l32", "oxil_dense_bf16_nax_m4_l64",
+                                 "oxil_dense_f16_nax_m4", "oxil_dense_f16_nax_m4_l32", "oxil_dense_f16_nax_m4_l64"}) {
+            if (!ctx.get_pipeline(std::string(fn) + "_v7", kQgemmM4NaxSource, fn, 40u)) return false;
           }
         }
         ctx.flush_binary_archive();

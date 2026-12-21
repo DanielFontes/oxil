@@ -20,7 +20,7 @@ use crate::univ::{
 };
 use crate::{ChatMessage, ModelError, Qwen4Tokenizer, ReasoningEffort, SplitMix64};
 
-const PREFILL_CHUNK_TOKENS: usize = 512;
+const PREFILL_CHUNK_TOKENS: usize = 1024;
 
 struct UnivHotSlot {
     slot_id: u32,

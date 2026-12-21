@@ -126,7 +126,7 @@ std::uint32_t univ_choose_attn_splits(
       ? (((m * gqa + 63u) / 64u) * n_kv)
       : ((mode == 2u)
           ? (((m * gqa + 15u) / 16u) * n_kv)
-          : (m * ((gqa + 1u) / 2u) * n_kv));
+          : (m * ((gqa + 3u) / 4u) * n_kv));
   if (base_tgs >= 64u || span <= 128u) return 1u;
   if (span <= 512u) return (base_tgs < 16u) ? 4u : 1u;
   if (span <= 2048u) return (base_tgs < 16u) ? 8u : 4u;
@@ -354,7 +354,7 @@ void UnivEngineImpl::run_target_forward(
           const std::uint32_t q_tiles = (m * gqa + 15u) / 16u;
           stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(128, 1, 1));
         } else if (attn_mode == 1u) {
-          stream->dispatch(MTLSizeMake(splits, ((gqa + 1u) / 2u) * num_kv_heads, m), MTLSizeMake(128, 1, 1));
+          stream->dispatch(MTLSizeMake(splits, ((gqa + 3u) / 4u) * num_kv_heads, m), MTLSizeMake(128, 1, 1));
         } else {
           stream->dispatch(MTLSizeMake(splits, num_heads, m), MTLSizeMake(128, 1, 1));
         }
@@ -624,8 +624,15 @@ std::uint32_t oxil_metal_univ_prefill(
   if (return_logits && out_logits.size() < eng.vocab_size) {
     throw std::runtime_error("oxil-metal univ: out_logits buffer too small");
   }
-  constexpr std::uint32_t kChunk = 512u;
   const std::uint32_t total = static_cast<std::uint32_t>(token_ids.size());
+  // Pre-reserve full KV capacity ONCE before chunking (eliminates 10+ full-KV reallocs at 500K!).
+  eng.ensure_slot_kv_capacity(eng.active_slot(), eng.active_slot().kv_pos + total + 16u);
+  const std::uint64_t row_est =
+      (std::uint64_t(eng.hidden_size) * 4u + std::uint64_t(eng.num_heads) * eng.head_dim * 3u +
+       std::uint64_t(eng.intermediate_size) * 3u + 4096u) * 2ULL;
+  const std::uint32_t kChunk = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>((220ULL << 20) / std::max<std::uint64_t>(row_est, 1ULL)),
+      256u, 1024u);
   std::uint32_t next_tok = 0u;
 
   for (std::uint32_t off = 0u; off < total; off += kChunk) {
@@ -655,8 +662,8 @@ std::uint32_t oxil_metal_univ_prefill_chunk(
   auto& eng = require_univ_engine(handle);
   std::lock_guard<std::mutex> lk(eng.mu);
   const std::uint32_t len = static_cast<std::uint32_t>(token_ids.size());
-  if (len == 0u || len > 512u) {
-    throw std::runtime_error("oxil-metal univ: prefill_chunk requires 1 <= len <= 512");
+  if (len == 0u || len > 1024u) {
+    throw std::runtime_error("oxil-metal univ: prefill_chunk requires 1 <= len <= 1024");
   }
   if (return_logits && out_logits.size() < eng.vocab_size) {
     throw std::runtime_error("oxil-metal univ: out_logits buffer too small");

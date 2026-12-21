@@ -191,7 +191,7 @@ inline void fitq_moe_qg_1(
   constexpr uint W = uint(fitq_tile_words<C>());
   constexpr float CENTRE = fitq_centre_f32<C>();
   const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, xs = 0.0f;
   for (uint cg = 0u; cg < n_col_groups; ++cg) {
     const uint tile_off = cg << 5u;
     const uint gw = min(32u, k_tiles - tile_off);
@@ -204,14 +204,16 @@ inline void fitq_moe_qg_1(
 #pragma unroll
       for (uint cq = 0u; cq < 4u; ++cq) {
         const float4 xv = float4(x_h4[base_v4 + size_t(cq)]);
-        a0 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, cq))) - float4(CENTRE), xv);
-        a1 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq))) - float4(CENTRE), xv);
-        a2 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq))) - float4(CENTRE), xv);
-        a3 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq))) - float4(CENTRE), xv);
+        xs += (xv.x + xv.y) + (xv.z + xv.w);
+        a0 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, cq))), xv);
+        a1 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq))), xv);
+        a2 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq))), xv);
+        a3 += dot(float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq))), xv);
       }
     }
   }
-  const float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
+  const float cx = CENTRE * xs;
+  const float s0 = simd_sum(a0 - cx), s1 = simd_sum(a1 - cx), s2 = simd_sum(a2 - cx), s3 = simd_sum(a3 - cx);
   if (lane == 0u) {
     smem_tok[loc_base] = s0 * rs_row[0];
     smem_tok[loc_base + 1u] = s1 * rs_row[1];
@@ -228,8 +230,8 @@ inline void fitq_moe_qg_2(
   constexpr uint W = uint(fitq_tile_words<C>());
   constexpr float CENTRE = fitq_centre_f32<C>();
   const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, xs0 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, xs1 = 0.0f;
   for (uint cg = 0u; cg < n_col_groups; ++cg) {
     const uint tile_off = cg << 5u;
     const uint gw = min(32u, k_tiles - tile_off);
@@ -243,19 +245,22 @@ inline void fitq_moe_qg_2(
       for (uint cq = 0u; cq < 4u; ++cq) {
         const float4 xv0 = float4(x_h4[x_row0_v4 + t_v4 + size_t(cq)]);
         const float4 xv1 = float4(x_h4[x_row1_v4 + t_v4 + size_t(cq)]);
-        float4 wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, cq))) - float4(CENTRE);
+        xs0 += (xv0.x + xv0.y) + (xv0.z + xv0.w);
+        xs1 += (xv1.x + xv1.y) + (xv1.z + xv1.w);
+        float4 wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, cq)));
         a0 += dot(wv, xv0); b0 += dot(wv, xv1);
-        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq))) - float4(CENTRE);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 4u + cq)));
         a1 += dot(wv, xv0); b1 += dot(wv, xv1);
-        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq))) - float4(CENTRE);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 8u + cq)));
         a2 += dot(wv, xv0); b2 += dot(wv, xv1);
-        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq))) - float4(CENTRE);
+        wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, 12u + cq)));
         a3 += dot(wv, xv0); b3 += dot(wv, xv1);
       }
     }
   }
-  const float sa0 = simd_sum(a0), sa1 = simd_sum(a1), sa2 = simd_sum(a2), sa3 = simd_sum(a3);
-  const float sb0 = simd_sum(b0), sb1 = simd_sum(b1), sb2 = simd_sum(b2), sb3 = simd_sum(b3);
+  const float cx0 = CENTRE * xs0, cx1 = CENTRE * xs1;
+  const float sa0 = simd_sum(a0 - cx0), sa1 = simd_sum(a1 - cx0), sa2 = simd_sum(a2 - cx0), sa3 = simd_sum(a3 - cx0);
+  const float sb0 = simd_sum(b0 - cx1), sb1 = simd_sum(b1 - cx1), sb2 = simd_sum(b2 - cx1), sb3 = simd_sum(b3 - cx1);
   if (lane == 0u) {
     const float r0 = rs_row[0], r1 = rs_row[1], r2 = rs_row[2], r3 = rs_row[3];
     smem_tok0[loc_base] = sa0 * r0; smem_tok0[loc_base + 1u] = sa1 * r1;

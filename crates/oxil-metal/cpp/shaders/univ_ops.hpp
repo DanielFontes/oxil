@@ -281,8 +281,11 @@ kernel void univ_post_res_and_prenorm(
 
   const bool pf16 = (p.post_f16 != 0u);
   const float p_add = (p.post_zc != 0u) ? 1.0f : 0.0f;
+  const bool use_reg = (p.H <= 6144u);
+  OxilBfT h_reg[24];
   float ss2 = 0.0f;
-  for (uint c = tid; c < p.H; c += 256u) {
+  uint it = 0u;
+  for (uint c = tid; c < p.H; c += 256u, ++it) {
     float nv = bf_ld(pr[c]);
     if (p.has_post_norm != 0u) {
       const float wt = p_add + bf_or_f16_ld(post_w[c], pf16);
@@ -290,6 +293,7 @@ kernel void univ_post_res_and_prenorm(
     }
     const OxilBfT hb = bf_st(bf_ld(ri[c]) + nv);
     ro[c] = hb;
+    if (use_reg) h_reg[it] = hb;
     if (p.has_next_norm != 0u) {
       const float hv = bf_ld(hb);
       ss2 = fma(hv, hv, ss2);
@@ -308,10 +312,13 @@ kernel void univ_post_res_and_prenorm(
   const float n_add = (p.next_zc != 0u) ? 1.0f : 0.0f;
   device OxilBfT* no = next_out + base;
   float mx = 0.0f;
-  for (uint c = tid; c < p.H; c += 256u) {
+  it = 0u;
+  for (uint c = tid; c < p.H; c += 256u, ++it) {
     const float wt = n_add + bf_or_f16_ld(next_w[c], nf16);
-    const OxilBfT nb = bf_st(bf_ld(ro[c]) * inv2 * wt);
+    const float hv = bf_ld(use_reg ? h_reg[it] : ro[c]);
+    const OxilBfT nb = bf_st(hv * inv2 * wt);
     no[c] = nb;
+    if (use_reg) h_reg[it] = nb;
     if (p.emit_prescale != 0u) mx = metal::max(mx, metal::abs(bf_ld(nb)));
   }
 
@@ -324,7 +331,10 @@ kernel void univ_post_res_and_prenorm(
     const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
     if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
     device half* mp = x_mma + base;
-    for (uint c = tid; c < p.H; c += 256u) mp[c] = half(bf_ld(no[c]) * inv_s);
+    it = 0u;
+    for (uint c = tid; c < p.H; c += 256u, ++it) {
+      mp[c] = half(bf_ld(use_reg ? h_reg[it] : no[c]) * inv_s);
+    }
   }
 }
 

@@ -142,19 +142,26 @@ void m5_ensure_exact_scratch(
   }
   constexpr std::size_t kDsaShrinkMin = 32ULL * 1024ULL * 1024ULL;
   if (total_kv > e.dsa_topk) {
+    // Sub-tiled DSA indexer/topk (`T_sub <= 64`) caps `dsa_scores_buf` at 128 MiB even at 500K!
+    const std::size_t t_cap = std::min<std::size_t>(T, 64u);
     const std::size_t sc_need =
-        ((std::size_t(T) * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
+        ((t_cap * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
     const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
     if (e.dsa_scores_cap < sc_need || shrink) {
+      std::size_t alloc_sz = sc_need;
+      if (!shrink && e.dsa_scores_cap > 0u) {
+        alloc_sz = std::max<std::size_t>(
+            sc_need, std::min<std::size_t>(e.dsa_scores_cap * 2u, 256ULL << 20));
+      }
       e.dsa_scores_buf = nil;
       e.dsa_scores_cap = 0;
 #if OXIL_HAS_METAL32_SDK
       e.engine_res_dirty = true;
 #endif
-      id<MTLBuffer> nb = [dev newBufferWithLength:sc_need options:MTLResourceStorageModeShared];
+      id<MTLBuffer> nb = [dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
       if (!nb) throw std::runtime_error("oxil-metal m5: dsa_scores alloc failed");
       e.dsa_scores_buf = nb;
-      e.dsa_scores_cap = sc_need;
+      e.dsa_scores_cap = alloc_sz;
     }
   } else if (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin) {
     e.dsa_scores_buf = nil;
@@ -248,26 +255,49 @@ void m5_encode_gdp_core(
   const BufRef g_ref = save_snaps ? mk_buf(st.spec_g_buf) : mk_buf(sc, L.ws9);
   const BufRef b_ref = save_snaps ? mk_buf(st.spec_beta_buf) : mk_buf(sc, L.ws10);
 
-  s.set_pipeline(psos.gdp_prep);
-  s.set_buffer(mk_buf(sc, L.ws0), 0u);
-  s.set_buffer(mk_buf(sc, L.ws1), 1u);
-  s.set_buffer(mk_buf(sc, L.ws2), 2u);
-  s.set_buffer(mk_buf(sc, L.ws4), 3u);
-  s.set_buffer(mk_buf(sc, L.ws5), 4u);
-  s.set_buffer(mk_ref(b.gdp_q_conv), 5u);
-  s.set_buffer(mk_ref(b.gdp_k_conv), 6u);
-  s.set_buffer(mk_ref(b.gdp_v_conv), 7u);
-  s.set_buffer(mk_ref(b.gdp_a_log), 8u);
-  s.set_buffer(mk_ref(b.gdp_dt_bias), 9u);
-  s.set_buffer(mk_buf(st.conv_state), 10u);
-  s.set_buffer(mk_buf(sc, L.ws6), 11u);
-  s.set_buffer(k_ref, 12u);
-  s.set_buffer(v_ref, 13u);
-  s.set_buffer(g_ref, 14u);
-  s.set_buffer(b_ref, 15u);
-  s.set_buffer(mk_buf(st.step_conv_snap), 16u);
-  s.set_bytes(&gp, sizeof(gp), 17u);
-  s.dispatch(MTLSizeMake(1u, prep_tgs, 1u), MTLSizeMake(32u, 1u, 1u));
+  const bool use_parallel_prep = (T >= 16u && !save_snaps && psos.gdp_prep_prefill != nil);
+  if (use_parallel_prep) {
+    s.set_pipeline(psos.gdp_prep_prefill);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u);
+    s.set_buffer(mk_buf(sc, L.ws1), 1u);
+    s.set_buffer(mk_buf(sc, L.ws2), 2u);
+    s.set_buffer(mk_buf(sc, L.ws4), 3u);
+    s.set_buffer(mk_buf(sc, L.ws5), 4u);
+    s.set_buffer(mk_ref(b.gdp_q_conv), 5u);
+    s.set_buffer(mk_ref(b.gdp_k_conv), 6u);
+    s.set_buffer(mk_ref(b.gdp_v_conv), 7u);
+    s.set_buffer(mk_ref(b.gdp_a_log), 8u);
+    s.set_buffer(mk_ref(b.gdp_dt_bias), 9u);
+    s.set_buffer(mk_buf(st.conv_state), 10u);
+    s.set_buffer(mk_buf(sc, L.ws6), 11u);
+    s.set_buffer(k_ref, 12u);
+    s.set_buffer(v_ref, 13u);
+    s.set_buffer(g_ref, 14u);
+    s.set_buffer(b_ref, 15u);
+    s.set_bytes(&gp, sizeof(gp), 16u);
+    s.dispatch(MTLSizeMake((T + 15u) / 16u, prep_tgs, 1u), MTLSizeMake(32u, 1u, 1u));
+  } else {
+    s.set_pipeline(psos.gdp_prep);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u);
+    s.set_buffer(mk_buf(sc, L.ws1), 1u);
+    s.set_buffer(mk_buf(sc, L.ws2), 2u);
+    s.set_buffer(mk_buf(sc, L.ws4), 3u);
+    s.set_buffer(mk_buf(sc, L.ws5), 4u);
+    s.set_buffer(mk_ref(b.gdp_q_conv), 5u);
+    s.set_buffer(mk_ref(b.gdp_k_conv), 6u);
+    s.set_buffer(mk_ref(b.gdp_v_conv), 7u);
+    s.set_buffer(mk_ref(b.gdp_a_log), 8u);
+    s.set_buffer(mk_ref(b.gdp_dt_bias), 9u);
+    s.set_buffer(mk_buf(st.conv_state), 10u);
+    s.set_buffer(mk_buf(sc, L.ws6), 11u);
+    s.set_buffer(k_ref, 12u);
+    s.set_buffer(v_ref, 13u);
+    s.set_buffer(g_ref, 14u);
+    s.set_buffer(b_ref, 15u);
+    s.set_buffer(mk_buf(st.step_conv_snap), 16u);
+    s.set_bytes(&gp, sizeof(gp), 17u);
+    s.dispatch(MTLSizeMake(1u, prep_tgs, 1u), MTLSizeMake(32u, 1u, 1u));
+  }
   s.barrier();
 
   M5GdpParamsHost gp_rec = gp;
@@ -283,6 +313,15 @@ void m5_encode_gdp_core(
   s.set_buffer(mk_buf(st.ssm_state), 7u);
   s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
   s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
+  if (use_parallel_prep) {
+    s.set_pipeline(psos.gdp_conv_commit);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u);
+    s.set_buffer(mk_buf(sc, L.ws1), 1u);
+    s.set_buffer(mk_buf(sc, L.ws2), 2u);
+    s.set_buffer(mk_buf(st.conv_state), 3u);
+    s.set_bytes(&gp, sizeof(gp), 4u);
+    s.dispatch(MTLSizeMake(prep_tgs - 1u, 1u, 1u), MTLSizeMake(32u, 1u, 1u));
+  }
   if (e.hypic_recording && e.active_slot_id == e.hypic_slot_id && !save_snaps &&
       T > e.hypic_skip_remaining) {
     m5_encode_hypic_affine_step(
@@ -380,32 +419,48 @@ void m5_encode_dsa_core(
   s.barrier();
 
   if (run_sparse) {
-    s.set_pipeline(psos.dsa_idx_scores);
-    s.set_buffer(mk_buf(sc, L.ws4), 0u);
-    s.set_buffer(mk_buf(sc, L.ws8), 1u);
-    s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
-    s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
-    s.set_bytes(&dp, sizeof(dp), 4u);
-    s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, (T + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
-    s.barrier();
+    for (std::uint32_t t0 = 0u; t0 < T; t0 += 64u) {
+      const std::uint32_t t_sub = std::min<std::uint32_t>(64u, T - t0);
+      M5DsaParamsHost dp_sub = dp;
+      dp_sub.pad0 = t0;
+      dp_sub.pad1 = t_sub;
+      if (t_sub >= 8u && psos.dsa_idx_scores_mma != nil) {
+        s.set_pipeline(psos.dsa_idx_scores_mma);
+        s.set_buffer(mk_buf(sc, L.ws4), 0u);
+        s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
+        s.dispatch(MTLSizeMake((total_kv + 31u) / 32u, (t_sub + 15u) / 16u, 1u), MTLSizeMake(128u, 1u, 1u));
+      } else {
+        s.set_pipeline(psos.dsa_idx_scores);
+        s.set_buffer(mk_buf(sc, L.ws4), 0u);
+        s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
+        s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, (t_sub + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
+      }
+      s.barrier();
 
-    s.set_pipeline(psos.dsa_topk_select);
-    s.set_buffer(mk_buf(e.dsa_scores_buf), 0u);
-    s.set_buffer(mk_buf(sc, L.ws9), 1u);
-    s.set_bytes(&dp, sizeof(dp), 2u);
-    s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-    s.barrier();
+      s.set_pipeline(psos.dsa_topk_select);
+      s.set_buffer(mk_buf(e.dsa_scores_buf), 0u);
+      s.set_buffer(mk_buf(sc, L.ws9), 1u);
+      s.set_bytes(&dp_sub, sizeof(dp_sub), 2u);
+      s.dispatch(MTLSizeMake(t_sub, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+      s.barrier();
+    }
   }
 
   if (split_k == 1u) {
-    // High-throughput 8-Head MQA-Shared prefill kernel (8x fewer KV loads/dequants + skips reduce!).
+    // High-throughput ALL-16-Head MQA-Shared prefill kernel (16x fewer KV loads/dequants + skips reduce!).
     s.set_pipeline(psos.dsa_attn_mqa_prefill);
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
     s.set_buffer(mk_buf(cache.kv_buf), 1u);
     s.set_buffer(mk_buf(sc, L.ws9), 2u);
     s.set_buffer(mk_buf(sc, L.ws1), 3u);
     s.set_bytes(&dp, sizeof(dp), 4u);
-    s.dispatch(MTLSizeMake((e.n_heads + 7u) / 8u, T, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.n_heads + 15u) / 16u, T, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
   } else {
     s.set_pipeline(psos.dsa_attn_splitk);
@@ -482,17 +537,20 @@ void m5_encode_moe_routed_tail(
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
   if (T >= 16u) {
-    // Grouped expert-bucketed MoE prefill: Apple10/M5 Metal 4.0 NAX (`BM=32, BN=64, BK=64`)
-    // or Metal 3/4 `simdgroup_matrix` MMA (`BM=16, BN=64, BK=64`)!
+    // Flat Indirect M-Tile grouped MoE prefill: Apple10/M5 Metal 4.0 NAX (`TM=64, TN=64, TK=64`)
+    // or Metal 3/4 `simdgroup_matrix` MMA (`BM=32, BN=64, BK=64`) — ZERO wave-tail stalls!
     const bool use_moe_nax =
         s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
         (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
         psos.moe_w1_mxfp4_grp_nax != nil;
+    M5MoeParamsHost mp_grp = mp;
+    mp_grp.pad1 = use_moe_nax ? 64u : 32u;
     s.set_pipeline(psos.moe_bucket_slots);
     s.set_buffer(mk_buf(sc, L.ws9), 0u);
     s.set_buffer(mk_buf(sc, L.ws11), 1u);
     s.set_buffer(mk_buf(sc, L.ws12), 2u);
-    s.set_bytes(&mp, sizeof(mp), 3u);
+    s.set_buffer(mk_buf(sc, L.dedup_ind), 3u);
+    s.set_bytes(&mp_grp, sizeof(mp_grp), 4u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
@@ -505,8 +563,8 @@ void m5_encode_moe_routed_tail(
     s.set_buffer(mk_buf(sc, L.ws12), 2u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
     s.set_buffer(mk_buf(sc, L.ws2), 4u);
-    s.set_bytes(&mp, sizeof(mp), 5u);
-    s.dispatch(MTLSizeMake((e.moe_inter_dim + 63u) / 64u, e.moe_num_experts, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.set_bytes(&mp_grp, sizeof(mp_grp), 5u);
+    s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
     s.set_pipeline(
@@ -519,8 +577,8 @@ void m5_encode_moe_routed_tail(
     s.set_buffer(mk_buf(sc, L.ws12), 3u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 4u);
     s.set_buffer(mk_buf(sc, L.ws1), 5u);
-    s.set_bytes(&mp, sizeof(mp), 6u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 63u) / 64u, e.moe_num_experts, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.set_bytes(&mp_grp, sizeof(mp_grp), 6u);
+    s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   } else if (T >= 2u) {
     // GPU-deduplicated indirect-dispatch MoE for MTP verify (`T = 2..4`) & small batching (`2..15`)!
@@ -566,18 +624,18 @@ void m5_encode_moe_routed_tail(
     s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3 : psos.moe_w2_mxfp4);
+    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
     s.set_buffer(mk_buf(sc, L.ws2), 0u);
     s.set_buffer(mk_buf(sc, L.ws9), 1u);
     s.set_buffer(mk_buf(sc, L.ws10), 2u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
-    s.set_buffer(mk_buf(sc, L.ws6), 4u);
+    s.set_buffer(mk_buf(sc, L.ws1), 4u);
     s.set_bytes(&mp, sizeof(mp), 5u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, T, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   }
 
-  if (T >= 2u) {
+  {
     struct { std::uint32_t T, top_k, latent_dim; float eps; } rnp{T, e.moe_top_k, e.moe_latent_dim, e.norm_eps};
     s.set_pipeline(psos.moe_w2_reduce_rmsnorm);
     s.set_buffer(mk_buf(sc, L.ws1), 0u);
@@ -585,8 +643,6 @@ void m5_encode_moe_routed_tail(
     s.set_buffer(mk_buf(sc, L.ws7), 2u);
     s.set_bytes(&rnp, sizeof(rnp), 3u);
     s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-  } else {
-    m5_encode_rmsnorm(s, psos, sc, L.ws6, sc, L.ws6, latent_norm, sc, L.ws7, T, e.moe_latent_dim, false, e.norm_eps);
   }
   s.barrier();
 
@@ -643,28 +699,43 @@ void m5_encode_mtp_layer(
   }
   s.barrier();
 
-  m5_encode_dsa_core(
-      s, psos, e,
-      m.dsa_wq, m.dsa_wk, m.dsa_wv, m.dsa_wo,
-      true, true,
-      m.idx_q_ln_w, m.idx_q_ln_b, m.idx_k_ln_w, m.idx_k_ln_b,
-      m.idx_wq_b, m.idx_wk, m.idx_w_proj,
-      e.active_slot().mtp_dsa_cache,
-      sc, L.norm1, sc, L.upd1, L, T, mtp_pos_start);
+  if (T <= 4u && m.is_moe && m.shortcut_moe) {
+    const M5BufRef dummy{};
+    const M5DsaMoeConcDesc desc{
+        true, true, true,
+        m.dsa_wq, m.dsa_wk, m.dsa_wv, m.dsa_wo,
+        m.idx_q_ln_w, m.idx_q_ln_b, m.idx_k_ln_w, m.idx_k_ln_b,
+        m.idx_wq_b, m.idx_wk, m.idx_w_proj,
+        e.active_slot().mtp_dsa_cache,
+        dummy, dummy, dummy, m.ffn_norm,
+        m.moe_gate, m.moe_router_bias_f32, m.moe_down, m.moe_up, m.moe_latent_norm,
+        m.shared_w1, m.shared_w2, m.expert_ptrs_buf, m.expert_format,
+        m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign};
+    m5_encode_dsa_and_moe_concurrent(s, psos, e, desc, L, T, mtp_pos_start);
+  } else {
+    m5_encode_dsa_core(
+        s, psos, e,
+        m.dsa_wq, m.dsa_wk, m.dsa_wv, m.dsa_wo,
+        true, true,
+        m.idx_q_ln_w, m.idx_q_ln_b, m.idx_k_ln_w, m.idx_k_ln_b,
+        m.idx_wq_b, m.idx_wk, m.idx_w_proj,
+        e.active_slot().mtp_dsa_cache,
+        sc, L.norm1, sc, L.upd1, L, T, mtp_pos_start);
 
-  m5_encode_rmsnorm(s, psos, sc, L.upd1, sc, L.streams, m.ffn_norm, sc, L.norm1, T, e.dim, true, e.norm_eps);
-  s.barrier();
+    m5_encode_rmsnorm(s, psos, sc, L.upd1, sc, L.streams, m.ffn_norm, sc, L.norm1, T, e.dim, true, e.norm_eps);
+    s.barrier();
 
-  const std::size_t sc_in_off = m.shortcut_moe ? L.norm2 : L.norm1;
-  m5_encode_moe_core(
-      s, psos, e,
-      m.moe_gate, m.moe_router_bias_f32,
-      m.moe_down, m.moe_up, m.moe_latent_norm,
-      m.shared_w1, m.shared_w2,
-      m.expert_ptrs_buf, m.expert_format, m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign,
-      sc, L.norm1, sc, sc_in_off,
-      sc, L.upd1, sc, L.upd2,
-      L, T);
+    const std::size_t sc_in_off = m.shortcut_moe ? L.norm2 : L.norm1;
+    m5_encode_moe_core(
+        s, psos, e,
+        m.moe_gate, m.moe_router_bias_f32,
+        m.moe_down, m.moe_up, m.moe_latent_norm,
+        m.shared_w1, m.shared_w2,
+        m.expert_ptrs_buf, m.expert_format, m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign,
+        sc, L.norm1, sc, sc_in_off,
+        sc, L.upd1, sc, L.upd2,
+        L, T);
+  }
 
   const std::uint32_t count = T * e.dim;
   s.set_pipeline(psos.add_bf16);

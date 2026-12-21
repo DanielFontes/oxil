@@ -86,7 +86,7 @@ kernel void univ_flash_attn_prefill_bq64(
       k_start_r[rr] = (p.sliding_window > 0u && (q_pos_r[rr] + 1u) > p.sliding_window)
           ? (q_pos_r[rr] + 1u - p.sliding_window) : 0u;
       const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
-      const float q_scale = p.attn_scale;
+      const float q_scale = p.attn_scale * 1.4426950408889634f;
       float qv[4];
       float qmx = 0.0f;
       for (uint b = 0u; b < n_blks; ++b) {
@@ -181,8 +181,8 @@ kernel void univ_flash_attn_prefill_bq64(
       const float rmax = simd_max(sv);
       const float new_m = metal::max(m_i[rr], rmax);
       const float alp = (m_i[rr] == -INFINITY || new_m == -INFINITY) ? 0.0f
-          : ((new_m > m_i[rr]) ? metal::precise::exp(m_i[rr] - new_m) : 1.0f);
-      const float pv = (valid && new_m != -INFINITY) ? metal::precise::exp(sv - new_m) : 0.0f;
+          : ((new_m > m_i[rr]) ? metal::fast::exp2(m_i[rr] - new_m) : 1.0f);
+      const float pv = (valid && new_m != -INFINITY) ? metal::fast::exp2(sv - new_m) : 0.0f;
       const float rsum = simd_sum(pv);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
@@ -263,7 +263,7 @@ kernel void univ_flash_attn_prefill_bq64(
         } else {
           const size_t base_idx = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits) + size_t(split_id);
           if (lane == 0u) {
-            partial_m[base_idx] = m_i[rr];
+            partial_m[base_idx] = (m_i[rr] == -INFINITY) ? -INFINITY : (m_i[rr] * 0.6931471805599453f);
             partial_l[base_idx] = l_i[rr];
           }
           device float* dst = partial_out + base_idx * size_t(D);

@@ -178,62 +178,64 @@ std::string make_radix_topk_src(bool mapped) {
 )";
 
   std::string body = R"(
-  threadgroup atomic_uint hist[8][256];
-  threadgroup uint hist_sum[256];
+  threadgroup atomic_uint hist2k[2048];
   threadgroup uint shared_state[3], sg_cnt[32];
 
   const device float* row_s = scores + size_t(q_idx) * size_t(n_cols);
   if (tid == 0u) { shared_state[0] = 0u; shared_state[1] = k_sel; shared_state[2] = 0u; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint bank = sg & 7u;
-  for (int pass = 0; pass < 3; ++pass) {
-    const uint shift = uint(24 - pass * 8);
-    const uint mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
+  uint thresh_mask = 0xFFFFFC00u;
+  for (int pass = 0; pass < 2; ++pass) {
+    const uint shift = (pass == 0) ? 21u : 10u;
+    const uint mask = (pass == 0) ? 0u : 0xFFE00000u;
     const uint pref = shared_state[0];
-    for (uint i = tid; i < 2048u; i += TG) {
-      atomic_store_explicit(&hist[i >> 8u][i & 255u], 0u, memory_order_relaxed);
-    }
+    const uint rem = shared_state[1];
+    atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&hist2k[tid + 1024u], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < limit; e += TG) {
       float sc = row_s[e];
       uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
       if (k != 0u && (k & mask) == pref) {
-        atomic_fetch_add_explicit(&hist[bank][(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist2k[(k >> shift) & 0x7FFu], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 256u) {
-      uint s = 0u;
-      for (uint b = 0u; b < 8u; ++b) s += atomic_load_explicit(&hist[b][tid], memory_order_relaxed);
-      hist_sum[tid] = s;
+    const uint b0 = 2047u - tid * 2u;
+    const uint c0 = atomic_load_explicit(&hist2k[b0], memory_order_relaxed);
+    const uint c1 = atomic_load_explicit(&hist2k[b0 - 1u], memory_order_relaxed);
+    const uint s = c0 + c1;
+    const uint sg_pref = simd_prefix_inclusive_sum(s);
+    if (lane == 31u) sg_cnt[sg] = sg_pref;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint v = sg_cnt[lane];
+      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      uint rem = shared_state[1], acc = 0u;
-      bool found = false;
-      for (int b = 255; b >= 0; --b) {
-        uint c = hist_sum[b];
-        if (acc + c >= rem) {
-          shared_state[0] = pref | (uint(b) << shift);
-          shared_state[1] = rem - acc;
-          shared_state[2] = c;
-          found = true;
-          break;
-        }
-        acc += c;
+    const uint before = sg_cnt[sg] + (sg_pref - s);
+    if (before < rem && before + s >= rem) {
+      if (before + c0 >= rem) {
+        shared_state[0] = pref | (b0 << shift);
+        shared_state[1] = rem - before;
+        shared_state[2] = c0;
+      } else {
+        shared_state[0] = pref | ((b0 - 1u) << shift);
+        shared_state[1] = rem - (before + c0);
+        shared_state[2] = c1;
       }
-      if (!found) {
-        shared_state[0] = 0u;
-        shared_state[1] = 0u;
-        shared_state[2] = 0u;
-      }
+    } else if (tid == 1023u && before + s < rem) {
+      shared_state[0] = 0u;
+      shared_state[1] = 0u;
+      shared_state[2] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (shared_state[2] == 0u) break;
+    if (shared_state[2] == 1u) { thresh_mask = ~0u << shift; break; }
   }
 
-  const uint thresh = shared_state[0] & 0xFFFFFF00u;
+  const uint thresh = shared_state[0] & thresh_mask;
   const uint tie_skip = shared_state[2] - shared_state[1];
   uint tie_base = 0u, out_base = 0u;
   for (uint base = 0u; base < limit; base += TG) {
@@ -243,7 +245,7 @@ std::string make_radix_topk_src(bool mapped) {
       float sc = row_s[e];
       k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
     }
-    const uint k24 = k & 0xFFFFFF00u;
+    const uint k24 = k & thresh_mask;
     const bool is_gt = (e < limit) && (k != 0u) && (k24 > thresh);
     const bool is_eq = (e < limit) && (k != 0u) && (k24 == thresh);
 

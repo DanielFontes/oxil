@@ -123,6 +123,62 @@ kernel void oxil_m5_embed_init(
   }
 }
 
+struct M5EmbedFromIdParams {
+  uint D;
+  uint vocab_size;
+  uint bits;       // 0 = BF16, 16 = F16, 8 = Affine Q8, 4 = Affine Q4
+  uint gs;         // 32 / 64 / 128
+  uint sb_is_f16;
+  uint pad0;
+};
+
+inline ushort m5_ld_u16_bytes(const device uint8_t* p) {
+  return ushort(p[0]) | (ushort(p[1]) << 8u);
+}
+
+inline float m5_ld_sb16_bytes(const device uint8_t* p, uint is_f16) {
+  const ushort h = m5_ld_u16_bytes(p);
+  return (is_f16 != 0u) ? float(as_type<half>(h)) : m5_bf16_ld(h);
+}
+
+// GPU-driven single-token embedding lookup reading `tok_id_ptr[0]` directly from `argmax_out_buf`!
+// Enables 1-CB multi-step MTP drafting (`d = 1..3`) with ZERO CPU<->GPU round-trips between steps!
+// Alignment-safe for arbitrary safetensors offsets (`BF16`, `F16`, `Q8`, `Q4`).
+// Grid: {ceil(D / 256), 1, 1}, TG: {256, 1, 1}.
+kernel void oxil_m5_embed_from_id(
+    const device uint8_t* emb_raw [[buffer(0)]],
+    const device uint8_t* sc_raw [[buffer(1)]],
+    const device uint8_t* bi_raw [[buffer(2)]],
+    const device uint* tok_id_ptr [[buffer(3)]],
+    device ushort* out_bf16 [[buffer(4)]],
+    constant M5EmbedFromIdParams& p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid >= p.D) return;
+  const uint tok = metal::min(tok_id_ptr[0], p.vocab_size - 1u);
+  if (p.bits == 0u) {
+    const size_t off = (size_t(tok) * size_t(p.D) + size_t(tid)) * 2u;
+    out_bf16[tid] = m5_ld_u16_bytes(emb_raw + off);
+  } else if (p.bits == 16u) {
+    const size_t off = (size_t(tok) * size_t(p.D) + size_t(tid)) * 2u;
+    const ushort h = m5_ld_u16_bytes(emb_raw + off);
+    out_bf16[tid] = m5_bf16_st(float(as_type<half>(h)));
+  } else {
+    const uint n_groups = p.D / p.gs;
+    const uint g = tid / p.gs;
+    const size_t sb_off = (size_t(tok) * size_t(n_groups) + size_t(g)) * 2u;
+    const float sc = m5_ld_sb16_bytes(sc_raw + sb_off, p.sb_is_f16);
+    const float bi = m5_ld_sb16_bytes(bi_raw + sb_off, p.sb_is_f16);
+    float qv;
+    if (p.bits == 8u) {
+      qv = float(emb_raw[size_t(tok) * size_t(p.D) + size_t(tid)]);
+    } else {
+      const uint8_t packed = emb_raw[size_t(tok) * size_t(p.D >> 1u) + size_t(tid >> 1u)];
+      qv = float(((tid & 1u) == 0u) ? (packed & 0x0Fu) : (packed >> 4u));
+    }
+    out_bf16[tid] = m5_bf16_st(fma(qv, sc, bi));
+  }
+}
+
 struct M5WideReadParams {
   uint T;
   uint D;

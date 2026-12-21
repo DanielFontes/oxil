@@ -246,7 +246,7 @@ kernel void oxil_q4_qsa_score_blocks_mma(
   }
 }
 
-// RoPE-aware 2-level Quest super-page scoring (`L <= 16`, `D_IDX = 128`).
+// RoPE-aware 2-level Quest super-page scoring (`L <= 16`, `D_IDX = 128`), SRAM-cached `q_rot` + `sqrt(q0^2+q1^2)`.
 // Grid: {ceil(n_pages_total / 4), 1, 1}, TG: {128, 1, 1}.
 kernel void oxil_q4_qsa_score_pages(
     const device OxilActT* q_rot [[buffer(0)]],
@@ -254,19 +254,22 @@ kernel void oxil_q4_qsa_score_pages(
     device float* page_scores [[buffer(2)]],
     constant Q4QsaSelectParams& p [[buffer(3)]],
     uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+  const bool cache_q = (p.h_idx <= 4u);
+  threadgroup OxilActT q_s[4u * 4u * 128u];
+  threadgroup float qr_s[4u * 4u * 32u];
+
   const uint page = tgp.x * 4u + sg;
-  if (page >= p.n_pages_total) return;
   const uint complete_max = (p.past_len + p.L) / p.compress;
   const uint active_max = (complete_max + p.page_blk - 1u) / p.page_blk;
-  if (page >= active_max) {
-    if (lane == 0u) {
-      for (uint qi = 0u; qi < p.L; ++qi) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = -1.0f;
-    }
-    return;
+  const bool valid_p = (page < p.n_pages_total);
+  const bool active_p_any = valid_p && (page < active_max);
+  if (valid_p && !active_p_any && lane == 0u) {
+    for (uint qi = 0u; qi < p.L; ++qi) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = -1.0f;
   }
-  const bool has_b = page < p.valid_pages;
+  const bool has_b = active_p_any && (page < p.valid_pages);
   float mn0 = 0.0f, mn1 = 0.0f, mn2 = 0.0f, mn3 = 0.0f;
   float mx0 = 0.0f, mx1 = 0.0f, mx2 = 0.0f, mx3 = 0.0f, rmax = 0.0f;
   if (has_b) {
@@ -277,30 +280,59 @@ kernel void oxil_q4_qsa_score_pages(
     mx2 = act_ld(bp[192u + lane]); mx3 = act_ld(bp[224u + lane]);
     rmax = act_ld(bp[256u + lane]);
   }
-  for (uint qi = 0u; qi < p.L; ++qi) {
-    const uint complete = (p.past_len + qi + 1u) / p.compress;
-    const uint active_p = (complete + p.page_blk - 1u) / p.page_blk;
-    const uint full_p = complete / p.page_blk;
-    if (page >= active_p) {
-      if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = -1.0f;
-      continue;
+  for (uint q0_b = 0u; q0_b < p.L; q0_b += 4u) {
+    const uint q_cnt = metal::min(4u, p.L - q0_b);
+    if (cache_q) {
+      const uint stride_h = q_cnt * 32u;
+      const uint tot = p.h_idx * stride_h;
+      for (uint idx = tid; idx < tot; idx += 128u) {
+        const uint h_ld = idx / stride_h, rem = idx - h_ld * stride_h;
+        const uint ql = rem >> 5u, dl = rem & 31u;
+        const device OxilActT* qp = q_rot + (size_t(h_ld) * size_t(p.L) + size_t(q0_b + ql)) * 128u;
+        const OxilActT a0 = qp[dl], a1 = qp[dl + 32u], a2 = qp[dl + 64u], a3 = qp[dl + 96u];
+        q_s[idx * 4u + 0u] = a0; q_s[idx * 4u + 1u] = a1; q_s[idx * 4u + 2u] = a2; q_s[idx * 4u + 3u] = a3;
+        const float f0 = act_ld(a0), f1 = act_ld(a1);
+        qr_s[idx] = metal::sqrt(f0 * f0 + f1 * f1);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (page >= full_p || !has_b) {
-      if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = as_type<float>(0x7F7FFFFFu);
-      continue;
+    if (active_p_any) {
+      for (uint ql = 0u; ql < q_cnt; ++ql) {
+        const uint qi = q0_b + ql;
+        const uint complete = (p.past_len + qi + 1u) / p.compress;
+        const uint active_p = (complete + p.page_blk - 1u) / p.page_blk;
+        const uint full_p = complete / p.page_blk;
+        if (page >= active_p) {
+          if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = -1.0f;
+          continue;
+        }
+        if (page >= full_p || !has_b) {
+          if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = as_type<float>(0x7F7FFFFFu);
+          continue;
+        }
+        float total = 0.0f;
+        for (uint h = 0u; h < p.h_idx; ++h) {
+          float q0, q1, q2, q3, qr;
+          if (cache_q) {
+            const uint si = (h * q_cnt + ql) * 32u + lane;
+            q0 = act_ld(q_s[si * 4u + 0u]); q1 = act_ld(q_s[si * 4u + 1u]);
+            q2 = act_ld(q_s[si * 4u + 2u]); q3 = act_ld(q_s[si * 4u + 3u]);
+            qr = qr_s[si];
+          } else {
+            const device OxilActT* qp = q_rot + (size_t(h) * size_t(p.L) + size_t(qi)) * 128u;
+            q0 = act_ld(qp[lane]); q1 = act_ld(qp[lane + 32u]);
+            q2 = act_ld(qp[lane + 64u]); q3 = act_ld(qp[lane + 96u]);
+            qr = metal::sqrt(q0 * q0 + q1 * q1);
+          }
+          const float box_r = metal::max(q0 * mn0, q0 * mx0) + metal::max(q1 * mn1, q1 * mx1);
+          const float dot = simd_sum(metal::min(box_r, qr * rmax)
+              + metal::max(q2 * mn2, q2 * mx2) + metal::max(q3 * mn3, q3 * mx3));
+          if (dot > 0.0f) total += dot;
+        }
+        if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = total * p.inv_sqrt_d;
+      }
     }
-    float total = 0.0f;
-    for (uint h = 0u; h < p.h_idx; ++h) {
-      const device OxilActT* qp = q_rot + (size_t(h) * size_t(p.L) + size_t(qi)) * 128u;
-      const float q0 = act_ld(qp[lane]), q1 = act_ld(qp[lane + 32u]);
-      const float q2 = act_ld(qp[lane + 64u]), q3 = act_ld(qp[lane + 96u]);
-      const float box_r = metal::max(q0 * mn0, q0 * mx0) + metal::max(q1 * mn1, q1 * mx1);
-      const float cs_r = metal::sqrt(q0 * q0 + q1 * q1) * rmax;
-      const float dot = simd_sum(metal::min(box_r, cs_r)
-          + metal::max(q2 * mn2, q2 * mx2) + metal::max(q3 * mn3, q3 * mx3));
-      if (dot > 0.0f) total += dot;
-    }
-    if (lane == 0u) page_scores[size_t(qi) * size_t(p.n_pages_total) + size_t(page)] = total * p.inv_sqrt_d;
+    if (cache_q && q0_b + 4u < p.L) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

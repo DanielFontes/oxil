@@ -395,23 +395,23 @@ M5_NAX_AFFINE_KERNEL(oxil_m5_q4_gemm_m8_nax, 4u, 8)
 #undef M5_NAX_AFFINE_KERNEL
 
 // ============================================================================
-// 4. Grouped MoE Prefill NAX (`BM = 32, BN = 64, BK = 64`, 12.1 KB SRAM!)
+// 4. Flat Indirect M-Tile Grouped MoE Prefill NAX (`TM = 64, TN = 64, TK = 64`!)
 //    Covers BOTH Native MXFP4 experts AND OXIL Q3-Mixed experts!
-//    Grid: {ceil(N/64), num_experts, 1}, TG: {128, 1, 1}.
+//    Indirect Grid: {ceil(N/64), n_tiles, 1}, TG: {128, 1, 1}.
 // ============================================================================
-inline void m5_nax_gather_as32(
+inline void m5_nax_gather_as64(
     const device bfloat* src,
-    const threadgroup uint* batch_sl,
-    uint nb, uint src_cols, uint kb, uint div_topk, uint tid,
+    const threadgroup uint* batch_row,
+    uint nb, uint src_cols, uint kb, uint tid,
     threadgroup bfloat* As) {
-  for (uint idx = tid; idx < 512u; idx += 128u) {
-    const uint a_r = idx >> 4u;          // 0..31
+  const uint n_loads = ((nb + 7u) >> 3u) << 7u;  // ceil(nb/8)*128 ushort4 loads (max 1024)
+  for (uint idx = tid; idx < n_loads; idx += 128u) {
+    const uint a_r = idx >> 4u;          // 0..63
     const uint a_c = (idx & 15u) << 2u;  // 0..60 step 4
     threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(As + a_r * 64u + a_c);
     if (a_r < nb) {
-      const uint sl = batch_sl[a_r];
-      const uint row = (div_topk != 0u) ? (sl / div_topk) : sl;
-      *dst = *reinterpret_cast<const device bfloat4*>(src + ulong(row) * ulong(src_cols) + ulong(kb + a_c));
+      *dst = *reinterpret_cast<const device bfloat4*>(
+          src + ulong(batch_row[a_r]) * ulong(src_cols) + ulong(kb + a_c));
     } else {
       *dst = bfloat4(0.0bf);
     }
@@ -467,34 +467,38 @@ inline void m5_nax_unpack16_q3_bf(
   const uint t1 = ((q & 1u) == 0u) ? ((a0 >> 24u) | ((a1 & 0xFFFFu) << 8u)) : (a2 >> 8u);
   const uint t0h = t0 >> 12u;
   const uint t1h = t1 >> 12u;
-  dst[0] = bfloat4(float4(fma(float(t0  & 7u), sc, bi), fma(float((t0  >> 3u) & 7u), sc, bi),
-                          fma(float((t0  >> 6u) & 7u), sc, bi), fma(float((t0  >> 9u) & 7u), sc, bi)));
-  dst[1] = bfloat4(float4(fma(float(t0h & 7u), sc, bi), fma(float((t0h >> 3u) & 7u), sc, bi),
-                          fma(float((t0h >> 6u) & 7u), sc, bi), fma(float((t0h >> 9u) & 7u), sc, bi)));
-  dst[2] = bfloat4(float4(fma(float(t1  & 7u), sc, bi), fma(float((t1  >> 3u) & 7u), sc, bi),
-                          fma(float((t1  >> 6u) & 7u), sc, bi), fma(float((t1  >> 9u) & 7u), sc, bi)));
-  dst[3] = bfloat4(float4(fma(float(t1h & 7u), sc, bi), fma(float((t1h >> 3u) & 7u), sc, bi),
-                          fma(float((t1h >> 6u) & 7u), sc, bi), fma(float((t1h >> 9u) & 7u), sc, bi)));
+  dst[0] = bfloat4(fma(float4(uint4(t0  & 7u, (t0  >> 3u) & 7u, (t0  >> 6u) & 7u, (t0  >> 9u) & 7u)), sc, bi));
+  dst[1] = bfloat4(fma(float4(uint4(t0h & 7u, (t0h >> 3u) & 7u, (t0h >> 6u) & 7u, (t0h >> 9u) & 7u)), sc, bi));
+  dst[2] = bfloat4(fma(float4(uint4(t1  & 7u, (t1  >> 3u) & 7u, (t1  >> 6u) & 7u, (t1  >> 9u) & 7u)), sc, bi));
+  dst[3] = bfloat4(fma(float4(uint4(t1h & 7u, (t1h >> 3u) & 7u, (t1h >> 6u) & 7u, (t1h >> 9u) & 7u)), sc, bi));
 }
 
 kernel void oxil_m5_moe_w1_mxfp4_grp_nax(
     const device bfloat* latent_in [[buffer(0)]],
-    const device uint* expert_offsets [[buffer(1)]],
+    const device uint2* tile_descs [[buffer(1)]],
     const device uint* sorted_slots [[buffer(2)]],
     const device M5Mxfp4GrpPtrs* eptrs [[buffer(3)]],
     device bfloat* mid_out [[buffer(4)]],
     constant M5MoeGrpParams& p [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  const uint eid = tgp.y;
-  const uint s0 = expert_offsets[eid];
-  const uint s1 = expert_offsets[eid + 1u];
   const uint n0 = tgp.x * 64u;
-  if (s0 >= s1 || n0 >= p.inter_dim) return;
+  if (n0 >= p.inter_dim) return;
+  const uint2 td = tile_descs[tgp.y];
+  const uint eid = td.x;
+  const uint b0 = td.y >> 8u;
+  const uint nb = td.y & 0xFFu;
 
-  alignas(16) threadgroup bfloat As[32 * 64];
+  alignas(16) threadgroup bfloat As[64 * 64];
   alignas(16) threadgroup bfloat Bs[64 * 64];
-  threadgroup uint batch_sl[32];
+  threadgroup uint batch_sl[64];
+  threadgroup uint batch_row[64];
+  if (tid < 64u) {
+    const uint sl = (tid < nb) ? sorted_slots[b0 + tid] : 0u;
+    batch_sl[tid] = sl;
+    batch_row[tid] = (tid < nb) ? (sl / p.top_k) : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const M5Mxfp4GrpPtrs ep = eptrs[eid];
   const device uint8_t* wp = reinterpret_cast<const device uint8_t*>(ep.w1);
@@ -504,70 +508,68 @@ kernel void oxil_m5_moe_w1_mxfp4_grp_nax(
   const int n_rem = int(min(64u, p.inter_dim - n0));
 
   constexpr auto desc = matmul2d_descriptor(
-      32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
+  auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
       Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+  auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
 
-  for (uint b = s0; b < s1; b += 32u) {
-    const uint nb = min(32u, s1 - b);
-    if (tid < 32u) batch_sl[tid] = (tid < nb) ? sorted_slots[b + tid] : 0u;
+  for (uint kb = 0u; kb < p.latent_dim; kb += 64u) {
+    m5_nax_gather_as64(latent_in, batch_row, nb, p.latent_dim, kb, tid, As);
+    m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r, p.inter_dim, p.latent_dim, kb, b_q, b_r, Bs);
+    m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r + 32u, p.inter_dim, p.latent_dim, kb, b_q, b_r + 32u, Bs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-        As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
-    auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    }
-
-    for (uint kb = 0u; kb < p.latent_dim; kb += 64u) {
-      m5_nax_gather_as32(latent_in, batch_sl, nb, p.latent_dim, kb, p.top_k, tid, As);
-      m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r, p.inter_dim, p.latent_dim, kb, b_q, b_r, Bs);
-      m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r + 32u, p.inter_dim, p.latent_dim, kb, b_q, b_r + 32u, Bs);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      op.run(ta, tb, acc);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
 #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!acc.is_valid_element(i)) continue;
-      auto idx = acc.get_multidimensional_index(i);
-      const uint r = uint(idx[1]);
-      const uint c = uint(idx[0]);
-      const uint gn = n0 + c;
-      if (r < nb && gn < p.inter_dim) {
-        const uint sl = batch_sl[r];
-        mid_out[ulong(sl) * ulong(p.inter_dim) + ulong(gn)] =
-            bfloat(m5_nax_clamped_relu2(acc[i], p.clamp_scale, p.inv_clamp));
-      }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto idx = acc.get_multidimensional_index(i);
+    const uint r = uint(idx[1]);
+    const uint c = uint(idx[0]);
+    const uint gn = n0 + c;
+    if (r < nb && gn < p.inter_dim) {
+      mid_out[ulong(batch_sl[r]) * ulong(p.inter_dim) + ulong(gn)] =
+          bfloat(m5_nax_clamped_relu2(acc[i], p.clamp_scale, p.inv_clamp));
     }
-    if (b + 32u < s1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
 kernel void oxil_m5_moe_w2_mxfp4_grp_nax(
     const device bfloat* mid_in [[buffer(0)]],
     const device float* topk_weights [[buffer(1)]],
-    const device uint* expert_offsets [[buffer(2)]],
+    const device uint2* tile_descs [[buffer(2)]],
     const device uint* sorted_slots [[buffer(3)]],
     const device M5Mxfp4GrpPtrs* eptrs [[buffer(4)]],
     device bfloat* slot_out [[buffer(5)]],
     constant M5MoeGrpParams& p [[buffer(6)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  const uint eid = tgp.y;
-  const uint s0 = expert_offsets[eid];
-  const uint s1 = expert_offsets[eid + 1u];
   const uint n0 = tgp.x * 64u;
-  if (s0 >= s1 || n0 >= p.latent_dim) return;
+  if (n0 >= p.latent_dim) return;
+  const uint2 td = tile_descs[tgp.y];
+  const uint eid = td.x;
+  const uint b0 = td.y >> 8u;
+  const uint nb = td.y & 0xFFu;
 
-  alignas(16) threadgroup bfloat As[32 * 64];
+  alignas(16) threadgroup bfloat As[64 * 64];
   alignas(16) threadgroup bfloat Bs[64 * 64];
-  threadgroup uint batch_sl[32];
-  threadgroup float batch_w[32];
+  threadgroup uint batch_sl[64];
+  threadgroup float batch_w[64];
+  if (tid < 64u) {
+    const uint sl = (tid < nb) ? sorted_slots[b0 + tid] : 0u;
+    batch_sl[tid] = sl;
+    batch_w[tid] = (tid < nb) ? topk_weights[sl] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const M5Mxfp4GrpPtrs ep = eptrs[eid];
   const device uint8_t* wp = reinterpret_cast<const device uint8_t*>(ep.w2);
@@ -577,71 +579,66 @@ kernel void oxil_m5_moe_w2_mxfp4_grp_nax(
   const int n_rem = int(min(64u, p.latent_dim - n0));
 
   constexpr auto desc = matmul2d_descriptor(
-      32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
+  auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
       Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+  auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
 
-  for (uint b = s0; b < s1; b += 32u) {
-    const uint nb = min(32u, s1 - b);
-    if (tid < 32u) {
-      const uint sl = (tid < nb) ? sorted_slots[b + tid] : 0u;
-      batch_sl[tid] = sl;
-      batch_w[tid] = (tid < nb) ? topk_weights[sl] : 0.0f;
-    }
+  for (uint kb = 0u; kb < p.inter_dim; kb += 64u) {
+    m5_nax_gather_as64(mid_in, batch_sl, nb, p.inter_dim, kb, tid, As);
+    m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r, p.latent_dim, p.inter_dim, kb, b_q, b_r, Bs);
+    m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r + 32u, p.latent_dim, p.inter_dim, kb, b_q, b_r + 32u, Bs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-        As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
-    auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    }
-
-    for (uint kb = 0u; kb < p.inter_dim; kb += 64u) {
-      m5_nax_gather_as32(mid_in, batch_sl, nb, p.inter_dim, kb, 0u, tid, As);
-      m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r, p.latent_dim, p.inter_dim, kb, b_q, b_r, Bs);
-      m5_nax_unpack16_mxfp4_bf(wp, sp, n0 + b_r + 32u, p.latent_dim, p.inter_dim, kb, b_q, b_r + 32u, Bs);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      op.run(ta, tb, acc);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
 #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!acc.is_valid_element(i)) continue;
-      auto idx = acc.get_multidimensional_index(i);
-      const uint r = uint(idx[1]);
-      const uint c = uint(idx[0]);
-      const uint gn = n0 + c;
-      if (r < nb && gn < p.latent_dim) {
-        const uint sl = batch_sl[r];
-        slot_out[ulong(sl) * ulong(p.latent_dim) + ulong(gn)] = bfloat(acc[i] * batch_w[r]);
-      }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto idx = acc.get_multidimensional_index(i);
+    const uint r = uint(idx[1]);
+    const uint c = uint(idx[0]);
+    const uint gn = n0 + c;
+    if (r < nb && gn < p.latent_dim) {
+      slot_out[ulong(batch_sl[r]) * ulong(p.latent_dim) + ulong(gn)] = bfloat(acc[i] * batch_w[r]);
     }
-    if (b + 32u < s1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
 kernel void oxil_m5_moe_w1_q3_grp_nax(
     const device bfloat* latent_in [[buffer(0)]],
-    const device uint* expert_offsets [[buffer(1)]],
+    const device uint2* tile_descs [[buffer(1)]],
     const device uint* sorted_slots [[buffer(2)]],
     const device M5Q3GrpPtrs* eptrs [[buffer(3)]],
     device bfloat* mid_out [[buffer(4)]],
     constant M5MoeGrpParams& p [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  const uint eid = tgp.y;
-  const uint s0 = expert_offsets[eid];
-  const uint s1 = expert_offsets[eid + 1u];
   const uint n0 = tgp.x * 64u;
-  if (s0 >= s1 || n0 >= p.inter_dim) return;
+  if (n0 >= p.inter_dim) return;
+  const uint2 td = tile_descs[tgp.y];
+  const uint eid = td.x;
+  const uint b0 = td.y >> 8u;
+  const uint nb = td.y & 0xFFu;
 
-  alignas(16) threadgroup bfloat As[32 * 64];
+  alignas(16) threadgroup bfloat As[64 * 64];
   alignas(16) threadgroup bfloat Bs[64 * 64];
-  threadgroup uint batch_sl[32];
+  threadgroup uint batch_sl[64];
+  threadgroup uint batch_row[64];
+  if (tid < 64u) {
+    const uint sl = (tid < nb) ? sorted_slots[b0 + tid] : 0u;
+    batch_sl[tid] = sl;
+    batch_row[tid] = (tid < nb) ? (sl / p.top_k) : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const M5Q3GrpPtrs ep = eptrs[eid];
   const device uint* wq = reinterpret_cast<const device uint*>(ep.w1_q);
@@ -653,70 +650,68 @@ kernel void oxil_m5_moe_w1_q3_grp_nax(
   const int n_rem = int(min(64u, p.inter_dim - n0));
 
   constexpr auto desc = matmul2d_descriptor(
-      32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
+  auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
       Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+  auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
 
-  for (uint b = s0; b < s1; b += 32u) {
-    const uint nb = min(32u, s1 - b);
-    if (tid < 32u) batch_sl[tid] = (tid < nb) ? sorted_slots[b + tid] : 0u;
+  for (uint g = 0u; g < n_groups; ++g) {
+    m5_nax_gather_as64(latent_in, batch_row, nb, p.latent_dim, g << 6u, tid, As);
+    m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r, p.inter_dim, n_groups, g, b_q, b_r, Bs);
+    m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r + 32u, p.inter_dim, n_groups, g, b_q, b_r + 32u, Bs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-        As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
-    auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    }
-
-    for (uint g = 0u; g < n_groups; ++g) {
-      m5_nax_gather_as32(latent_in, batch_sl, nb, p.latent_dim, g << 6u, p.top_k, tid, As);
-      m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r, p.inter_dim, n_groups, g, b_q, b_r, Bs);
-      m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r + 32u, p.inter_dim, n_groups, g, b_q, b_r + 32u, Bs);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      op.run(ta, tb, acc);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
 #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!acc.is_valid_element(i)) continue;
-      auto idx = acc.get_multidimensional_index(i);
-      const uint r = uint(idx[1]);
-      const uint c = uint(idx[0]);
-      const uint gn = n0 + c;
-      if (r < nb && gn < p.inter_dim) {
-        const uint sl = batch_sl[r];
-        mid_out[ulong(sl) * ulong(p.inter_dim) + ulong(gn)] =
-            bfloat(m5_nax_clamped_relu2(acc[i], p.clamp_scale, p.inv_clamp));
-      }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto idx = acc.get_multidimensional_index(i);
+    const uint r = uint(idx[1]);
+    const uint c = uint(idx[0]);
+    const uint gn = n0 + c;
+    if (r < nb && gn < p.inter_dim) {
+      mid_out[ulong(batch_sl[r]) * ulong(p.inter_dim) + ulong(gn)] =
+          bfloat(m5_nax_clamped_relu2(acc[i], p.clamp_scale, p.inv_clamp));
     }
-    if (b + 32u < s1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
 kernel void oxil_m5_moe_w2_q3_grp_nax(
     const device bfloat* mid_in [[buffer(0)]],
     const device float* topk_weights [[buffer(1)]],
-    const device uint* expert_offsets [[buffer(2)]],
+    const device uint2* tile_descs [[buffer(2)]],
     const device uint* sorted_slots [[buffer(3)]],
     const device M5Q3GrpPtrs* eptrs [[buffer(4)]],
     device bfloat* slot_out [[buffer(5)]],
     constant M5MoeGrpParams& p [[buffer(6)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  const uint eid = tgp.y;
-  const uint s0 = expert_offsets[eid];
-  const uint s1 = expert_offsets[eid + 1u];
   const uint n0 = tgp.x * 64u;
-  if (s0 >= s1 || n0 >= p.latent_dim) return;
+  if (n0 >= p.latent_dim) return;
+  const uint2 td = tile_descs[tgp.y];
+  const uint eid = td.x;
+  const uint b0 = td.y >> 8u;
+  const uint nb = td.y & 0xFFu;
 
-  alignas(16) threadgroup bfloat As[32 * 64];
+  alignas(16) threadgroup bfloat As[64 * 64];
   alignas(16) threadgroup bfloat Bs[64 * 64];
-  threadgroup uint batch_sl[32];
-  threadgroup float batch_w[32];
+  threadgroup uint batch_sl[64];
+  threadgroup float batch_w[64];
+  if (tid < 64u) {
+    const uint sl = (tid < nb) ? sorted_slots[b0 + tid] : 0u;
+    batch_sl[tid] = sl;
+    batch_w[tid] = (tid < nb) ? topk_weights[sl] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const M5Q3GrpPtrs ep = eptrs[eid];
   const device uint* wq = reinterpret_cast<const device uint*>(ep.w2_q);
@@ -728,50 +723,37 @@ kernel void oxil_m5_moe_w2_q3_grp_nax(
   const int n_rem = int(min(64u, p.latent_dim - n0));
 
   constexpr auto desc = matmul2d_descriptor(
-      32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
+  auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
       Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+  auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
 
-  for (uint b = s0; b < s1; b += 32u) {
-    const uint nb = min(32u, s1 - b);
-    if (tid < 32u) {
-      const uint sl = (tid < nb) ? sorted_slots[b + tid] : 0u;
-      batch_sl[tid] = sl;
-      batch_w[tid] = (tid < nb) ? topk_weights[sl] : 0.0f;
-    }
+  for (uint g = 0u; g < n_groups; ++g) {
+    m5_nax_gather_as64(mid_in, batch_sl, nb, p.inter_dim, g << 6u, tid, As);
+    m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r, p.latent_dim, n_groups, g, b_q, b_r, Bs);
+    m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r + 32u, p.latent_dim, n_groups, g, b_q, b_r + 32u, Bs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-        As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
-    auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    }
-
-    for (uint g = 0u; g < n_groups; ++g) {
-      m5_nax_gather_as32(mid_in, batch_sl, nb, p.inter_dim, g << 6u, 0u, tid, As);
-      m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r, p.latent_dim, n_groups, g, b_q, b_r, Bs);
-      m5_nax_unpack16_q3_bf(wq, ws, wb, n0 + b_r + 32u, p.latent_dim, n_groups, g, b_q, b_r + 32u, Bs);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      op.run(ta, tb, acc);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
 #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!acc.is_valid_element(i)) continue;
-      auto idx = acc.get_multidimensional_index(i);
-      const uint r = uint(idx[1]);
-      const uint c = uint(idx[0]);
-      const uint gn = n0 + c;
-      if (r < nb && gn < p.latent_dim) {
-        const uint sl = batch_sl[r];
-        slot_out[ulong(sl) * ulong(p.latent_dim) + ulong(gn)] = bfloat(acc[i] * batch_w[r]);
-      }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto idx = acc.get_multidimensional_index(i);
+    const uint r = uint(idx[1]);
+    const uint c = uint(idx[0]);
+    const uint gn = n0 + c;
+    if (r < nb && gn < p.latent_dim) {
+      slot_out[ulong(batch_sl[r]) * ulong(p.latent_dim) + ulong(gn)] = bfloat(acc[i] * batch_w[r]);
     }
-    if (b + 32u < s1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 )";

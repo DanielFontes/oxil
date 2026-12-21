@@ -417,6 +417,105 @@ kernel void oxil_m5_moe_w2_q3(
     if (ok1) routed_out[base + size_t(r1)] = m5_bf16_st(total1);
   }
 }
+
+// Slot-parallel MXFP4 Shortcut MoE W2 (`4096 -> 768`) writing weighted `slot_out[T, top_k, 768]`:
+// Grid: {ceil(latent_dim / 8), top_k, T} = {96, 10, 1} = 960 TGs (10x higher occupancy vs 96 TGs!),
+// TG: {128, 1, 1}. Feeds `oxil_m5_moe_w2_reduce_rmsnorm` for 0-ULP parity with `T = 2..4` dedup!
+kernel void oxil_m5_moe_w2_mxfp4_par(
+    const device ushort* mid_in [[buffer(0)]],
+    const device uint* topk_ids [[buffer(1)]],
+    const device float* topk_weights [[buffer(2)]],
+    const device M5Mxfp4ExpertPtrs* eptrs [[buffer(3)]],
+    device ushort* slot_out [[buffer(4)]],
+    constant M5MoeParams& p [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint r0 = (tgp.x * 4u + sg) * 2u;
+  const uint r1 = r0 + 1u;
+  const uint slot = tgp.y;
+  const uint t = tgp.z;
+  if (r0 >= p.latent_dim || slot >= p.top_k || t >= p.T) return;
+  const bool ok1 = (r1 < p.latent_dim);
+  const uint sr1 = ok1 ? r1 : r0;
+  const uint sl = t * p.top_k + slot;
+  const uint eid = topk_ids[sl];
+  const float rw = topk_weights[sl];
+  const M5Mxfp4ExpertPtrs ep = eptrs[eid];
+  const device uint8_t* w2 = reinterpret_cast<const device uint8_t*>(ep.w2);
+  const device uint8_t* s2 = reinterpret_cast<const device uint8_t*>(ep.s2);
+  const uint n_blocks = p.inter_dim >> 5u;
+  const size_t row_w_b = size_t(p.inter_dim >> 1u);
+  const device ushort* x = mid_in + size_t(sl) * size_t(p.inter_dim);
+
+  float acc0 = 0.0f, acc1 = 0.0f;
+  for (uint blk = lane; blk < n_blocks; blk += 32u) {
+    const float sc0 = m5_ue8m0(s2[size_t(r0) * size_t(n_blocks) + size_t(blk)]);
+    const float sc1 = m5_ue8m0(s2[size_t(sr1) * size_t(n_blocks) + size_t(blk)]);
+    const device uint8_t* wa = w2 + size_t(r0) * row_w_b + size_t(blk << 4u);
+    const device uint8_t* wb = w2 + size_t(sr1) * row_w_b + size_t(blk << 4u);
+    const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + (blk << 5u));
+    m5_mxfp4_dot32_pair(wa, wb, xp, sc0, sc1, acc0, acc1);
+  }
+  const float s0v = simd_sum(acc0);
+  const float s1v = simd_sum(acc1);
+  if (lane == 0u) {
+    const size_t base = size_t(sl) * size_t(p.latent_dim);
+    slot_out[base + size_t(r0)] = m5_bf16_st(s0v * rw);
+    if (ok1) slot_out[base + size_t(r1)] = m5_bf16_st(s1v * rw);
+  }
+}
+
+// Slot-parallel Q3-Mixed Shortcut MoE W2 (`4096 -> 768`) writing weighted `slot_out[T, top_k, 768]`:
+// Grid: {ceil(latent_dim / 8), top_k, T} = {96, 10, 1} = 960 TGs, TG: {128, 1, 1}.
+kernel void oxil_m5_moe_w2_q3_par(
+    const device ushort* mid_in [[buffer(0)]],
+    const device uint* topk_ids [[buffer(1)]],
+    const device float* topk_weights [[buffer(2)]],
+    const device M5Q3ExpertPtrs* eptrs [[buffer(3)]],
+    device ushort* slot_out [[buffer(4)]],
+    constant M5MoeParams& p [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint r0 = (tgp.x * 4u + sg) * 2u;
+  const uint r1 = r0 + 1u;
+  const uint slot = tgp.y;
+  const uint t = tgp.z;
+  if (r0 >= p.latent_dim || slot >= p.top_k || t >= p.T) return;
+  const bool ok1 = (r1 < p.latent_dim);
+  const uint sr1 = ok1 ? r1 : r0;
+  const uint sl = t * p.top_k + slot;
+  const uint eid = topk_ids[sl];
+  const float rw = topk_weights[sl];
+  const M5Q3ExpertPtrs ep = eptrs[eid];
+  const device uint* wq = reinterpret_cast<const device uint*>(ep.w2_q);
+  const device ushort* ws = reinterpret_cast<const device ushort*>(ep.w2_s);
+  const device ushort* wb = reinterpret_cast<const device ushort*>(ep.w2_b);
+  const uint n_groups = p.inter_dim >> 6u;
+  const uint n_halves = p.inter_dim >> 5u;
+  const device ushort* x = mid_in + size_t(sl) * size_t(p.inter_dim);
+
+  float acc0 = 0.0f, acc1 = 0.0f;
+  for (uint h = lane; h < n_halves; h += 32u) {
+    const uint grp = h >> 1u;
+    const float sc0 = m5_bf16_ld(ws[size_t(r0) * size_t(n_groups) + grp]);
+    const float bi0 = m5_bf16_ld(wb[size_t(r0) * size_t(n_groups) + grp]);
+    const float sc1 = m5_bf16_ld(ws[size_t(sr1) * size_t(n_groups) + grp]);
+    const float bi1 = m5_bf16_ld(wb[size_t(sr1) * size_t(n_groups) + grp]);
+    const device uint* ua = wq + (size_t(r0) * size_t(n_halves) + size_t(h)) * 3u;
+    const device uint* ub = wq + (size_t(sr1) * size_t(n_halves) + size_t(h)) * 3u;
+    const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + (h << 5u));
+    m5_q3_dot32_pair(ua, ub, xp, sc0, bi0, sc1, bi1, acc0, acc1);
+  }
+  const float s0v = simd_sum(acc0);
+  const float s1v = simd_sum(acc1);
+  if (lane == 0u) {
+    const size_t base = size_t(sl) * size_t(p.latent_dim);
+    slot_out[base + size_t(r0)] = m5_bf16_st(s0v * rw);
+    if (ok1) slot_out[base + size_t(r1)] = m5_bf16_st(s1v * rw);
+  }
+}
 )";
   return src;
 }

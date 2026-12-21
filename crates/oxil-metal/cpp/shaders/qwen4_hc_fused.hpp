@@ -101,26 +101,7 @@ kernel void oxil_q4_hc_norm_down_l12(
       xs[tk * H + c] = yn;
       if (i == g) n_mine = yn;
     }
-    constexpr bool kFastBd = (OXIL_HC_BD == 2 || OXIL_HC_BD == 3 || OXIL_HC_BD == 4 || OXIL_HC_BD == 6 || OXIL_HC_BD == 8);
-    if (p.L == 1u && kFastBd) {
-      if (g < 4u) {
-        const size_t at = size_t(tk) * size_t(K) + s_base + size_t(g) * 256u + size_t(tid);
-        hc_normed[at] = n_mine;
-        if (p.emit_updated != 0u) hyper_out[at] = y_mine;
-        const uint i2 = g + 4u;
-        const size_t at2 = size_t(tk) * size_t(K) + s_base + size_t(i2) * 256u + size_t(tid);
-        hc_normed[at2] = xs[tk * H + i2 * 256u + tid];
-        if (p.emit_updated != 0u) {
-          const uint c2 = tid + i2 * 256u;
-          OxilActT y2 = x_tok[c2];
-          if (p.has_pending != 0u) {
-            const float gs = act_ld(pending_inj[size_t(tk) * HC + size_t(s)]);
-            y2 = act_st(act_ld(y2) + act_ld(act_st(act_ld(pending_branch[size_t(tk) * size_t(H) + size_t(c2)]) * gs)));
-          }
-          hyper_out[at2] = y2;
-        }
-      }
-    } else if (g < PER) {
+    if (g < PER) {
       const size_t at = size_t(tk) * size_t(K) + s_base + size_t(g) * 256u + size_t(tid);
       hc_normed[at] = n_mine;
       if (p.emit_updated != 0u) hyper_out[at] = y_mine;
@@ -130,9 +111,8 @@ kernel void oxil_q4_hc_norm_down_l12(
 
   const size_t rb = size_t(K) * size_t(OXIL_HC_BD) / 8u;
   const size_t ng = size_t(K / uint(OXIL_HC_GD));
-  constexpr bool kFastBd = (OXIL_HC_BD == 2 || OXIL_HC_BD == 3 || OXIL_HC_BD == 4 || OXIL_HC_BD == 6 || OXIL_HC_BD == 8);
-  const uint rps = (p.L == 2u) ? 2u : (kFastBd ? 8u : 4u);
-  const uint ndg = (p.L == 2u) ? 16u : (kFastBd ? 4u : 8u);
+  const uint rps = (p.L == 2u) ? 2u : 4u;
+  const uint ndg = (p.L == 2u) ? 16u : 8u;
   device float* pp0 = hc_parts + size_t(s) * size_t(pr);
   device float* pp1 = hc_parts + size_t(HC + s) * size_t(pr);
 
@@ -142,31 +122,23 @@ kernel void oxil_q4_hc_norm_down_l12(
     constexpr size_t B256 = size_t(OXIL_HC_BD) * 32u;
     constexpr size_t B512 = size_t(OXIL_HC_BD) * 64u;
     if (p.L == 1u) {
-      // Dual-row quarter-SIMD across ALL 2/3/4/6/8-bit (`8 rows/SG = 64 rows/TG -> ndg=4`, 2x xs reuse!).
+      // Full-occupancy 36-TG quarter-SIMD (`4 rows/SG = 32 rows/TG -> ndg=8`, saturates 32/40-core Max!).
       const uint q_id = lane >> 3u;
       const uint q_lane = lane & 7u;
-      const size_t ra = r0 + size_t(q_id) * 2u;
-      const size_t rb_r = ra + 1u;
+      const size_t ra = r0 + size_t(q_id);
       const size_t k_byte = size_t(s * H + q_lane * 32u) * size_t(OXIL_HC_BD) / 8u;
       const device uint8_t* wpa = down_w + ra * rb + k_byte;
-      const device uint8_t* wpb = down_w + rb_r * rb + k_byte;
       const device ushort* spa = down_s + ra * ng;
       const device ushort* bpa = down_b + ra * ng;
-      const device ushort* spb = down_s + rb_r * ng;
-      const device ushort* bpb = down_b + rb_r * ng;
-      float acc0 = 0.0f, acc1 = 0.0f;
+      float acc0 = 0.0f;
       for (uint k_base = 0u; k_base < H; k_base += 256u) {
         const uint kl = k_base + q_lane * 32u;
         const size_t gg = size_t((s * H + kl) / uint(OXIL_HC_GD));
-        q4_dot32_tg_2x1<OXIL_HC_BD>(
-            wpa, wpb, xs + kl,
-            w16_ld(spa[gg], df16), w16_ld(bpa[gg], df16),
-            w16_ld(spb[gg], df16), w16_ld(bpb[gg], df16), acc0, acc1);
-        wpa += B256; wpb += B256;
+        acc0 += q4_dot32_tg_1x1<OXIL_HC_BD>(wpa, xs + kl, w16_ld(spa[gg], df16), w16_ld(bpa[gg], df16));
+        wpa += B256;
       }
       acc0 += simd_shuffle_down(acc0, 4); acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
-      acc1 += simd_shuffle_down(acc1, 4); acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
-      if (q_lane == 0u) { pp0[ra] = acc0; pp0[rb_r] = acc1; }
+      if (q_lane == 0u) pp0[ra] = acc0;
     } else {
       // Half-SIMD across ALL 2/3/4/6/8-bit (`16 lanes/row x 32 elems`, 1 weight load reused across L=2!).
       const uint h_id = lane >> 4u;
@@ -340,6 +312,51 @@ kernel void oxil_q4_hc_up_mix_l12(
               tv = act_st(hs * 0.25f);
             }
             taps_out[size_t(p.tap_slot) * size_t(p.H) + size_t(c)] = tv;
+          }
+        }
+      }
+    }
+    return;
+  } else {
+    // Single-weight-read L=2 4-stream parallel quarter-SIMD (`q_id = 0..3` = streams s=0..3, 2x less DRAM!).
+    const uint q_id = lane >> 3u, q_lane = lane & 7u;
+    const uint h_sg = tgp.y * 8u + sg * 4u;
+    const size_t rb = size_t(R) * size_t(OXIL_HC_BU) / 8u, ng = size_t(R / uint(OXIL_HC_GU));
+    const size_t gg = size_t((q_lane * 32u) / uint(OXIL_HC_GU));
+    const size_t w_off = size_t(q_lane) * size_t(OXIL_HC_BU) * 4u;
+    const threadgroup OxilActT* ap0 = acts + q_lane * 32u;
+    const threadgroup OxilActT* ap1 = acts + R + q_lane * 32u;
+    for (uint ci = 0u; ci < 4u; ++ci) {
+      const uint col = h_sg + ci;
+      const size_t r = size_t(q_id) * size_t(p.H) + size_t(col);
+      float d0 = 0.0f, d1 = 0.0f;
+      q4_dot32_tg_1x2<OXIL_HC_BU>(
+          up_w + r * rb + w_off, ap0, ap1, w16_ld(up_s[r * ng + gg], uf16), w16_ld(up_b[r * ng + gg], uf16), d0, d1);
+      d0 += simd_shuffle_down(d0, 4); d0 += simd_shuffle_down(d0, 2); d0 += simd_shuffle_down(d0, 1);
+      d1 += simd_shuffle_down(d1, 4); d1 += simd_shuffle_down(d1, 2); d1 += simd_shuffle_down(d1, 1);
+      float m0 = 0.0f, m1 = 0.0f;
+      if (q_lane == 0u) {
+        const float g0 = act_ld(act_st(oxil_sigmoid(act_ld(act_st(d0)))));
+        const float g1 = act_ld(act_st(oxil_sigmoid(act_ld(act_st(d1)))));
+        m0 = act_ld(act_st(g0 * act_ld(hc_normed[r])));
+        m1 = act_ld(act_st(g1 * act_ld(hc_normed[size_t(HC * p.H) + r])));
+      }
+      m0 += simd_shuffle_down(m0, 16); m0 += simd_shuffle_down(m0, 8);
+      m1 += simd_shuffle_down(m1, 16); m1 += simd_shuffle_down(m1, 8);
+      if (lane == 0u) {
+        const OxilActT mv0 = act_st(m0 * 0.25f), mv1 = act_st(m1 * 0.25f);
+        mixed_out[col] = mv0;
+        mixed_out[size_t(p.H) + size_t(col)] = mv1;
+        if (p.tap_slot >= 0) {
+          for (uint tk = 0u; tk < 2u; ++tk) {
+            OxilActT tv = (tk == 0u) ? mv0 : mv1;
+            if (p.tap_mode == 1u) {
+              const size_t hb = size_t(tk) * size_t(HC * p.H) + size_t(col);
+              float hs = act_ld(hyper[hb]) + act_ld(hyper[hb + size_t(p.H)])
+                       + act_ld(hyper[hb + size_t(2u * p.H)]) + act_ld(hyper[hb + size_t(3u * p.H)]);
+              tv = act_st(hs * 0.25f);
+            }
+            taps_out[(size_t(tk) * size_t(p.total_taps) + size_t(p.tap_slot)) * size_t(p.H) + size_t(col)] = tv;
           }
         }
       }

@@ -86,15 +86,6 @@ inline void validate_fitq_rot_in(std::uint32_t rot_in, std::size_t dim) {
   }
 }
 
-struct M5FitqBasePsos {
-  id<MTLComputePipelineState> rot_pairs = nil;
-};
-
-struct M5FitqExecPsos {
-  id<MTLComputePipelineState> w1 = nil;
-  id<MTLComputePipelineState> w2 = nil;
-};
-
 std::mutex g_m5_fitq_pso_mu;
 M5FitqBasePsos g_m5_fitq_base;
 // Index [0..6] = homogeneous codes t2..t6, [7] = mixed;
@@ -168,6 +159,14 @@ const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
 }
 
 }  // namespace
+
+const M5FitqBasePsos& m5_fitq_base_psos() {
+  return get_fitq_base_psos();
+}
+
+const M5FitqExecPsos& m5_fitq_exec_psos(int code_or_mixed, int mode) {
+  return get_fitq_exec_psos(code_or_mixed, mode);
+}
 
 id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     Mistral5EngineImpl& eng,

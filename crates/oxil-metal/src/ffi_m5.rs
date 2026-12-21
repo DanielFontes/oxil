@@ -126,6 +126,11 @@ pub(crate) mod raw_m5 {
             new_mtp_kv_pos: u32,
         ) -> Result<()>;
         fn oxil_metal_m5_verify_hypic_gdp() -> f32;
+        fn oxil_metal_m5_forward_no_head(
+            handle: u64,
+            tokens: &[u32],
+            sync_mtp_prefill: bool,
+        ) -> Result<()>;
         fn oxil_metal_m5_forward_mm(
             handle: u64,
             tokens: &[u32],

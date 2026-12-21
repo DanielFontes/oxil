@@ -582,7 +582,7 @@ impl ChunkedPrefillDriver {
                     }));
                 }
 
-                if step_cap <= 512 || sub_idx.is_multiple_of(2) {
+                if tight_ws || (sub_idx > 0 && sub_idx.is_multiple_of(8)) {
                     backend.clear_cache();
                 }
                 self.state = DriverState::Streaming {

@@ -80,12 +80,12 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
   tbl.q8_gemv_t4 = get31("m5_q8_gemv_t4", aff_src, "oxil_m5_q8_gemv_t4");
   tbl.q8_gemm_m8 = get31("m5_q8_gemm_m8", aff_src, "oxil_m5_q8_gemm_m8");
   tbl.q8_gemm_mma = get31("m5_q8_gemm_mma", aff_src, "oxil_m5_q8_gemm_mma");
-  tbl.q8_lm_head_argmax = get31("m5_q8_lm_head_argmax", aff_src, "oxil_m5_q8_lm_head_argmax");
+  tbl.q8_lm_head_argmax = get31("m5_q8_lm_head_argmax_v2", aff_src, "oxil_m5_q8_lm_head_argmax");
   tbl.q4_gemv = get31("m5_q4_gemv", aff_src, "oxil_m5_q4_gemv");
   tbl.q4_gemv_t4 = get31("m5_q4_gemv_t4", aff_src, "oxil_m5_q4_gemv_t4");
   tbl.q4_gemm_m8 = get31("m5_q4_gemm_m8", aff_src, "oxil_m5_q4_gemm_m8");
   tbl.q4_gemm_mma = get31("m5_q4_gemm_mma", aff_src, "oxil_m5_q4_gemm_mma");
-  tbl.q4_lm_head_argmax = get31("m5_q4_lm_head_argmax", aff_src, "oxil_m5_q4_lm_head_argmax");
+  tbl.q4_lm_head_argmax = get31("m5_q4_lm_head_argmax_v2", aff_src, "oxil_m5_q4_lm_head_argmax");
 
   if (ctx.caps().has_metal4_nax) {
     auto get40 = [&](const char* key, const char* fn) {
@@ -99,10 +99,10 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
     tbl.q8_gemm_m8_nax = get40("m5_q8_gemm_m8_nax", "oxil_m5_q8_gemm_m8_nax");
     tbl.q4_gemm_nax = get40("m5_q4_gemm_nax", "oxil_m5_q4_gemm_nax");
     tbl.q4_gemm_m8_nax = get40("m5_q4_gemm_m8_nax", "oxil_m5_q4_gemm_m8_nax");
-    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax", "oxil_m5_moe_w1_mxfp4_grp_nax");
-    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax", "oxil_m5_moe_w2_mxfp4_grp_nax");
-    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax", "oxil_m5_moe_w1_q3_grp_nax");
-    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax", "oxil_m5_moe_w2_q3_grp_nax");
+    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax_v2", "oxil_m5_moe_w1_mxfp4_grp_nax");
+    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax_v2", "oxil_m5_moe_w2_mxfp4_grp_nax");
+    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax_v2", "oxil_m5_moe_w1_q3_grp_nax");
+    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax_v2", "oxil_m5_moe_w2_q3_grp_nax");
   }
 }
 

@@ -365,36 +365,29 @@ impl Mistral5Model {
             Vec::new()
         };
         let total = prompt_tokens.len();
-        let start_kv = self.engine.mem_stats().map_or(0, |m| m.kv_pos as usize);
         let mut pos = 0usize;
         while pos < total {
-            let live_kv = start_kv + pos;
-            let step_chunk = if live_kv >= 524_288 {
-                base_chunk.min(128)
-            } else if live_kv >= 262_144 {
-                base_chunk.min(256)
-            } else {
-                base_chunk
-            };
-            let end = (pos + step_chunk).min(total);
+            let end = (pos + base_chunk).min(total);
             let is_last = end == total;
-            let out = self
-                .engine
-                .forward(
-                    &prompt_tokens[pos..end],
-                    is_last && need_logits,
-                    false,
-                    false,
-                    sync_mtp && self.mtp_enabled,
-                    if is_last && need_logits {
-                        &mut logits
-                    } else {
-                        &mut []
-                    },
-                )
-                .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
-            if let Some(&tok) = out.argmax_tokens.last() {
-                last_tok = tok;
+            if !is_last {
+                self.engine
+                    .forward_no_head(&prompt_tokens[pos..end], sync_mtp && self.mtp_enabled)
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+            } else {
+                let out = self
+                    .engine
+                    .forward(
+                        &prompt_tokens[pos..end],
+                        need_logits,
+                        false,
+                        false,
+                        sync_mtp && self.mtp_enabled,
+                        if need_logits { &mut logits } else { &mut [] },
+                    )
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                if let Some(&tok) = out.argmax_tokens.last() {
+                    last_tok = tok;
+                }
             }
             pos = end;
         }

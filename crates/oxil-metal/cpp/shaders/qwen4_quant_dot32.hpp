@@ -38,7 +38,7 @@ inline float q4_six_dot4_pre(uint32_t t24, float4 p) {
 template <int BITS>
 inline float4 q4_prescale_v4(float4 v) {
   if constexpr (BITS == 4) {
-    return v * float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+    return v;
   } else if constexpr (BITS == 3) {
     return v * float4(1.0f, 1.0f / 8.0f, 1.0f / 64.0f, 1.0f / 512.0f);
   } else if constexpr (BITS == 2) {
@@ -111,8 +111,11 @@ inline void q4_reg16_dot_m2(
     r1 = (dot(w0, q0) + dot(w1, q1)) + (dot(w2, q2) + dot(w3, q3));
   } else if constexpr (BITS == 4) {
     const uint2 wv = ((const device uint2*)wp)[0];
-    r0 = q4_nibble_dot8_pre(wv.x, p0, p1) + q4_nibble_dot8_pre(wv.y, p2, p3);
-    r1 = q4_nibble_dot8_pre(wv.x, q0, q1) + q4_nibble_dot8_pre(wv.y, q2, q3);
+    float4 w0, w1, w2, w3;
+    q4_nibble_unpack8_fp16(wv.x, w0, w1);
+    q4_nibble_unpack8_fp16(wv.y, w2, w3);
+    r0 = (dot(w0, p0) + dot(w1, p1)) + (dot(w2, p2) + dot(w3, p3));
+    r1 = (dot(w0, q0) + dot(w1, q1)) + (dot(w2, q2) + dot(w3, q3));
   } else if constexpr (BITS == 8) {
     const uint4 wv = ((const device uint4*)wp)[0];
     const float4 w0 = float4(as_type<uchar4>(wv.x)), w1 = float4(as_type<uchar4>(wv.y));
@@ -277,6 +280,38 @@ inline void q4_dot32_2x2(
 }
 
 // Threadgroup-activation variants for `oxil_q4_hc_norm_down_l12` & `oxil_q4_hc_up_mix_l12`.
+template <int BITS>
+inline float q4_dot32_tg_1x1(
+    const device uint8_t* wp, const threadgroup OxilActT* xp, float sc, float bi) {
+  if constexpr (BITS == 4) {
+    return q4_q4_dot32_tg_1x1(((const device uint4*)wp)[0], xp, sc, bi);
+  }
+  float qs = 0.0f, xs = 0.0f;
+  if constexpr (BITS == 3) {
+    const device uint32_t* up = (const device uint32_t*)wp;
+    const uint32_t w0 = up[0], w1 = up[1], w2 = up[2];
+    const uint32_t vv[4] = {w0, (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u), (w1 >> 16u) | ((w2 & 0xFFu) << 16u), w2 >> 8u};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float4 v0 = q4_tg_ld4(xp + uint(j) * 8u), v1 = q4_tg_ld4(xp + uint(j) * 8u + 4u);
+      const float4 sv = v0 + v1; xs += (sv.x + sv.y) + (sv.z + sv.w);
+      qs += q4_tri_dot8_pre(vv[j], q4_prescale_v4<3>(v0), q4_prescale_v4<3>(v1));
+    }
+  } else {
+    constexpr size_t B16 = size_t(BITS) * 2u;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const threadgroup OxilActT* xh = xp + uint(h) * 16u;
+      const float4 v0 = q4_tg_ld4(xh), v1 = q4_tg_ld4(xh + 4u);
+      const float4 v2 = q4_tg_ld4(xh + 8u), v3 = q4_tg_ld4(xh + 12u);
+      const float4 sv = (v0 + v1) + (v2 + v3); xs += (sv.x + sv.y) + (sv.z + sv.w);
+      qs += q4_reg16_dot<BITS>(wp + size_t(h) * B16, q4_prescale_v4<BITS>(v0), q4_prescale_v4<BITS>(v1),
+                               q4_prescale_v4<BITS>(v2), q4_prescale_v4<BITS>(v3));
+    }
+  }
+  return fma(sc, qs, bi * xs);
+}
+
 template <int BITS>
 inline void q4_dot32_tg_2x1(
     const device uint8_t* wpa, const device uint8_t* wpb, const threadgroup OxilActT* xp,

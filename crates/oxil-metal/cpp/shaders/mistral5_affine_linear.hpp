@@ -342,9 +342,18 @@ inline void m5_aff_gemm_mma_impl(
 }
 
 // ============================================================================
-// Fused Affine Q8 / Q4 `lm_head` + Stage-1 Argmax (`T = 1..4`)
+// Fused Dual-Row Affine Q8 / Q4 `lm_head` + Stage-1 Argmax (`T = 1..4`)
+// 2 rows/SG -> 2x fewer `x` reads + FP16-trick Q4 nibble unpack (`0x64006400u - 1024.0h`)!
 // Grid: {256, 1, 1}, TG: {128, 1, 1}.
 // ============================================================================
+inline float4 m5_aff_q4_u16_f4(uint packed16, float sc, float bi) {
+  const uint p0 = ((packed16 & 0x000Fu) | ((packed16 & 0x00F0u) << 12u)) | 0x64006400u;
+  const uint p1 = (((packed16 >> 8u) & 0x000Fu) | ((packed16 & 0xF000u) << 4u)) | 0x64006400u;
+  const half2 h0 = as_type<half2>(p0) - half2(1024.0h);
+  const half2 h1 = as_type<half2>(p1) - half2(1024.0h);
+  return fma(float4(h0.x, h0.y, h1.x, h1.y), sc, bi);
+}
+
 template <uint BITS>
 inline void m5_aff_lm_head_argmax_impl(
     const device ushort* x,
@@ -367,42 +376,62 @@ inline void m5_aff_lm_head_argmax_impl(
   float bv[4] = {-1e38f, -1e38f, -1e38f, -1e38f};
   uint bi[4] = {0u, 0u, 0u, 0u};
 
-  for (uint r = r_begin + sg; r < r_end; r += 4u) {
-    const device uint8_t* wr = w + size_t(r) * row_bytes;
-    const device ushort* sr = scales + size_t(r) * n_groups;
-    const device ushort* br = biases + size_t(r) * n_groups;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint r0 = r_begin + sg * 2u; r0 < r_end; r0 += 8u) {
+    const uint r1 = r0 + 1u;
+    const bool ok1 = (r1 < r_end);
+    const uint sr1 = ok1 ? r1 : r0;
+    const device uint8_t* wa = w + size_t(r0) * row_bytes;
+    const device uint8_t* wb = w + size_t(sr1) * row_bytes;
+    const device ushort* sa = scales + size_t(r0) * n_groups;
+    const device ushort* ba = biases + size_t(r0) * n_groups;
+    const device ushort* sb = scales + size_t(sr1) * n_groups;
+    const device ushort* bb = biases + size_t(sr1) * n_groups;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint kb = 0u; kb < p.K; kb += 512u) {
       const uint k0 = kb + lane * 16u;
       if (k0 < p.K) {
         const uint g = k0 >> 6u;
-        const float sc = m5_aff_ld16(sr[g], w_f16);
-        const float bval = m5_aff_ld16(br[g], w_f16);
-        float4 wf0, wf1, wf2, wf3;
+        const float sc0 = m5_aff_ld16(sa[g], w_f16), bi0 = m5_aff_ld16(ba[g], w_f16);
+        const float sc1 = m5_aff_ld16(sb[g], w_f16), bi1 = m5_aff_ld16(bb[g], w_f16);
+        float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
         if (BITS == 8u) {
-          const uint4 wv = m5_ld_uint4_safe(wr + k0);
-          wf0 = fma(float4(as_type<uchar4>(wv.x)), sc, bval);
-          wf1 = fma(float4(as_type<uchar4>(wv.y)), sc, bval);
-          wf2 = fma(float4(as_type<uchar4>(wv.z)), sc, bval);
-          wf3 = fma(float4(as_type<uchar4>(wv.w)), sc, bval);
+          const uint4 wva = m5_ld_uint4_safe(wa + k0);
+          const uint4 wvb = m5_ld_uint4_safe(wb + k0);
+          wa0 = fma(float4(as_type<uchar4>(wva.x)), sc0, bi0);
+          wa1 = fma(float4(as_type<uchar4>(wva.y)), sc0, bi0);
+          wa2 = fma(float4(as_type<uchar4>(wva.z)), sc0, bi0);
+          wa3 = fma(float4(as_type<uchar4>(wva.w)), sc0, bi0);
+          wb0 = fma(float4(as_type<uchar4>(wvb.x)), sc1, bi1);
+          wb1 = fma(float4(as_type<uchar4>(wvb.y)), sc1, bi1);
+          wb2 = fma(float4(as_type<uchar4>(wvb.z)), sc1, bi1);
+          wb3 = fma(float4(as_type<uchar4>(wvb.w)), sc1, bi1);
         } else {
-          const uint2 wv = m5_ld_uint2_safe(wr + (k0 >> 1u));
-          const uint a0 = wv.x, a1 = wv.y;
-          wf0 = fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bval);
-          wf1 = fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bval);
-          wf2 = fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bval);
-          wf3 = fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bval);
+          const uint2 wva = m5_ld_uint2_safe(wa + (k0 >> 1u));
+          const uint2 wvb = m5_ld_uint2_safe(wb + (k0 >> 1u));
+          wa0 = m5_aff_q4_u16_f4(wva.x & 0xFFFFu, sc0, bi0);
+          wa1 = m5_aff_q4_u16_f4(wva.x >> 16u, sc0, bi0);
+          wa2 = m5_aff_q4_u16_f4(wva.y & 0xFFFFu, sc0, bi0);
+          wa3 = m5_aff_q4_u16_f4(wva.y >> 16u, sc0, bi0);
+          wb0 = m5_aff_q4_u16_f4(wvb.x & 0xFFFFu, sc1, bi1);
+          wb1 = m5_aff_q4_u16_f4(wvb.x >> 16u, sc1, bi1);
+          wb2 = m5_aff_q4_u16_f4(wvb.y & 0xFFFFu, sc1, bi1);
+          wb3 = m5_aff_q4_u16_f4(wvb.y >> 16u, sc1, bi1);
         }
         for (uint t = 0u; t < p.T; ++t) {
           const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(k0));
-          acc[t] += (metal::dot(wf0, m5_bf16x4_ld(xp[0])) + metal::dot(wf1, m5_bf16x4_ld(xp[1])))
-                  + (metal::dot(wf2, m5_bf16x4_ld(xp[2])) + metal::dot(wf3, m5_bf16x4_ld(xp[3])));
+          const float4 x0 = m5_bf16x4_ld(xp[0]), x1 = m5_bf16x4_ld(xp[1]);
+          const float4 x2 = m5_bf16x4_ld(xp[2]), x3 = m5_bf16x4_ld(xp[3]);
+          acc0[t] += (metal::dot(wa0, x0) + metal::dot(wa1, x1)) + (metal::dot(wa2, x2) + metal::dot(wa3, x3));
+          acc1[t] += (metal::dot(wb0, x0) + metal::dot(wb1, x1)) + (metal::dot(wb2, x2) + metal::dot(wb3, x3));
         }
       }
     }
     for (uint t = 0u; t < p.T; ++t) {
-      const float s = simd_sum(acc[t]);
-      if (s > bv[t] || (s == bv[t] && r < bi[t])) { bv[t] = s; bi[t] = r; }
+      const float s0 = simd_sum(acc0[t]);
+      const float s1 = simd_sum(acc1[t]);
+      if (s0 > bv[t] || (s0 == bv[t] && r0 < bi[t])) { bv[t] = s0; bi[t] = r0; }
+      if (ok1 && (s1 > bv[t] || (s1 == bv[t] && r1 < bi[t]))) { bv[t] = s1; bi[t] = r1; }
     }
   }
   if (lane == 0u) {

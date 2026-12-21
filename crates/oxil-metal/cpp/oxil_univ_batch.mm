@@ -264,7 +264,7 @@ void UnivEngineImpl::run_batch_forward(
           stream->set_bytes(&ap, sizeof(ap), 7);
           if (row_attn_mode == 1u) {
             stream->dispatch(
-                MTLSizeMake(sp, ((gqa + 1u) / 2u) * num_kv_heads, 1), MTLSizeMake(128, 1, 1));
+                MTLSizeMake(sp, ((gqa + 3u) / 4u) * num_kv_heads, 1), MTLSizeMake(128, 1, 1));
           } else {
             stream->dispatch(MTLSizeMake(sp, num_heads, 1), MTLSizeMake(128, 1, 1));
           }

@@ -211,9 +211,7 @@ kernel void oxil_qmv_q4_m1_swiglu(
   }
 }
 
-#if !OXIL_USE_BF16_HW
-
-// Apple7/8 M=3..16 N>=16384: `Y^T = W * X^T` (`BM=8, BN=64, BK=64`, TG=128 = 4 SGs x `16x8`, 100% transpose=false!).
+// Apple7/8/9 M=3..16 N>=16384: `Y^T = W * X^T` (`BM=8, BN=64, BK=64`, TG=128 = 4 SGs x `16x8`, 100% transpose=false!).
 kernel void oxil_qgemm_q4_yt_m8_n64(
     const device OxilMmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],
@@ -262,8 +260,10 @@ kernel void oxil_qgemm_q4_yt_m8_n64(
 
   for (uint k_base = 0u; k_base < p.K; k_base += 64u) {
     threadgroup OxilMmaT* cur_xs = x_s + buf * (64u * X_STRIDE);
-    const half4 h = reinterpret_cast<const device half4*>(
-        x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+    const vec<OxilMmaT, 4> h = (m_base + xr < p.M)
+        ? reinterpret_cast<const device vec<OxilMmaT, 4>*>(
+              x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0]
+        : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     cur_xs[(xc4 + 0u) * X_STRIDE + xr] = h.x;
     cur_xs[(xc4 + 1u) * X_STRIDE + xr] = h.y;
     cur_xs[(xc4 + 2u) * X_STRIDE + xr] = h.z;
@@ -279,7 +279,7 @@ kernel void oxil_qgemm_q4_yt_m8_n64(
       wp += 32u;
     } else {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) wd[i] = half4(0.0h);
+      for (int i = 0; i < 8; ++i) wd[i] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -305,7 +305,11 @@ kernel void oxil_qgemm_q4_yt_m8_n64(
   for (uint e = lane; e < 64u; e += 32u) {
     const uint ni = e >> 3u, mj = e & 7u;
     if (mj < m_lo) {
+#if OXIL_USE_BF16_HW
+      const float u0 = 1.0f;
+#else
       const float u0 = x_unscale[m_base + mj];
+#endif
       if (n_sg + ni < p.N) {
         y[size_t(m_base + mj) * y_stride + y_col_off + size_t(n_sg + ni)] = oxil_st16(out_s[e] * u0, y_f16);
       }
@@ -363,10 +367,14 @@ kernel void oxil_qgemm_q4_m8_wk4(
   simdgroup_float8x8 acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
   for (uint k_base = 0u; k_base < p.K; k_base += 128u) {
-    const device half4* xp = reinterpret_cast<const device half4*>(
-        x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc8));
-    threadgroup half4* xd = reinterpret_cast<threadgroup half4*>(x_s + xr * STRIDE + xc8);
-    xd[0] = xp[0]; xd[1] = xp[1];
+    threadgroup vec<OxilMmaT, 4>* xd = reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(x_s + xr * STRIDE + xc8);
+    if (m_base + xr < p.M) {
+      const device vec<OxilMmaT, 4>* xp = reinterpret_cast<const device vec<OxilMmaT, 4>*>(
+          x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc8));
+      xd[0] = xp[0]; xd[1] = xp[1];
+    } else {
+      xd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f)); xd[1] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+    }
     if (ok) {
       const uint4 wv = ((const device uint4*)wp)[0];
       const uint g = (k_base + wc32 * 32u) >> G_SHIFT;
@@ -377,7 +385,7 @@ kernel void oxil_qgemm_q4_m8_wk4(
       wp += 64u;
     } else {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) wd[i] = half4(0.0h);
+      for (int i = 0; i < 8; ++i) wd[i] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -413,8 +421,13 @@ kernel void oxil_qgemm_q4_m8_wk4(
   for (uint e = lane; e < 64u; e += 32u) {
     const uint r = e >> 3u, c = e & 7u;
     if (r < m_lo && (n_col + c) < p.N) {
+#if OXIL_USE_BF16_HW
+      const float u0 = 1.0f;
+#else
+      const float u0 = x_unscale[m_base + r];
+#endif
       const float val = (red[0u   + col_blk + e] + red[256u + col_blk + e] +
-                         red[512u + col_blk + e] + red[768u + col_blk + e]) * x_unscale[m_base + r];
+                         red[512u + col_blk + e] + red[768u + col_blk + e]) * u0;
       y[size_t(m_base + r) * y_stride + y_col_off + size_t(n_col + c)] = oxil_st16(val, y_f16);
     }
   }
@@ -478,18 +491,19 @@ kernel void oxil_qgemm_q4_m32_2x4(
 #pragma unroll
     for (uint s = 0u; s < 2u; ++s) {
       const uint r = s * 16u + xr0;
-      reinterpret_cast<threadgroup half4*>(x_s + r * STRIDE + xc4)[0] =
-          (m_tg + r < m_pad)
-              ? reinterpret_cast<const device half4*>(
+      reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(x_s + r * STRIDE + xc4)[0] =
+          (m_tg + r < p.M)
+              ? reinterpret_cast<const device vec<OxilMmaT, 4>*>(
                     x_in + size_t(m_tg + r) * size_t(p.K) + size_t(k_base + xc4))[0]
-              : half4(0.0h);
+              : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
     if (w_ok) {
       const uint g = (k_base + wc16 * 16u) >> G_SHIFT;
       oxil_dequant16_q4_u2(((const device uint2*)wp)[0], oxil_ld16(sp[g], w_f16), oxil_ld16(bp[g], w_f16), wd);
       wp += 16u;
     } else {
-      wd[0] = half4(0.0h); wd[1] = half4(0.0h); wd[2] = half4(0.0h); wd[3] = half4(0.0h);
+      const vec<OxilMmaT, 4> z4 = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+      wd[0] = z4; wd[1] = z4; wd[2] = z4; wd[3] = z4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -528,7 +542,11 @@ kernel void oxil_qgemm_q4_m32_2x4(
     for (uint e = lane; e < 64u; e += 32u) {
       const uint r = e >> 3u, c = e & 7u;
       if (r < m_cnt) {
+#if OXIL_USE_BF16_HW
+        const float u0 = 1.0f;
+#else
         const float u0 = x_unscale[m_row_base + r];
+#endif
         const size_t row_off = size_t(m_row_base + r) * y_stride + y_col_off;
         if (n_sg + 0u  + c < p.N) y[row_off + size_t(n_sg + 0u  + c)] = oxil_st16(out_s[0u   + e] * u0, y_f16);
         if (n_sg + 8u  + c < p.N) y[row_off + size_t(n_sg + 8u  + c)] = oxil_st16(out_s[64u  + e] * u0, y_f16);
@@ -540,7 +558,7 @@ kernel void oxil_qgemm_q4_m32_2x4(
   }
 }
 
-// Apple7/8 M>=49: `BM=64, BN=64, BK=32`, TG=128 = 2x2 of `32x32` = 16 accs/SG (6.97 TF, beats MLX by +23%!).
+// Apple7/8/9 M>=49: `BM=64, BN=64, BK=32`, TG=128 = 2x2 of `32x32` = 16 accs/SG (6.97 TF, beats MLX by +23%!).
 kernel void oxil_qgemm_q4_m64_4x4(
     const device OxilMmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],
@@ -598,18 +616,19 @@ kernel void oxil_qgemm_q4_m64_4x4(
 #pragma unroll
     for (uint s = 0u; s < 4u; ++s) {
       const uint r = s * 16u + xr0;
-      reinterpret_cast<threadgroup half4*>(x_s + r * STRIDE + xc4)[0] =
-          (m_tg + r < m_pad)
-              ? reinterpret_cast<const device half4*>(
+      reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(x_s + r * STRIDE + xc4)[0] =
+          (m_tg + r < p.M)
+              ? reinterpret_cast<const device vec<OxilMmaT, 4>*>(
                     x_in + size_t(m_tg + r) * size_t(p.K) + size_t(k_base + xc4))[0]
-              : half4(0.0h);
+              : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
     if (w_ok) {
       const uint g = (k_base + wc16 * 16u) >> G_SHIFT;
       oxil_dequant16_q4_u2(((const device uint2*)wp)[0], oxil_ld16(sp[g], w_f16), oxil_ld16(bp[g], w_f16), wd);
       wp += 16u;
     } else {
-      wd[0] = half4(0.0h); wd[1] = half4(0.0h); wd[2] = half4(0.0h); wd[3] = half4(0.0h);
+      const vec<OxilMmaT, 4> z4 = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+      wd[0] = z4; wd[1] = z4; wd[2] = z4; wd[3] = z4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -649,7 +668,11 @@ kernel void oxil_qgemm_q4_m64_4x4(
     for (uint e = lane; e < 64u; e += 32u) {
       const uint r = e >> 3u, c = e & 7u;
       if (r < m_cnt) {
+#if OXIL_USE_BF16_HW
+        const float u0 = 1.0f;
+#else
         const float u0 = x_unscale[m_row_base + r];
+#endif
         const size_t row_off = size_t(m_row_base + r) * y_stride + y_col_off;
         if (n_sg + 0u  + c < p.N) y[row_off + size_t(n_sg + 0u  + c)] = oxil_st16(out_s[0u   + e] * u0, y_f16);
         if (n_sg + 8u  + c < p.N) y[row_off + size_t(n_sg + 8u  + c)] = oxil_st16(out_s[64u  + e] * u0, y_f16);
@@ -661,7 +684,6 @@ kernel void oxil_qgemm_q4_m64_4x4(
   }
 }
 
-#endif
 #endif
 )";
 }

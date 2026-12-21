@@ -4,6 +4,7 @@
 #include "shaders/mistral5_batch.hpp"
 #include "shaders/mistral5_common.hpp"
 #include "shaders/mistral5_dsa.hpp"
+#include "shaders/mistral5_dsa_mma.hpp"
 #include "shaders/mistral5_gdp.hpp"
 #include "shaders/mistral5_linear.hpp"
 #include "shaders/mistral5_lm_head.hpp"
@@ -458,7 +459,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
     eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
     eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
-    eng->argmax_out_buf = [dev newBufferWithLength:4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    eng->argmax_out_buf = [dev newBufferWithLength:16u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     if (!eng->tok_id_buf || !eng->logits_buf || !eng->argmax_v_buf ||
         !eng->argmax_i_buf || !eng->argmax_out_buf) {
       throw std::runtime_error("oxil-metal m5: step-transient buffer allocation failed");
@@ -557,6 +558,56 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       eng->mtp_weight_bufs.insert(eng->mtp_weight_bufs.end(), head_bufs.begin(), head_bufs.end());
       m5_dedup_bufs(eng->mtp_weight_bufs);
     }
+    // Zero-copy GPU-resident `tok_embeddings` for 1-CB multi-step MTP drafting (`d=1..3`, ZERO CPU
+    // syncs between draft steps!) when deduplicated working set leaves >= 2 GiB KV/scratch headroom.
+    const char* no_gpu_emb = std::getenv("OXIL_M5_NO_GPU_MTP_EMBED");
+    if (eng->mtp.enabled && eng->stages.size() == 1u &&
+        (!no_gpu_emb || no_gpu_emb[0] == '0' || no_gpu_emb[0] == '\0')) {
+      const std::size_t emb_b = (eng->tok_emb_bits == 0u || eng->tok_emb_bits == 16u)
+          ? (std::size_t(eng->vocab_size) * eng->dim * 2u)
+          : (std::size_t(eng->vocab_size) * ((std::size_t(eng->dim) * eng->tok_emb_bits) / 8u));
+      const std::size_t sb_b = (eng->tok_emb_bits == 4u || eng->tok_emb_bits == 8u)
+          ? (std::size_t(eng->vocab_size) * (eng->dim / eng->tok_emb_gs) * 2u)
+          : 0u;
+      const std::uint64_t ws_lim = ctx.caps().recommended_working_set_bytes;
+      const std::uint64_t kv_res = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
+      const std::uint64_t pin_b = (ws_lim > kv_res) ? (ws_lim - kv_res) : ws_lim;
+      std::vector<id<MTLBuffer>> ubufs = eng->stages[0].weight_bufs;
+      ubufs.insert(ubufs.end(), eng->mtp_weight_bufs.begin(), eng->mtp_weight_bufs.end());
+      m5_dedup_bufs(ubufs);
+      std::uint64_t ubytes = 0u;
+      for (id<MTLBuffer> b : ubufs) ubytes += static_cast<std::uint64_t>(b.length);
+      if (ubytes + emb_b + 2u * sb_b <= pin_b) {
+        auto map_nc = [&](std::uint32_t sh_idx, std::size_t off, std::size_t len,
+                          std::vector<id<MTLBuffer>>& dst) -> M5BufRef {
+          auto& sh = eng->shards[sh_idx];
+          const std::size_t p0 = off & ~std::size_t(16383u);
+          const std::size_t p1 = std::min<std::size_t>(sh.mmap_len, align_page(off + std::max<std::size_t>(len, 1u)));
+          const std::size_t plen = p1 - p0;
+          if (plen > static_cast<std::size_t>(dev.maxBufferLength)) return M5BufRef{};
+          id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:static_cast<std::uint8_t*>(sh.mmap_ptr) + p0
+                                                   length:plen
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:nil];
+          if (!b) return M5BufRef{};
+          sh.straddle_bufs.push_back(b);
+          dst.push_back(b);
+          return M5BufRef{b, off - p0};
+        };
+        std::vector<id<MTLBuffer>> emb_bufs;
+        M5BufRef e_ref = map_nc(eng->tok_emb_shard, eng->tok_emb_file_off, emb_b, emb_bufs);
+        M5BufRef s_ref = (sb_b > 0u) ? map_nc(eng->tok_emb_s_shard, eng->tok_emb_s_off, sb_b, emb_bufs) : e_ref;
+        M5BufRef b_ref = (sb_b > 0u) ? map_nc(eng->tok_emb_b_shard, eng->tok_emb_b_off, sb_b, emb_bufs) : e_ref;
+        if (e_ref.buf && s_ref.buf && b_ref.buf) {
+          eng->tok_embeddings = e_ref;
+          eng->tok_emb_s_ref = s_ref;
+          eng->tok_emb_b_ref = b_ref;
+          eng->tok_emb_gpu_ready = true;
+          eng->mtp_weight_bufs.insert(eng->mtp_weight_bufs.end(), emb_bufs.begin(), emb_bufs.end());
+          m5_dedup_bufs(eng->mtp_weight_bufs);
+        }
+      }
+    }
 
     std::lock_guard<std::mutex> lk(g_m5_engines_mu);
     const std::uint64_t h = g_m5_next_handle++;
@@ -637,6 +688,7 @@ Mistral5PsoTable& mistral5_psos() {
   const std::string lh_src = build_mistral5_lm_head_source();
   const std::string g_src = build_mistral5_gdp_source();
   const std::string d_src = build_mistral5_dsa_source();
+  const std::string dm_src = build_mistral5_dsa_mma_source();
   const std::string m_src = build_mistral5_moe_source();
   const std::string md_src = build_mistral5_moe_dedup_source();
   const std::string mg_src = build_mistral5_moe_grouped_source();
@@ -646,6 +698,7 @@ Mistral5PsoTable& mistral5_psos() {
     return ctx.get_pipeline(key, src.c_str(), fn, 31u);
   };
   tbl.embed_init = get("m5_embed_init", c_src, "oxil_m5_embed_init");
+  tbl.embed_from_id = get("m5_embed_from_id_v1", c_src, "oxil_m5_embed_from_id");
   tbl.wide_read_norm = get("m5_wide_read_norm", c_src, "oxil_m5_wide_read_norm");
   tbl.wide_write = get("m5_wide_write", c_src, "oxil_m5_wide_write");
   tbl.wide_write_read_norm = get("m5_wide_write_read_norm", c_src, "oxil_m5_wide_write_read_norm");
@@ -656,7 +709,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.bf16_gemv_t4 = get("m5_bf16_gemv_t4", l_src, "oxil_m5_bf16_gemv_t4");
   tbl.fp8_gemv = get("m5_fp8_gemv_v2", l_src, "oxil_m5_fp8_gemv");
   tbl.fp8_gemv_t4 = get("m5_fp8_gemv_t4_v3", l_src, "oxil_m5_fp8_gemv_t4");
-  tbl.bf16_gemm_mma = get("m5_bf16_gemm_mma", l_src, "oxil_m5_bf16_gemm_mma");
+  tbl.bf16_gemm_mma = get("m5_bf16_gemm_mma_v2", l_src, "oxil_m5_bf16_gemm_mma");
   tbl.fp8_gemm_mma = get("m5_fp8_gemm_mma_v2", l_src, "oxil_m5_fp8_gemm_mma");
   tbl.fp8_lm_head_argmax = get("m5_fp8_lm_head_argmax_v3", lh_src, "oxil_m5_fp8_lm_head_argmax");
   tbl.bf16_lm_head_argmax = get("m5_bf16_lm_head_argmax_v3", lh_src, "oxil_m5_bf16_lm_head_argmax");
@@ -665,32 +718,37 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.argmax_s1 = get("m5_argmax_s1", l_src, "oxil_m5_argmax_s1");
   tbl.argmax_s2 = get("m5_argmax_s2", l_src, "oxil_m5_argmax_s2");
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
+  tbl.gdp_prep_prefill = get("m5_gdp_prep_prefill_v1", g_src, "oxil_m5_gdp_prep_prefill");
+  tbl.gdp_conv_commit = get("m5_gdp_conv_commit_v1", g_src, "oxil_m5_gdp_conv_commit");
   tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v2", g_src, "oxil_m5_gdp_recur_h3");
   tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");
   tbl.dsa_idx_k_write = get("m5_dsa_idx_k_write", d_src, "oxil_m5_dsa_idx_k_write");
   tbl.dsa_kv_write = get("m5_dsa_kv_write", d_src, "oxil_m5_dsa_kv_write");
-  tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v5", d_src, "oxil_m5_dsa_idx_scores");
-  tbl.dsa_topk_select = get("m5_dsa_topk_select", d_src, "oxil_m5_dsa_topk_select");
-  tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v3", d_src, "oxil_m5_dsa_attn_splitk");
+  tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v6", d_src, "oxil_m5_dsa_idx_scores");
+  tbl.dsa_idx_scores_mma = get("m5_dsa_idx_scores_mma_v1", dm_src, "oxil_m5_dsa_idx_scores_mma");
+  tbl.dsa_topk_select = get("m5_dsa_topk_select_v2", d_src, "oxil_m5_dsa_topk_select");
+  tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v4", d_src, "oxil_m5_dsa_attn_splitk");
   tbl.dsa_attn_reduce = get("m5_dsa_attn_reduce", d_src, "oxil_m5_dsa_attn_reduce");
-  tbl.dsa_attn_mqa_prefill = get("m5_dsa_attn_mqa_prefill", d_src, "oxil_m5_dsa_attn_mqa_prefill");
+  tbl.dsa_attn_mqa_prefill = get("m5_dsa_attn_mqa_prefill_v2", d_src, "oxil_m5_dsa_attn_mqa_prefill");
   tbl.moe_router = get("m5_moe_router", m_src, "oxil_m5_moe_router");
   tbl.moe_w1_mxfp4 = get("m5_moe_w1_mxfp4", m_src, "oxil_m5_moe_w1_mxfp4");
   tbl.moe_w2_mxfp4 = get("m5_moe_w2_mxfp4", m_src, "oxil_m5_moe_w2_mxfp4");
+  tbl.moe_w2_mxfp4_par = get("m5_moe_w2_mxfp4_par_v1", m_src, "oxil_m5_moe_w2_mxfp4_par");
   tbl.moe_w1_q3 = get("m5_moe_w1_q3", m_src, "oxil_m5_moe_w1_q3");
   tbl.moe_w2_q3 = get("m5_moe_w2_q3", m_src, "oxil_m5_moe_w2_q3");
-  tbl.moe_bucket_compact = get("m5_moe_bucket_compact_v2", md_src, "oxil_m5_moe_bucket_compact");
-  tbl.moe_w1_q3_dedup = get("m5_moe_w1_q3_dedup_v3", md_src, "oxil_m5_moe_w1_q3_dedup");
-  tbl.moe_w2_q3_dedup = get("m5_moe_w2_q3_dedup_v3", md_src, "oxil_m5_moe_w2_q3_dedup");
-  tbl.moe_w1_mxfp4_dedup = get("m5_moe_w1_mxfp4_dedup_v3", md_src, "oxil_m5_moe_w1_mxfp4_dedup");
-  tbl.moe_w2_mxfp4_dedup = get("m5_moe_w2_mxfp4_dedup_v3", md_src, "oxil_m5_moe_w2_mxfp4_dedup");
-  tbl.moe_bucket_slots = get("m5_moe_bucket_slots", mg_src, "oxil_m5_moe_bucket_slots");
-  tbl.moe_w1_mxfp4_grp = get("m5_moe_w1_mxfp4_grp_v2", mg_src, "oxil_m5_moe_w1_mxfp4_grp");
-  tbl.moe_w2_mxfp4_grp = get("m5_moe_w2_mxfp4_grp_v2", mg_src, "oxil_m5_moe_w2_mxfp4_grp");
-  tbl.moe_w1_q3_grp = get("m5_moe_w1_q3_grp_v2", mg_src, "oxil_m5_moe_w1_q3_grp");
-  tbl.moe_w2_q3_grp = get("m5_moe_w2_q3_grp_v2", mg_src, "oxil_m5_moe_w2_q3_grp");
+  tbl.moe_w2_q3_par = get("m5_moe_w2_q3_par_v1", m_src, "oxil_m5_moe_w2_q3_par");
+  tbl.moe_bucket_compact = get("m5_moe_bucket_compact_v3", md_src, "oxil_m5_moe_bucket_compact");
+  tbl.moe_w1_q3_dedup = get("m5_moe_w1_q3_dedup_v4", md_src, "oxil_m5_moe_w1_q3_dedup");
+  tbl.moe_w2_q3_dedup = get("m5_moe_w2_q3_dedup_v4", md_src, "oxil_m5_moe_w2_q3_dedup");
+  tbl.moe_w1_mxfp4_dedup = get("m5_moe_w1_mxfp4_dedup_v4", md_src, "oxil_m5_moe_w1_mxfp4_dedup");
+  tbl.moe_w2_mxfp4_dedup = get("m5_moe_w2_mxfp4_dedup_v4", md_src, "oxil_m5_moe_w2_mxfp4_dedup");
+  tbl.moe_bucket_slots = get("m5_moe_bucket_slots_v2", mg_src, "oxil_m5_moe_bucket_slots");
+  tbl.moe_w1_mxfp4_grp = get("m5_moe_w1_mxfp4_grp_v3", mg_src, "oxil_m5_moe_w1_mxfp4_grp");
+  tbl.moe_w2_mxfp4_grp = get("m5_moe_w2_mxfp4_grp_v3", mg_src, "oxil_m5_moe_w2_mxfp4_grp");
+  tbl.moe_w1_q3_grp = get("m5_moe_w1_q3_grp_v3", mg_src, "oxil_m5_moe_w1_q3_grp");
+  tbl.moe_w2_q3_grp = get("m5_moe_w2_q3_grp_v3", mg_src, "oxil_m5_moe_w2_q3_grp");
   tbl.moe_w2_reduce = get("m5_moe_w2_reduce", mg_src, "oxil_m5_moe_w2_reduce");
   tbl.moe_w2_reduce_rmsnorm = get("m5_moe_w2_reduce_rmsnorm", md_src, "oxil_m5_moe_w2_reduce_rmsnorm");
   tbl.gdp_prep_batch = get("m5_gdp_prep_batch", bt_src, "oxil_m5_gdp_prep_batch");

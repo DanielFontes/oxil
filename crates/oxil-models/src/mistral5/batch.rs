@@ -257,20 +257,21 @@ impl Mistral5Model {
                         },
                     )
                     .map_err(metal_err)?
+            } else if !is_last {
+                self.engine
+                    .forward_no_head(slice, sync_mtp)
+                    .map_err(metal_err)?;
+                last_tok
             } else {
                 let out = self
                     .engine
                     .forward(
                         slice,
-                        is_last && need_logits,
+                        need_logits,
                         false,
                         false,
                         sync_mtp,
-                        if is_last && need_logits {
-                            &mut logits
-                        } else {
-                            &mut []
-                        },
+                        if need_logits { &mut logits } else { &mut [] },
                     )
                     .map_err(metal_err)?;
                 out.argmax_tokens.last().copied().unwrap_or(last_tok)

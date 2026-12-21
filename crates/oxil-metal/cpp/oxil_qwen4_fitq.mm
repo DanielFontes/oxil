@@ -161,7 +161,7 @@ id<MTLComputePipelineState> get_fitq_moe_exec_pso(
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4fme_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+  const std::string key = std::string("q4fme2_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
       + (is_mixed ? "_mx" : ("_c" + std::to_string(eff_code)))
       + (shared_isign ? "_si1" : "_si0")
       + (has_osign ? "_so1" : "_so0")
@@ -384,9 +384,18 @@ void encode_q4_fitq_moe_block(
   const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
   const bool r_non_fitq = (m.router.kind <= 1u);
   const bool sg_non_fitq = m.has_packed_sg || (m.sh_gate.kind <= 1u);
-  const bool prescale_r = !bf16_hw
+  const bool overlap_sh = (m.sh_gate_up.kind <= 1u && m.sh_down.kind <= 1u);
+  const std::uint32_t sh_gu_fl = (f16 ? 5u : 0u) | (m.sh_gate_up.is_f16 ? 2u : 0u);
+  const std::uint32_t sh_dn_fl = (f16 ? 5u : 0u) | (m.sh_down.is_f16 ? 2u : 0u);
+  const bool sh_gu_pre = overlap_sh && qgemm_needs_prescale(
+      stream.using_metal4(), L, m.sh_gate_up.out_features, m.sh_gate_up.in_features,
+      m.sh_gate_up.bits, m.sh_gate_up.group_size, 0u, sh_gu_fl, m.sh_gate_up.w_off);
+  const bool sh_dn_pre = overlap_sh && qgemm_needs_prescale(
+      stream.using_metal4(), L, m.sh_down.out_features, m.sh_down.in_features,
+      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_fl, m.sh_down.w_off);
+  const bool prescale_r = (!bf16_hw
       && ((r_non_fitq && (m.router.bits == 0u || L >= 3u))
-          || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u)));
+          || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u)))) || sh_gu_pre;
   if (prescale_r) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
@@ -413,20 +422,25 @@ void encode_q4_fitq_moe_block(
   stream.set_buffer(sc.fitq_moe_sh_gate, 7);
   stream.set_bytes(&rp, sizeof(rp), 8);
   stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
+  const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
+  if (overlap_sh) {
+    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, prescale_r);
+  }
   stream.barrier();
 
-  // 3. Shared expert MLP (`sh_gate_up` -> `SwiGLU` -> `sh_down`; supports Dense/Affine/Trellis/Plain8!).
-  const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
-  encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, false);
-  stream.barrier();
-  stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
-  stream.set_buffer(sc.fitq_moe_sh_gu, 0);
-  stream.set_buffer(sc.fitq_moe_sh_act, 1);
-  stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
-  stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
-  stream.barrier();
-  encode_q4_linear(stream, arena, m.sh_down, sc.fitq_moe_sh_act, sc.fitq_moe_sh_out, L, sc, f16, f16, false);
-  stream.barrier();
+  // 3. Fallback serialized shared expert MLP when shared expert itself uses FITQ scratch buffers.
+  if (!overlap_sh) {
+    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, false);
+    stream.barrier();
+    stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
+    stream.set_buffer(sc.fitq_moe_sh_gu, 0);
+    stream.set_buffer(sc.fitq_moe_sh_act, 1);
+    stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
+    stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+    encode_q4_linear(stream, arena, m.sh_down, sc.fitq_moe_sh_act, sc.fitq_moe_sh_out, L, sc, f16, f16, false);
+    stream.barrier();
+  }
 
   // 4. Routed `gate_up` input rotation + deduplicated `gate_up + FWHT + osign + SwiGLU`.
   const auto& gu = m.rt_gate_up;
@@ -460,6 +474,13 @@ void encode_q4_fitq_moe_block(
     stream.set_buffer(sc.fitq_x_rot, 3);
     stream.set_bytes(&gr, sizeof(gr), 4);
     stream.dispatch(MTLSizeMake(1, P, 1), MTLSizeMake(256, 1, 1));
+  }
+  if (overlap_sh) {
+    stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
+    stream.set_buffer(sc.fitq_moe_sh_gu, 0);
+    stream.set_buffer(sc.fitq_moe_sh_act, 1);
+    stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
+    stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
   }
   stream.barrier();
 
@@ -535,7 +556,14 @@ void encode_q4_fitq_moe_block(
   stream.set_buffer(sc.fitq_moe_down, 9);
   stream.set_bytes(&dnp, sizeof(dnp), 10);
   stream.dispatch(MTLSizeMake(1, dn_n_blks, P), MTLSizeMake(256, 1, 1));
+  if (overlap_sh && !sh_dn_pre) {
+    encode_q4_linear(stream, arena, m.sh_down, sc.fitq_moe_sh_act, sc.fitq_moe_sh_out, L, sc, f16, f16, false);
+  }
   stream.barrier();
+  if (overlap_sh && sh_dn_pre) {
+    encode_q4_linear(stream, arena, m.sh_down, sc.fitq_moe_sh_act, sc.fitq_moe_sh_out, L, sc, f16, f16, false);
+    stream.barrier();
+  }
 
   // 6. Stage 6: Deterministic fixed-slot-order combine + shared expert merge -> `sc.mlp_out`.
   stream.set_pipeline(get_fitq_moe_route_pso("oxil_q4_fitq_moe_combine", f16));

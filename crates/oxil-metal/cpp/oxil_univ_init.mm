@@ -225,7 +225,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
   eng.psos.embed = ctx.get_pipeline("univ_embed" + tag, ops_src.c_str(), "univ_embed_tokens", lv);
   eng.psos.rmsnorm = ctx.get_pipeline("univ_rmsnorm" + tag, ops_src.c_str(), "univ_rmsnorm_or_res", lv);
   eng.psos.post_res_prenorm =
-      ctx.get_pipeline("univ_post_res_prenorm" + tag, ops_src.c_str(), "univ_post_res_and_prenorm", lv);
+      ctx.get_pipeline("univ_post_res_prenorm_v2" + tag, ops_src.c_str(), "univ_post_res_and_prenorm", lv);
   eng.psos.qk_prep = ctx.get_pipeline("univ_qk_prep" + tag, ops_src.c_str(), "univ_qk_prep_and_kv_write", lv);
   eng.psos.gated_elem = ctx.get_pipeline("univ_gated_elem" + tag, ops_src.c_str(), "univ_gated_elem", lv);
   eng.psos.tap_copy = ctx.get_pipeline("univ_tap_copy" + tag, ops_src.c_str(), "univ_tap_copy", lv);
@@ -233,9 +233,9 @@ void compile_univ_psos(UnivEngineImpl& eng) {
 
   const std::string attn_src = build_univ_attn_source(bf16_hw);
   eng.psos.attn_split = ctx.get_pipeline("univ_attn_split" + tag, attn_src.c_str(), "univ_flash_attn_split", lv);
-  eng.psos.attn_gqa_m1 = ctx.get_pipeline("univ_attn_gqa_m1" + tag, attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
-  eng.psos.attn_mma = ctx.get_pipeline("univ_attn_mma" + tag, attn_src.c_str(), "univ_flash_attn_mma", lv);
-  eng.psos.attn_prefill = ctx.get_pipeline("univ_attn_prefill" + tag, attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
+  eng.psos.attn_gqa_m1 = ctx.get_pipeline("univ_attn_gqa_m1_v2" + tag, attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
+  eng.psos.attn_mma = ctx.get_pipeline("univ_attn_mma_v2" + tag, attn_src.c_str(), "univ_flash_attn_mma", lv);
+  eng.psos.attn_prefill = ctx.get_pipeline("univ_attn_prefill_v2" + tag, attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
   eng.psos.attn_reduce = ctx.get_pipeline("univ_attn_reduce" + tag, attn_src.c_str(), "univ_flash_attn_reduce", lv);
 
   if (eng.dflash.enabled) {
@@ -445,8 +445,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     eng->prefer_metal4 = ctx.caps().has_metal4_queue;
     eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
 
-    // 192 MiB private scratch arena covers M<=256 prefill chunks & B<=32 continuous batching cleanly!
-    const std::uint64_t arena_bytes = 192ULL << 20;
+    // 256 MiB private scratch arena covers M<=1024 prefill chunks & B<=32 continuous batching cleanly!
+    const std::uint64_t arena_bytes = 256ULL << 20;
     eng->arena = std::make_unique<OxilArena>(dev, arena_bytes, 64ULL << 10);
     eng->ensure_logits_buf(16u);
     eng->slots.emplace(0u, eng->alloc_slot(0u, 4096u, eng->dflash.enabled));
@@ -506,18 +506,18 @@ bool oxil_metal_univ_selftest() {
     id<MTLComputePipelineState> pso_rms =
         ctx.get_pipeline("univ_selftest_rms", ops_src.c_str(), "univ_rmsnorm_or_res", lv);
     id<MTLComputePipelineState> pso_prp =
-        ctx.get_pipeline("univ_selftest_prp", ops_src.c_str(), "univ_post_res_and_prenorm", lv);
+        ctx.get_pipeline("univ_selftest_prp_v2", ops_src.c_str(), "univ_post_res_and_prenorm", lv);
     id<MTLComputePipelineState> pso_softcap =
         ctx.get_pipeline("univ_selftest_sc", ops_src.c_str(), "univ_logits_to_f32", lv);
     if (!pso_rms || !pso_prp || !pso_softcap) return false;
     if (!ctx.get_pipeline("univ_selftest_emb", ops_src.c_str(), "univ_embed_tokens", lv) ||
         !ctx.get_pipeline("univ_selftest_qk", ops_src.c_str(), "univ_qk_prep_and_kv_write", lv) ||
         !ctx.get_pipeline("univ_selftest_gate", ops_src.c_str(), "univ_gated_elem", lv) ||
-        !ctx.get_pipeline("univ_selftest_attns", attn_src.c_str(), "univ_flash_attn_split", lv) ||
-        !ctx.get_pipeline("univ_selftest_attngqa", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv) ||
-        !ctx.get_pipeline("univ_selftest_attnmma", attn_src.c_str(), "univ_flash_attn_mma", lv) ||
-        !ctx.get_pipeline("univ_selftest_attnpf", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv) ||
-        !ctx.get_pipeline("univ_selftest_attnr", attn_src.c_str(), "univ_flash_attn_reduce", lv) ||
+        !ctx.get_pipeline("univ_selftest_attns_v2", attn_src.c_str(), "univ_flash_attn_split", lv) ||
+        !ctx.get_pipeline("univ_selftest_attngqa_v2", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv) ||
+        !ctx.get_pipeline("univ_selftest_attnmma_v2", attn_src.c_str(), "univ_flash_attn_mma", lv) ||
+        !ctx.get_pipeline("univ_selftest_attnpf_v2", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv) ||
+        !ctx.get_pipeline("univ_selftest_attnr_v2", attn_src.c_str(), "univ_flash_attn_reduce", lv) ||
         !ctx.get_pipeline("univ_selftest_dfemb", df_src.c_str(), "oxil_dflash_embed_block", lv) ||
         !ctx.get_pipeline("univ_selftest_dfattn", df_src.c_str(), "univ_df_ring_attn", lv) ||
         !ctx.get_pipeline("univ_selftest_dft1", df_src.c_str(), "univ_df_topk16_s1", lv) ||
@@ -575,15 +575,15 @@ bool oxil_metal_univ_selftest() {
 
     // Verify GQA+M `univ_flash_attn_mma` matches `univ_flash_attn_split` on BF16 + TQ4 (causal + Split-K)!
     id<MTLComputePipelineState> pso_as =
-        ctx.get_pipeline("univ_selftest_attns", attn_src.c_str(), "univ_flash_attn_split", lv);
+        ctx.get_pipeline("univ_selftest_attns_v2", attn_src.c_str(), "univ_flash_attn_split", lv);
     id<MTLComputePipelineState> pso_ag =
-        ctx.get_pipeline("univ_selftest_attngqa", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
+        ctx.get_pipeline("univ_selftest_attngqa_v2", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
     id<MTLComputePipelineState> pso_am =
-        ctx.get_pipeline("univ_selftest_attnmma", attn_src.c_str(), "univ_flash_attn_mma", lv);
+        ctx.get_pipeline("univ_selftest_attnmma_v2", attn_src.c_str(), "univ_flash_attn_mma", lv);
     id<MTLComputePipelineState> pso_apf =
-        ctx.get_pipeline("univ_selftest_attnpf", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
+        ctx.get_pipeline("univ_selftest_attnpf_v2", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
     id<MTLComputePipelineState> pso_ar =
-        ctx.get_pipeline("univ_selftest_attnr", attn_src.c_str(), "univ_flash_attn_reduce", lv);
+        ctx.get_pipeline("univ_selftest_attnr_v2", attn_src.c_str(), "univ_flash_attn_reduce", lv);
     constexpr std::uint32_t aM = 8u, aNQ = 16u, aNKV = 2u, aD = 128u, aCap = 144u, aPos = 128u, aSp = 2u;
     std::vector<std::uint16_t> q_h(aM * aNQ * aD);
     std::vector<std::uint16_t> k_h(aNKV * aCap * aD), v_h(aNKV * aCap * aD);
@@ -668,7 +668,7 @@ bool oxil_metal_univ_selftest() {
         const std::uint32_t aGqa = aNQ / aNKV;
         run_attn(pso_as, MTLSizeMake(sp, aNQ, aM), bo_ref);
         run_attn(pso_am, MTLSizeMake(sp, (aM * aGqa + 15u) / 16u, aNKV), bo_mma);
-        run_attn(pso_ag, MTLSizeMake(sp, ((aGqa + 1u) / 2u) * aNKV, aM), bo_gqa);
+        run_attn(pso_ag, MTLSizeMake(sp, ((aGqa + 3u) / 4u) * aNKV, aM), bo_gqa);
         run_attn(pso_apf, MTLSizeMake(sp, (aM * aGqa + 63u) / 64u, aNKV), bo_pf, 512u);
         const auto* r_ptr = static_cast<const std::uint16_t*>(bo_ref.contents);
         const auto* m_ptr = static_cast<const std::uint16_t*>(bo_mma.contents);

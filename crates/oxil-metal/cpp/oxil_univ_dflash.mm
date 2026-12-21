@@ -521,10 +521,12 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
   const bool fuse_prescale = !OxilContext::instance().caps().has_metal32_bfloat && (n_tok > 2u);
   const std::uint32_t n_pad = (n_tok + 7u) & ~7u;
 
+  const std::uint64_t kv_bytes = std::uint64_t(n_tok) * NKV * 128ULL * 2ULL;
+  const std::uint64_t kv_stride = (kv_bytes + 255ULL) & ~255ULL;
   const BufRef ctx_proj = arena->alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
   const BufRef ctx_h = arena->alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
-  const BufRef k_tmp = arena->alloc_scratch(std::uint64_t(n_tok) * NKV * 128ULL * 2ULL);
-  const BufRef v_tmp = arena->alloc_scratch(std::uint64_t(n_tok) * NKV * 128ULL * 2ULL);
+  const BufRef k_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
+  const BufRef v_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
   const BufRef tap_ref = OxilArena::wrap(dflash.tap_buf, 0u, dflash.tap_buf.length);
   BufRef ctx_mma = ctx_h;
   BufRef ctx_unscale = ctx_h;
@@ -555,25 +557,33 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
 
   auto& sl = active_slot();
   ensure_slot_dflash_ring(sl);
+  // Wave 1: All DFlash layer k_proj + v_proj concurrently (1 barrier instead of 5, shares ctx_h in L2!).
   for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
     const auto& ly = dflash.layers[li];
-    encode_univ_linear(*stream, *arena, ctx_h, ly.k_proj, k_tmp, n_tok, px_ptr, pu_ptr);
-    encode_univ_linear(*stream, *arena, ctx_h, ly.v_proj, v_tmp, n_tok, px_ptr, pu_ptr);
-    stream->barrier();
-
+    const BufRef k_li{k_all.mtl_buf, k_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
+    const BufRef v_li{v_all.mtl_buf, v_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
+    encode_univ_linear(*stream, *arena, ctx_h, ly.k_proj, k_li, n_tok, px_ptr, pu_ptr);
+    encode_univ_linear(*stream, *arena, ctx_h, ly.v_proj, v_li, n_tok, px_ptr, pu_ptr);
+  }
+  stream->barrier();
+  // Wave 2: All DFlash layer ring scatters concurrently (1 barrier instead of 5!).
+  stream->set_pipeline(psos.df_ctx_scatter);
+  for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
+    const auto& ly = dflash.layers[li];
+    const BufRef k_li{k_all.mtl_buf, k_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
+    const BufRef v_li{v_all.mtl_buf, v_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
     DfCtxScatterParamsHost sp{
         NKV, n_tok, dflash.max_ctx, sl.df_write_head, start_pos,
         neg_log2_step, dflash.rms_eps, ly.k_norm.is_f16 ? 1u : 0u};
-    stream->set_pipeline(psos.df_ctx_scatter);
-    stream->set_buffer(k_tmp, 0);
-    stream->set_buffer(v_tmp, 1);
+    stream->set_buffer(k_li, 0);
+    stream->set_buffer(v_li, 1);
     stream->set_buffer(ly.k_norm.buf, 2);
     stream->set_buffer(OxilArena::wrap(sl.df_ring_k[li], 0, sl.df_ring_k[li].length), 3);
     stream->set_buffer(OxilArena::wrap(sl.df_ring_v[li], 0, sl.df_ring_v[li].length), 4);
     stream->set_bytes(&sp, sizeof(sp), 5);
     stream->dispatch(MTLSizeMake(1, 2u * NKV, n_tok), MTLSizeMake(32, 1, 1));
-    stream->barrier();
   }
+  stream->barrier();
 
   sl.df_write_head = (sl.df_write_head + n_tok) % dflash.max_ctx;
   sl.df_ctx_len = std::min(dflash.max_ctx, sl.df_ctx_len + n_tok);

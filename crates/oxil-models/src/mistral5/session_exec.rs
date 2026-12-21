@@ -541,17 +541,14 @@ impl Mistral5SessionManager {
                 }
             }
 
-            let max_step = if pos >= 524_288 {
-                128
-            } else if pos >= 262_144 {
-                256
-            } else if pos < 131_072
-                && oxil_metal::probe_caps().recommended_working_set_bytes >= (36u64 << 30)
-            {
-                1024
-            } else {
-                512
-            };
+            // Sub-tiled DSA indexer/topk (`T_sub = 64`) caps `dsa_scores_buf` at 128 MiB even at
+            // 500K, so full `T = 1024` MoE/GEMM batching holds all the way to 500K+!
+            let max_step =
+                if oxil_metal::probe_caps().recommended_working_set_bytes >= (36u64 << 30) {
+                    1024
+                } else {
+                    512
+                };
             let mut end = (pos + max_step).min(total);
             if let Some(span) = stitch_spans.get(next_span_idx)
                 && span.dst_start > pos
@@ -606,18 +603,18 @@ impl Mistral5SessionManager {
                     },
                 )
                 .map_err(metal_err)
+            } else if !is_last {
+                eng.forward_no_head(slice, sync_mtp)
+                    .map(|()| last_tok)
+                    .map_err(metal_err)
             } else {
                 eng.forward(
                     slice,
-                    is_last && need_logits,
+                    need_logits,
                     false,
                     false,
                     sync_mtp,
-                    if is_last && need_logits {
-                        &mut logits
-                    } else {
-                        &mut []
-                    },
+                    if need_logits { &mut logits } else { &mut [] },
                 )
                 .map(|o| o.argmax_tokens.last().copied().unwrap_or(last_tok))
                 .map_err(metal_err)

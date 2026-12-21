@@ -177,6 +177,158 @@ kernel void oxil_m5_gdp_prep(
   }
 }
 
+// T-parallel prefill GDP prep (`T >= 16`, `save_step_states == 0`):
+// Parallelizes conv1d(k=4) + SiLU + L2-norm + decay/beta across `ceil(T / 16)` token blocks!
+// Leaves `conv_state` read-only here; `oxil_m5_gdp_conv_commit` updates `conv_state` concurrently
+// with `gdp_recur_h3` (ZERO extra barriers, 64x more TGs at T=1024, 0-ULP bit-exact!).
+// Grid: {ceil(T / 16), H + H*HH + (H*HH)/2 + 1, 1}, TG: {32, 1, 1}.
+kernel void oxil_m5_gdp_prep_prefill(
+    const device ushort* q_raw [[buffer(0)]],
+    const device ushort* k_raw [[buffer(1)]],
+    const device ushort* v_raw [[buffer(2)]],
+    const device ushort* decay_raw [[buffer(3)]],
+    const device ushort* beta_raw [[buffer(4)]],
+    const device ushort* q_cw [[buffer(5)]],
+    const device ushort* k_cw [[buffer(6)]],
+    const device ushort* v_cw [[buffer(7)]],
+    const device ushort* a_log [[buffer(8)]],
+    const device ushort* dt_bias [[buffer(9)]],
+    const device ushort* conv_state [[buffer(10)]],
+    device ushort* q_out [[buffer(11)]],
+    device ushort* k_out [[buffer(12)]],
+    device ushort* v_out [[buffer(13)]],
+    device float* g_out [[buffer(14)]],
+    device float* beta_out [[buffer(15)]],
+    constant M5GdpParams& p [[buffer(16)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint t0 = tgp.x * 16u;
+  if (t0 >= p.T) return;
+  const uint t1 = metal::min(p.T, t0 + 16u);
+  const uint tg = tgp.y;
+  const uint H = p.n_heads;
+  const uint HH = p.num_householder;
+  const uint q_dim = H * 128u;
+  const uint k_dim = H * HH * 128u;
+  const uint v_dim = H * HH * 64u;
+  const uint conv_dim = q_dim + k_dim + v_dim;
+  const uint k_tgs = H * HH;
+  const uint v_tgs = (H * HH) >> 1u;
+  const uint gate_tg = H + k_tgs + v_tgs;
+
+  if (tg == gate_tg) {
+    for (uint h = lane; h < H; h += 32u) {
+      const float al = m5_bf16_ld(a_log[h]);
+      const float dtb = m5_bf16_ld(dt_bias[h]);
+      const float neg_exp_a = -metal::precise::exp(al);
+      for (uint t = t0; t < t1; ++t) {
+        const float d_in = m5_bf16_ld(decay_raw[size_t(t) * size_t(H) + size_t(h)]) + dtb;
+        const float sp = (d_in <= 20.0f)
+            ? metal::precise::log(1.0f + metal::precise::exp(d_in))
+            : d_in;
+        float log_g = neg_exp_a * sp;
+        if (p.has_lower_bound != 0u) log_g = metal::max(log_g, p.lower_bound);
+        g_out[size_t(t) * size_t(H) + size_t(h)] = metal::precise::exp(log_g);
+        for (uint hh = 0u; hh < HH; ++hh) {
+          const size_t bi = (size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
+          beta_out[bi] = m5_sigmoid(m5_bf16_ld(beta_raw[bi]));
+        }
+      }
+    }
+    return;
+  }
+
+  const uint is_q = (tg < H) ? 1u : 0u;
+  const uint is_k = (tg >= H && tg < H + k_tgs) ? 1u : 0u;
+  uint local_off = 0u, conv_off = 0u, raw_stride = 0u;
+  const device ushort* src_buf = q_raw;
+  const device ushort* cw_buf = q_cw;
+  device ushort* dst_buf = q_out;
+  if (is_q != 0u) {
+    local_off = tg * 128u + lane * 4u;
+    conv_off = local_off; raw_stride = q_dim;
+    src_buf = q_raw; cw_buf = q_cw; dst_buf = q_out;
+  } else if (is_k != 0u) {
+    local_off = (tg - H) * 128u + lane * 4u;
+    conv_off = q_dim + local_off; raw_stride = k_dim;
+    src_buf = k_raw; cw_buf = k_cw; dst_buf = k_out;
+  } else {
+    local_off = (tg - H - k_tgs) * 128u + lane * 4u;
+    conv_off = q_dim + k_dim + local_off; raw_stride = v_dim;
+    src_buf = v_raw; cw_buf = v_cw; dst_buf = v_out;
+  }
+
+  const int ti0 = int(t0) - 3;
+  const int ti1 = int(t0) - 2;
+  const int ti2 = int(t0) - 1;
+  float4 s0 = (ti0 < 0)
+      ? m5_gdp_ld4(conv_state + size_t(ti0 + 3) * size_t(conv_dim) + size_t(conv_off))
+      : m5_gdp_ld4(src_buf + size_t(ti0) * size_t(raw_stride) + size_t(local_off));
+  float4 s1 = (ti1 < 0)
+      ? m5_gdp_ld4(conv_state + size_t(ti1 + 3) * size_t(conv_dim) + size_t(conv_off))
+      : m5_gdp_ld4(src_buf + size_t(ti1) * size_t(raw_stride) + size_t(local_off));
+  float4 s2 = (ti2 < 0)
+      ? m5_gdp_ld4(conv_state + size_t(ti2 + 3) * size_t(conv_dim) + size_t(conv_off))
+      : m5_gdp_ld4(src_buf + size_t(ti2) * size_t(raw_stride) + size_t(local_off));
+
+  const device ushort* cw = cw_buf + size_t(local_off) * 4u;
+  const float4 w0 = float4(m5_bf16_ld(cw[0]), m5_bf16_ld(cw[4]), m5_bf16_ld(cw[8]),  m5_bf16_ld(cw[12]));
+  const float4 w1 = float4(m5_bf16_ld(cw[1]), m5_bf16_ld(cw[5]), m5_bf16_ld(cw[9]),  m5_bf16_ld(cw[13]));
+  const float4 w2 = float4(m5_bf16_ld(cw[2]), m5_bf16_ld(cw[6]), m5_bf16_ld(cw[10]), m5_bf16_ld(cw[14]));
+  const float4 w3 = float4(m5_bf16_ld(cw[3]), m5_bf16_ld(cw[7]), m5_bf16_ld(cw[11]), m5_bf16_ld(cw[15]));
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+  for (uint t = t0; t < t1; ++t) {
+    const float4 x3 = m5_gdp_ld4(src_buf + size_t(t) * size_t(raw_stride) + size_t(local_off));
+    const float4 y = s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3;
+    const float4 yt = float4(m5_silu(y.x), m5_silu(y.y), m5_silu(y.z), m5_silu(y.w));
+    s0 = s1; s1 = s2; s2 = x3;
+    if (is_q != 0u) {
+      const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f) * kInvSqrt128;
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+    } else if (is_k != 0u) {
+      const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+    } else {
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt);
+    }
+  }
+}
+
+// Writes final 3 raw tokens (T-3, T-2, T-1) into `conv_state` concurrently with `gdp_recur_h3`.
+// Grid: {H + H*HH + (H*HH)/2, 1, 1} = {132, 1, 1}, TG: {32, 1, 1}.
+kernel void oxil_m5_gdp_conv_commit(
+    const device ushort* q_raw [[buffer(0)]],
+    const device ushort* k_raw [[buffer(1)]],
+    const device ushort* v_raw [[buffer(2)]],
+    device ushort* conv_state [[buffer(3)]],
+    constant M5GdpParams& p [[buffer(4)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint H = p.n_heads;
+  const uint HH = p.num_householder;
+  const uint q_dim = H * 128u;
+  const uint k_dim = H * HH * 128u;
+  const uint v_dim = H * HH * 64u;
+  const uint conv_dim = q_dim + k_dim + v_dim;
+  const uint k_tgs = H * HH;
+  uint local_off = 0u, conv_off = 0u, raw_stride = 0u;
+  const device ushort* src_buf = q_raw;
+  if (tgp < H) {
+    local_off = tgp * 128u + lane * 4u; conv_off = local_off; raw_stride = q_dim; src_buf = q_raw;
+  } else if (tgp < H + k_tgs) {
+    local_off = (tgp - H) * 128u + lane * 4u; conv_off = q_dim + local_off; raw_stride = k_dim; src_buf = k_raw;
+  } else {
+    local_off = (tgp - H - k_tgs) * 128u + lane * 4u; conv_off = q_dim + k_dim + local_off; raw_stride = v_dim; src_buf = v_raw;
+  }
+  const ushort4 r0 = *reinterpret_cast<const device ushort4*>(src_buf + size_t(p.T - 3u) * size_t(raw_stride) + size_t(local_off));
+  const ushort4 r1 = *reinterpret_cast<const device ushort4*>(src_buf + size_t(p.T - 2u) * size_t(raw_stride) + size_t(local_off));
+  const ushort4 r2 = *reinterpret_cast<const device ushort4*>(src_buf + size_t(p.T - 1u) * size_t(raw_stride) + size_t(local_off));
+  *reinterpret_cast<device ushort4*>(conv_state + size_t(conv_off)) = r0;
+  *reinterpret_cast<device ushort4*>(conv_state + size_t(conv_dim) + size_t(conv_off)) = r1;
+  *reinterpret_cast<device ushort4*>(conv_state + size_t(2u * conv_dim) + size_t(conv_off)) = r2;
+}
+
 // High-occupancy 96-TG register-resident Gated DeltaProduct H=3 recurrence (`v_dim = 64, k_dim = 128`).
 // Grid: {4, 24, 1} = 96 TGs (4 v-tiles/head -> 100% saturation on 32-core M1 Max & 40-80 core M4 Max!),
 // TG: {128, 1, 1} (4 SGs x 4 v-rows/SG = 16 v-rows/TG, 2x lower register pressure `S[4]` = 16 floats/thread!).

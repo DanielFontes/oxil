@@ -533,15 +533,8 @@ pub fn execute_hypic_m5_span(
     let span_end = dst_start + span.len;
 
     // 1. Always prefill the coalesced w=64 seam live (zero wasted work even on FallbackToExact!).
-    eng.forward(
-        &prompt_tokens[dst_start..seam_end],
-        false,
-        false,
-        false,
-        sync_mtp,
-        &mut [],
-    )
-    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+    eng.forward_no_head(&prompt_tokens[dst_start..seam_end], sync_mtp)
+        .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
     slot_tokens.extend_from_slice(&prompt_tokens[dst_start..seam_end]);
 
     // 2. Load cached chunk record (`kv + idx + M5H1 hypic_bytes`, skipping 27.1 MiB GDP).
