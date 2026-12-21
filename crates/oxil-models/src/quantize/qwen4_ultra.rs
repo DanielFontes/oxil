@@ -31,7 +31,7 @@ use super::qwen4_ultra_vq::{
 use super::shard_io::{OutTensor, choose_rot_in, flush_shard};
 
 const MAX_SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
-const EDGE_GU_T2_LAYERS: &[usize] = &[0, 1, 2, 37, 38, 39];
+const EDGE_GU_T2_LAYERS: &[usize] = &[0, 1, 2, 3, 4, 34, 35, 36, 37, 38, 39];
 const MID_DN_T1P5_4D32_LAYERS: &[usize] = &[10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +602,7 @@ pub(crate) fn run_qwen4_ultra11(
     )?;
 
     for fname in [
+        "tiktoken.model",
         "tokenizer.json",
         "tokenizer_config.json",
         "vocab.json",
@@ -609,6 +610,9 @@ pub(crate) fn run_qwen4_ultra11(
         "special_tokens_map.json",
         "generation_config.json",
         "chat_template.jinja",
+        "configuration.json",
+        "encoding_qwen4.py",
+        "tokenization_qwen4.py",
     ] {
         let src = opts.input_dir.join(fname);
         if src.is_file() {

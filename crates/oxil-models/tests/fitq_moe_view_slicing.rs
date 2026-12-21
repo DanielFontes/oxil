@@ -27,9 +27,9 @@ fn fitq_moe_large_slab_exceeds_1mb_view_slicing_zero_ulp_l8()
     let backend = require_metal_backend!();
     let mut rng = Rng::new(0x1B10_0512_0128);
 
-    // NE=20, K=512, NI=256 -> `gate_up` ~2.5-3.2 MB & `down` ~1.25-1.6 MB (both strictly > 1 MiB),
+    // NE=24 (3 full cycles of all 8 FITQ codes), K=512, NI=256 -> `gate_up` & `down` both strictly > 1 MiB,
     // guaranteeing both 1D flat-slab and 3D `[:1]` `one_expert_view_nd` branches run on every CI pass.
-    let (ne, top_k, k, ni) = (20usize, 4usize, 512usize, 256usize);
+    let (ne, top_k, k, ni) = (24usize, 4usize, 512usize, 256usize);
     for (label, is_mixed) in [("mixed_t2_t6_gt1mb", true), ("homo_t4_gt1mb", false)] {
         let dir = TempDir::new(label)?;
         let path = dir.path().join("moe_gt1mb.fitq");

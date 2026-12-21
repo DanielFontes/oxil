@@ -191,7 +191,7 @@ pub(super) fn inspect_linear(
         LinearWeights::Trellis(t) => {
             let cid = t.code.code_id();
             let (n, k) = (t.out_features, t.in_features);
-            if !(0..=6).contains(&cid)
+            if !(0..=7).contains(&cid)
                 || n == 0
                 || k == 0
                 || !n.is_multiple_of(16)
@@ -446,7 +446,7 @@ pub(super) fn inspect_embedding(
             let Ok(req_rw) = crate::fitq::row_words(hidden_size, *code) else {
                 return Ok(None);
             };
-            if !(0..=6).contains(&cid)
+            if !(0..=7).contains(&cid)
                 || *rows == 0
                 || *cols != hidden_size
                 || !hidden_size.is_multiple_of(32)
@@ -492,7 +492,7 @@ fn inspect_switch_trellis(
 ) -> Result<Option<(DFlashLinearDesc, usize, usize, usize)>, ModelError> {
     let cid = t.code.code_id();
     let (ne, n, k) = (t.num_experts, t.out_features, t.in_features);
-    if !(0..=6).contains(&cid)
+    if !(0..=7).contains(&cid)
         || ne == 0
         || n == 0
         || k == 0
@@ -594,7 +594,7 @@ fn inspect_switch_trellis_mixed(
     let tiles_per_exp = ((n / 16) * (k / 16)) as u64;
     for (e, &code) in tm.expert_codes.iter().enumerate() {
         let cid = code.code_id();
-        if !(0..=6).contains(&cid) {
+        if !(0..=7).contains(&cid) {
             return Ok(None);
         }
         let off = tm.word_offsets[e];
