@@ -389,11 +389,12 @@ kernel void univ_df_ring_attn_mma(
       const float alp = (m_i[rr] <= -1e29f || new_m <= -1e29f) ? 0.0f
           : ((new_m > m_i[rr]) ? metal::precise::exp(m_i[rr] - new_m) : 1.0f);
       const float pv = (valid && new_m > -1e29f) ? metal::precise::exp(sv - new_m) : 0.0f;
-      const float rsum = simd_sum(pv);
+      const half ph = half(pv * 1024.0f);
+      const float rsum = simd_sum(float(ph));
       const bool had_prev = (l_i[rr] > 0.0f);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
-      P_s[local_q * 32u + lane] = half(pv);
+      P_s[local_q * 32u + lane] = ph;
       if (lane == 0u) {
         diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
         if (had_prev && alp != 1.0f) {
@@ -487,14 +488,17 @@ kernel void univ_df_topk16_s1(
   float vals[16];
   uint ids[16];
 #pragma unroll
-  for (uint i = 0u; i < 16u; ++i) {
-    const uint j = start + tid + i * 256u;
-    if (j < end) {
-      vals[i] = bf_ld(x_row[j]);
-      ids[i] = j;
+  for (uint i = 0u; i < 16u; ++i) { vals[i] = -1e30f; ids[i] = 0xffffffffu; }
+  uint fill = 0u;
+  for (uint j = start + tid; j < end; j += 256u) {
+    const float v = bf_ld(x_row[j]);
+    if (fill < 16u) {
+      vals[fill] = v; ids[fill] = j; ++fill;
     } else {
-      vals[i] = -1e30f;
-      ids[i] = 0xffffffffu;
+      uint min_k = 0u; float min_v = vals[0];
+#pragma unroll
+      for (uint k = 1u; k < 16u; ++k) { if (vals[k] < min_v) { min_v = vals[k]; min_k = k; } }
+      if (v > min_v) { vals[min_k] = v; ids[min_k] = j; }
     }
   }
 

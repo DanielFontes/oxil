@@ -694,33 +694,27 @@ kernel void oxil_dense_skinny_router(
 #if OXIL_MCAP == 1
     const device ushort4* xp = (const device ushort4*)(x + size_t(k_base));
     x_s[tid] = xp[tid];
+#elif OXIL_MCAP == 2
+    const uint m0 = sg;
+    const device ushort4* xp = (const device ushort4*)(x + size_t(m0) * size_t(p.K) + size_t(k_base));
+    x_s[m0 * 64u + lane] = xp[lane]; x_s[m0 * 64u + 32u + lane] = xp[32u + lane];
 #elif OXIL_MCAP == 4
-    const uint m0 = tid >> 4u;
-    const uint c4 = tid & 15u;
+    const uint m0 = tid >> 4u, c4 = tid & 15u;
     if (m0 < p.M) {
       const device ushort4* xp = (const device ushort4*)(x + size_t(m0) * size_t(p.K) + size_t(k_base));
-      x_s[m0 * 64u + c4]       = xp[c4];
-      x_s[m0 * 64u + 16u + c4] = xp[16u + c4];
-      x_s[m0 * 64u + 32u + c4] = xp[32u + c4];
-      x_s[m0 * 64u + 48u + c4] = xp[48u + c4];
+      x_s[m0 * 64u + c4] = xp[c4]; x_s[m0 * 64u + 16u + c4] = xp[16u + c4];
+      x_s[m0 * 64u + 32u + c4] = xp[32u + c4]; x_s[m0 * 64u + 48u + c4] = xp[48u + c4];
     } else {
-      x_s[m0 * 64u + c4] = ushort4(0u);       x_s[m0 * 64u + 16u + c4] = ushort4(0u);
+      x_s[m0 * 64u + c4] = ushort4(0u); x_s[m0 * 64u + 16u + c4] = ushort4(0u);
       x_s[m0 * 64u + 32u + c4] = ushort4(0u); x_s[m0 * 64u + 48u + c4] = ushort4(0u);
     }
 #else
-    const uint m0 = tid >> 3u;
-    const uint c8 = (tid & 7u) * 8u;
+    const uint m0 = tid >> 3u, c8 = (tid & 7u) * 8u;
     if (m0 < p.M) {
       const device ushort4* xp = (const device ushort4*)(x + size_t(m0) * size_t(p.K) + size_t(k_base)) + c8;
-      x_s[m0 * 64u + c8 + 0u] = xp[0]; x_s[m0 * 64u + c8 + 1u] = xp[1];
-      x_s[m0 * 64u + c8 + 2u] = xp[2]; x_s[m0 * 64u + c8 + 3u] = xp[3];
-      x_s[m0 * 64u + c8 + 4u] = xp[4]; x_s[m0 * 64u + c8 + 5u] = xp[5];
-      x_s[m0 * 64u + c8 + 6u] = xp[6]; x_s[m0 * 64u + c8 + 7u] = xp[7];
+      for (uint j = 0u; j < 8u; ++j) x_s[m0 * 64u + c8 + j] = xp[j];
     } else {
-      x_s[m0 * 64u + c8 + 0u] = ushort4(0u); x_s[m0 * 64u + c8 + 1u] = ushort4(0u);
-      x_s[m0 * 64u + c8 + 2u] = ushort4(0u); x_s[m0 * 64u + c8 + 3u] = ushort4(0u);
-      x_s[m0 * 64u + c8 + 4u] = ushort4(0u); x_s[m0 * 64u + c8 + 5u] = ushort4(0u);
-      x_s[m0 * 64u + c8 + 6u] = ushort4(0u); x_s[m0 * 64u + c8 + 7u] = ushort4(0u);
+      for (uint j = 0u; j < 8u; ++j) x_s[m0 * 64u + c8 + j] = ushort4(0u);
     }
 #endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -729,8 +723,10 @@ kernel void oxil_dense_skinny_router(
     const float4 w0 = oxil_ld16x4(wp[k4 + lane], w_f16);
     const float4 w1 = oxil_ld16x4(wp[k4 + 32u + lane], w_f16);
     a_lo.x += dot(w0, oxil_ld16x4(x_s[0u * 64u + lane], x_f16)) + dot(w1, oxil_ld16x4(x_s[0u * 64u + 32u + lane], x_f16));
-#if OXIL_MCAP >= 4
+#if OXIL_MCAP >= 2
     a_lo.y += dot(w0, oxil_ld16x4(x_s[1u * 64u + lane], x_f16)) + dot(w1, oxil_ld16x4(x_s[1u * 64u + 32u + lane], x_f16));
+#endif
+#if OXIL_MCAP >= 4
     a_lo.z += dot(w0, oxil_ld16x4(x_s[2u * 64u + lane], x_f16)) + dot(w1, oxil_ld16x4(x_s[2u * 64u + 32u + lane], x_f16));
     a_lo.w += dot(w0, oxil_ld16x4(x_s[3u * 64u + lane], x_f16)) + dot(w1, oxil_ld16x4(x_s[3u * 64u + 32u + lane], x_f16));
 #endif
@@ -744,8 +740,10 @@ kernel void oxil_dense_skinny_router(
       const float4 f0 = oxil_ld16x4(wp_ex[k4 + lane], w_f16);
       const float4 f1 = oxil_ld16x4(wp_ex[k4 + 32u + lane], w_f16);
       e_lo.x += dot(f0, oxil_ld16x4(x_s[0u * 64u + lane], x_f16)) + dot(f1, oxil_ld16x4(x_s[0u * 64u + 32u + lane], x_f16));
-#if OXIL_MCAP >= 4
+#if OXIL_MCAP >= 2
       e_lo.y += dot(f0, oxil_ld16x4(x_s[1u * 64u + lane], x_f16)) + dot(f1, oxil_ld16x4(x_s[1u * 64u + 32u + lane], x_f16));
+#endif
+#if OXIL_MCAP >= 4
       e_lo.z += dot(f0, oxil_ld16x4(x_s[2u * 64u + lane], x_f16)) + dot(f1, oxil_ld16x4(x_s[2u * 64u + 32u + lane], x_f16));
       e_lo.w += dot(f0, oxil_ld16x4(x_s[3u * 64u + lane], x_f16)) + dot(f1, oxil_ld16x4(x_s[3u * 64u + 32u + lane], x_f16));
 #endif
@@ -759,11 +757,12 @@ kernel void oxil_dense_skinny_router(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const size_t ys = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
-  const size_t yb = size_t(p.y_col_off);
+  const size_t ys = size_t((p.y_stride != 0u) ? p.y_stride : p.N), yb = size_t(p.y_col_off);
   const float r0 = simd_sum(a_lo.x); if (lane == 0u && 0u < p.M) y[0u * ys + yb + size_t(row)] = oxil_st16(r0, y_f16);
-#if OXIL_MCAP >= 4
+#if OXIL_MCAP >= 2
   const float r1 = simd_sum(a_lo.y); if (lane == 0u && 1u < p.M) y[1u * ys + yb + size_t(row)] = oxil_st16(r1, y_f16);
+#endif
+#if OXIL_MCAP >= 4
   const float r2 = simd_sum(a_lo.z); if (lane == 0u && 2u < p.M) y[2u * ys + yb + size_t(row)] = oxil_st16(r2, y_f16);
   const float r3 = simd_sum(a_lo.w); if (lane == 0u && 3u < p.M) y[3u * ys + yb + size_t(row)] = oxil_st16(r3, y_f16);
 #endif
@@ -775,8 +774,10 @@ kernel void oxil_dense_skinny_router(
 #endif
   if (do_extra) {
     const float q0 = simd_sum(e_lo.x); if (lane == 0u && 0u < p.M) y[0u * ys + yb + 256u] = oxil_st16(q0, y_f16);
-#if OXIL_MCAP >= 4
+#if OXIL_MCAP >= 2
     const float q1 = simd_sum(e_lo.y); if (lane == 0u && 1u < p.M) y[1u * ys + yb + 256u] = oxil_st16(q1, y_f16);
+#endif
+#if OXIL_MCAP >= 4
     const float q2 = simd_sum(e_lo.z); if (lane == 0u && 2u < p.M) y[2u * ys + yb + 256u] = oxil_st16(q2, y_f16);
     const float q3 = simd_sum(e_lo.w); if (lane == 0u && 3u < p.M) y[3u * ys + yb + 256u] = oxil_st16(q3, y_f16);
 #endif

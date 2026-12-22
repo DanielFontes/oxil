@@ -74,6 +74,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
+    rust::Slice<const std::uint16_t> ple_emb_inline,
     std::uint64_t logits_out_buf,
     std::uint64_t logits_out_off,
     bool compute_argmax,

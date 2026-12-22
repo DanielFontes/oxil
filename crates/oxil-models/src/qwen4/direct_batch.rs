@@ -40,6 +40,27 @@ pub enum BatchLogitsMode {
     LogitsAndArgmax,
 }
 
+enum BatchPleUpfront {
+    None,
+    Inline(Vec<u16>, bool),
+    Tensor {
+        _owner: Tensor,
+        raw: RawBuf,
+        is_f16: bool,
+    },
+}
+
+impl BatchPleUpfront {
+    #[allow(clippy::type_complexity)]
+    fn as_args(&self) -> (Option<(RawBuf, bool)>, Option<(&[u16], bool)>) {
+        match self {
+            Self::None => (None, None),
+            Self::Inline(v, f16) => (None, Some((v.as_slice(), *f16))),
+            Self::Tensor { raw, is_f16, .. } => (Some((*raw, *is_f16)), None),
+        }
+    }
+}
+
 /// Output of [`Qwen4MoeModel::forward_batch_step`].
 pub struct BatchDecodeOut {
     /// Per-stream greedy argmax token IDs (`len == B` when `ArgmaxOnly` or `LogitsAndArgmax`).
@@ -125,7 +146,7 @@ impl Qwen4MoeModel {
             (None, None)
         };
         let tok_u32: Vec<u32> = tokens.iter().map(|t| t.0).collect();
-        let ple_arg = ple_holder.as_ref().map(|(_, r, f)| (*r, *f));
+        let (ple_arg, ple_inline_arg) = ple_holder.as_args();
 
         backend.sync_for_metal();
         let t3 = prof.then(std::time::Instant::now);
@@ -135,6 +156,7 @@ impl Qwen4MoeModel {
             &caches_flat,
             &tok_u32,
             ple_arg,
+            ple_inline_arg,
             logits_raw,
             compute_argmax,
             prefer_metal4_queue(),
@@ -168,20 +190,19 @@ impl Qwen4MoeModel {
         }))
     }
 
-    #[allow(clippy::type_complexity)]
     fn lookup_ple_upfront_batch(
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
         caches: &[&mut Qwen4Cache],
-    ) -> Result<Option<Option<(Tensor, RawBuf, bool)>>, ModelError> {
+    ) -> Result<Option<BatchPleUpfront>, ModelError> {
         let Some((ple_li, ple)) = self
             .layers
             .iter()
             .enumerate()
             .find_map(|(li, l)| l.ple.as_ref().map(|p| (li, p)))
         else {
-            return Ok(Some(None));
+            return Ok(Some(BatchPleUpfront::None));
         };
         let mut gdn_caches: Vec<&GdnLayerCache> = Vec::with_capacity(caches.len());
         for c in caches {
@@ -189,6 +210,11 @@ impl Qwen4MoeModel {
                 return Ok(None);
             };
             gdn_caches.push(gc);
+        }
+        if let Some((inline, is_f16)) =
+            ple.lookup_embeddings_inline_batch_direct(backend, tokens, &gdn_caches)?
+        {
+            return Ok(Some(BatchPleUpfront::Inline(inline, is_f16)));
         }
         let emb = ple.lookup_embeddings_for_batch_direct(backend, tokens, &gdn_caches)?;
         let info = backend.inspect_metal_buf(&emb)?;
@@ -198,7 +224,11 @@ impl Qwen4MoeModel {
         {
             return Ok(None);
         }
-        Ok(Some(Some((emb, info.raw, info.dtype == 1))))
+        Ok(Some(BatchPleUpfront::Tensor {
+            _owner: emb,
+            raw: info.raw,
+            is_f16: info.dtype == 1,
+        }))
     }
 
     #[cfg(test)]
@@ -298,7 +328,7 @@ impl Qwen4MoeModel {
                         };
                         if cur_cap < needed || dtype_mismatch {
                             oxil_metal::qwen4_clear_batch_residency();
-                            reserve_attention_cache_typed(
+                            let grew = reserve_attention_cache_typed(
                                 backend,
                                 c,
                                 &self.config,
@@ -322,7 +352,13 @@ impl Qwen4MoeModel {
                                     ev.push(v);
                                 }
                             }
-                            need_eval = true;
+                            if grew && c.offset >= 65_536 {
+                                ev.eval()?;
+                                ev = backend.eval_batch();
+                                backend.clear_cache();
+                            } else {
+                                need_eval = true;
+                            }
                         }
                         let cr = fa.indexer.compress_ratio;
                         let idx_dim = fa.indexer.head_dim;

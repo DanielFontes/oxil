@@ -16,6 +16,7 @@ use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hot_snap::materialize_hot_states;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
+use crate::qwen4::hypic_ops::pure_ram_hypic_cap_bytes;
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 use crate::qwen4::mtp::MtpDraftModel;
@@ -175,6 +176,8 @@ impl Qwen4MoeModel {
                         HOT_SSD_RAM_BUDGET_BYTES
                     };
                     let _ = store.evict_ram_to_budget(budget);
+                } else {
+                    let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                 }
                 materialize_hot_states(
                     backend,
@@ -305,7 +308,7 @@ impl Qwen4MoeModel {
                 if let Some((_, ms)) = mtp_ctx.as_ref() {
                     ms.materialize(backend)?;
                 }
-                if step_cap <= 512 || end % 4096 < step_cap {
+                if step_cap <= 1_024 || end % 4096 < step_cap {
                     backend.clear_cache();
                 }
             }

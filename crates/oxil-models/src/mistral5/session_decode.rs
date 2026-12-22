@@ -326,4 +326,15 @@ impl Mistral5SessionManager {
             stats,
         })
     }
+
+    pub(crate) fn capture_gdp_snapshot(&self, slot_id: u32) -> Result<Vec<u8>, ModelError> {
+        let sz = usize::try_from(self.layout.gdp_snapshot_bytes)
+            .map_err(|_| ModelError::InvalidShape("gdp snapshot size overflow".into()))?;
+        let mut buf = vec![0u8; sz];
+        self.model
+            .engine()
+            .snapshot_gdp(slot_id, &mut buf)
+            .map_err(metal_err)?;
+        Ok(buf)
+    }
 }

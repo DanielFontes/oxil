@@ -33,8 +33,8 @@ pub(super) const QUEST_LARGE_PAGE_TOPK: usize = 1_024;
 pub(super) const QUEST_EXACT_DIRECT_LIMIT: usize = 10_240;
 /// Boundary where `Quest` widens from `K512` to `K1024` (`32,768` blocks = `131,072` tokens).
 pub(super) const QUEST_MID_BLOCKS_LIMIT: usize = 32_768;
-/// Maximum blocks supported by 2-level `Quest` (`262,144` blocks = `1,048,576` tokens).
-const MAX_QUEST_BLOCKS: usize = 262_144;
+/// Maximum blocks supported by 2-level `Quest` (`524,288` blocks = `2,097,152` tokens).
+const MAX_QUEST_BLOCKS: usize = 524_288;
 
 /// Output of [`QsaIndexer`] sparse block selection.
 pub(crate) enum QsaSelection {

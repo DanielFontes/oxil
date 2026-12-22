@@ -79,6 +79,44 @@ pub(super) const fn live_step_tokens_for_working_set(
     }
 }
 
+/// Bounds a working-set micro-step size further when live macOS RAM headroom (`free + inactive +
+/// purgeable`, excluding this process) is tight, preventing MLX prefill activations (`+2..6 GiB`)
+/// from pushing 48-64 GB Macs running desktop apps over the macOS swap/compressor cliff.
+#[must_use]
+pub(super) const fn clamp_step_tokens_for_ram_headroom(
+    ws_step: usize,
+    free_headroom_bytes: u64,
+) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if free_headroom_bytes == 0 || free_headroom_bytes >= 16 * GIB {
+        ws_step
+    } else if free_headroom_bytes >= 8 * GIB {
+        if ws_step > 1024 { 1024 } else { ws_step }
+    } else if free_headroom_bytes >= 3 * GIB {
+        if ws_step > 512 { 512 } else { ws_step }
+    } else if ws_step > 256 {
+        256
+    } else {
+        ws_step
+    }
+}
+
+/// Computes a safe pure-RAM (`--no-ssd-cache`) `HypicStore` byte cap scaled to both GPU working
+/// set and live macOS free RAM headroom so multi-turn 24K-64K+ coding sessions never balloon swap.
+#[must_use]
+pub fn pure_ram_hypic_cap_bytes(ws_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+    if (ws_bytes > 0 && ws_bytes < 48 * GIB) || (headroom > 0 && headroom < 12 * GIB) {
+        512 * MIB
+    } else if headroom > 0 && headroom < 24 * GIB {
+        GIB
+    } else {
+        2 * GIB
+    }
+}
+
 pub(super) fn empty_report(total_tokens: usize) -> HypicPrefillReport {
     HypicPrefillReport {
         total_tokens,
@@ -121,7 +159,9 @@ impl Qwen4MoeModel {
         }
         let ws = backend.recommended_working_set_bytes().as_bytes();
         let has_trellis = self.layers.iter().any(|l| l.mlp.has_trellis_experts());
-        live_step_tokens_for_working_set(ws, has_trellis)
+        let ws_step = live_step_tokens_for_working_set(ws, has_trellis);
+        let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+        clamp_step_tokens_for_ram_headroom(ws_step, headroom)
     }
 
     pub(super) fn forward_hidden_capturing(
@@ -188,32 +228,71 @@ impl Qwen4MoeModel {
         self.layers.iter().position(|layer| layer.ple.is_some())
     }
 
-    pub(super) fn restore_exact_prefix(
+    /// Streams exact prefix restoration in bounded 4-chunk windows (`hydrate -> stitch -> evict`)
+    /// so 256K-500K SSD prefix hydration stays ~350 MB instead of loading 8-18 GB into RAM at once.
+    pub(super) fn restore_exact_prefix_streamed(
         &self,
         backend: &MlxBackend,
         plan: &[PlannedChunk],
+        store: &mut oxil_kv::HypicStore,
+        cache: &mut Qwen4Cache,
+        hypic_ram_budget: u64,
+    ) -> Result<(usize, usize), ModelError> {
+        let prefix_count = plan
+            .iter()
+            .take_while(|p| p.mode == oxil_kv::ChunkReuseMode::ExactPrefixBoundary)
+            .count();
+        if prefix_count == 0 {
+            return Ok((0, 0));
+        }
+        let mut hydrated = 0usize;
+        let mut restored = 0usize;
+        let mut offset = 0usize;
+        while offset < prefix_count {
+            let end = (offset + 4).min(prefix_count);
+            let win = &plan[offset..end];
+            hydrated += store.hydrate_for_plan(backend, win)?;
+            let mut win_ok = 0usize;
+            while win_ok < win.len()
+                && store.get_chunk(&win[win_ok].hash).is_some()
+                && store.get_boundary(&win[win_ok].chain_hash).is_some()
+            {
+                win_ok += 1;
+            }
+            if win_ok == 0 {
+                break;
+            }
+            let entries: Vec<(&CachedChunkEntry, Option<usize>)> = win[..win_ok]
+                .iter()
+                .filter_map(|p| store.get_chunk(&p.hash).map(|e| (e, None)))
+                .collect();
+            self.stitch_qsa_entries(backend, cache, &entries)?;
+            restored += win_ok;
+            let is_terminal = win_ok < win.len() || end == prefix_count;
+            if is_terminal {
+                self.restore_terminal_prefix_gdn(backend, &win[win_ok - 1], store, cache);
+            }
+            cache.materialize(backend)?;
+            if store.has_ssd_tier() && hydrated > 0 {
+                let _ = store.evict_ram_to_budget(hypic_ram_budget);
+            }
+            backend.clear_cache();
+            if win_ok < win.len() {
+                break;
+            }
+            offset = end;
+        }
+        Ok((restored, hydrated))
+    }
+
+    fn restore_terminal_prefix_gdn(
+        &self,
+        _backend: &MlxBackend,
+        terminal: &PlannedChunk,
         store: &oxil_kv::HypicStore,
         cache: &mut Qwen4Cache,
-    ) -> Result<usize, ModelError> {
-        let mut prefix_end = 0usize;
-        while prefix_end < plan.len()
-            && plan[prefix_end].mode == oxil_kv::ChunkReuseMode::ExactPrefixBoundary
-            && store.get_chunk(&plan[prefix_end].hash).is_some()
-            && store.get_boundary(&plan[prefix_end].chain_hash).is_some()
-        {
-            prefix_end += 1;
-        }
-        if prefix_end == 0 {
-            return Ok(0);
-        }
-
-        let entries: Vec<(&CachedChunkEntry, Option<usize>)> = plan[..prefix_end]
-            .iter()
-            .filter_map(|p| store.get_chunk(&p.hash).map(|e| (e, None)))
-            .collect();
-        self.stitch_qsa_entries(backend, cache, &entries)?;
-
-        if let Some(snap) = store.get_boundary(&plan[prefix_end - 1].chain_hash) {
+    ) {
+        if let Some(snap) = store.get_boundary(&terminal.chain_hash) {
             let term_entry = store.get_chunk(&snap.terminal_chunk_hash);
             let ple_idx = self.ple_layer_index();
             let mut g_idx = 0usize;
@@ -245,6 +324,33 @@ impl Qwen4MoeModel {
                 }
             }
         }
+    }
+
+    pub(super) fn restore_exact_prefix(
+        &self,
+        backend: &MlxBackend,
+        plan: &[PlannedChunk],
+        store: &oxil_kv::HypicStore,
+        cache: &mut Qwen4Cache,
+    ) -> Result<usize, ModelError> {
+        let mut prefix_end = 0usize;
+        while prefix_end < plan.len()
+            && plan[prefix_end].mode == oxil_kv::ChunkReuseMode::ExactPrefixBoundary
+            && store.get_chunk(&plan[prefix_end].hash).is_some()
+            && store.get_boundary(&plan[prefix_end].chain_hash).is_some()
+        {
+            prefix_end += 1;
+        }
+        if prefix_end == 0 {
+            return Ok(0);
+        }
+
+        let entries: Vec<(&CachedChunkEntry, Option<usize>)> = plan[..prefix_end]
+            .iter()
+            .filter_map(|p| store.get_chunk(&p.hash).map(|e| (e, None)))
+            .collect();
+        self.stitch_qsa_entries(backend, cache, &entries)?;
+        self.restore_terminal_prefix_gdn(backend, &plan[prefix_end - 1], store, cache);
         Ok(prefix_end)
     }
 
@@ -463,7 +569,7 @@ impl Qwen4MoeModel {
             let (h, _) = self.forward_hidden(backend, &tokens[offset..end], cache, 0)?;
             if end < tokens.len() {
                 backend.eval(&h)?;
-                if step_cap <= 512 {
+                if step_cap <= 1_024 {
                     cache.materialize(backend)?;
                     backend.clear_cache();
                 }
@@ -477,7 +583,7 @@ impl Qwen4MoeModel {
 
 #[cfg(test)]
 mod tests {
-    use super::live_step_tokens_for_working_set;
+    use super::{clamp_step_tokens_for_ram_headroom, live_step_tokens_for_working_set};
 
     #[test]
     fn ram_aware_prefill_step_caps_tight_macs_without_slowing_48gb_plus() {
@@ -489,5 +595,11 @@ mod tests {
         assert_eq!(live_step_tokens_for_working_set(32 * GIB, true), 2048);
         assert_eq!(live_step_tokens_for_working_set(48 * GIB, true), 2048);
         assert_eq!(live_step_tokens_for_working_set(0, true), 2048);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 0), 2048);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 24 * GIB), 2048);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 12 * GIB), 1024);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 5 * GIB), 512);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 2 * GIB), 256);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(512, 12 * GIB), 512);
     }
 }

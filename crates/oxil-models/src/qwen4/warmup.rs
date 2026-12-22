@@ -264,9 +264,13 @@ impl Qwen4MoeModel {
         }
         // Single-token L=1 direct path warmup.
         let _ = self.try_forward_decode_one_direct(backend, TokenId(1), &mut dc, false)?;
-        // Pre-compile sparse QSA selection & attention PSOs (`> 2K` contexts) and persist the
-        // binary archive so the first long-context cold decode never stalls on Metal JIT.
+        // Pre-compile sparse QSA selection & attention PSOs (`> 2K` contexts) + long-ctx split-K
+        // DFlash2 ring attention PSOs (`>= 256` tokens) and persist the binary archive so the first
+        // long-context cold decode never stalls on Metal JIT.
         oxil_backend::oxil_metal::qwen4_warmup_sparse(act_is_f16);
+        if dflash.is_some() {
+            oxil_backend::oxil_metal::dflash_warmup_long_ctx();
+        }
         if let Some((df, ring)) = dflash.zip(df_ring.as_mut())
             && df.resolve_direct_plan(self, backend)?.is_some()
         {
@@ -406,11 +410,12 @@ impl Qwen4MoeModel {
         let logits2 = self.lm_head.forward(backend, &m2_a)?;
         let mut mtp_cache = mtp.new_cache(kv_mode);
         reserve_attention_cache(backend, &mut mtp_cache, &self.config, WARMUP_KV_CAP)?;
-        let h_pre = self.embed_and_tile(backend, &[TokenId(1); 15])?;
+        let mtp_pre_toks = [TokenId(1); WARMUP_PREFILL_LEN];
+        let h_pre = self.embed_and_tile(backend, &mtp_pre_toks)?;
         let mtp_pre = mtp.forward_hidden_step(
             backend,
             &h_pre,
-            &[TokenId(1); 15],
+            &mtp_pre_toks,
             &self.embed_tokens,
             &mut mtp_cache,
         )?;
@@ -456,7 +461,9 @@ impl Qwen4MoeModel {
 
         let tap_w = i32::try_from(dflash.config().target_layer_ids.len() * self.config.hidden_size)
             .map_err(|_| ModelError::InvalidShape("DFlash2 tap width overflows i32".into()))?;
-        let taps_f32 = backend.zeros_f32(&[1, 16, tap_w])?;
+        let pre_len = i32::try_from(WARMUP_PREFILL_LEN)
+            .map_err(|_| ModelError::InvalidShape("warmup prefill len overflows i32".into()))?;
+        let taps_f32 = backend.zeros_f32(&[1, pre_len, tap_w])?;
         let taps_bf = backend.cast_bf16(&taps_f32)?;
         let mut ring = dflash.new_ring();
         dflash.append_context_hidden(backend, &taps_bf, &mut ring)?;

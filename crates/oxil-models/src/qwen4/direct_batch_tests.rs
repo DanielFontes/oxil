@@ -326,6 +326,7 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
         &[1, 2],
         None,
         None,
+        None,
         true,
         true,
     );
@@ -335,6 +336,7 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
         &[99, 100],
         &dup_descs,
         &[1, 2],
+        None,
         None,
         None,
         true,

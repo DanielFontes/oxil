@@ -74,6 +74,19 @@ impl PrefillRun {
     }
 }
 
+fn pure_ram_hypic_cap_bytes(ws_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+    if (ws_bytes > 0 && ws_bytes < 48 * GIB) || (headroom > 0 && headroom < 12 * GIB) {
+        512 * MIB
+    } else if headroom > 0 && headroom < 24 * GIB {
+        GIB
+    } else {
+        2 * GIB
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn run_adaptive_prefill(
     backend: &MlxBackend,
@@ -188,15 +201,15 @@ pub(crate) fn run_adaptive_prefill(
             mtp,
             dflash,
             |st| {
-                const PURE_RAM_HYPIC_CAP: u64 = 2 * 1024 * 1024 * 1024;
-                if !st.has_ssd_tier() && st.total_bytes() > PURE_RAM_HYPIC_CAP {
-                    let _ = st.evict_pure_ram_to_budget(PURE_RAM_HYPIC_CAP);
+                let ws = backend.recommended_working_set_bytes().as_bytes();
+                let pure_cap = pure_ram_hypic_cap_bytes(ws);
+                if !st.has_ssd_tier() && st.total_bytes() > pure_cap {
+                    let _ = st.evict_pure_ram_to_budget(pure_cap);
                     backend.clear_cache();
                 }
                 let gpu = backend.memory_stats().active;
                 gpu_active_bytes.store(gpu.as_bytes(), Ordering::Relaxed);
                 let phys = current_phys_footprint();
-                let ws = backend.recommended_working_set_bytes().as_bytes();
                 let res_soft = (ws / 100)
                     .saturating_mul(85)
                     .max(base_gpu_bytes.saturating_add(2 * 1024 * 1024 * 1024));
@@ -244,6 +257,13 @@ pub(crate) fn run_adaptive_prefill(
             }
             other => EngineError::Model(other),
         })?;
+    if !store.has_ssd_tier() {
+        let pure_cap = pure_ram_hypic_cap_bytes(backend.recommended_working_set_bytes().as_bytes());
+        if store.total_bytes() > pure_cap {
+            let _ = store.evict_pure_ram_to_budget(pure_cap);
+            backend.clear_cache();
+        }
+    }
     let cache_mode = if preserve_existing_hot {
         "parked_side"
     } else if prefill.report.stitched_tokens > 0 {

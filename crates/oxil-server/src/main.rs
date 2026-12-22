@@ -385,11 +385,11 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let (engine, mlx_version) = if cli.no_load {
         let backend = MlxBackend::new()?;
-        info!(gpu = %backend.gpu_capabilities().summary_line(), "Metal Direct runtime initialized");
+        log_metal_runtime_caps(&backend);
         (None, backend.version())
     } else {
         let backend_probe = MlxBackend::new()?;
-        info!(gpu = %backend_probe.gpu_capabilities().summary_line(), "Metal Direct runtime initialized");
+        log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
         let (ckpt_dir, is_direct_fitq) = oxil_models::split_fitq_file_path(&ckpt);
         let ckpt_is_fitq = is_direct_fitq || has_fitq_file(ckpt_dir);
@@ -532,6 +532,25 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         })
         .await?;
     Ok(())
+}
+
+/// Logs authoritative `oxil-metal` and `oxil-backend` capabilities at startup and warns loudly
+/// if the two NAX/MPP probes ever disagree (prevents silent M5/M6 NAX fallback).
+fn log_metal_runtime_caps(backend: &MlxBackend) {
+    let direct_caps = oxil_backend::oxil_metal::probe_caps();
+    let backend_caps = backend.gpu_capabilities();
+    info!(
+        gpu = %direct_caps.summary_line(),
+        mlx_nax = backend_caps.has_mlx_nax,
+        "Metal Direct runtime initialized"
+    );
+    if direct_caps.apple_family >= 10 && backend_caps.has_metal4_mpp != direct_caps.has_metal4_nax {
+        warn!(
+            oxil_metal_nax = direct_caps.has_metal4_nax,
+            oxil_backend_mpp = backend_caps.has_metal4_mpp,
+            "oxil-metal and oxil-backend Metal 4 NAX probes disagreed; check stderr for compiler diagnostics"
+        );
+    }
 }
 
 /// Sums top-level `.safetensors` sizes in `dir` for pre-flight RAM headroom checks.

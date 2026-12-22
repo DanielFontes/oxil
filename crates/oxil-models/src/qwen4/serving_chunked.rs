@@ -17,7 +17,7 @@ use crate::qwen4::cache_tq4::KvQuantMode;
 use crate::qwen4::hypic_gdn_stream::{
     RecordProfiler, StreamGdnLayerAcc, finish_stream_gdn, init_stream_gdn, step_stream_gdn,
 };
-use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report};
+use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report, pure_ram_hypic_cap_bytes};
 use crate::qwen4::hypic_probe::{
     compress_qsa_layers, extract_ple_state, finalize_prefix_only_gdn, push_qsa_eval,
 };
@@ -140,31 +140,22 @@ impl ChunkedPrefillDriver {
             });
         }
 
-        let t_hyd = Instant::now();
-        let ssd_hydrated_chunks = if prefix_count > 0 {
-            store.hydrate_for_plan(backend, &plan[..prefix_count])?
-        } else {
-            0
-        };
-        let ssd_hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
-
         let planned_tokens: usize = chunks.iter().map(Vec::len).sum();
         let reserve_tokens = planned_tokens + max_tokens.min(BATCH_PRE_RESERVE_OUTPUT_CAP);
         let mut cache = model.new_cache_reserved(backend, kv_mode, reserve_tokens)?;
-        let prefix_end = if prefix_count > 0 {
-            let end =
-                model.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?;
-            if end > 0 {
-                cache.materialize(backend)?;
-                if store.has_ssd_tier() && ssd_hydrated_chunks > 0 {
-                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
-                }
-                backend.clear_cache();
-            }
-            end
+        let t_hyd = Instant::now();
+        let (prefix_end, ssd_hydrated_chunks) = if prefix_count > 0 {
+            model.restore_exact_prefix_streamed(
+                backend,
+                &plan[..prefix_count],
+                store,
+                &mut cache,
+                256 * 1024 * 1024,
+            )?
         } else {
-            0
+            (0, 0)
         };
+        let ssd_hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
         let reused_tokens: usize = chunks[..prefix_end].iter().map(Vec::len).sum();
         let mut report = empty_report(planned_tokens);
         report.prefix_reused_tokens = reused_tokens;
@@ -424,7 +415,10 @@ impl ChunkedPrefillDriver {
                 let allow_ram_only = store.has_ssd_tier()
                     || !tight_ws
                     || running_tokens.saturating_add(chunk_tokens.len() - sub_offset) <= 4_096;
+                let worth_hypic_ram =
+                    store.has_ssd_tier() || chunk_idx == 0 || chunk_tokens.len() >= 128;
                 let should_cache = allow_ram_only
+                    && worth_hypic_ram
                     && (!is_last
                         || (self.chunks.len() > 1
                             && chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS)
@@ -547,9 +541,12 @@ impl ChunkedPrefillDriver {
                         ssd_recorded_chunks += 1;
                         if store.has_ssd_tier() {
                             let _ = store.evict_ram_to_budget(hypic_ram_budget);
+                        } else {
+                            let _ =
+                                store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                         }
                     }
-                    if tight_ws {
+                    if tight_ws || step_cap <= 1_024 {
                         backend.clear_cache();
                     }
                     chunk_idx += 1;
@@ -561,8 +558,10 @@ impl ChunkedPrefillDriver {
                     cache.materialize(backend)?;
                     if store.has_ssd_tier() {
                         let _ = store.evict_ram_to_budget(hypic_ram_budget);
+                    } else {
+                        let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                     }
-                    if report.recomputed_tokens >= 1_024 {
+                    if report.recomputed_tokens >= 1_024 || step_cap <= 1_024 {
                         backend.clear_cache();
                     }
                     let logits = finish_last_logits(model, backend, &hidden)?;
@@ -582,7 +581,7 @@ impl ChunkedPrefillDriver {
                     }));
                 }
 
-                if tight_ws || (sub_idx > 0 && sub_idx.is_multiple_of(8)) {
+                if tight_ws || step_cap <= 1_024 || (sub_idx > 0 && sub_idx.is_multiple_of(4)) {
                     backend.clear_cache();
                 }
                 self.state = DriverState::Streaming {

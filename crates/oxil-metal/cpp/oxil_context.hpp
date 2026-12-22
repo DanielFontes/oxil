@@ -16,6 +16,21 @@
 
 namespace oxil::metal {
 
+// Shared 7-line Metal 4.0 MPP `matmul2d` probe compiled at runtime on Apple10+ and in CI tests on
+// macOS 26.2+ (`ushort(0)` disambiguates `is_valid_element(thread_index_type)` from pointer
+// overload introduced in macOS 27.3 / Metal compiler 32023.928+).
+inline constexpr const char* kNaxProbeSource =
+    "#include <metal_stdlib>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace metal; using namespace mpp::tensor_ops;\n"
+    "kernel void oxil_nax_probe(device half* a [[buffer(0)]], device half* b [[buffer(1)]], device float* c [[buffer(2)]]) {\n"
+    "  auto ta = tensor(a, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
+    "  auto tb = tensor(b, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
+    "  constexpr auto d = matmul2d_descriptor(16,16,16,false,true,false,matmul2d_descriptor::mode::multiply);\n"
+    "  matmul2d<d, execution_simdgroups<1>> op; auto acc = op.template get_destination_cooperative_tensor<decltype(ta),decltype(tb),float>();\n"
+    "  op.run(ta, tb, acc); if (acc.is_valid_element(ushort(0))) c[0] = acc[ushort(0)];\n"
+    "}\n";
+
 struct GpuCaps {
   std::string device_name;
   std::uint32_t apple_family = 0;
@@ -45,8 +60,10 @@ class OxilContext {
   id<MTL4CommandQueue> queue_m4() const noexcept API_AVAILABLE(macos(26.0)) { return queue_m4_; }
 #endif
   const GpuCaps& caps() const noexcept { return caps_; }
-  // Live macOS available (free + inactive + purgeable) RAM in bytes (0 if unavailable).
+  // Live macOS available (free + inactive + purgeable + self_fp) RAM in bytes (0 if unavailable).
   static std::uint64_t avail_ram_bytes() noexcept;
+  // Live macOS remaining RAM headroom EXCLUDING this process's footprint (0 if unavailable).
+  static std::uint64_t free_ram_headroom_bytes() noexcept;
 
   // Fast lock-checked cache lookup without building shader source.
   id<MTLComputePipelineState> find_pipeline(const std::string& cache_key) const;

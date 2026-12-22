@@ -124,7 +124,7 @@ OxilContext& OxilContext::instance() {
   return *ctx;
 }
 
-std::uint64_t OxilContext::avail_ram_bytes() noexcept {
+std::uint64_t OxilContext::free_ram_headroom_bytes() noexcept {
   std::uint64_t total_ram = 0ULL;
   std::size_t sz = sizeof(total_ram);
   if (sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0) != 0 || total_ram == 0ULL) {
@@ -145,7 +145,16 @@ std::uint64_t OxilContext::avail_ram_bytes() noexcept {
   const std::uint64_t unavail =
       (std::uint64_t(vm.wire_count) + std::uint64_t(vm.compressor_page_count) + non_purge_anon) *
       std::uint64_t(page_sz);
-  std::uint64_t avail = (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+  return (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+}
+
+std::uint64_t OxilContext::avail_ram_bytes() noexcept {
+  std::uint64_t total_ram = 0ULL;
+  std::size_t sz = sizeof(total_ram);
+  if (sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0) != 0 || total_ram == 0ULL) {
+    return 0ULL;
+  }
+  std::uint64_t avail = free_ram_headroom_bytes();
   // Add back this process's own anonymous footprint so already-loaded MLX/owned weights are
   // never double-subtracted when `OxilContext::instance()` initializes after model load!
   rusage_info_v4 ru{};
@@ -184,25 +193,23 @@ OxilContext::OxilContext() {
       if (allow_nax && caps_.apple_family >= 10 && caps_.has_metal4_queue) {
         if (@available(macOS 26.2, *)) {
           // Tiny 7-line NAX probe (~10ms vs ~400ms full qgemm compile) to verify MPP matmul2d.
-          static constexpr const char* kNaxProbeSrc =
-              "#include <metal_stdlib>\n"
-              "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-              "using namespace metal; using namespace mpp::tensor_ops;\n"
-              "kernel void oxil_nax_probe(device half* a [[buffer(0)]], device half* b [[buffer(1)]], device float* c [[buffer(2)]]) {\n"
-              "  auto ta = tensor(a, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
-              "  auto tb = tensor(b, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
-              "  constexpr auto d = matmul2d_descriptor(16,16,16,false,true,false,matmul2d_descriptor::mode::multiply);\n"
-              "  matmul2d<d, execution_simdgroups<1>> op; auto acc = op.template get_destination_cooperative_tensor<decltype(ta),decltype(tb),float>();\n"
-              "  op.run(ta, tb, acc); if (acc.is_valid_element(0)) c[0] = acc[0];\n"
-              "}\n";
           MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];
           probe_opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
           NSError* perr = nil;
-          NSString* psrc = [NSString stringWithUTF8String:kNaxProbeSrc];
+          NSString* psrc = [NSString stringWithUTF8String:kNaxProbeSource];
           id<MTLLibrary> plib = [device_ newLibraryWithSource:psrc options:probe_opts error:&perr];
           id<MTLFunction> pfn = plib ? [plib newFunctionWithName:@"oxil_nax_probe"] : nil;
           id<MTLComputePipelineState> ppso = pfn ? [device_ newComputePipelineStateWithFunction:pfn error:&perr] : nil;
           caps_.has_metal4_nax = (ppso != nil);
+          if (!caps_.has_metal4_nax) {
+            const std::string detail = perr ? ns_to_std(perr.localizedDescription) : "unknown error";
+            std::fprintf(
+                stderr,
+                "[oxil-metal] warn: Metal 4.0 NAX probe failed on %s (Apple%u, macOS %u.%u.%u); "
+                "falling back to non-NAX Metal 4: %s\n",
+                caps_.device_name.c_str(), caps_.apple_family,
+                caps_.os_major, caps_.os_minor, caps_.os_patch, detail.c_str());
+          }
         }
       }
     }
@@ -230,7 +237,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v022r7_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v023r1_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -667,6 +674,10 @@ void OxilContext::ensure_weight_residency_m4() {
     weight_m4_ready_.store(true, std::memory_order_release);
   }
 #endif
+}
+
+std::uint64_t oxil_metal_free_ram_headroom_bytes() {
+  return OxilContext::free_ram_headroom_bytes();
 }
 
 }  // namespace oxil::metal

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -64,6 +65,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
+    rust::Slice<const std::uint16_t> ple_emb_inline,
     std::uint64_t logits_out_buf,
     std::uint64_t logits_out_off,
     bool compute_argmax,
@@ -132,6 +134,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     scan_parts(plan.final_hc.down_proj);
     scan_lin(plan.final_hc.up_proj);
 
+    const bool has_ple_input = (ple_emb_buf != 0ULL) || !ple_emb_inline.empty();
     for (std::uint32_t li = 0u; li < n_layers; ++li) {
       const auto& ly = plan.layers[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);
@@ -174,7 +177,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
       std::uint64_t layer_scores = 0ULL;
       for (std::uint32_t b = 0u; b < B; ++b) {
         const auto& lc = caches_flat[static_cast<std::size_t>(b) * n_layers + li];
-        if (ly.ple.present && ple_emb_buf != 0ULL && lc.ple_conv_buf == 0ULL) {
+        if (ly.ple.present && has_ple_input && lc.ple_conv_buf == 0ULL) {
           throw std::invalid_argument("oxil_metal_qwen4_forward_batch_step missing PLE conv cache");
         }
         if (ly.is_full_attn) {
@@ -199,7 +202,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
         }
         for (std::uint32_t a = 0u; a < b; ++a) {
           const auto& la = caches_flat[static_cast<std::size_t>(a) * n_layers + li];
-          bool alias = (ly.ple.present && ple_emb_buf != 0ULL &&
+          bool alias = (ly.ple.present && has_ple_input &&
                         same_mut_ref(la.ple_conv_buf, la.ple_conv_off, lc.ple_conv_buf, lc.ple_conv_off));
           if (!ly.is_full_attn) {
             alias = alias ||
@@ -269,10 +272,23 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
         max_qsa_scores_bytes + dense_lm_bytes + lm_tile_bytes +
         fitq_xrot_bytes + fitq_part_bytes + fitq_moe_bytes +
         qsa_part_bytes + batch_act_bytes + 16ULL * 1024ULL * 1024ULL;
-    OxilArena& arena = rt.ensure_arena(priv_need, 64ULL * 1024ULL);
+    const std::uint64_t inline_ple_bytes = static_cast<std::uint64_t>(ple_emb_inline.size()) * 2ULL;
+    const std::uint64_t shared_need =
+        std::max<std::uint64_t>(64ULL * 1024ULL, 256ULL + ((inline_ple_bytes + 255ULL) & ~255ULL));
+    OxilArena& arena = rt.ensure_arena(priv_need, shared_need);
     rt.ensure_plan_pinned(plan);
 
     const BufRef argmax_shared = arena.shared_ref(0ULL, 256ULL);
+    std::uint64_t eff_ple_buf = ple_emb_buf;
+    std::uint64_t eff_ple_off = ple_emb_off;
+    std::uint64_t step_ple_buf = ple_emb_buf;
+    if (eff_ple_buf == 0ULL && inline_ple_bytes > 0ULL) {
+      std::memcpy(arena.shared_ptr(256ULL), ple_emb_inline.data(), static_cast<std::size_t>(inline_ple_bytes));
+      const BufRef ple_sh = arena.shared_ref(256ULL, inline_ple_bytes);
+      eff_ple_buf = ple_sh.mtl_buf;
+      eff_ple_off = ple_sh.offset;
+      step_ple_buf = 0ULL;
+    }
     const BufRef hyper_a = arena.alloc_scratch(static_cast<std::uint64_t>(B) * HC * H * 2ULL);
     const BufRef hyper_b = arena.alloc_scratch(static_cast<std::uint64_t>(B) * HC * H * 2ULL);
 
@@ -414,7 +430,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
       }
       std::vector<id<MTLBuffer>> step_bufs;
       step_bufs.reserve(2u);
-      push_raw(step_bufs, ple_emb_buf);
+      push_raw(step_bufs, step_ple_buf);
       push_raw(step_bufs, logits_out_buf);
       rt.batch_res.attach(
           (kick_end > 0u) ? kick_stream : body_stream,
@@ -437,10 +453,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
       }
       const auto& ly = plan.layers[li];
 
-      if (ly.ple.present && ple_emb_buf != 0ULL) {
+      if (ly.ple.present && eff_ple_buf != 0ULL) {
         encode_q4_ple_block_batch(
             *cur_s, arena, plan, ly, caches_flat, B, n_layers, li, sc,
-            cur_hyper, alt_hyper, has_pending, ple_emb_buf, ple_emb_off, ple_emb_is_f16);
+            cur_hyper, alt_hyper, has_pending, eff_ple_buf, eff_ple_off, ple_emb_is_f16);
       }
 
       encode_q4_hc_block(

@@ -90,6 +90,27 @@ pub struct MetalCaps {
     pub tier: GpuTier,
 }
 
+impl MetalCaps {
+    /// Formats a concise one-line Direct Metal runtime summary matching `/health`'s NAX truth.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} (Apple{}, {} GPU cores, macOS {}.{}.{}, tier={}, m4_q={}, m4_nax={}, residency={}, archive={})",
+            self.device_name,
+            self.apple_family,
+            self.gpu_cores,
+            self.os_major,
+            self.os_minor,
+            self.os_patch,
+            self.tier.as_str(),
+            self.has_metal4_queue,
+            self.has_metal4_nax,
+            self.has_residency_set,
+            self.binary_archive_active,
+        )
+    }
+}
+
 /// Zero-copy raw Metal buffer handle + byte offset (guaranteed pinned by caller until completion).
 #[derive(Debug, Clone, Copy)]
 pub struct RawBuf {
@@ -136,6 +157,12 @@ pub fn probe_caps() -> MetalCaps {
     }
 }
 
+/// Live macOS remaining RAM headroom (free + inactive + purgeable, excluding this process).
+#[must_use]
+pub fn free_ram_headroom_bytes() -> u64 {
+    ffi::raw::oxil_metal_free_ram_headroom_bytes()
+}
+
 /// Compiles core pipelines and flushes the persistent `MTLBinaryArchive`.
 #[must_use]
 pub fn selftest() -> bool {
@@ -151,6 +178,11 @@ pub fn qwen4_selftest() -> bool {
 /// Pre-compiles sparse QSA selection & attention PSOs for `act_is_f16` and flushes the binary archive.
 pub fn qwen4_warmup_sparse(act_is_f16: bool) {
     ffi::raw::oxil_metal_qwen4_warmup_sparse(act_is_f16);
+}
+
+/// Pre-compiles split-K long-context DFlash2 ring attention PSOs (`ctx_len >= 256`).
+pub fn dflash_warmup_long_ctx() {
+    ffi::raw::oxil_metal_dflash_warmup_long_ctx();
 }
 
 /// Registers an externally pinned `MTLBuffer` (or its parent `MTLHeap`) in the weight residency set.
@@ -402,11 +434,16 @@ pub fn qwen4_forward_batch_step(
     caches_flat: &[Qwen4LayerCacheDesc],
     tok_ids: &[u32],
     ple_emb: Option<(RawBuf, bool)>,
+    ple_inline: Option<(&[u16], bool)>,
     logits_out: Option<RawBuf>,
     compute_argmax: bool,
     prefer_metal4: bool,
 ) -> Result<Qwen4StepOut, MetalError> {
-    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (pe_b, pe_o, pe_f16, pe_in) = match (ple_emb, ple_inline) {
+        (Some((r, f)), _) => (r.mtl_buf, r.offset, f, &[][..]),
+        (None, Some((s, f))) => (0, 0, f, s),
+        (None, None) => (0, 0, false, &[][..]),
+    };
     let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_forward_batch_step(
         plan,
@@ -416,6 +453,7 @@ pub fn qwen4_forward_batch_step(
         pe_b,
         pe_o,
         pe_f16,
+        pe_in,
         lg_b,
         lg_o,
         compute_argmax,

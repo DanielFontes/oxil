@@ -186,6 +186,12 @@ void UnivEngineImpl::run_batch_forward(
       stream->barrier();
     }
 
+    std::uint32_t max_kv_pos_batch = 0u;
+    for (std::uint32_t r = 0u; r < B; ++r) max_kv_pos_batch = std::max(max_kv_pos_batch, bslots[r]->kv_pos);
+    const std::uint64_t batch_kv_work = static_cast<std::uint64_t>(B) * max_kv_pos_batch;
+    const std::uint32_t batch_cb_mask =
+        (batch_kv_work >= 2097152ULL) ? 3u : ((batch_kv_work >= 524288ULL) ? 7u : 0xFFFFFFFFu);
+
     std::uint32_t row_splits[kUnivMaxBatchSlots];
     for (std::uint32_t li = 0u; li < num_layers; ++li) {
       const auto& ly = layers[li];
@@ -398,6 +404,12 @@ void UnivEngineImpl::run_batch_forward(
         stream->barrier();
       }
       std::swap(cur_h, tmp_h);
+      if (batch_cb_mask != 0xFFFFFFFFu && (li + 1u) < num_layers &&
+          ((li + 1u) & batch_cb_mask) == 0u) {
+        stream->commit_and_wait();
+        stream->begin();
+        attach_residency_slots(bslots, B, false);
+      }
     }
 
     // 3. Batched lm_head (fused GPU argmax or full [B, V] FP32 logits with softcap).

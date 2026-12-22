@@ -130,6 +130,51 @@ impl UnivSessionManager {
         }
     }
 
+    /// Estimates exact Metal KV bytes needed for one Universal slot at capacity `cap` tokens.
+    #[must_use]
+    pub fn est_slot_kv_bytes(&self, cap: usize) -> u64 {
+        let cfg = &self.model.config;
+        let row_b = if self.model.kv_mode_label() == "tq4" {
+            // TQ4: 4-bit codes + FP16 scale/bias per 32-group (`head_dim/2 + head_dim/32*4`).
+            (cfg.head_dim / 2 + (cfg.head_dim / 32) * 4) * cfg.num_kv_heads * 2
+        } else {
+            cfg.head_dim * cfg.num_kv_heads * 4
+        } as u64;
+        let total_tok_layers: u64 = cfg
+            .layer_schedule
+            .iter()
+            .map(|s| {
+                if s.is_sliding && s.sliding_window > 0 {
+                    (s.sliding_window as usize).min(cap) as u64
+                } else {
+                    cap as u64
+                }
+            })
+            .sum();
+        total_tok_layers.saturating_mul(row_b)
+    }
+
+    /// Evicts idle pooled slots to free RAM before admitting a large concurrent batch stream.
+    pub fn evict_idle_for_headroom(&self, need_bytes: u64) {
+        let Ok(mut st) = self.pool.lock() else {
+            return;
+        };
+        let eng = self.model.engine();
+        let mut freed = 0u64;
+        while freed < need_bytes && !st.hot_slots.is_empty() {
+            let victim = st
+                .hot_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used_tick)
+                .map_or(0, |(i, _)| i);
+            let evicted = st.hot_slots.remove(victim);
+            freed = freed.saturating_add(eng.slot_mem_bytes(evicted.slot_id).unwrap_or(0));
+            let _ = eng.slot_destroy(evicted.slot_id);
+        }
+        self.refresh_stats(&st);
+    }
+
     fn refresh_stats(&self, st: &UnivPoolState) {
         self.hot_slot_count
             .store(st.hot_slots.len(), Ordering::Release);
@@ -293,6 +338,7 @@ impl UnivSessionManager {
                 matched_len,
             } => {
                 let src_id = st.hot_slots[src_slot_idx].slot_id;
+                self.evict_if_over_budget(&mut st, Some(src_id));
                 let init_cap = u32::try_from(prompt_ids.len() + 512)
                     .unwrap_or(1_048_576)
                     .clamp(512, 1_048_576);
@@ -321,6 +367,7 @@ impl UnivSessionManager {
                 Ok((sid, 0, UnivCacheMode::ParkedSide, true))
             }
             UnivRoutePlan::Cold => {
+                self.evict_if_over_budget(&mut st, None);
                 let init_cap = u32::try_from(prompt_ids.len() + 512)
                     .unwrap_or(1_048_576)
                     .clamp(512, 1_048_576);
@@ -533,9 +580,13 @@ impl UnivSessionManager {
             return Err(ModelError::InvalidShape("empty prompt_ids".into()));
         }
         let t0 = Instant::now();
+        {
+            let mut st = self.pool.lock().map_err(|_| lock_err())?;
+            self.evict_if_over_budget(&mut st, None);
+        }
         let init_cap = u32::try_from(prompt_ids.len() + 256)
-            .unwrap_or(524_288)
-            .clamp(512, 524_288);
+            .unwrap_or(1_048_576)
+            .clamp(512, 1_048_576);
         let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, false)?;
 
         // Search BOTH persistent hot_slots AND active batch slots for the longest safe prefix.

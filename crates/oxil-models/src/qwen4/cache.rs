@@ -202,6 +202,43 @@ impl AttentionLayerCache {
         Ok(Some(aligned))
     }
 
+    /// Bounded stride growth for pooled QSA index blocks (avoids 1-2 GB doubling spikes at 500K-1M).
+    pub(super) fn next_pooled_block_cap(cur: usize, min_blks: usize) -> usize {
+        let step = match cur {
+            32_768.. => 16_384,
+            8_192.. => 8_192,
+            _ => cur.max(1024),
+        };
+        min_blks
+            .max(cur.saturating_add(step))
+            .next_multiple_of(1024)
+    }
+
+    /// Evaluates only this layer's active KV storage slabs and releases old slabs immediately.
+    pub(super) fn eval_kv_buffers(&self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let mut ev = backend.eval_batch();
+        if self.kv_mode == KvQuantMode::TurboQuant4 {
+            if let Some(kt) = self.k_tq4.as_ref() {
+                ev.push(&kt.codes);
+                ev.push(&kt.scales);
+            }
+            if let Some(vt) = self.v_tq4.as_ref() {
+                ev.push(&vt.codes);
+                ev.push(&vt.scales);
+            }
+        } else {
+            if let Some(k) = self.keys.as_ref() {
+                ev.push(k);
+            }
+            if let Some(v) = self.values.as_ref() {
+                ev.push(v);
+            }
+        }
+        ev.eval()?;
+        backend.clear_cache();
+        Ok(())
+    }
+
     /// Appends newly pooled QSA block keys `[B, 1, new_blocks, D]` in-place and returns the active view.
     pub fn append_pooled_index_keys(
         &mut self,

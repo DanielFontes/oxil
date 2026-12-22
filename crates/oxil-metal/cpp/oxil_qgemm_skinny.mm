@@ -197,7 +197,8 @@ void encode_dense_skinny_router(
     const BufRef& w,
     const BufRef& y,
     const QgemmParams& params) {
-  const std::uint32_t m_cap = (params.M == 1u) ? 1u : ((params.M <= 4u) ? 4u : 8u);
+  const std::uint32_t m_cap =
+      (params.M == 1u) ? 1u : ((params.M == 2u) ? 2u : ((params.M <= 4u) ? 4u : 8u));
   id<MTLComputePipelineState> pso = get_dense_router_pso(m_cap);
   stream.set_pipeline(pso);
   stream.set_buffer(x, 0);
@@ -214,6 +215,8 @@ bool oxil_metal_skinny_selftest() {
   if (!get_skinny_qgemm_pso("oxil_qgemm_skinny_m", 8u, 64u, 8u, 128u, 2u)) return false;
   if (!get_skinny_qgemm_pso("oxil_lm_head_argmax_skinny_stage1", 4u, 64u, 8u, 128u, 2u)) return false;
   if (!get_dense_router_pso(1u)) return false;
+  if (!get_dense_router_pso(2u)) return false;
+  if (!get_dense_router_pso(4u)) return false;
   if (!get_dense_router_pso(8u)) return false;
   return true;
 }
@@ -238,6 +241,8 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   auto& ctx = OxilContext::instance();
   (void)get_qgemm_pso("oxil_prescale_x", 4, 64);
   if (bits == 0u) {
+    (void)get_dense_router_pso(1u);
+    (void)get_dense_router_pso(2u);
     (void)get_qgemm_pso("oxil_dense_bf16_qmv_l12", 4, 64);
     (void)get_qgemm_pso("oxil_dense_bf16_mma_fast", 4, 64);
     (void)get_qgemm_pso("oxil_dense_bf16_mma_wn4", 4, 64);

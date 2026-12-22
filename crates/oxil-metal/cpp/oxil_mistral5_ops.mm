@@ -150,7 +150,7 @@ void m5_ensure_exact_scratch(
     const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
     const std::size_t t_cap = (max_t >= T)
         ? std::size_t(T)
-        : std::max<std::size_t>(64u, std::min<std::size_t>(T, max_t & ~std::size_t(15u)));
+        : std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u)));
     const std::size_t sc_need =
         ((t_cap * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
     const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
@@ -430,7 +430,7 @@ void m5_encode_dsa_core(
     const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
     const std::uint32_t t_step = (max_t >= T)
         ? T
-        : static_cast<std::uint32_t>(std::max<std::size_t>(64u, std::min<std::size_t>(T, max_t & ~std::size_t(15u))));
+        : static_cast<std::uint32_t>(std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u))));
     for (std::uint32_t t0 = 0u; t0 < T; t0 += t_step) {
       const std::uint32_t t_sub = std::min<std::uint32_t>(t_step, T - t0);
       M5DsaParamsHost dp_sub = dp;

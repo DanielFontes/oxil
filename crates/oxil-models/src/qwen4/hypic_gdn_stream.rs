@@ -16,6 +16,8 @@ pub(super) struct RecordProfiler {
     pub(super) enabled: bool,
     pub(super) fwd_cap_ms: f64,
     pub(super) qsa_comp_ms: f64,
+    pub(super) mtp_ms: f64,
+    pub(super) dflash_ms: f64,
     pub(super) gdn_init_ms: f64,
     pub(super) gdn_step_ms: f64,
     pub(super) qsa_concat_ms: f64,
@@ -54,6 +56,8 @@ impl RecordProfiler {
         }
         let sum = (self.fwd_cap_ms
             + self.qsa_comp_ms
+            + self.mtp_ms
+            + self.dflash_ms
             + self.gdn_init_ms
             + self.gdn_step_ms
             + self.qsa_concat_ms
@@ -69,15 +73,19 @@ impl RecordProfiler {
         let p = |v: f64| 100.0 * v / sum;
         eprintln!(
             "[OXIL_PROFILE_RECORD] tok={total_tokens} sub={} total={sum:.1}ms ({:.1} tok/s)\n  \
-             fwd_cap={:.1}ms ({:.1}%) | qsa_comp={:.1}ms ({:.1}%) | gdn_init={:.1}ms ({:.1}%) | gdn_step={:.1}ms ({:.1}%)\n  \
-             qsa_concat={:.1}ms ({:.1}%) | gdn_finish={:.1}ms ({:.1}%) | ssd={:.1}ms ({:.1}%) | clear={:.1}ms ({:.1}%)\n  \
-             gdn_delta_calls={} mean_active_heads={mean_h:.2}/32",
+             fwd_cap={:.1}ms ({:.1}%) | qsa_comp={:.1}ms ({:.1}%) | mtp={:.1}ms ({:.1}%) | dflash={:.1}ms ({:.1}%)\n  \
+             gdn_init={:.1}ms ({:.1}%) | gdn_step={:.1}ms ({:.1}%) | qsa_concat={:.1}ms ({:.1}%) | gdn_finish={:.1}ms ({:.1}%)\n  \
+             ssd={:.1}ms ({:.1}%) | clear={:.1}ms ({:.1}%) | gdn_delta_calls={} mean_active_heads={mean_h:.2}/32",
             self.sub_steps,
             total_tokens as f64 / (sum / 1_000.0),
             self.fwd_cap_ms,
             p(self.fwd_cap_ms),
             self.qsa_comp_ms,
             p(self.qsa_comp_ms),
+            self.mtp_ms,
+            p(self.mtp_ms),
+            self.dflash_ms,
+            p(self.dflash_ms),
             self.gdn_init_ms,
             p(self.gdn_init_ms),
             self.gdn_step_ms,

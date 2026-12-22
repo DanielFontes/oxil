@@ -43,4 +43,7 @@ DFlashStepOut oxil_metal_dflash_step(
 // (preserving strict lock order `df_runtime().mu -> qwen4_runtime().mu -> ctx.res_mu_`).
 void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_epoch);
 
+// Pre-compiles split-K long-context DFlash2 ring attention PSOs (`ctx_len >= 256`) and flushes archive.
+void oxil_metal_dflash_warmup_long_ctx();
+
 }  // namespace oxil::metal

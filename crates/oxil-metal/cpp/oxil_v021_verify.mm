@@ -98,6 +98,7 @@ void compile_and_check_v21(
 }
 
 void verify_m5_nax_compile(id<MTLDevice> dev) {
+  compile_and_check_v21(dev, kNaxProbeSource, "oxil_nax_probe_m4", 40u, {"oxil_nax_probe"});
   compile_and_check_v21(
       dev, kMistral5NaxSource, "mistral5_nax_m4", 40u,
       {"oxil_m5_bf16_gemm_nax", "oxil_m5_bf16_gemm_m8_nax",

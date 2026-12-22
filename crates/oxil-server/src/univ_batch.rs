@@ -446,9 +446,29 @@ fn run_worker_loop(
         let kv_now = sessions.pool_stats().total_kv_bytes;
         prune_cancelled_active(&mut active, config, kv_now, &mut commit_finished);
 
-        // 3. Admit queued streams up to `max_batch_size` (with cross-slot `HotFork` prefix cloning!).
+        // 3. Admit queued streams up to `max_batch_size` with live RAM headroom gating (prevents
+        //    multi-stream 256K-500K Jetsam kills on 24-48 GB Macs!).
         while active.len() < max_batch_size {
             drain_and_prune_queue(&mut rx, &mut pending, queued);
+            if !active.is_empty()
+                && let Some(front) = pending.front()
+            {
+                let est_cap = front
+                    .prompt_ids
+                    .len()
+                    .saturating_add(front.params.max_tokens.min(4_096))
+                    .saturating_add(256);
+                let est_kv = sessions.est_slot_kv_bytes(est_cap);
+                let min_reserve = 2u64 << 30;
+                let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+                if headroom > 0 && est_kv.saturating_add(min_reserve) > headroom {
+                    sessions.evict_idle_for_headroom(est_kv);
+                    let headroom2 = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+                    if headroom2 > 0 && est_kv.saturating_add(min_reserve) > headroom2 {
+                        break;
+                    }
+                }
+            }
             let Some(job) = pending.pop_front() else {
                 break;
             };

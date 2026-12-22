@@ -119,6 +119,7 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs);
 #endif
 
 MetalCapsRaw oxil_metal_probe_caps();
+std::uint64_t oxil_metal_free_ram_headroom_bytes();
 bool oxil_metal_selftest();
 
 void oxil_metal_pin_weight(std::uint64_t mtl_buf);

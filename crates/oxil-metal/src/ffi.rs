@@ -519,9 +519,11 @@ pub(crate) mod raw {
         include!("oxil_fitq_encode.hpp");
 
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
+        fn oxil_metal_free_ram_headroom_bytes() -> u64;
         fn oxil_metal_selftest() -> bool;
         fn oxil_metal_qwen4_selftest() -> bool;
         fn oxil_metal_qwen4_warmup_sparse(act_is_f16: bool);
+        fn oxil_metal_dflash_warmup_long_ctx();
 
         fn oxil_metal_pin_weight(mtl_buf: u64);
         fn oxil_metal_commit_weights();
@@ -602,6 +604,7 @@ pub(crate) mod raw {
             ple_emb_buf: u64,
             ple_emb_off: u64,
             ple_emb_is_f16: bool,
+            ple_emb_inline: &[u16],
             logits_out_buf: u64,
             logits_out_off: u64,
             compute_argmax: bool,

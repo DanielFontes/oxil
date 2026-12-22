@@ -1,6 +1,7 @@
 //! Native zero-Python `Qwen4` (`tiktoken.model`) BPE tokenizer and streaming UTF-8 decoder.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -315,57 +316,92 @@ impl Qwen4Tokenizer {
         }
     }
 
-    /// Exact `tiktoken` byte-pair merge algorithm (`min`-rank pair merge).
+    /// Exact `tiktoken` byte-pair merge algorithm (`O(L log L)` doubly-linked list + min-heap).
+    /// Preserves bit-exact lowest-rank, leftmost-position tie-breaking without `O(L^2)` hangs on
+    /// long contiguous CJK/base64/hex/minified-JS runs in 256K-500K prompts.
     fn bpe_encode_bytes(&self, piece: &[u8], out: &mut Vec<TokenId>) {
-        if piece.is_empty() {
+        let len = piece.len();
+        if len == 0 {
             return;
         }
-        if piece.len() == 1 {
+        if len == 1 {
             if let Some(&rank) = self.encoder.get(piece) {
                 out.push(TokenId(rank));
             }
             return;
         }
-        let mut parts: Vec<(usize, u32)> = (0..=piece.len()).map(|i| (i, u32::MAX)).collect();
+        let mut prev: Vec<usize> = (0..=len)
+            .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+            .collect();
+        let mut next: Vec<usize> = (0..=len)
+            .map(|i| if i == len { usize::MAX } else { i + 1 })
+            .collect();
+        let mut alive = vec![true; len + 1];
+        let mut ranks = vec![u32::MAX; len + 1];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(len);
 
-        let get_rank = |parts: &[(usize, u32)], i: usize| -> u32 {
-            if i + 2 < parts.len() {
-                self.encoder
-                    .get(&piece[parts[i].0..parts[i + 2].0])
-                    .copied()
-                    .unwrap_or(u32::MAX)
+        for i in 0..(len - 1) {
+            if let Some(&r) = self.encoder.get(&piece[i..i + 2]) {
+                ranks[i] = r;
+                heap.push(Reverse((r, i)));
+            }
+        }
+
+        while let Some(Reverse((r, i))) = heap.pop() {
+            if !alive[i] || ranks[i] != r {
+                continue;
+            }
+            let mid = next[i];
+            if mid >= len || !alive[mid] {
+                continue;
+            }
+            let after = next[mid];
+            if after > len {
+                continue;
+            }
+            alive[mid] = false;
+            next[i] = after;
+            prev[after] = i;
+
+            let new_r = if after < len {
+                let after2 = next[after];
+                if after2 <= len {
+                    self.encoder
+                        .get(&piece[i..after2])
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                }
             } else {
                 u32::MAX
+            };
+            ranks[i] = new_r;
+            if new_r != u32::MAX {
+                heap.push(Reverse((new_r, i)));
             }
-        };
 
-        for i in 0..parts.len().saturating_sub(2) {
-            parts[i].1 = get_rank(&parts, i);
-        }
-
-        while parts.len() > 2 {
-            let mut min_rank = u32::MAX;
-            let mut min_idx = 0usize;
-            for (i, &(_, r)) in parts[..parts.len() - 2].iter().enumerate() {
-                if r < min_rank {
-                    min_rank = r;
-                    min_idx = i;
+            let p = prev[i];
+            if p != usize::MAX {
+                let pr = self
+                    .encoder
+                    .get(&piece[p..after])
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                ranks[p] = pr;
+                if pr != u32::MAX {
+                    heap.push(Reverse((pr, p)));
                 }
             }
-            if min_rank == u32::MAX {
-                break;
-            }
-            parts.remove(min_idx + 1);
-            parts[min_idx].1 = get_rank(&parts, min_idx);
-            if min_idx > 0 {
-                parts[min_idx - 1].1 = get_rank(&parts, min_idx - 1);
-            }
         }
 
-        for w in parts.windows(2) {
-            if let Some(&rank) = self.encoder.get(&piece[w[0].0..w[1].0]) {
+        let mut cur = 0usize;
+        while cur < len {
+            let nx = next[cur];
+            if let Some(&rank) = self.encoder.get(&piece[cur..nx]) {
                 out.push(TokenId(rank));
             }
+            cur = nx;
         }
     }
 }

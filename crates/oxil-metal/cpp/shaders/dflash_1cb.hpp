@@ -345,7 +345,12 @@ kernel void oxil_dflash_ring_attn_p1(
       const bool had_prev = (old_m > -1e29f);
       const float alpha = had_prev ? metal::exp(old_m - new_m) : 0.0f;
       const float pv = valid ? metal::exp(sc - new_m) : 0.0f;
+#if OXIL_USE_BF16_HW
       const OxilAttnMmaT ph = OxilAttnMmaT(pv);
+#else
+      // Prescale by 1024.0f so Apple7/8 FP16 MMA preserves subnormal softmax tail weights (cancels in O/l).
+      const OxilAttnMmaT ph = OxilAttnMmaT(pv * 1024.0f);
+#endif
       float tsum = float(ph);
       tsum += simd_shuffle_xor(tsum, 8);
       tsum += simd_shuffle_xor(tsum, 4);

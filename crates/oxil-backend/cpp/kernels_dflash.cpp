@@ -343,7 +343,7 @@ const std::string kDflashRingAttnP1Src = R"(
       const float new_m = metal::max(old_m, tmax);
       const float alpha = (old_m == -INFINITY) ? 0.0f : metal::exp(old_m - new_m);
       const float p = (sc == -INFINITY) ? 0.0f : metal::exp(sc - new_m);
-      const half ph = half(p);
+      const half ph = half(p * 1024.0f);
       float tsum = float(ph);
       tsum += simd_shuffle_xor(tsum, 8);
       tsum += simd_shuffle_xor(tsum, 4);

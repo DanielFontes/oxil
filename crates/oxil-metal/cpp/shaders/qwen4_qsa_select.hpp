@@ -422,6 +422,12 @@ kernel void oxil_q4_qsa_score_cand(
 // 11-bit parallel-scan radix Top-K (`k_sel <= 1024`), emitting strictly ascending int32 indices.
 // Uses parallel 16-SG `simd_prefix_inclusive_sum` + register-shuffle bitonic sort (14 vs 55 barriers!).
 // Grid: {1, L, 1}, TG: {512, 1, 1}.
+inline uint oxil_qsa_score_key(float sc) {
+  const uint sb = as_type<uint>(sc), mag = sb & 0x7FFFFFFFu;
+  if (mag == 0u) return 1u;
+  return ((sb & 0x80000000u) != 0u || mag >= 0x7F800000u) ? 0u : ((sb << 1u) | 1u);
+}
+
 kernel void oxil_q4_qsa_select_topk(
     const device float* scores [[buffer(0)]],
     device int* out_ids [[buffer(1)]],
@@ -442,7 +448,7 @@ kernel void oxil_q4_qsa_select_topk(
   const device float* row_s = scores + size_t(qi) * size_t(n_items);
   if (active <= k_sel) {
     for (uint i = tid; i < k_sel; i += TG) {
-      int id = (i < active && row_s[i] >= 0.0f) ? int(i) : -1;
+      int id = (i < active && oxil_qsa_score_key(row_s[i]) != 0u) ? int(i) : -1;
       if (do_remap && id >= 0) {
         const int pid = page_ids[size_t(qi) * size_t(p.k_pages) + size_t(i / p.page_blk)];
         id = (pid >= 0) ? (pid * int(p.page_blk) + int(i % p.page_blk)) : -1;
@@ -463,8 +469,7 @@ kernel void oxil_q4_qsa_select_topk(
   for (uint i = tid; i < 2048u; i += TG) atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = tid; e < active; e += TG) {
-    const float sc = row_s[e];
-    const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+    const uint k = oxil_qsa_score_key(row_s[e]);
     if (k != 0u) atomic_fetch_add_explicit(&hist2k[k >> 21u], 1u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -514,8 +519,7 @@ kernel void oxil_q4_qsa_select_topk(
   const uint hi_bin = st[0];
   const uint raw_eq_cnt = st[2];
   for (uint e = tid; e < active; e += TG) {
-    const float sc = row_s[e];
-    const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+    const uint k = oxil_qsa_score_key(row_s[e]);
     if (k == 0u) continue;
     const uint b = k >> 21u;
     if (b > hi_bin) {
@@ -637,8 +641,7 @@ kernel void oxil_q4_qsa_select_topk(
       if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint e = tid; e < active; e += TG) {
-        const float sc = row_s[e];
-        const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+        const uint k = oxil_qsa_score_key(row_s[e]);
         if (k != 0u && (k & pmask) == pref) {
           atomic_fetch_add_explicit(&hist2k[(k >> sh) & bmask], 1u, memory_order_relaxed);
         }
@@ -665,8 +668,7 @@ kernel void oxil_q4_qsa_select_topk(
     if (tid == 0u) atomic_store_explicit(&hist2k[0], real_gt, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < active; e += TG) {
-      const float sc = row_s[e];
-      const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+      const uint k = oxil_qsa_score_key(row_s[e]);
       if (k != 0u && (k >> 21u) == hi_bin && k > thresh32) {
         const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
         if (pos < k_sel && pos < 1024u) gt_idx[pos] = e;
@@ -682,8 +684,7 @@ kernel void oxil_q4_qsa_select_topk(
         const uint e = chunk_end - 1u - tid;
         uint hit = 0u;
         if (tid < (chunk_end - chunk_lo)) {
-          const float sc = row_s[e];
-          const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+          const uint k = oxil_qsa_score_key(row_s[e]);
           if (k != 0u && k == thresh32) hit = 1u;
         }
         const uint sg_pref = simd_prefix_inclusive_sum(hit);

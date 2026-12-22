@@ -232,11 +232,26 @@ pub(crate) async fn prepare_m5_prompt(
     let tools_opt = (!tools.is_empty()).then_some(tools);
     let media_inputs = collect_message_media(effective_msgs);
     let (prompt_ids, img_token_id, mm_embeds_bf16, media_spans) = if media_inputs.is_empty() {
-        let ids: Vec<u32> =
-            encode_mistral5_chat(&state.model.tokenizer, effective_msgs, tools_opt, effort)
-                .into_iter()
-                .map(|t| t.0)
-                .collect();
+        let model = Arc::clone(&state.model);
+        let msgs_owned = effective_msgs.to_vec();
+        let tools_owned = tools_opt.map(<[_]>::to_vec);
+        let ids: Vec<u32> = tokio::task::spawn_blocking(move || {
+            encode_mistral5_chat(
+                &model.tokenizer,
+                &msgs_owned,
+                tools_owned.as_deref(),
+                effort,
+            )
+            .into_iter()
+            .map(|t| t.0)
+            .collect()
+        })
+        .await
+        .map_err(|e| {
+            ApiError(oxil_engine::EngineError::Model(
+                oxil_models::ModelError::UnsupportedFormat(e.to_string()),
+            ))
+        })?;
         (ids, 10u32, Vec::new(), Vec::new())
     } else {
         let model = Arc::clone(&state.model);

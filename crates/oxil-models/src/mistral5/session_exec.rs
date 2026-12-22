@@ -323,54 +323,65 @@ impl Mistral5SessionManager {
 
         let hashes: Vec<[u8; 32]> = chunks[..usable_k].iter().map(|c| c.prefix_hash).collect();
         let t0 = Instant::now();
-        let Ok(records) = ssd.hydrate_prefix_chain(&hashes, true) else {
-            return (0, 0, 0.0);
-        };
-        if mtp_active && !records.iter().all(|r| r.meta.has_mtp()) {
-            return (0, 0, 0.0);
-        }
-        let Some(last_rec) = records.last() else {
-            return (0, 0, 0.0);
-        };
-        if last_rec.gdp_bytes.len() as u64 != self.layout.gdp_snapshot_bytes {
-            return (0, 0, 0.0);
-        }
-
         let eng = self.model.engine();
-        for rec in &records {
-            let load_mtp = mtp_active && rec.meta.has_mtp();
-            if eng
-                .slice_kv_load(
-                    slot.slot_id,
-                    rec.meta.tok_start,
-                    rec.meta.tok_len,
-                    load_mtp,
-                    &rec.kv_bytes,
-                    &rec.idx_bytes,
-                )
-                .is_err()
-            {
-                let _ = eng.slot_reset(slot.slot_id);
-                return (0, 0, 0.0);
+        let reset_fail = || {
+            let _ = eng.slot_reset(slot.slot_id);
+            (0usize, 0usize, 0.0f64)
+        };
+        let (mut last_gdp_bytes, mut last_has_mtp) = (None, false);
+        // Reverse 8-chunk batches: terminal chunk allocates exact KV ONCE; ~190 MB peak at 500K.
+        for (bi, batch) in hashes.chunks(8).rev().enumerate() {
+            let is_term = bi == 0;
+            let Ok(records) = ssd.hydrate_prefix_chain(batch, is_term) else {
+                return reset_fail();
+            };
+            if mtp_active && !records.iter().all(|r| r.meta.has_mtp()) {
+                return reset_fail();
+            }
+            if is_term {
+                let Some(last) = records.last() else {
+                    return (0, 0, 0.0);
+                };
+                if last.gdp_bytes.len() as u64 != self.layout.gdp_snapshot_bytes {
+                    return (0, 0, 0.0);
+                }
+                last_has_mtp = last.meta.has_mtp();
+                last_gdp_bytes = Some(last.gdp_bytes.clone());
+            }
+            for rec in records.iter().rev() {
+                let m = &rec.meta;
+                if eng
+                    .slice_kv_load(
+                        slot.slot_id,
+                        m.tok_start,
+                        m.tok_len,
+                        mtp_active && m.has_mtp(),
+                        &rec.kv_bytes,
+                        &rec.idx_bytes,
+                    )
+                    .is_err()
+                {
+                    return reset_fail();
+                }
             }
         }
-
-        let restored_tokens = chunks[usable_k - 1].end();
-        let Ok(kv_u32) = u32::try_from(restored_tokens) else {
-            let _ = eng.slot_reset(slot.slot_id);
+        let Some(gdp_bytes) = last_gdp_bytes else {
             return (0, 0, 0.0);
         };
-        let mtp_u32 = if mtp_active && last_rec.meta.has_mtp() {
+        let restored_tokens = chunks[usable_k - 1].end();
+        let Ok(kv_u32) = u32::try_from(restored_tokens) else {
+            return reset_fail();
+        };
+        let mtp_u32 = if mtp_active && last_has_mtp {
             kv_u32.saturating_sub(1)
         } else {
             0
         };
         if eng
-            .restore_gdp(slot.slot_id, &last_rec.gdp_bytes, kv_u32, mtp_u32)
+            .restore_gdp(slot.slot_id, &gdp_bytes, kv_u32, mtp_u32)
             .is_err()
         {
-            let _ = eng.slot_reset(slot.slot_id);
-            return (0, 0, 0.0);
+            return reset_fail();
         }
 
         slot.tokens.clear();
@@ -380,7 +391,7 @@ impl Mistral5SessionManager {
                 M5GdpCheckpoint {
                     len: restored_tokens,
                     mtp_kv_pos: mtp_u32,
-                    gdp_bytes: last_rec.gdp_bytes.clone(),
+                    gdp_bytes,
                 },
                 self.cfg.max_checkpoints,
             );
@@ -543,14 +554,19 @@ impl Mistral5SessionManager {
                 }
             }
 
-            // Sub-tiled DSA indexer/topk (`T_sub = 64`) caps `dsa_scores_buf` at 128 MiB even at
-            // 500K, so full `T = 1024` MoE/GEMM batching holds all the way to 500K+!
-            let max_step =
+            // Progressive step tapering above 131K keeps single-CB latency below macOS 5s watchdog!
+            let base_step =
                 if oxil_metal::probe_caps().recommended_working_set_bytes >= (34u64 << 30) {
                     1024
                 } else {
                     512
                 };
+            let max_step = match pos {
+                524_288.. => 128,
+                262_144.. => 256,
+                131_072.. => 512,
+                _ => base_step,
+            };
             let mut end = (pos + max_step).min(total);
             if let Some(span) = stitch_spans.get(next_span_idx)
                 && span.dst_start > pos
@@ -775,16 +791,5 @@ impl Mistral5SessionManager {
         };
         let queued = ssd.put_async(rec).unwrap_or(false);
         Some((gdp_bytes, queued))
-    }
-
-    pub(crate) fn capture_gdp_snapshot(&self, slot_id: u32) -> Result<Vec<u8>, ModelError> {
-        let sz = usize::try_from(self.layout.gdp_snapshot_bytes)
-            .map_err(|_| ModelError::InvalidShape("gdp snapshot size overflow".into()))?;
-        let mut buf = vec![0u8; sz];
-        self.model
-            .engine()
-            .snapshot_gdp(slot_id, &mut buf)
-            .map_err(metal_err)?;
-        Ok(buf)
     }
 }

@@ -159,14 +159,18 @@ impl Qwen4MoeModel {
             };
             drop(raw_qsa);
             if let Some((mtp, ms)) = mtp_ctx.as_mut() {
+                let t_m = prof.tick();
                 ms.ingest_prefill_substep(mtp, self, backend, &hidden, sub_toks)?;
+                RecordProfiler::add(&mut prof.mtp_ms, t_m);
             }
             if let Some((df, ring, _)) = dflash_ctx.as_mut() {
+                let t_d = prof.tick();
                 if let Some(taps) = maybe_taps.as_ref() {
                     df.append_context_hidden(backend, taps, ring)?;
                 } else {
                     ring.advance_skipped_prefix(sub_toks.len());
                 }
+                RecordProfiler::add(&mut prof.dflash_ms, t_d);
             }
 
             if capture_qsa {
@@ -197,7 +201,7 @@ impl Qwen4MoeModel {
             last_hidden = Some(hidden);
             offset = end;
             sub_idx += 1;
-            if step_cap <= 512 || (sub_idx.is_multiple_of(2) && offset < chunk_tokens.len()) {
+            if step_cap <= 1_024 || (sub_idx.is_multiple_of(2) && offset < chunk_tokens.len()) {
                 let t_c = prof.tick();
                 backend.clear_cache();
                 RecordProfiler::add(&mut prof.clear_ms, t_c);

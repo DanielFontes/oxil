@@ -110,11 +110,12 @@ void encode_qgemm_impl(
   if (m <= 2u && (variant == 0u || variant == 3u || variant == 4u)) {
     const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u)
         && ((k & 255u) == 0u) && ((x.offset % 8u) == 0u);
-    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % 16u) == 0u);
+    const std::uint64_t w_al = (bits == 4u || bits == 2u) ? 8u : 4u;
+    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % w_al) == 0u);
     stream.set_pipeline(get_qgemm_pso(use_m2 ? "oxil_qmv_m2_fast" : "oxil_qmv_vec_l12", bits, gs));
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
     stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
-    const std::uint32_t rows_tg = use_m2 ? 32u : ((m == 1u) ? (fast_qmv ? 16u : 8u) : 4u);
+    const std::uint32_t rows_tg = use_m2 ? 16u : ((m == 1u) ? (fast_qmv ? 16u : 8u) : 4u);
     stream.dispatch(MTLSizeMake(1, (n + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(use_m2 ? 128u : 64u, 1, 1));
     return;
   }
@@ -294,11 +295,12 @@ void encode_lm_head_argmax_impl(
   if (m <= 2u) {
     const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u)
         && ((k & 255u) == 0u) && ((x.offset % 8u) == 0u);
-    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % 16u) == 0u);
+    const std::uint64_t w_al = (bits == 4u || bits == 2u) ? 8u : 4u;
+    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % w_al) == 0u);
     stream.set_pipeline(get_qgemm_pso(use_m2 ? "oxil_lm_head_argmax_m2_stage1" : "oxil_lm_head_argmax_f32_stage1", bits, gs));
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2); stream.set_buffer(b, 3);
     stream.set_buffer(tile_vals, 4); stream.set_buffer(tile_ids, 5); stream.set_bytes(&params, sizeof(params), 6);
-    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake((fast_qmv && (m == 1u || use_m2)) ? 64u : 128u, 1, 1));
+    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake((fast_qmv && m == 1u) ? 64u : 128u, 1, 1));
   } else if (stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
              variant != 8u &&
              (bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u) &&

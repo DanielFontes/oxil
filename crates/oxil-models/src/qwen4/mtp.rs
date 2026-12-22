@@ -8,7 +8,7 @@ use crate::ModelError;
 use crate::config::{ModelArchitecture, ModelConfig, QuantizationMap, Qwen4MoeTextConfig};
 use crate::qwen4::attention::FullAttentionLayer;
 use crate::qwen4::cache::{AttentionLayerCache, LayerCache, Qwen4Cache};
-use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
+use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache_typed};
 use crate::qwen4::hyper_conn::GatedResidual;
 use crate::qwen4::moe::SparseMoeLayer;
 use crate::qwen4::{AttentionBranch, Qwen4DecoderLayer, Qwen4MoeModel};
@@ -170,8 +170,15 @@ impl MtpDraftModel {
         if prompt_tokens.is_empty() {
             return Err(ModelError::InvalidShape("prompt must not be empty".into()));
         }
-        target_cache.reserve_tokens(backend, &model.config, prompt_tokens.len())?;
-        let _ = reserve_attention_cache(backend, mtp_cache, &model.config, prompt_tokens.len())?;
+        let act_f16 = model.act_is_f16(backend);
+        target_cache.reserve_tokens_typed(backend, &model.config, prompt_tokens.len(), act_f16)?;
+        let _ = reserve_attention_cache_typed(
+            backend,
+            mtp_cache,
+            &model.config,
+            prompt_tokens.len(),
+            act_f16,
+        )?;
         let step = chunk_size.max(1);
         let width = to_i32(self.hc_count * self.hidden_size)?;
         let mut prev_last_hidden: Option<Tensor> = None;

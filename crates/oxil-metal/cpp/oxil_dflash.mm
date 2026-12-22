@@ -750,4 +750,12 @@ void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_e
   }
 }
 
+void oxil_metal_dflash_warmup_long_ctx() {
+  @autoreleasepool {
+    (void)get_df_pso("oxil_dflash_ring_attn_p1");
+    (void)get_df_pso("oxil_dflash_ring_attn_p2");
+    OxilContext::instance().flush_binary_archive();
+  }
+}
+
 }  // namespace oxil::metal

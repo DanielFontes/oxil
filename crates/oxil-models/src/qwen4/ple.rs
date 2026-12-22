@@ -535,6 +535,31 @@ impl PleLayer {
             .lookup_inline_u16(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
     }
 
+    /// Zero-MLX inline `Vec<u16>` (`BF16`/`F16`) PLE lookup for continuous batching (`1 <= B <= 32`).
+    /// Returns `Ok(None)` when the backing requires MLX decoding (e.g. FITQ trellis shards).
+    pub(super) fn lookup_embeddings_inline_batch_direct(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        caches: &[&GdnLayerCache],
+    ) -> Result<Option<(Vec<u16>, bool)>, ModelError> {
+        if tokens.len() != caches.len() || tokens.is_empty() {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE batch inline lookup mismatch: tokens={}, caches={}",
+                tokens.len(),
+                caches.len()
+            )));
+        }
+        let total_heads = (self.ngram_size - 1) * self.heads_per_ngram;
+        let mut flat_ids = Vec::with_capacity(tokens.len() * total_heads);
+        for (&tok, gc) in tokens.iter().zip(caches.iter()) {
+            let ids = self.compute_ngram_ids_arbitrary_tree(&[tok], &[-1], gc);
+            flat_ids.extend_from_slice(&ids);
+        }
+        self.backing
+            .lookup_inline_u16(backend, &flat_ids, tokens.len(), self.ple_embed_dim)
+    }
+
     /// Looks up PLE n-gram embeddings for a continuous batch of `B` independent decode streams
     /// (`1` new token per stream) WITHOUT mutating any stream's `ple_token_history`.
     pub(super) fn lookup_embeddings_for_batch_direct(

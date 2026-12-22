@@ -492,7 +492,16 @@ impl Qwen4MoeModel {
                     };
                     if cur_cap < needed || dtype_mismatch {
                         clear_res_once();
-                        reserve_attention_cache_typed(backend, c, &self.config, needed, act_f16)?;
+                        let grew = reserve_attention_cache_typed(
+                            backend,
+                            c,
+                            &self.config,
+                            needed,
+                            act_f16,
+                        )?;
+                        if grew && c.offset > 0 {
+                            c.eval_kv_buffers(backend)?;
+                        }
                     }
                     let cr = fa.indexer.compress_ratio;
                     let idx_dim = fa.indexer.head_dim;
@@ -510,9 +519,10 @@ impl Qwen4MoeModel {
                         .unwrap_or(0);
                     if pooled_wrong_dt || cur_pool_cap < min_blks {
                         clear_res_once();
-                        let cap_b = min_blks
-                            .max(cur_pool_cap.saturating_mul(2))
-                            .next_multiple_of(1024);
+                        let cap_b = crate::qwen4::cache::AttentionLayerCache::next_pooled_block_cap(
+                            cur_pool_cap,
+                            min_blks,
+                        );
                         let fresh = alloc_zeros_act(
                             backend,
                             &[1, 1, to_i32(cap_b)?, to_i32(idx_dim)?],

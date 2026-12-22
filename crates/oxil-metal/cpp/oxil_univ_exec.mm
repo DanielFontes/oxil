@@ -510,11 +510,17 @@ void UnivEngineImpl::run_target_forward(
           }
         }
       }
-      // Split long-context (>=32K) prefill CBs every 8 layers to avoid macOS 5s GPU watchdog timeout!
-      if (m >= 64u && pos_base >= 32768u && (li + 1u) < num_layers && ((li + 1u) & 7u) == 0u) {
-        stream->commit_and_wait();
-        stream->begin();
-        attach_residency(capture_taps && dflash.enabled);
+      // Adaptive long-context CB splitting prevents macOS 5s GPU watchdog kills up to 500K-1M on M1-M4.
+      if (m >= 64u && pos_base >= 32768u && (li + 1u) < num_layers) {
+        const std::uint64_t work = static_cast<std::uint64_t>(m) * pos_base;
+        const std::uint32_t split_mask = (pos_base >= 262144u || work >= 128000000ULL)
+            ? 0u
+            : ((pos_base >= 131072u) ? 1u : 3u);
+        if (((li + 1u) & split_mask) == 0u) {
+          stream->commit_and_wait();
+          stream->begin();
+          attach_residency(capture_taps && dflash.enabled);
+        }
       }
     }
 

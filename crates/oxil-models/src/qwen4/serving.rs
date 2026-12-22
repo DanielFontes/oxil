@@ -18,7 +18,7 @@ use crate::qwen4::dflash_config::{DFlashKvRing, DFlashKvSnap};
 use crate::qwen4::hot_mtp::{HotMtpSnap, HotMtpState};
 use crate::qwen4::hot_snap::HotSessionSnapshot;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
-use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report};
+use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report, pure_ram_hypic_cap_bytes};
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
@@ -172,17 +172,18 @@ impl Qwen4MoeModel {
             );
         }
 
-        // Pure cold prompt or growing prefix extension: restore `[0..prefix_end]` and record new tail.
-        let t_hyd = Instant::now();
-        let hydrated = if prefix_count > 0 {
-            store.hydrate_for_plan(backend, &plan[..prefix_count])?
-        } else {
-            0
-        };
-        let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
+        // Pure cold prompt or growing prefix extension: stream-hydrate `[0..prefix_end]` in
+        // 4-chunk windows (~350 MB peak vs 8-18 GB at 500K!) and record new tail.
         let planned_tokens: usize = chunks.iter().map(|c| c.len()).sum();
         let mut cache = self.new_cache_reserved(backend, kv_mode, planned_tokens)?;
-        let mut mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
+        // When DFlash2 is active on >=64K prompts, skip eager MTP KV reserve & prefill (saves
+        // +335 MB..1.12 GB RAM and ~35s wasted prefill at 500K while DFlash2 serves decode).
+        let effective_mtp = if dflash.is_some() && planned_tokens >= 65_536 {
+            None
+        } else {
+            mtp
+        };
+        let mut mtp_state = effective_mtp.map(|_| HotMtpState::new(kv_mode));
         if let Some(ms) = mtp_state.as_mut() {
             ms.reserve(backend, self, planned_tokens)?;
         }
@@ -191,20 +192,19 @@ impl Qwen4MoeModel {
             planned_tokens.saturating_sub(r.max_ctx_tokens())
         });
         let mut report = empty_report(planned_tokens);
-        let prefix_end = if prefix_count > 0 {
-            let end =
-                self.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?;
-            if end > 0 {
-                cache.materialize(backend)?;
-                if store.has_ssd_tier() && hydrated > 0 {
-                    let _ = store.evict_ram_to_budget(hypic_ram_budget);
-                }
-                backend.clear_cache();
-            }
-            end
+        let t_hyd = Instant::now();
+        let (prefix_end, hydrated) = if prefix_count > 0 {
+            self.restore_exact_prefix_streamed(
+                backend,
+                &plan[..prefix_count],
+                store,
+                &mut cache,
+                hypic_ram_budget,
+            )?
         } else {
-            0
+            (0, 0)
         };
+        let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
         let reused_tokens: usize = chunks[..prefix_end].iter().map(|c| c.len()).sum();
         if let Some(ring) = dflash_ring.as_mut() {
             ring.advance_skipped_prefix(reused_tokens);
@@ -228,8 +228,13 @@ impl Qwen4MoeModel {
             let allow_ram_only = store.has_ssd_tier()
                 || !tight_ws
                 || running_tokens.saturating_add(chunk_tokens.len()) <= 4_096;
-            let should_cache =
-                allow_ram_only && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
+            // In pure-RAM `--no-ssd-cache` mode, skip spending ~33 MiB of GDN state per tiny
+            // unique mid-turn chunk (< 128 tok); `HotSessionPool` already preserves exact turn
+            // state in O(1), while `idx == 0` system prompts and >= 128-tok chunks still cache.
+            let worth_hypic_ram = store.has_ssd_tier() || idx == 0 || chunk_tokens.len() >= 128;
+            let should_cache = allow_ram_only
+                && worth_hypic_ram
+                && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
             let is_prefix_only = !should_cache
                 || idx == 0
                 || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
@@ -283,6 +288,8 @@ impl Qwen4MoeModel {
                 recorded_chunks += 1;
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
+                } else {
+                    let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                 }
             }
             if is_last {
@@ -321,6 +328,8 @@ impl Qwen4MoeModel {
         }
         if store.has_ssd_tier() {
             let _ = store.evict_ram_to_budget(hypic_ram_budget);
+        } else {
+            let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
         }
         backend.clear_cache();
         prof.dump(running_tokens);

@@ -9,7 +9,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::AttentionLayerCache;
-use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache};
+use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache_typed};
 use crate::qwen4::decode::{AttnRollbackSnap, restore_attn_cache_exact, snapshot_attn_cache};
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
 
@@ -105,7 +105,13 @@ impl HotMtpState {
         total_tokens: usize,
     ) -> Result<(), ModelError> {
         let was_pop = self.cache.offset > 0;
-        let grew = reserve_attention_cache(backend, &mut self.cache, model.config(), total_tokens)?;
+        let grew = reserve_attention_cache_typed(
+            backend,
+            &mut self.cache,
+            model.config(),
+            total_tokens,
+            model.act_is_f16(backend),
+        )?;
         if was_pop && grew {
             self.materialize(backend)?;
         }

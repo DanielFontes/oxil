@@ -1,6 +1,7 @@
 //! Native zero-Python Mistral Tekken (`tekken.json` v15) BPE tokenizer.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -120,6 +121,31 @@ pub(crate) fn pretokenize_tekken<'a>(text: &'a str, out: &mut Vec<&'a str>) {
     let t = tekken_tables();
     let mut pos = 0usize;
     while pos < text.len() {
+        let Some(c0) = text[pos..].chars().next() else {
+            break;
+        };
+        if t.is_n(c0) {
+            // Emit the entire digit run in O(N) chunks (`1..3` leading + `3`-digit groups).
+            let mut ends = Vec::new();
+            for (rel, c) in text[pos..].char_indices() {
+                if t.is_n(c) {
+                    ends.push(pos + rel + c.len_utf8());
+                } else {
+                    break;
+                }
+            }
+            let rem = ends.len() % 3;
+            let mut idx = if rem == 0 { 3 } else { rem };
+            let mut start = pos;
+            while idx <= ends.len() {
+                let end = ends[idx - 1];
+                out.push(&text[start..end]);
+                start = end;
+                idx += 3;
+            }
+            pos = start;
+            continue;
+        }
         let end = next_tekken_piece(text, pos, t);
         out.push(&text[pos..end]);
         pos = end;
@@ -472,65 +498,90 @@ impl TekkenTokenizer {
         out
     }
 
-    /// Encodes a single BPE piece into `TokenId`s (`num_special + rank`).
+    /// Encodes a single BPE piece into `TokenId`s (`O(L log L)` doubly-linked list + min-heap).
     fn encode_bpe_piece(&self, bytes: &[u8], out: &mut Vec<TokenId>) {
-        if bytes.is_empty() {
+        let len = bytes.len();
+        if len == 0 {
             return;
         }
         if let Some(&rank) = self.bpe_ranks.get(bytes) {
             out.push(TokenId(self.num_special_tokens + rank));
             return;
         }
-        if bytes.len() == 1 {
+        if len == 1 {
             out.push(TokenId(self.num_special_tokens + u32::from(bytes[0])));
             return;
         }
 
-        // Standard tiktoken BPE pair-merge loop over byte boundaries.
-        let mut parts: Vec<(usize, u32)> = Vec::with_capacity(bytes.len() + 1);
-        for i in 0..bytes.len().saturating_sub(1) {
-            let rank = self
-                .bpe_ranks
-                .get(&bytes[i..i + 2])
-                .copied()
-                .unwrap_or(u32::MAX);
-            parts.push((i, rank));
-        }
-        parts.push((bytes.len() - 1, u32::MAX));
-        parts.push((bytes.len(), u32::MAX));
+        let mut prev: Vec<usize> = (0..=len)
+            .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+            .collect();
+        let mut next: Vec<usize> = (0..=len)
+            .map(|i| if i == len { usize::MAX } else { i + 1 })
+            .collect();
+        let mut alive = vec![true; len + 1];
+        let mut ranks = vec![u32::MAX; len + 1];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(len);
 
-        let get_rank = |parts: &[(usize, u32)], i: usize| -> u32 {
-            if i + 3 < parts.len() {
-                self.bpe_ranks
-                    .get(&bytes[parts[i].0..parts[i + 3].0])
-                    .copied()
-                    .unwrap_or(u32::MAX)
+        for i in 0..(len - 1) {
+            if let Some(&r) = self.bpe_ranks.get(&bytes[i..i + 2]) {
+                ranks[i] = r;
+                heap.push(Reverse((r, i)));
+            }
+        }
+
+        while let Some(Reverse((r, i))) = heap.pop() {
+            if !alive[i] || ranks[i] != r {
+                continue;
+            }
+            let mid = next[i];
+            if mid >= len || !alive[mid] {
+                continue;
+            }
+            let after = next[mid];
+            if after > len {
+                continue;
+            }
+            alive[mid] = false;
+            next[i] = after;
+            prev[after] = i;
+
+            let new_r = if after < len {
+                let after2 = next[after];
+                if after2 <= len {
+                    self.bpe_ranks
+                        .get(&bytes[i..after2])
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                }
             } else {
                 u32::MAX
+            };
+            ranks[i] = new_r;
+            if new_r != u32::MAX {
+                heap.push(Reverse((new_r, i)));
             }
-        };
 
-        loop {
-            let mut min_rank = u32::MAX;
-            let mut min_idx = 0usize;
-            for (i, &(_, rank)) in parts[..parts.len() - 2].iter().enumerate() {
-                if rank < min_rank {
-                    min_rank = rank;
-                    min_idx = i;
+            let p = prev[i];
+            if p != usize::MAX {
+                let pr = self
+                    .bpe_ranks
+                    .get(&bytes[p..after])
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                ranks[p] = pr;
+                if pr != u32::MAX {
+                    heap.push(Reverse((pr, p)));
                 }
             }
-            if min_rank == u32::MAX {
-                break;
-            }
-            parts[min_idx].1 = get_rank(&parts, min_idx);
-            if min_idx > 0 {
-                parts[min_idx - 1].1 = get_rank(&parts, min_idx - 1);
-            }
-            parts.remove(min_idx + 1);
         }
 
-        for w in parts.windows(2) {
-            let slice = &bytes[w[0].0..w[1].0];
+        let mut cur = 0usize;
+        while cur < len {
+            let nx = next[cur];
+            let slice = &bytes[cur..nx];
             if let Some(&rank) = self.bpe_ranks.get(slice) {
                 out.push(TokenId(self.num_special_tokens + rank));
             } else {
@@ -538,6 +589,7 @@ impl TekkenTokenizer {
                     out.push(TokenId(self.num_special_tokens + u32::from(b)));
                 }
             }
+            cur = nx;
         }
     }
 
