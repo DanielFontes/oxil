@@ -61,7 +61,7 @@ fn auto_calibrates_context_for_ram_and_model() {
 
 #[test]
 fn builds_and_evaluates_niah_prompt_needles() {
-    let (prompt, a, b) = build_long_niah_prompt(32_768, false, 0x1234_5678_9ABC_DEF0);
+    let (prompt, a, b) = build_long_niah_prompt(32_768, false, false, 0x1234_5678_9ABC_DEF0);
     assert!(a.starts_with("OXIL-A-") && b.starts_with("OXIL-B-"));
     let idx_a = prompt.find(&a);
     let idx_b = prompt.find(&b);

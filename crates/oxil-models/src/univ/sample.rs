@@ -84,29 +84,77 @@ pub(crate) fn build_filtered_probs(
         }
         m
     } else {
-        logits.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        // 8-wide unrolled chunked max-scan compiles to NEON `fmaxnm.4s` over 202K vocab.
+        let mut lanes = [f32::NEG_INFINITY; 8];
+        let (chunks, rem) = logits.as_chunks::<8>();
+        for c in chunks {
+            for j in 0..8 {
+                if c[j].is_finite() && c[j] > lanes[j] {
+                    lanes[j] = c[j];
+                }
+            }
+        }
+        let mut m = lanes.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        for &v in rem {
+            if v.is_finite() && v > m {
+                m = v;
+            }
+        }
+        m
     };
     let thresh = max_adj - 18.0 * temp;
     let mut cands: Vec<(u32, f32)> =
         Vec::with_capacity(if top_k > 0 { top_k.min(256) } else { 256 });
-    for (idx, &raw) in logits.iter().enumerate() {
-        let id = idx as u32;
-        let v = if apply_pen && is_seen(id, seen, extra_seen) {
-            raw - pen
-        } else {
-            raw
-        };
-        if v >= thresh {
-            cands.push((id, ((v - max_adj) * inv_t).exp()));
+    if apply_pen {
+        for (idx, &raw) in logits.iter().enumerate() {
+            let id = idx as u32;
+            let v = if is_seen(id, seen, extra_seen) {
+                raw - pen
+            } else {
+                raw
+            };
+            if v >= thresh {
+                cands.push((id, ((v - max_adj) * inv_t).exp()));
+            }
+        }
+    } else {
+        let (chunks, rem) = logits.as_chunks::<8>();
+        for (ci, c) in chunks.iter().enumerate() {
+            let base = ci * 8;
+            if c[0] < thresh
+                && c[1] < thresh
+                && c[2] < thresh
+                && c[3] < thresh
+                && c[4] < thresh
+                && c[5] < thresh
+                && c[6] < thresh
+                && c[7] < thresh
+            {
+                continue;
+            }
+            for (j, &v) in c.iter().enumerate() {
+                if v >= thresh {
+                    cands.push(((base + j) as u32, ((v - max_adj) * inv_t).exp()));
+                }
+            }
+        }
+        let rem_base = chunks.len() * 8;
+        for (j, &v) in rem.iter().enumerate() {
+            if v >= thresh {
+                cands.push(((rem_base + j) as u32, ((v - max_adj) * inv_t).exp()));
+            }
         }
     }
     if cands.is_empty() {
         return vec![(0, 1.0)];
     }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 && cands.len() > top_k {
-        cands.truncate(top_k);
+    // O(V) partial selection before sorting prevents O(V log V) CPU stalls on flat distributions.
+    let cap_k = if top_k > 0 { top_k } else { 4096 };
+    if cands.len() > cap_k {
+        cands.select_nth_unstable_by(cap_k, |a, b| b.1.total_cmp(&a.1));
+        cands.truncate(cap_k);
     }
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
     if min_p > 0.0 && !cands.is_empty() {
         let cutoff = cands[0].1 * min_p;
         cands.retain(|&(_, p)| p >= cutoff);

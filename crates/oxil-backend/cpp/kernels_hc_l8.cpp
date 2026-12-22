@@ -99,7 +99,7 @@ const std::string kHcDownMmaSplitKSrc = R"(
   const uint lane = thread_index_in_simdgroup;
   const uint tid = sg * 32u + lane;
 
-  threadgroup OxilMmaT x_s[8 * X_STRIDE];
+  alignas(16) threadgroup OxilMmaT x_s[8 * X_STRIDE];
   alignas(16) threadgroup OxilMmaT w_s[4 * 8 * W_STRIDE];
   threadgroup OxilMmaT* my_ws = w_s + sg * (8u * W_STRIDE);
 
@@ -237,7 +237,7 @@ const std::string kHcUpMixMmaSrc = R"(
   const uint lane = thread_index_in_simdgroup;
   const uint tid = sg * 32u + lane;
 
-  threadgroup OxilMmaT a_s[8 * A_STRIDE];
+  alignas(16) threadgroup OxilMmaT a_s[8 * A_STRIDE];
   alignas(16) threadgroup OxilMmaT w_s[4 * 8 * W_STRIDE];
   threadgroup float o_s[4 * 64];
   threadgroup OxilMmaT* my_ws = w_s + sg * (8u * W_STRIDE);
@@ -389,7 +389,10 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
   int h = int(hidden_size), r = int(lowrank_dim), k = 4 * h;
   int pr = has_inject ? (r + 4) : r;
   bool emit_y = has_write && emit_updated_hyper;
-  bool use_bf16_mma = (dt == mx::bfloat16 && direct_has_metal32_bfloat());
+  // Keep 11-bit `simdgroup_half8x8` for Q6/Q8 weights so 8-bit mantissa precision isn't truncated
+  // by 7-bit `bfloat` MMA on Apple9/10; use zero-prescale `simdgroup_bfloat8x8` for <=5-bit weights.
+  const bool use_bf16_down = (dt == mx::bfloat16 && bits_d <= 5 && direct_has_metal32_bfloat());
+  const bool use_bf16_up = (dt == mx::bfloat16 && bits_u <= 5 && direct_has_metal32_bfloat());
 
   std::unique_ptr<MlxArray> updated_arr;
   std::unique_ptr<MlxArray> xn_arr;
@@ -408,7 +411,7 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
   std::int32_t dp_vals[3] = {static_cast<std::int32_t>(seq_len), static_cast<std::int32_t>(pr),
                              static_cast<std::int32_t>(k)};
   mx::array dp_arr(dp_vals, mx::Shape{3}, mx::int32);
-  const auto& k_down = use_bf16_mma ? k_down_bf16 : k_down_f16;
+  const auto& k_down = use_bf16_down ? k_down_bf16 : k_down_f16;
   auto l2a = k_down(
       {xn_arr->inner, down_w.inner, down_s.inner, down_b.inner, dp_arr},
       {mx::Shape{kSplitK, seq_len, pr}},
@@ -431,7 +434,7 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
   int up_tgs = (h + 31) / 32;
   std::int32_t up_vals[2] = {static_cast<std::int32_t>(seq_len), static_cast<std::int32_t>(h)};
   mx::array up_arr(up_vals, mx::Shape{2}, mx::int32);
-  const auto& k_up = use_bf16_mma ? k_up_bf16 : k_up_f16;
+  const auto& k_up = use_bf16_up ? k_up_bf16 : k_up_f16;
   auto l3 = k_up(
       {l2b.at(0), xn_arr->inner, up_w.inner, up_s.inner, up_b.inner, up_arr},
       {mx::Shape{1, seq_len, h}},

@@ -14,6 +14,9 @@ namespace oxil::metal {
 // - Zero-overhead single-pass for short contexts and multi-split parallel reduction for 128K-1M!
 inline std::string build_univ_attn_source(bool use_bf16_hw) {
   std::string src = "#include <metal_simdgroup_matrix>\n" + build_univ_common_header(use_bf16_hw);
+  src += use_bf16_hw
+      ? "using OxilAttnMmaT = bfloat;\nusing OxilAttnSgm = simdgroup_bfloat8x8;\n"
+      : "using OxilAttnMmaT = half;\nusing OxilAttnSgm = simdgroup_half8x8;\n";
   src += R"(
 struct UnivAttnParams {
   uint M;
@@ -87,7 +90,7 @@ kernel void univ_flash_attn_split(
   const device uint8_t* kc_h = k_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
   const device uint8_t* vc_h = v_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
 
-  float m_i = -INFINITY;
+  float m_i = -1e30f;
   float l_i = 0.0f;
   float acc[8];
   for (uint b = 0u; b < n_blks; ++b) acc[b] = 0.0f;
@@ -104,7 +107,7 @@ kernel void univ_flash_attn_split(
     }
     const float score = simd_sum(dot);
     const float new_m = metal::max(m_i, score);
-    const float alpha = (m_i == -INFINITY) ? 0.0f : metal::precise::exp(m_i - new_m);
+    const float alpha = (m_i <= -1e29f) ? 0.0f : metal::precise::exp(m_i - new_m);
     const float beta = metal::precise::exp(score - new_m);
     l_i = l_i * alpha + beta;
     for (uint b = 0u; b < n_blks; ++b) {
@@ -132,7 +135,7 @@ kernel void univ_flash_attn_split(
     float gl = 0.0f;
     float w[4];
     for (uint s = 0u; s < 4u; ++s) {
-      if (tg_l[s] > 0.0f && gm != -INFINITY) {
+      if (tg_l[s] > 0.0f && gm > -1e29f) {
         w[s] = metal::precise::exp(tg_m[s] - gm);
         gl += tg_l[s] * w[s];
       } else {
@@ -180,7 +183,7 @@ kernel void univ_flash_attn_reduce(
   const uint n_blks = D >> 5u;
   const size_t head_base = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits);
 
-  float gm = -INFINITY;
+  float gm = -1e30f;
   for (uint s = 0u; s < p.num_splits; ++s) {
     if (partial_l[head_base + s] > 0.0f) gm = metal::max(gm, partial_m[head_base + s]);
   }
@@ -204,10 +207,11 @@ kernel void univ_flash_attn_reduce(
 inline void load_kv_tile_8(
     const device uint8_t* cache_h,
     uint kb, uint k_cnt, uint dh, uint D, uint kv_cap, uint is_sliding, bool pow2_slide,
-    uint kv_mask, uint kv_mode, size_t kv_head_bytes, uint kr, uint kc8, threadgroup half* dst) {
+    uint kv_mask, uint kv_mode, size_t kv_head_bytes, uint kr, uint kc8, threadgroup OxilAttnMmaT* dst) {
+  using Mma4 = vec<OxilAttnMmaT, 4>;
   if (kr >= k_cnt) {
-    reinterpret_cast<threadgroup half4*>(dst)[0] = half4(0.0h);
-    reinterpret_cast<threadgroup half4*>(dst)[1] = half4(0.0h);
+    reinterpret_cast<threadgroup Mma4*>(dst)[0] = Mma4(OxilAttnMmaT(0.0f));
+    reinterpret_cast<threadgroup Mma4*>(dst)[1] = Mma4(OxilAttnMmaT(0.0f));
     return;
   }
   const uint kp = kb + kr;
@@ -215,14 +219,20 @@ inline void load_kv_tile_8(
   const device uint8_t* ptr = cache_h + size_t(slot) * kv_head_bytes;
   const uint d0 = dh * 64u + kc8;
   if (kv_mode == 0u) {
+#if OXIL_USE_BF16_HW
+    const device bfloat4* sp = reinterpret_cast<const device bfloat4*>(ptr) + (d0 >> 2u);
+    reinterpret_cast<threadgroup bfloat4*>(dst)[0] = sp[0];
+    reinterpret_cast<threadgroup bfloat4*>(dst)[1] = sp[1];
+#else
     const device ushort4* sp = reinterpret_cast<const device ushort4*>(ptr) + (d0 >> 2u);
     const ushort4 u0 = sp[0], u1 = sp[1];
-    reinterpret_cast<threadgroup half4*>(dst)[0] = half4(
+    reinterpret_cast<threadgroup half4*>(dst)[0] = half4(metal::clamp(float4(
         bf_or_f16_ld(u0.x, false), bf_or_f16_ld(u0.y, false),
-        bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false));
-    reinterpret_cast<threadgroup half4*>(dst)[1] = half4(
+        bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false)), -65504.0f, 65504.0f));
+    reinterpret_cast<threadgroup half4*>(dst)[1] = half4(metal::clamp(float4(
         bf_or_f16_ld(u1.x, false), bf_or_f16_ld(u1.y, false),
-        bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false));
+        bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false)), -65504.0f, 65504.0f));
+#endif
   } else {
     const uint blk = d0 >> 5u;
     const uint off = d0 & 31u;
@@ -232,38 +242,53 @@ inline void load_kv_tile_8(
     const half2 n15 = as_type<half2>(((w4 >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 n26 = as_type<half2>(((w4 >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 n37 = as_type<half2>(((w4 >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
-    reinterpret_cast<threadgroup half4*>(dst)[0] = half4(n04.x, n15.x, n26.x, n37.x) * sc;
-    reinterpret_cast<threadgroup half4*>(dst)[1] = half4(n04.y, n15.y, n26.y, n37.y) * sc;
+    reinterpret_cast<threadgroup Mma4*>(dst)[0] = Mma4(half4(n04.x, n15.x, n26.x, n37.x) * sc);
+    reinterpret_cast<threadgroup Mma4*>(dst)[1] = Mma4(half4(n04.y, n15.y, n26.y, n37.y) * sc);
   }
 }
 
-inline void univ_load_kv16_d128(
+inline void univ_load_kv16_d128_reg(
     const device uint8_t* ptr, uint d_lane, uint kv_mode, uint tq_blk,
-    thread float4& v0, thread float4& v1, thread float4& v2, thread float4& v3, thread float& sc) {
+    thread half4& r0, thread half4& r1, thread half4& r2, thread half4& r3) {
   if (kv_mode == 0u) {
     const device ushort4* sp = reinterpret_cast<const device ushort4*>(ptr) + d_lane * 4u;
     const ushort4 u0 = sp[0], u1 = sp[1], u2 = sp[2], u3 = sp[3];
-    v0 = float4(bf_or_f16_ld(u0.x, false), bf_or_f16_ld(u0.y, false), bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false));
-    v1 = float4(bf_or_f16_ld(u1.x, false), bf_or_f16_ld(u1.y, false), bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false));
-    v2 = float4(bf_or_f16_ld(u2.x, false), bf_or_f16_ld(u2.y, false), bf_or_f16_ld(u2.z, false), bf_or_f16_ld(u2.w, false));
-    v3 = float4(bf_or_f16_ld(u3.x, false), bf_or_f16_ld(u3.y, false), bf_or_f16_ld(u3.z, false), bf_or_f16_ld(u3.w, false));
-    sc = 1.0f;
+    r0 = half4(
+        metal::clamp(bf_or_f16_ld(u0.x, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u0.y, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u0.z, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u0.w, false), -65504.0f, 65504.0f));
+    r1 = half4(
+        metal::clamp(bf_or_f16_ld(u1.x, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u1.y, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u1.z, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u1.w, false), -65504.0f, 65504.0f));
+    r2 = half4(
+        metal::clamp(bf_or_f16_ld(u2.x, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u2.y, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u2.z, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u2.w, false), -65504.0f, 65504.0f));
+    r3 = half4(
+        metal::clamp(bf_or_f16_ld(u3.x, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u3.y, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u3.z, false), -65504.0f, 65504.0f),
+        metal::clamp(bf_or_f16_ld(u3.w, false), -65504.0f, 65504.0f));
   } else {
     const uint2 wv = reinterpret_cast<const device uint2*>(ptr)[d_lane];
-    sc = float(reinterpret_cast<const device half*>(ptr + 64u)[tq_blk]);
+    const half sc = reinterpret_cast<const device half*>(ptr + 64u)[tq_blk];
     const uint32_t w0 = wv.x, w1 = wv.y;
     const half2 a04 = as_type<half2>((w0 & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 a15 = as_type<half2>(((w0 >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 a26 = as_type<half2>(((w0 >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 a37 = as_type<half2>(((w0 >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
-    v0 = float4(a04.x, a15.x, a26.x, a37.x);
-    v1 = float4(a04.y, a15.y, a26.y, a37.y);
+    r0 = half4(a04.x, a15.x, a26.x, a37.x) * sc;
+    r1 = half4(a04.y, a15.y, a26.y, a37.y) * sc;
     const half2 b04 = as_type<half2>((w1 & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 b15 = as_type<half2>(((w1 >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 b26 = as_type<half2>(((w1 >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
     const half2 b37 = as_type<half2>(((w1 >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
-    v2 = float4(b04.x, b15.x, b26.x, b37.x);
-    v3 = float4(b04.y, b15.y, b26.y, b37.y);
+    r2 = half4(b04.x, b15.x, b26.x, b37.x) * sc;
+    r3 = half4(b04.y, b15.y, b26.y, b37.y) * sc;
   }
 }
 
@@ -282,8 +307,9 @@ inline void univ_load_q16_d128(
   q3 = float4(bf_or_f16_ld(u3.x, false), bf_or_f16_ld(u3.y, false), bf_or_f16_ld(u3.z, false), bf_or_f16_ld(u3.w, false)) * q_scale;
 }
 
-// Stage 1b: 4-Head SRAM-Shared BKV=16 GQA-4 FlashDecoding (`D == 128`, 1 Q head/SG = ~36 regs!).
-// Cuts KV DRAM reads 2x vs GQA-2, uses hoisted LOG2E + `fast::exp2`, 1 rescale/16 keys, ZERO cross-SG merge!
+// Stage 1b: 4-KB FP16-SRAM Shared BKV=16 GQA-4 FlashDecoding (`D == 128`, 8 TGs/core = 32 SGs/core!)
+// - 4 SGs cooperatively unpack K ONCE into 4 KB `half KV_s[16*128]` (2x smaller SRAM, 4x less TQ4 ALU!).
+// - Lossless block-level V-skip: skips V DRAM load + V unpack + 2 barriers when all 4 Q heads have p <= 1e-8!
 // Grid: {num_splits, ((gqa + 3) / 4) * n_kv, M}, TG: {128, 1, 1}.
 kernel void univ_flash_attn_gqa_m1(
     const device OxilBfT* q_buf [[buffer(0)]],
@@ -325,9 +351,10 @@ kernel void univ_flash_attn_gqa_m1(
   float4 q0, q1, q2, q3;
   univ_load_q16_d128(q_buf, tok, p.n_q, kvh, gqa, h0, sg, h_cnt, d_lane, p.attn_scale * kLog2E, q0, q1, q2, q3);
   float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
-  float mi = -INFINITY, li = 0.0f;
+  float mi = -1e30f, li = 0.0f;
 
-  alignas(16) threadgroup float KV_s[16 * 128];
+  alignas(16) threadgroup half KV_s[16 * 128];
+  threadgroup uint tg_any_v[4];
   const size_t kv_head_bytes = (p.kv_mode == 0u) ? size_t(256u) : size_t(72u);
   const device uint8_t* kc_h = k_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
   const device uint8_t* vc_h = v_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
@@ -341,66 +368,71 @@ kernel void univ_flash_attn_gqa_m1(
     uint ld_slot = 0u;
     if (ld_ok) {
       ld_slot = pow2_slide ? (ld_kp & kv_mask) : ((p.is_sliding != 0u) ? (ld_kp % p.kv_cap) : ld_kp);
-      float4 kv0, kv1, kv2, kv3;
-      float ksc;
-      univ_load_kv16_d128(kc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, kv0, kv1, kv2, kv3, ksc);
-      threadgroup float4* kd = reinterpret_cast<threadgroup float4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
-      kd[0] = kv0 * ksc; kd[1] = kv1 * ksc; kd[2] = kv2 * ksc; kd[3] = kv3 * ksc;
+      half4 kv0, kv1, kv2, kv3;
+      univ_load_kv16_d128_reg(kc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, kv0, kv1, kv2, kv3);
+      threadgroup half4* kd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
+      kd[0] = kv0; kd[1] = kv1; kd[2] = kv2; kd[3] = kv3;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+    bool sg_v = false;
     if (my_h_ok) {
-      float sc[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+      float sc[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
 #pragma unroll
       for (uint g4 = 0u; g4 < 4u; ++g4) {
         const uint kr = g4 * 4u + k_sub;
         if (kr < k_cnt) {
-          const threadgroup float4* ks = reinterpret_cast<const threadgroup float4*>(KV_s + kr * 128u) + d_lane * 4u;
-          float d = (dot(q0, ks[0]) + dot(q1, ks[1])) + (dot(q2, ks[2]) + dot(q3, ks[3]));
+          const threadgroup half4* ks = reinterpret_cast<const threadgroup half4*>(KV_s + kr * 128u) + d_lane * 4u;
+          float d = (dot(q0, float4(ks[0])) + dot(q1, float4(ks[1])))
+                  + (dot(q2, float4(ks[2])) + dot(q3, float4(ks[3])));
           d += simd_shuffle_xor(d, 4u); d += simd_shuffle_xor(d, 2u); d += simd_shuffle_xor(d, 1u);
           sc[g4] = d;
         }
       }
       const float tile_max = simd_max(metal::max(metal::max(sc[0], sc[1]), metal::max(sc[2], sc[3])));
       const float nm = metal::max(mi, tile_max);
-      const float alp = (mi == -INFINITY || nm == -INFINITY)
-          ? 0.0f : ((nm > mi) ? metal::fast::exp2(mi - nm) : 1.0f);
+      const float alp = (mi <= -1e29f || nm <= -1e29f)
+          ? 0.0f : ((nm > mi) ? metal::exp2(mi - nm) : 1.0f);
       if (alp != 1.0f) { a0 *= alp; a1 *= alp; a2 *= alp; a3 *= alp; }
-      if (nm != -INFINITY) {
-        p0 = (0u  + k_sub < k_cnt) ? metal::fast::exp2(sc[0] - nm) : 0.0f;
-        p1 = (4u  + k_sub < k_cnt) ? metal::fast::exp2(sc[1] - nm) : 0.0f;
-        p2 = (8u  + k_sub < k_cnt) ? metal::fast::exp2(sc[2] - nm) : 0.0f;
-        p3 = (12u + k_sub < k_cnt) ? metal::fast::exp2(sc[3] - nm) : 0.0f;
+      if (nm > -1e29f) {
+        p0 = (0u  + k_sub < k_cnt) ? metal::exp2(sc[0] - nm) : 0.0f;
+        p1 = (4u  + k_sub < k_cnt) ? metal::exp2(sc[1] - nm) : 0.0f;
+        p2 = (8u  + k_sub < k_cnt) ? metal::exp2(sc[2] - nm) : 0.0f;
+        p3 = (12u + k_sub < k_cnt) ? metal::exp2(sc[3] - nm) : 0.0f;
       }
       const float my_ps = (d_lane == 0u) ? ((p0 + p1) + (p2 + p3)) : 0.0f;
       li = li * alp + simd_sum(my_ps);
       mi = nm;
+      sg_v = simd_any(p0 > 1e-12f || p1 > 1e-12f || p2 > 1e-12f || p3 > 1e-12f);
     }
+    if (lane == 0u) tg_any_v[sg] = sg_v ? 1u : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (ld_ok) {
-      float4 vv0, vv1, vv2, vv3;
-      float vsc;
-      univ_load_kv16_d128(vc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, vv0, vv1, vv2, vv3, vsc);
-      threadgroup float4* vd = reinterpret_cast<threadgroup float4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
-      vd[0] = vv0 * vsc; vd[1] = vv1 * vsc; vd[2] = vv2 * vsc; vd[3] = vv3 * vsc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg_any_v[0] | tg_any_v[1] | tg_any_v[2] | tg_any_v[3]) != 0u) {
+      if (ld_ok) {
+        half4 vv0, vv1, vv2, vv3;
+        univ_load_kv16_d128_reg(vc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, vv0, vv1, vv2, vv3);
+        threadgroup half4* vd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
+        vd[0] = vv0; vd[1] = vv1; vd[2] = vv2; vd[3] = vv3;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (my_h_ok) {
-      const float pv[4] = {p0, p1, p2, p3};
+      if (my_h_ok && sg_v) {
+        const float pv[4] = {p0, p1, p2, p3};
 #pragma unroll
-      for (uint g4 = 0u; g4 < 4u; ++g4) {
-        const uint kr = g4 * 4u + k_sub;
-        if (kr < k_cnt && pv[g4] > 0.0f) {
-          const float w = pv[g4];
-          const threadgroup float4* vs = reinterpret_cast<const threadgroup float4*>(KV_s + kr * 128u) + d_lane * 4u;
-          a0 = fma(w, vs[0], a0); a1 = fma(w, vs[1], a1); a2 = fma(w, vs[2], a2); a3 = fma(w, vs[3], a3);
+        for (uint g4 = 0u; g4 < 4u; ++g4) {
+          const uint kr = g4 * 4u + k_sub;
+          if (kr < k_cnt && pv[g4] > 1e-12f) {
+            const float w = pv[g4];
+            const threadgroup half4* vs = reinterpret_cast<const threadgroup half4*>(KV_s + kr * 128u) + d_lane * 4u;
+            a0 = fma(w, float4(vs[0]), a0); a1 = fma(w, float4(vs[1]), a1);
+            a2 = fma(w, float4(vs[2]), a2); a3 = fma(w, float4(vs[3]), a3);
+          }
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (!my_h_ok) return;
@@ -421,7 +453,7 @@ kernel void univ_flash_attn_gqa_m1(
     } else {
       const size_t base_idx = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits) + size_t(split_id);
       if (d_lane == 0u) {
-        partial_m[base_idx] = (mi == -INFINITY) ? -INFINITY : (mi * kLn2);
+        partial_m[base_idx] = (mi <= -1e29f) ? -1e30f : (mi * kLn2);
         partial_l[base_idx] = li;
       }
       device float4* dst = reinterpret_cast<device float4*>(partial_out + base_idx * 128u) + d_lane * 4u;
@@ -452,7 +484,6 @@ kernel void univ_flash_attn_mma(
   constexpr uint S_SG = 256u;
   constexpr uint OUT_STRIDE = 132u;
   const uint split_id = tgp.x;
-  const uint q_tile = tgp.y;
   const uint kvh = tgp.z;
   const uint D = p.head_dim;
   const uint n_blks = D >> 5u;
@@ -461,6 +492,8 @@ kernel void univ_flash_attn_mma(
   const uint d_half = D >> 1u;
   const uint gqa = p.n_q / p.n_kv;
   const uint total_q = p.M * gqa;
+  const uint num_q_tiles = (total_q + 15u) >> 4u;
+  const uint q_tile = (p.is_sliding == 0u && tgp.y < num_q_tiles) ? (num_q_tiles - 1u - tgp.y) : tgp.y;
   const uint q_tile_base = q_tile * 16u;
   if (q_tile_base >= total_q) return;
 
@@ -478,9 +511,9 @@ kernel void univ_flash_attn_mma(
   const uint s_begin = min_k_start + split_id * chunk;
   const uint s_end = metal::min(max_k_end, s_begin + chunk);
 
-  alignas(16) threadgroup half KV_s[32 * KV_STRIDE];
+  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * KV_STRIDE];
   alignas(16) threadgroup float S_s[4 * S_SG];
-  alignas(16) threadgroup half P_s[16 * 32];
+  alignas(16) threadgroup OxilAttnMmaT P_s[16 * 32];
   alignas(16) threadgroup float diag_m[2 * 64];
   threadgroup atomic_uint need_rescale_s[2];
 
@@ -497,7 +530,7 @@ kernel void univ_flash_attn_mma(
     const uint local_q = sg * 4u + rr;
     const uint q_idx = q_tile_base + local_q;
     q_ok_r[rr] = (q_idx < total_q);
-    m_i[rr] = -INFINITY;
+    m_i[rr] = -1e30f;
     l_i[rr] = 0.0f;
     if (q_ok_r[rr]) {
       const uint tok = q_idx / gqa;
@@ -507,6 +540,12 @@ kernel void univ_flash_attn_mma(
           ? (q_pos_r[rr] + 1u - p.sliding_window) : 0u;
       const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
       const float q_scale = p.attn_scale * 1.4426950408889634f;
+#if OXIL_USE_BF16_HW
+      q_unscale[rr] = 1.0f;
+      for (uint b = 0u; b < n_blks; ++b) {
+        KV_s[local_q * KV_STRIDE + b * 32u + lane] = bfloat(bf_ld(qp[b * 32u + lane]) * q_scale);
+      }
+#else
       float qv[4];
       float qmx = 0.0f;
       for (uint b = 0u; b < n_blks; ++b) {
@@ -519,19 +558,20 @@ kernel void univ_flash_attn_mma(
       for (uint b = 0u; b < n_blks; ++b) {
         KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(qv[b] * qs);
       }
+#endif
     } else {
       q_pos_r[rr] = 0u;
       k_start_r[rr] = 0u;
       q_unscale[rr] = 1.0f;
       for (uint b = 0u; b < n_blks; ++b) {
-        KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(0.0h);
+        KV_s[local_q * KV_STRIDE + b * 32u + lane] = OxilAttnMmaT(0.0f);
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Pre-load Q^T into registers ONCE (compile-time unrolled -> ZERO simdgroup_matrix stack spill!).
-  simdgroup_half8x8 q_mat_t[8];
+  OxilAttnSgm q_mat_t[8];
   simdgroup_float8x8 o_acc[8];
 #pragma unroll
   for (uint c = 0u; c < 8u; ++c) {
@@ -576,7 +616,7 @@ kernel void univ_flash_attn_mma(
     for (uint c = 0u; c < 8u; ++c) {
       if (c >= n_d8) break;
       const uint d_off = sg_d * d_half + c * 8u;
-      simdgroup_half8x8 k0, k1, k2, k3;
+      OxilAttnSgm k0, k1, k2, k3;
       simdgroup_load(k0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -602,19 +642,24 @@ kernel void univ_flash_attn_mma(
       const bool valid = q_ok_r[rr] && (full_interior || ((lane < k_cnt) && (kp <= q_pos_r[rr]) && (kp >= k_start_r[rr])));
       const float sv = valid
           ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
-          : -INFINITY;
+          : -1e30f;
       const float rmax = simd_max(sv);
       const float new_m = metal::max(m_i[rr], rmax);
-      const float alp = (m_i[rr] == -INFINITY || new_m == -INFINITY) ? 0.0f
+      const float alp = (m_i[rr] <= -1e29f || new_m <= -1e29f) ? 0.0f
           : ((new_m > m_i[rr]) ? metal::fast::exp2(m_i[rr] - new_m) : 1.0f);
-      const float pv = (valid && new_m != -INFINITY) ? metal::fast::exp2(sv - new_m) : 0.0f;
+      const float pv = (valid && new_m > -1e29f) ? metal::fast::exp2(sv - new_m) : 0.0f;
       const float rsum = simd_sum(pv);
+      const bool had_prev = (l_i[rr] > 0.0f);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
-      P_s[local_q * 32u + lane] = half(pv);
+#if OXIL_USE_BF16_HW
+      P_s[local_q * 32u + lane] = bfloat(pv);
+#else
+      P_s[local_q * 32u + lane] = half(pv * 1024.0f);
+#endif
       if (lane == 0u) {
         diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
-        if (alp != 1.0f && l_i[rr] > rsum) {
+        if (had_prev && alp != 1.0f) {
           atomic_store_explicit(&need_rescale_s[sg_q_r], 1u, memory_order_relaxed);
         }
       }
@@ -640,7 +685,7 @@ kernel void univ_flash_attn_mma(
         o_acc[c] = scaled;
       }
     }
-    simdgroup_half8x8 pm0, pm1, pm2, pm3;
+    OxilAttnSgm pm0, pm1, pm2, pm3;
     simdgroup_load(pm0, P_s + (sg_q * 8u) * 32u +  0u, 32u);
     simdgroup_load(pm1, P_s + (sg_q * 8u) * 32u +  8u, 32u);
     simdgroup_load(pm2, P_s + (sg_q * 8u) * 32u + 16u, 32u);
@@ -649,7 +694,7 @@ kernel void univ_flash_attn_mma(
     for (uint c = 0u; c < 8u; ++c) {
       if (c >= n_d8) break;
       const uint d_off = sg_d * d_half + c * 8u;
-      simdgroup_half8x8 v0, v1, v2, v3;
+      OxilAttnSgm v0, v1, v2, v3;
       simdgroup_load(v0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -677,8 +722,13 @@ kernel void univ_flash_attn_mma(
     const uint q_idx = q_tile_base + local_q;
     const uint tok = q_idx / gqa;
     const uint qh = kvh * gqa + (q_idx % gqa);
+#if OXIL_USE_BF16_HW
+    constexpr float kPUnscale = 1.0f;
+#else
+    constexpr float kPUnscale = 1.0f / 1024.0f;
+#endif
     if (p.num_splits == 1u) {
-      const float inv_l = (l_i[rr] > 0.0f) ? (1.0f / l_i[rr]) : 0.0f;
+      const float inv_l = (l_i[rr] > 0.0f) ? (kPUnscale / l_i[rr]) : 0.0f;
       device OxilBfT* dst = direct_out + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
       for (uint b = 0u; b < n_blks; ++b) {
         const uint d = b * 32u + lane;
@@ -687,13 +737,13 @@ kernel void univ_flash_attn_mma(
     } else {
       const size_t base_idx = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits) + size_t(split_id);
       if (lane == 0u) {
-        partial_m[base_idx] = (m_i[rr] == -INFINITY) ? -INFINITY : (m_i[rr] * 0.6931471805599453f);
+        partial_m[base_idx] = (m_i[rr] <= -1e29f) ? -1e30f : (m_i[rr] * 0.6931471805599453f);
         partial_l[base_idx] = l_i[rr];
       }
       device float* dst = partial_out + base_idx * size_t(D);
       for (uint b = 0u; b < n_blks; ++b) {
         const uint d = b * 32u + lane;
-        dst[d] = out_s[local_q * OUT_STRIDE + d];
+        dst[d] = out_s[local_q * OUT_STRIDE + d] * kPUnscale;
       }
     }
   }

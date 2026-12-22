@@ -342,6 +342,10 @@ impl UniversalConfig {
             .and_then(Value::as_f64)
             .or_else(|| text.get("rope_theta").and_then(Value::as_f64))
             .unwrap_or(500_000.0) as f32;
+        let local_theta = text
+            .get("rope_local_base_freq")
+            .and_then(Value::as_f64)
+            .map_or(default_theta, |v| v as f32);
         let default_sw = u64_field(text, "sliding_window").unwrap_or(0) as u32;
         let layer_types = text.get("layer_types").and_then(Value::as_array);
         let layer_thetas = text.get("layer_rope_theta").and_then(Value::as_array);
@@ -355,10 +359,15 @@ impl UniversalConfig {
                     default_sw > 0 && family == UnivFamily::Gemma2 && i % 2 == 0,
                     |s| s.contains("sliding"),
                 );
+            let fallback_theta = if is_sliding {
+                local_theta
+            } else {
+                default_theta
+            };
             let theta = layer_thetas
                 .and_then(|a| a.get(i))
                 .and_then(Value::as_f64)
-                .map_or(default_theta, |t| t as f32);
+                .map_or(fallback_theta, |t| t as f32);
             let has_rope = theta > 0.0;
             layer_schedule.push(UnivLayerSchedule {
                 rope_theta: if has_rope { theta } else { 0.0 },

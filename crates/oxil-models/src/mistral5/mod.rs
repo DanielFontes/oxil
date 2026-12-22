@@ -59,7 +59,7 @@ pub use hypic::{
     compute_anchor32_hash, plan_hypic_m5_stitches,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
-pub use sampling::SplitMix64;
+pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
 pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
 pub use tekken::TekkenTokenizer;
 pub use vision::{M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower};
@@ -199,6 +199,8 @@ pub struct Mistral5Model {
     model_fingerprint: [u8; 32],
     mtp_enabled: bool,
     used_metal4: bool,
+    mapped_weight_bytes: u64,
+    owned_weight_bytes: u64,
     kv_mode: Mistral5KvMode,
     load_ms: f64,
 }
@@ -222,7 +224,10 @@ impl Mistral5Model {
         );
         let engine = Mistral5MetalEngine::create(&init_desc)
             .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
-        let used_metal4 = engine.mem_stats().is_ok_and(|m| m.used_metal4);
+        let init_mem = engine.mem_stats().ok();
+        let used_metal4 = init_mem.as_ref().is_some_and(|m| m.used_metal4);
+        let mapped_weight_bytes = init_mem.as_ref().map_or(0, |m| m.mapped_shard_bytes);
+        let owned_weight_bytes = init_mem.as_ref().map_or(0, |m| m.owned_weight_bytes);
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             config,
@@ -233,6 +238,8 @@ impl Mistral5Model {
             model_fingerprint,
             mtp_enabled,
             used_metal4,
+            mapped_weight_bytes,
+            owned_weight_bytes,
             kv_mode: opts.kv_mode,
             load_ms,
         })
@@ -313,6 +320,18 @@ impl Mistral5Model {
     #[must_use]
     pub const fn used_metal4(&self) -> bool {
         self.used_metal4
+    }
+
+    /// Immutable zero-copy mmap weight bytes (lock-free cached at load for `/health`).
+    #[must_use]
+    pub const fn mapped_weight_bytes(&self) -> u64 {
+        self.mapped_weight_bytes
+    }
+
+    /// Immutable GPU-owned weight slab bytes (lock-free cached at load for `/health`).
+    #[must_use]
+    pub const fn owned_weight_bytes(&self) -> u64 {
+        self.owned_weight_bytes
     }
 
     /// Active KV cache precision mode.

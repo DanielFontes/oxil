@@ -136,7 +136,7 @@ const std::string kQsaScoreCandBlocksSrc = R"(
 std::string make_radix_topk_src(bool mapped) {
   std::string hdr = mapped
       ? R"(
-  constexpr uint TG = 1024;
+  constexpr uint TG = 512;
   const uint q_idx = threadgroup_position_in_grid.y;
   const uint tid = thread_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
@@ -158,7 +158,7 @@ std::string make_radix_topk_src(bool mapped) {
   const device int* row_pages = page_ids + size_t(q_idx) * size_t(k_pages);
 )"
       : R"(
-  constexpr uint TG = 1024;
+  constexpr uint TG = 512;
   const uint q_idx = threadgroup_position_in_grid.y;
   const uint tid = thread_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
@@ -191,27 +191,33 @@ std::string make_radix_topk_src(bool mapped) {
     const uint mask = (pass == 0) ? 0u : 0xFFE00000u;
     const uint pref = shared_state[0];
     const uint rem = shared_state[1];
-    atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
-    atomic_store_explicit(&hist2k[tid + 1024u], 0u, memory_order_relaxed);
+    for (uint i = tid; i < 2048u; i += TG) {
+      atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < limit; e += TG) {
       float sc = row_s[e];
-      uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      const uint sb = as_type<uint>(sc);
+      const bool is_nan = ((sb & 0x7FFFFFFFu) > 0x7F800000u);
+      uint k = is_nan ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
       if (k != 0u && (k & mask) == pref) {
         atomic_fetch_add_explicit(&hist2k[(k >> shift) & 0x7FFu], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint b0 = 2047u - tid * 2u;
+    const uint b0 = 2047u - tid * 4u;
     const uint c0 = atomic_load_explicit(&hist2k[b0], memory_order_relaxed);
     const uint c1 = atomic_load_explicit(&hist2k[b0 - 1u], memory_order_relaxed);
-    const uint s = c0 + c1;
+    const uint c2 = atomic_load_explicit(&hist2k[b0 - 2u], memory_order_relaxed);
+    const uint c3 = atomic_load_explicit(&hist2k[b0 - 3u], memory_order_relaxed);
+    const uint s = (c0 + c1) + (c2 + c3);
     const uint sg_pref = simd_prefix_inclusive_sum(s);
     if (lane == 31u) sg_cnt[sg] = sg_pref;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-      const uint v = sg_cnt[lane];
-      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
+      const uint v = (lane < 16u) ? sg_cnt[lane] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (lane < 16u) sg_cnt[lane] = ex;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint before = sg_cnt[sg] + (sg_pref - s);
@@ -220,12 +226,20 @@ std::string make_radix_topk_src(bool mapped) {
         shared_state[0] = pref | (b0 << shift);
         shared_state[1] = rem - before;
         shared_state[2] = c0;
-      } else {
+      } else if (before + c0 + c1 >= rem) {
         shared_state[0] = pref | ((b0 - 1u) << shift);
         shared_state[1] = rem - (before + c0);
         shared_state[2] = c1;
+      } else if (before + c0 + c1 + c2 >= rem) {
+        shared_state[0] = pref | ((b0 - 2u) << shift);
+        shared_state[1] = rem - (before + c0 + c1);
+        shared_state[2] = c2;
+      } else {
+        shared_state[0] = pref | ((b0 - 3u) << shift);
+        shared_state[1] = rem - (before + c0 + c1 + c2);
+        shared_state[2] = c3;
       }
-    } else if (tid == 1023u && before + s < rem) {
+    } else if (tid == 511u && before + s < rem) {
       shared_state[0] = 0u;
       shared_state[1] = 0u;
       shared_state[2] = 0u;
@@ -243,7 +257,9 @@ std::string make_radix_topk_src(bool mapped) {
     uint k = 0u;
     if (e < limit) {
       float sc = row_s[e];
-      k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      const uint sb = as_type<uint>(sc);
+      const bool is_nan = ((sb & 0x7FFFFFFFu) > 0x7F800000u);
+      k = is_nan ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
     }
     const uint k24 = k & thresh_mask;
     const bool is_gt = (e < limit) && (k != 0u) && (k24 > thresh);
@@ -253,9 +269,10 @@ std::string make_radix_topk_src(bool mapped) {
     if (lane == 31) sg_cnt[sg] = t_local + uint(is_eq);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-      uint v = sg_cnt[lane];
-      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
-      if (lane == 31) shared_state[0] = sg_cnt[31] + v;
+      const uint v = (lane < 16u) ? sg_cnt[lane] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (lane < 16u) sg_cnt[lane] = ex;
+      if (lane == 15u) shared_state[0] = ex + v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint tie_rank = tie_base + sg_cnt[sg] + t_local;
@@ -266,9 +283,10 @@ std::string make_radix_topk_src(bool mapped) {
     if (lane == 31) sg_cnt[sg] = p_local + uint(pick);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-      uint v = sg_cnt[lane];
-      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
-      if (lane == 31) shared_state[1] = sg_cnt[31] + v;
+      const uint v = (lane < 16u) ? sg_cnt[lane] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (lane < 16u) sg_cnt[lane] = ex;
+      if (lane == 15u) shared_state[1] = ex + v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (pick) {
@@ -387,8 +405,8 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_quest(
   std::int32_t p2[5] = {n_pages_total, past_len, compress_ratio, page_blocks, page_topk};
   mx::array p2_arr(p2, mx::Shape{5}, mx::int32);
   auto page_ids = k_sel_pages(
-      {page_scores.at(0), p2_arr}, {mx::Shape{l_q, page_topk}}, {mx::int32}, {1024, l_q, 1},
-      {1024, 1, 1}, {}, std::nullopt, false, {});
+      {page_scores.at(0), p2_arr}, {mx::Shape{l_q, page_topk}}, {mx::int32}, {512, l_q, 1},
+      {512, 1, 1}, {}, std::nullopt, false, {});
 
   std::int32_t p3[7] = {
       l_q, page_topk, page_blocks, past_len, compress_ratio, n_cand, valid_blocks};
@@ -404,7 +422,7 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_quest(
   mx::array p4_arr(p4, mx::Shape{7}, mx::int32);
   auto top_blocks = k_sel_mapped(
       {cand_scores.at(0), page_ids.at(0), p4_arr}, {mx::Shape{l_q, block_topk}}, {mx::int32},
-      {1024, l_q, 1}, {1024, 1, 1}, {}, std::nullopt, false, {});
+      {512, l_q, 1}, {512, 1, 1}, {}, std::nullopt, false, {});
   return std::make_unique<MlxArray>(std::move(top_blocks.at(0)));
 }
 

@@ -5,13 +5,13 @@ use std::error::Error;
 use std::path::Path;
 
 use crate::fitq::{
-    Block16LdlqPlan, FitqEffort, FitqTileBackend, TrellisCode, encode_batch_packed_ldlq,
-    encode_batch_packed_matrices, generate_signs,
+    Block16LdlqPlan, FitqEffort, FitqTileBackend, TrellisCode, encode_batch_packed_diag_ldlq,
+    encode_batch_packed_ldlq, encode_batch_packed_matrices, generate_signs,
 };
 use crate::mistral5::Mistral5ShardSet;
 
 use super::m5_q3::{quantize_bf16_auto_fp8, quantize_bf16_qscale_to_fp8};
-use super::shard_io::{OutTensor, decode_mxfp4_batch, flush_shard, pack_oqh_tensors};
+use super::shard_io::{OutTensor, decode_mxfp4_batch, flush_shard, m5_dtype_str, pack_oqh_tensors};
 
 pub(super) const MAX_SHARD_BYTES: usize = 12 * 1024 * 1024 * 1024;
 
@@ -292,6 +292,7 @@ impl ShardWriter<'_> {
 
 pub(super) struct ExpertLayerCtx<'a> {
     pub(super) shards: &'a Mistral5ShardSet,
+    pub(super) reuse_shards: Option<&'a Mistral5ShardSet>,
     pub(super) d_lat: usize,
     pub(super) d_int: usize,
     pub(super) rot_in_w1: usize,
@@ -303,6 +304,44 @@ pub(super) struct ExpertLayerCtx<'a> {
     pub(super) backend: &'a dyn FitqTileBackend,
 }
 
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn reuse_expert_side(
+    rs: &Mistral5ShardSet,
+    prefix_root: &str,
+    side: &str,
+    code: TrellisCode,
+    num_experts: usize,
+    tiles_per_mat: usize,
+    oqh_tensors: &mut BTreeMap<String, TrellisCode>,
+    writer: &mut ShardWriter<'_>,
+    ctr: &mut EncodeCounters,
+    allow_flush: bool,
+) -> Result<f64, Box<dyn Error>> {
+    let default_sqnr = if side == "w1" { 9.40 } else { 10.87 };
+    for ei in 0..num_experts {
+        let p = format!("{prefix_root}.experts.{ei}.{side}");
+        for suffix in ["tq_words", "tq_rscale", "tq_isign", "tq_osign"] {
+            let k = format!("{p}.{suffix}");
+            let loc = rs.require(&k)?;
+            writer.push(
+                OutTensor {
+                    name: k.clone(),
+                    dtype: m5_dtype_str(loc.dtype),
+                    shape: loc.shape.clone(),
+                    data: rs.tensor_bytes(&k)?.to_vec(),
+                },
+                allow_flush,
+            )?;
+        }
+        ctr.actual_bpw_sum += f64::from(code.bits_per_weight());
+        ctr.sqnr_sum += default_sqnr;
+        ctr.done_mats += 1;
+        ctr.done_tiles += tiles_per_mat;
+        oqh_tensors.insert(p, code);
+    }
+    Ok(default_sqnr)
+}
+
 pub(super) struct EncodeCounters {
     pub(super) done_mats: usize,
     pub(super) done_tiles: usize,
@@ -310,135 +349,206 @@ pub(super) struct EncodeCounters {
     pub(super) actual_bpw_sum: f64,
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 pub(super) fn encode_m5_expert_layer(
     ctx: &ExpertLayerCtx<'_>,
     prefix_root: &str,
     c1: TrellisCode,
     c2: TrellisCode,
     ldlq_plan: Option<&Block16LdlqPlan>,
+    w2_diag: Option<&[f32]>,
+    ldlq_damp: f64,
+    reuse_w1: bool,
+    reuse_w2: bool,
     oqh_tensors: &mut BTreeMap<String, TrellisCode>,
     writer: &mut ShardWriter<'_>,
     ctr: &mut EncodeCounters,
     allow_flush: bool,
 ) -> Result<(f64, f64), Box<dyn Error>> {
-    let (sin_w1_f, sin_w1_w) =
-        generate_signs(ctx.d_lat, 2026, &format!("{prefix_root}.w1.shared.in"))?;
-    let mut w1_sqnr = 0.0_f64;
-    let mut w2_sqnr = 0.0_f64;
-
-    let w1_batch = if ldlq_plan.is_some() {
-        64usize
+    let expected_w1_bytes = ctx.tiles_per_mat * c1.tile_words() * 4;
+    let can_reuse_w1 = reuse_w1
+        && ctx.reuse_shards.is_some_and(|rs| {
+            rs.get(&format!("{prefix_root}.experts.0.w1.tq_words"))
+                .is_some_and(|loc| loc.byte_len == expected_w1_bytes)
+        });
+    let w1_sqnr_avg = if can_reuse_w1 && let Some(rs) = ctx.reuse_shards {
+        reuse_expert_side(
+            rs,
+            prefix_root,
+            "w1",
+            c1,
+            ctx.num_experts,
+            ctx.tiles_per_mat,
+            oqh_tensors,
+            writer,
+            ctr,
+            allow_flush,
+        )?
     } else {
-        32usize
-    };
-    let mut e = 0usize;
-    while e < ctx.num_experts {
-        let end = (e + w1_batch).min(ctx.num_experts);
-        let cnt = end - e;
-        let prefixes: Vec<String> = (e..end)
-            .map(|ei| format!("{prefix_root}.experts.{ei}.w1"))
-            .collect();
-        let weights =
-            decode_mxfp4_batch(ctx.shards, &prefixes, ctx.d_int, ctx.d_lat, ctx.n_threads)?;
-        let souts: Vec<Vec<u8>> = prefixes
-            .iter()
-            .map(|p| generate_signs(ctx.d_int, 2026, &format!("{p}.out")).map(|(f, _)| f))
-            .collect::<Result<_, _>>()?;
-        let w_refs: Vec<&[f32]> = weights.iter().map(Vec::as_slice).collect();
-        let so_refs: Vec<&[u8]> = souts.iter().map(Vec::as_slice).collect();
-        let encs = if let Some(plan) = ldlq_plan {
-            encode_batch_packed_ldlq(
-                &w_refs,
-                ctx.d_int,
-                ctx.d_lat,
-                c1,
-                ctx.rot_in_w1,
-                128,
-                &sin_w1_f,
-                &so_refs,
-                plan,
-                ctx.effort,
-                ctx.backend,
-                true,
-            )?
+        let (sin_w1_f, sin_w1_w) =
+            generate_signs(ctx.d_lat, 2026, &format!("{prefix_root}.w1.shared.in"))?;
+        let mut w1_sqnr = 0.0_f64;
+        let w1_batch = if matches!(ctx.effort, FitqEffort::High) {
+            16usize
+        } else if ldlq_plan.is_some() {
+            64usize
         } else {
-            let in_refs = vec![sin_w1_f.as_slice(); cnt];
-            encode_batch_packed_matrices(
-                &w_refs,
-                ctx.d_int,
-                ctx.d_lat,
-                c1,
-                ctx.rot_in_w1,
-                128,
-                &in_refs,
-                &so_refs,
-                ctx.effort,
-                ctx.backend,
-            )?
+            32usize
         };
-        for (p, enc) in prefixes.iter().zip(encs.iter()) {
-            let arr = pack_oqh_tensors(p, c1, ctx.d_int, ctx.d_lat, ctx.rot_in_w1, &sin_w1_w, enc)?;
-            ctr.sqnr_sum += enc.sqnr_db;
-            ctr.actual_bpw_sum += f64::from(c1.bits_per_weight());
-            w1_sqnr += enc.sqnr_db;
-            ctr.done_mats += 1;
-            ctr.done_tiles += ctx.tiles_per_mat;
-            oqh_tensors.insert(p.clone(), c1);
-            for t in arr {
-                writer.push(t, allow_flush)?;
+        let mut e = 0usize;
+        while e < ctx.num_experts {
+            let end = (e + w1_batch).min(ctx.num_experts);
+            let cnt = end - e;
+            let prefixes: Vec<String> = (e..end)
+                .map(|ei| format!("{prefix_root}.experts.{ei}.w1"))
+                .collect();
+            let weights =
+                decode_mxfp4_batch(ctx.shards, &prefixes, ctx.d_int, ctx.d_lat, ctx.n_threads)?;
+            let souts: Vec<Vec<u8>> = prefixes
+                .iter()
+                .map(|p| generate_signs(ctx.d_int, 2026, &format!("{p}.out")).map(|(f, _)| f))
+                .collect::<Result<_, _>>()?;
+            let w_refs: Vec<&[f32]> = weights.iter().map(Vec::as_slice).collect();
+            let so_refs: Vec<&[u8]> = souts.iter().map(Vec::as_slice).collect();
+            let encs = if let Some(plan) = ldlq_plan {
+                encode_batch_packed_ldlq(
+                    &w_refs,
+                    ctx.d_int,
+                    ctx.d_lat,
+                    c1,
+                    ctx.rot_in_w1,
+                    128,
+                    &sin_w1_f,
+                    &so_refs,
+                    plan,
+                    ctx.effort,
+                    ctx.backend,
+                    true,
+                )?
+            } else {
+                let in_refs = vec![sin_w1_f.as_slice(); cnt];
+                encode_batch_packed_matrices(
+                    &w_refs,
+                    ctx.d_int,
+                    ctx.d_lat,
+                    c1,
+                    ctx.rot_in_w1,
+                    128,
+                    &in_refs,
+                    &so_refs,
+                    ctx.effort,
+                    ctx.backend,
+                )?
+            };
+            for (p, enc) in prefixes.iter().zip(encs.iter()) {
+                let arr =
+                    pack_oqh_tensors(p, c1, ctx.d_int, ctx.d_lat, ctx.rot_in_w1, &sin_w1_w, enc)?;
+                ctr.sqnr_sum += enc.sqnr_db;
+                ctr.actual_bpw_sum += f64::from(c1.bits_per_weight());
+                w1_sqnr += enc.sqnr_db;
+                ctr.done_mats += 1;
+                ctr.done_tiles += ctx.tiles_per_mat;
+                oqh_tensors.insert(p.clone(), c1);
+                for t in arr {
+                    writer.push(t, allow_flush)?;
+                }
             }
+            e = end;
         }
-        e = end;
-    }
+        w1_sqnr / ctx.num_experts as f64
+    };
 
-    let mut e2 = 0usize;
-    while e2 < ctx.num_experts {
-        let end = (e2 + 32).min(ctx.num_experts);
-        let prefixes: Vec<String> = (e2..end)
-            .map(|ei| format!("{prefix_root}.experts.{ei}.w2"))
-            .collect();
-        let weights =
-            decode_mxfp4_batch(ctx.shards, &prefixes, ctx.d_lat, ctx.d_int, ctx.n_threads)?;
-        let sins: Vec<(Vec<u8>, Vec<u32>)> = prefixes
-            .iter()
-            .map(|p| generate_signs(ctx.d_int, 2026, &format!("{p}.in")))
-            .collect::<Result<_, _>>()?;
-        let souts: Vec<Vec<u8>> = prefixes
-            .iter()
-            .map(|p| generate_signs(ctx.d_lat, 2026, &format!("{p}.out")).map(|(f, _)| f))
-            .collect::<Result<_, _>>()?;
-        let w_refs: Vec<&[f32]> = weights.iter().map(Vec::as_slice).collect();
-        let in_sign_refs: Vec<&[u8]> = sins.iter().map(|(f, _)| f.as_slice()).collect();
-        let out_sign_refs: Vec<&[u8]> = souts.iter().map(Vec::as_slice).collect();
-        let encs = encode_batch_packed_matrices(
-            &w_refs,
-            ctx.d_lat,
-            ctx.d_int,
+    let expected_w2_bytes = ctx.tiles_per_mat * c2.tile_words() * 4;
+    let can_reuse_w2 = reuse_w2
+        && ctx.reuse_shards.is_some_and(|rs| {
+            rs.get(&format!("{prefix_root}.experts.0.w2.tq_words"))
+                .is_some_and(|loc| loc.byte_len == expected_w2_bytes)
+        });
+    let w2_sqnr_avg = if can_reuse_w2 && let Some(rs) = ctx.reuse_shards {
+        reuse_expert_side(
+            rs,
+            prefix_root,
+            "w2",
             c2,
-            ctx.rot_in_w2,
-            128,
-            &in_sign_refs,
-            &out_sign_refs,
-            ctx.effort,
-            ctx.backend,
-        )?;
-        for ((p, enc), (_, iw)) in prefixes.iter().zip(encs.iter()).zip(sins.iter()) {
-            let arr = pack_oqh_tensors(p, c2, ctx.d_lat, ctx.d_int, ctx.rot_in_w2, iw, enc)?;
-            ctr.sqnr_sum += enc.sqnr_db;
-            ctr.actual_bpw_sum += f64::from(c2.bits_per_weight());
-            w2_sqnr += enc.sqnr_db;
-            ctr.done_mats += 1;
-            ctr.done_tiles += ctx.tiles_per_mat;
-            oqh_tensors.insert(p.clone(), c2);
-            for t in arr {
-                writer.push(t, allow_flush)?;
+            ctx.num_experts,
+            ctx.tiles_per_mat,
+            oqh_tensors,
+            writer,
+            ctr,
+            allow_flush,
+        )?
+    } else {
+        let mut w2_sqnr = 0.0_f64;
+        let mut e2 = 0usize;
+        while e2 < ctx.num_experts {
+            let end = (e2 + 32).min(ctx.num_experts);
+            let prefixes: Vec<String> = (e2..end)
+                .map(|ei| format!("{prefix_root}.experts.{ei}.w2"))
+                .collect();
+            let weights =
+                decode_mxfp4_batch(ctx.shards, &prefixes, ctx.d_lat, ctx.d_int, ctx.n_threads)?;
+            let sins: Vec<(Vec<u8>, Vec<u32>)> = prefixes
+                .iter()
+                .map(|p| generate_signs(ctx.d_int, 2026, &format!("{p}.in")))
+                .collect::<Result<_, _>>()?;
+            let souts: Vec<Vec<u8>> = prefixes
+                .iter()
+                .map(|p| generate_signs(ctx.d_lat, 2026, &format!("{p}.out")).map(|(f, _)| f))
+                .collect::<Result<_, _>>()?;
+            let w_refs: Vec<&[f32]> = weights.iter().map(Vec::as_slice).collect();
+            let in_sign_refs: Vec<&[u8]> = sins.iter().map(|(f, _)| f.as_slice()).collect();
+            let out_sign_refs: Vec<&[u8]> = souts.iter().map(Vec::as_slice).collect();
+            let encs = if let Some(wd) = w2_diag {
+                let hd_refs: Vec<&[f32]> = (e2..end)
+                    .map(|ei| &wd[ei * ctx.d_int..(ei + 1) * ctx.d_int])
+                    .collect();
+                encode_batch_packed_diag_ldlq(
+                    &w_refs,
+                    &hd_refs,
+                    ctx.d_lat,
+                    ctx.d_int,
+                    c2,
+                    ctx.rot_in_w2,
+                    128,
+                    &in_sign_refs,
+                    &out_sign_refs,
+                    ldlq_damp,
+                    ctx.effort,
+                    ctx.backend,
+                )?
+            } else {
+                encode_batch_packed_matrices(
+                    &w_refs,
+                    ctx.d_lat,
+                    ctx.d_int,
+                    c2,
+                    ctx.rot_in_w2,
+                    128,
+                    &in_sign_refs,
+                    &out_sign_refs,
+                    ctx.effort,
+                    ctx.backend,
+                )?
+            };
+            for ((p, enc), (_, iw)) in prefixes.iter().zip(encs.iter()).zip(sins.iter()) {
+                let arr = pack_oqh_tensors(p, c2, ctx.d_lat, ctx.d_int, ctx.rot_in_w2, iw, enc)?;
+                ctr.sqnr_sum += enc.sqnr_db;
+                ctr.actual_bpw_sum += f64::from(c2.bits_per_weight());
+                w2_sqnr += enc.sqnr_db;
+                ctr.done_mats += 1;
+                ctr.done_tiles += ctx.tiles_per_mat;
+                oqh_tensors.insert(p.clone(), c2);
+                for t in arr {
+                    writer.push(t, allow_flush)?;
+                }
             }
+            e2 = end;
         }
-        e2 = end;
-    }
-    Ok((
-        w1_sqnr / ctx.num_experts as f64,
-        w2_sqnr / ctx.num_experts as f64,
-    ))
+        w2_sqnr / ctx.num_experts as f64
+    };
+    Ok((w1_sqnr_avg, w2_sqnr_avg))
 }

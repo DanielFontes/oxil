@@ -58,6 +58,8 @@ std::uint64_t oxil_metal_univ_slot_mem_bytes(std::uint64_t handle, std::uint32_t
 void oxil_metal_univ_slot_reset(std::uint64_t handle, std::uint32_t slot_id);
 void oxil_metal_univ_slot_truncate(
     std::uint64_t handle, std::uint32_t slot_id, std::uint32_t keep_pos);
+void oxil_metal_univ_slot_reserve_kv(
+    std::uint64_t handle, std::uint32_t slot_id, std::uint32_t min_cap);
 bool oxil_metal_univ_slot_clone_prefix(
     std::uint64_t handle,
     std::uint32_t src_slot,

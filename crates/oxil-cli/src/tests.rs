@@ -66,6 +66,75 @@ fn claude_plan_strips_cloud_keys_and_sets_anthropic_vars() {
 }
 
 #[test]
+fn copilot_plan_sets_byok_env_vars_and_passes_trailing_args() {
+    let ep = sample_ep();
+    let plan = build_launch_plan(
+        AgentKind::Copilot,
+        Path::new("/opt/homebrew/bin/copilot"),
+        &ep,
+        &["-p".to_owned(), "hello".to_owned()],
+        None,
+    );
+    assert!(plan.env_set.contains(&(
+        "COPILOT_PROVIDER_BASE_URL".to_owned(),
+        "http://127.0.0.1:8080/v1".to_owned()
+    )));
+    assert!(
+        plan.env_set
+            .contains(&("COPILOT_PROVIDER_TYPE".to_owned(), "openai".to_owned()))
+    );
+    assert!(
+        plan.env_set
+            .contains(&("COPILOT_PROVIDER_API_KEY".to_owned(), "oxil".to_owned()))
+    );
+    assert!(plan.env_set.contains(&(
+        "COPILOT_MODEL".to_owned(),
+        "Qwen4-35B-A3B-MLX-4bit".to_owned()
+    )));
+    assert!(plan.env_set.contains(&(
+        "COPILOT_PROVIDER_MAX_PROMPT_TOKENS".to_owned(),
+        "1048576".to_owned()
+    )));
+    // No output cap: oxil rejects `prompt_tokens + max_tokens > context`, so a full-length
+    // output budget would overflow for any prompt; copilot's default output limit applies.
+    assert!(
+        !plan
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS")
+    );
+    assert!(
+        plan.env_set
+            .contains(&("COPILOT_PROVIDER_VISION".to_owned(), "true".to_owned()))
+    );
+    assert!(
+        plan.env_set
+            .iter()
+            .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1") && v.contains("localhost"))
+    );
+    assert_eq!(plan.args, vec!["-p", "hello"]);
+
+    // Text-only endpoints must not advertise vision to the Copilot CLI.
+    let text_ep = ServerEndpoint {
+        vision_loaded: false,
+        ..sample_ep()
+    };
+    let text_plan = build_launch_plan(
+        AgentKind::Copilot,
+        Path::new("/opt/homebrew/bin/copilot"),
+        &text_ep,
+        &[],
+        None,
+    );
+    assert!(
+        !text_plan
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "COPILOT_PROVIDER_VISION")
+    );
+}
+
+#[test]
 fn aider_plan_sets_diff_format_and_override_env_flags() {
     let ep = sample_ep();
     let plan = build_launch_plan(
@@ -425,10 +494,11 @@ fn parses_doctor_models_cache_ask_bench_and_watch_subcommands() {
 
 #[test]
 fn agent_kind_slug_round_trips_through_parse() {
-    const ALL: [AgentKind; 14] = [
+    const ALL: [AgentKind; 15] = [
         AgentKind::Opencode,
         AgentKind::OpencodeDesktop,
         AgentKind::Claude,
+        AgentKind::Copilot,
         AgentKind::Aider,
         AgentKind::Cline,
         AgentKind::Kilo,
@@ -459,7 +529,9 @@ fn agent_kind_parse_accepts_aliases_case_insensitively() {
     assert_eq!(AgentKind::parse("cherry"), Some(AgentKind::CherryStudio));
     assert_eq!(AgentKind::parse("msty-studio"), Some(AgentKind::Msty));
     assert_eq!(AgentKind::parse("vscode"), Some(AgentKind::Editor));
-    assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Editor));
+    assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Copilot));
+    assert_eq!(AgentKind::parse("copilot-cli"), Some(AgentKind::Copilot));
+    assert_eq!(AgentKind::parse("gh-copilot"), Some(AgentKind::Copilot));
 }
 
 #[test]

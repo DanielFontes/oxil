@@ -38,7 +38,7 @@ inline float m5_silu(float x) {
 }
 
 inline float m5_ue8m0(uint8_t e) {
-  return (e == 0u) ? 0.0f : as_type<float>(uint(e) << 23u);
+  return (e == 0u || e == 255u) ? 0.0f : as_type<float>(uint(e) << 23u);
 }
 
 // Exact Mistral 5 clamped squared-ReLU with BF16 rounding point (`moe.py:195-199`).
@@ -90,6 +90,10 @@ inline uint4 m5_ld_uint4_safe(const device uint8_t* p) {
   if ((ulong(p) & 15ULL) == 0ULL) return *reinterpret_cast<const device uint4*>(p);
   return uint4(as_type<uint>(m5_ld_uchar4_safe(p)), as_type<uint>(m5_ld_uchar4_safe(p + 4u)),
                as_type<uint>(m5_ld_uchar4_safe(p + 8u)), as_type<uint>(m5_ld_uchar4_safe(p + 12u)));
+}
+inline ushort4 m5_ld_ushort4_safe(const device ushort* p) {
+  if ((ulong(p) & 7ULL) == 0ULL) return *reinterpret_cast<const device ushort4*>(p);
+  return ushort4(p[0], p[1], p[2], p[3]);
 }
 )";
 }

@@ -80,6 +80,10 @@ std::uint32_t encode_lm_head_argmax_skinny_stage1(
     OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& s,
     const BufRef& b, const BufRef& tile_vals, const BufRef& tile_ids,
     const QgemmParams& params);
+std::uint32_t encode_lm_head_argmax_nax_stage1(
+    OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& s,
+    const BufRef& b, const BufRef& tile_vals, const BufRef& tile_ids,
+    const QgemmParams& params);
 void encode_dense_skinny_router(
     OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& y,
     const QgemmParams& params);

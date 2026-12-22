@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,9 @@ class OxilCommandStream {
   // Hardware GPU execution time (milliseconds) of the last completed Metal 3 CB.
   double last_gpu_ms() const noexcept { return last_gpu_ms_; }
 
+  // Monotonically incremented whenever internal Metal 4 uniform rings are (re)allocated.
+  std::uint64_t residency_gen() const noexcept { return residency_gen_; }
+
   // Safely closes any open encoder/CB on exception unwind (and drains already-committed work).
   void abort() noexcept;
 
@@ -112,6 +116,7 @@ class OxilCommandStream {
   id<MTLEvent> event_m3_ = nil;
   std::uint64_t event_m3_val_ = 0;
   double last_gpu_ms_ = 0.0;
+  std::uint64_t residency_gen_ = 0;
 
 #if OXIL_HAS_METAL4_SDK
   id<MTL4CommandAllocator> alloc_m4_[2] API_AVAILABLE(macos(26.0)) = {nil, nil};
@@ -119,6 +124,10 @@ class OxilCommandStream {
   id<MTL4ComputeCommandEncoder> enc_m4_ API_AVAILABLE(macos(26.0)) = nil;
   id<MTL4ArgumentTable> arg_table_ API_AVAILABLE(macos(26.0)) = nil;
   id<MTLSharedEvent> event_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  MTL4CommitOptions* commit_opts_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  struct M4FeedbackState;
+  std::shared_ptr<M4FeedbackState> fb_m4_;
+  bool m4_poisoned_ = false;
   id<MTLBuffer> uniform_ring_[2] = {nil, nil};
   std::uint64_t uniform_cursor_ = 0;
   std::uint64_t event_val_ = 0;

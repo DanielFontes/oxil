@@ -128,6 +128,7 @@ inline void q4_moe_down_ni512_fast(
       if (lane == 0u) dst0[r] = act_st(d);
     }
   } else {
+#if OXIL_Q4_BF16_MMA
     const float4 v0 = q4_act_ld4(a1 + lane * 16u), v1 = q4_act_ld4(a1 + lane * 16u + 4u);
     const float4 v2 = q4_act_ld4(a1 + lane * 16u + 8u), v3 = q4_act_ld4(a1 + lane * 16u + 12u);
     const float4 vs = (v0 + v1) + (v2 + v3);
@@ -151,6 +152,69 @@ inline void q4_moe_down_ni512_fast(
       }
       if (lane == 0u) { dst0[r] = act_st(d0); dst1[r] = act_st(d1); }
     }
+#else
+    // Apple7/8 (M1/M2) static register file: keep `a1` packed in 4x `ushort4` (8 regs vs 16 floats)
+    // so BOTH tokens share ONE single weight read per row (`-330 MB` DRAM/step!) with ZERO spill!
+    const ushort4 a1_0 = ((const device ushort4*)(a1 + lane * 16u))[0];
+    const ushort4 a1_1 = ((const device ushort4*)(a1 + lane * 16u + 4u))[0];
+    const ushort4 a1_2 = ((const device ushort4*)(a1 + lane * 16u + 8u))[0];
+    const ushort4 a1_3 = ((const device ushort4*)(a1 + lane * 16u + 12u))[0];
+#if OXIL_ACT_F16
+    const float4 vs1 = (float4(as_type<half4>(a1_0)) + float4(as_type<half4>(a1_1)))
+                     + (float4(as_type<half4>(a1_2)) + float4(as_type<half4>(a1_3)));
+#else
+    const float4 vs1 = (as_type<float4>(uint4(a1_0) << 16u) + as_type<float4>(uint4(a1_1) << 16u))
+                     + (as_type<float4>(uint4(a1_2) << 16u) + as_type<float4>(uint4(a1_3) << 16u));
+#endif
+    const float sx1 = (vs1.x + vs1.y) + (vs1.z + vs1.w);
+    device OxilActT* dst0 = out_slots + size_t(start) * size_t(H) + size_t(h_base);
+    device OxilActT* dst1 = out_slots + size_t(start + 1u) * size_t(H) + size_t(h_base);
+    for (uint r = 0u; r < 16u; ++r) {
+      if (h_base + r >= H) break;
+      const device uint8_t* wpr = wp + size_t(r) * RB;
+      float r0 = 0.0f, r1 = 0.0f;
+#if OXIL_ACT_F16
+#define Q4_A1_F4(U) float4(as_type<half4>(U))
+#else
+#define Q4_A1_F4(U) as_type<float4>(uint4(U) << 16u)
+#endif
+      if constexpr (BITS == 4) {
+        const uint2 wv = ((const device uint2*)wpr)[0];
+        float4 w0, w1;
+        q4_nibble_unpack8_fp16(wv.x, w0, w1);
+        r0 = dot(w0, p0) + dot(w1, p1);
+        r1 = dot(w0, Q4_A1_F4(a1_0)) + dot(w1, Q4_A1_F4(a1_1));
+        q4_nibble_unpack8_fp16(wv.y, w0, w1);
+        r0 += dot(w0, p2) + dot(w1, p3);
+        r1 += dot(w0, Q4_A1_F4(a1_2)) + dot(w1, Q4_A1_F4(a1_3));
+      } else if constexpr (BITS == 8) {
+        const uint4 wv = ((const device uint4*)wpr)[0];
+        const float4 w0 = float4(as_type<uchar4>(wv.x)), w1 = float4(as_type<uchar4>(wv.y));
+        r0 = dot(w0, p0) + dot(w1, p1);
+        r1 = dot(w0, Q4_A1_F4(a1_0)) + dot(w1, Q4_A1_F4(a1_1));
+        const float4 w2 = float4(as_type<uchar4>(wv.z)), w3 = float4(as_type<uchar4>(wv.w));
+        r0 += dot(w2, p2) + dot(w3, p3);
+        r1 += dot(w2, Q4_A1_F4(a1_2)) + dot(w3, Q4_A1_F4(a1_3));
+      } else {
+        q4_reg16_dot_m2<BITS>(
+            wpr, p0, p1, p2, p3,
+            q4_prescale_v4<BITS>(Q4_A1_F4(a1_0)), q4_prescale_v4<BITS>(Q4_A1_F4(a1_1)),
+            q4_prescale_v4<BITS>(Q4_A1_F4(a1_2)), q4_prescale_v4<BITS>(Q4_A1_F4(a1_3)),
+            r0, r1, wf16);
+      }
+#undef Q4_A1_F4
+      float d0, d1;
+      if constexpr (BITS == 0) {
+        d0 = simd_sum(r0);
+        d1 = simd_sum(r1);
+      } else {
+        const float sc = w16_ld(sp[size_t(r) * ng], wf16), bi = w16_ld(bp[size_t(r) * ng], wf16);
+        d0 = simd_sum(fma(sc, r0, bi * sx0));
+        d1 = simd_sum(fma(sc, r1, bi * sx1));
+      }
+      if (lane == 0u) { dst0[r] = act_st(d0); dst1[r] = act_st(d1); }
+    }
+#endif
   }
 }
 

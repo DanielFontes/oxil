@@ -440,21 +440,22 @@ inline void q4_q4_dot32_2x2(
   uint32_t wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    float4 qa0, qa1, qb0, qb1;
-    q4_nibble_unpack8_fp16(wa[j], qa0, qa1);
-    q4_nibble_unpack8_fp16(wb[j], qb0, qb1);
     const float4 u0 = q4_act_ld4(xp0 + uint(j) * 8u);
     const float4 u1 = q4_act_ld4(xp0 + uint(j) * 8u + 4u);
     const float4 s0 = u0 + u1;
     xs0 += (s0.x + s0.y) + (s0.z + s0.w);
-    q00 += dot(qa0, u0) + dot(qa1, u1);
-    q10 += dot(qb0, u0) + dot(qb1, u1);
     const float4 v0 = q4_act_ld4(xp1 + uint(j) * 8u);
     const float4 v1 = q4_act_ld4(xp1 + uint(j) * 8u + 4u);
     const float4 s1 = v0 + v1;
     xs1 += (s1.x + s1.y) + (s1.z + s1.w);
-    q01 += dot(qa0, v0) + dot(qa1, v1);
-    q11 += dot(qb0, v0) + dot(qb1, v1);
+    // Unpack row A then row B sequentially to cut 8 live FP32 registers on Apple7/8!
+    float4 q0, q1;
+    q4_nibble_unpack8_fp16(wa[j], q0, q1);
+    q00 += dot(q0, u0) + dot(q1, u1);
+    q01 += dot(q0, v0) + dot(q1, v1);
+    q4_nibble_unpack8_fp16(wb[j], q0, q1);
+    q10 += dot(q0, u0) + dot(q1, u1);
+    q11 += dot(q0, v0) + dot(q1, v1);
   }
   a00 = fma(sc0, q00, fma(bi0, xs0, a00));
   a10 = fma(sc1, q10, fma(bi1, xs0, a10));

@@ -55,7 +55,7 @@ pub struct Mistral5BatchSlotGuard {
 impl Mistral5BatchSlotGuard {
     /// Allocates a new isolated Metal 4 session slot with `initial_kv_cap` KV rows.
     pub fn create(model: Arc<Mistral5Model>, initial_kv_cap: u32) -> Result<Self, ModelError> {
-        let cap = initial_kv_cap.clamp(256, 65_536);
+        let cap = initial_kv_cap.clamp(256, 1_048_576);
         let slot_id = model.engine().slot_create(cap).map_err(metal_err)?;
         Ok(Self {
             model,
@@ -124,6 +124,8 @@ pub enum M5YieldableOutcome {
         next_input_token: u32,
         /// Deterministic PRNG state preserved across the `B=1 -> B>=2` transition.
         rng: SplitMix64,
+        /// Graceful `[THINK]` budget state preserved across the `B=1 -> B>=2` transition.
+        think_guard: crate::mistral5::M5ThinkBudgetGuard,
         /// Tokens already emitted to the caller before yielding.
         generated_count: usize,
         /// Cumulative decode telemetry up to the yield point.

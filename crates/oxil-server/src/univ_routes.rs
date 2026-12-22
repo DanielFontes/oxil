@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_engine::{
     EngineError, FinishReason, GenerationEvent, InferenceMetrics, UsageStats,
-    current_phys_footprint,
+    current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
 };
 use oxil_models::{
     AudioEnrichOptions, ReasoningEffort, UnivHotPoolConfig, UnivSessionManager, UnivStreamEvent,
@@ -79,7 +79,7 @@ pub fn build_universal_router(state: Arc<UniversalAppState>) -> Router {
     Router::new()
         .route("/health", get(univ_health))
         .route("/v1/models", get(univ_list_models))
-        .route("/v1/models/{id}", get(univ_get_model))
+        .route("/v1/models/{*id}", get(univ_get_model))
         .route("/v1/chat/completions", post(univ_chat_completions))
         .route("/v1/messages", post(univ_anthropic_messages))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
@@ -178,8 +178,13 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
     let pool = state.sessions.pool_stats();
     let batch = state.batch.stats();
     let phys = current_phys_footprint().as_bytes();
+    let vm_pressure = match macos_vm_pressure_level() {
+        4 => "critical",
+        2 => "warn",
+        _ => "ok",
+    };
     Json(json!({
-        "status": "ok",
+        "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
@@ -191,6 +196,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "max_context_tokens": state.max_context_tokens,
         "phys_footprint_bytes": phys,
         "gpu_active_bytes": phys,
+        "disk_read_bytes": current_disk_read_bytes(),
         "kv_cache_bytes": pool.total_kv_bytes,
         "hot_pool_slots": pool.hot_slots,
         "hot_pool_max_slots": pool.max_slots,
@@ -198,7 +204,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "max_batch_size": batch.max_batch_size,
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
-        "memory_pressure": "ok",
+        "memory_pressure": vm_pressure,
     }))
 }
 
@@ -227,11 +233,22 @@ async fn univ_get_model(
     State(state): State<Arc<UniversalAppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ModelSummary>, ApiError> {
-    if id == state.model_id || id == "default" {
-        Ok(Json(univ_model_summary(&state)))
-    } else {
-        Err(ApiError(EngineError::ModelNotFound(id)))
+    let requested = id.trim_matches('/');
+    if requested.is_empty() {
+        return Err(ApiError(EngineError::ModelNotFound(String::new())));
     }
+    if requested == state.model_id || requested == "default" {
+        return Ok(Json(univ_model_summary(&state)));
+    }
+    if let Some((org, name)) = requested.split_once('/')
+        && !org.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && name == state.model_id
+    {
+        return Ok(Json(univ_model_summary(&state)));
+    }
+    Err(ApiError(EngineError::ModelNotFound(requested.to_owned())))
 }
 
 fn build_openai_chunk(
@@ -359,6 +376,18 @@ async fn univ_chat_completions(
     .await
     .map_err(|e| ApiError(EngineError::InvalidRequest(e.to_string())))?;
 
+    if ids.len() >= state.max_context_tokens {
+        return Err(ApiError(EngineError::ContextOverflow {
+            requested: ids.len(),
+            limit: state.max_context_tokens,
+        }));
+    }
+    let mut params = params;
+    let max_gen = state.max_context_tokens.saturating_sub(ids.len());
+    if params.max_tokens > max_gen {
+        params.max_tokens = max_gen;
+    }
+
     let cancel = CancellationToken::new();
     let mut batch_rx = state
         .batch
@@ -474,7 +503,18 @@ async fn univ_chat_completions(
                         }
                         break;
                     }
-                    UnivBatchEvent::Error(_) => break,
+                    UnivBatchEvent::Error(e) => {
+                        eprintln!("[oxil-server] universal openai_sse error: {e}");
+                        let err_json = serde_json::json!({
+                            "error": {
+                                "message": e.to_string(),
+                                "type": "server_error",
+                                "code": "internal_error"
+                            }
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(err_json.to_string())));
+                        break;
+                    }
                 }
             }
             let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
@@ -613,6 +653,18 @@ async fn univ_anthropic_messages(
     })
     .await
     .map_err(|e| ApiError(EngineError::InvalidRequest(e.to_string())))?;
+
+    if ids.len() >= state.max_context_tokens {
+        return Err(ApiError(EngineError::ContextOverflow {
+            requested: ids.len(),
+            limit: state.max_context_tokens,
+        }));
+    }
+    let mut params = params;
+    let max_gen = state.max_context_tokens.saturating_sub(ids.len());
+    if params.max_tokens > max_gen {
+        params.max_tokens = max_gen;
+    }
 
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();

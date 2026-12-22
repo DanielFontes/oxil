@@ -426,6 +426,13 @@ fn render_chatml_prompt(
             }
             ChatRole::Assistant => {
                 out.push_str("<|im_start|>assistant\n");
+                if let Some(ref r) = m.reasoning_content
+                    && !r.is_empty()
+                {
+                    let _ = write!(out, "<think>\n{r}\n</think>\n\n");
+                } else if !enable_thinking && !m.content.starts_with("<think>") {
+                    out.push_str("<think>\n\n</think>\n\n");
+                }
                 if !m.content.is_empty() {
                     out.push_str(&m.content);
                 }
@@ -532,7 +539,11 @@ pub fn parse_glimmer_completion(raw: &str, prefilled_user: bool) -> UnivParsedCo
             }
             res.reasoning.push_str(body);
         } else if body.contains("<atem:function_calls>") {
-            res.tool_calls.extend(parse_atem_blocks(body));
+            let base = res.tool_calls.len();
+            for (idx, mut tc) in parse_atem_blocks(body).into_iter().enumerate() {
+                tc.id = format!("call_oxil_univ_{}", base + idx);
+                res.tool_calls.push(tc);
+            }
         } else {
             res.content.push_str(body);
         }
@@ -687,5 +698,22 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].name, "run_tests");
         assert_eq!(parsed.tool_calls[0].arguments["crate"], "oxil-models");
         assert_eq!(parsed.tool_calls[0].arguments["verbose"], true);
+    }
+
+    #[test]
+    fn qwen3_chatml_non_thinking_turn2_preserves_hot_prefix() {
+        let m1 = vec![ChatMessage::text(ChatRole::User, "Hello")];
+        let p1 = render_universal_prompt(UnivFamily::Qwen3, &m1, None, ReasoningEffort::Off, false);
+        let m2 = vec![
+            ChatMessage::text(ChatRole::User, "Hello"),
+            ChatMessage::text(ChatRole::Assistant, "Hi there!"),
+            ChatMessage::text(ChatRole::User, "Follow-up"),
+        ];
+        let p2 = render_universal_prompt(UnivFamily::Qwen3, &m2, None, ReasoningEffort::Off, false);
+        let expected_prefix = format!("{p1}Hi there!<|im_end|>\n");
+        assert!(
+            p2.starts_with(&expected_prefix),
+            "Turn 2 must extend Turn 1 + completion for HotLive prefix hit"
+        );
     }
 }

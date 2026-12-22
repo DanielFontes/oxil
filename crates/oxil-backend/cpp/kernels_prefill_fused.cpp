@@ -73,13 +73,14 @@ const std::string kMoeRouteSortSmallSrc = R"(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint tid = sg * 32u + lane;
-  const uint h = uint(h_in);
-  constexpr uint N_ELEM = uint(SEQ_L * TOPK);
+  const uint h = uint(params_in[0]);
+  const uint seq_l = uint(params_in[1]);
+  const uint n_elem = seq_l * uint(TOPK);
 
   threadgroup uint32_t vals[64];
   threadgroup uint src_pos;
 
-  if (sg < uint(SEQ_L)) {
+  if (sg < seq_l) {
     oxil_router_topk_tg<T, NE, TOPK>(
         router_logits + size_t(sg) * size_t(NE),
         lane,
@@ -89,10 +90,10 @@ const std::string kMoeRouteSortSmallSrc = R"(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (tid < N_ELEM) {
+  if (tid < n_elem) {
     const uint32_t my_v = vals[tid];
     uint rank = 0u;
-    for (uint j = 0u; j < N_ELEM; ++j) {
+    for (uint j = 0u; j < n_elem; ++j) {
       const uint32_t ov = vals[j];
       if (ov < my_v || (ov == my_v && j < tid)) ++rank;
     }
@@ -374,8 +375,8 @@ std::unique_ptr<MoeSortOut> op_moe_route_and_sort_small(
     const MlxArray& router_logits,
     std::int32_t top_k) {
   static const auto k_route_sort = mx::fast::metal_kernel(
-      "oxil_moe_route_sort_small",
-      {"x", "router_logits", "h_in"},
+      "oxil_moe_route_sort_small_v2",
+      {"x", "router_logits", "params_in"},
       {"sorted_x", "sorted_idx", "inv_order", "scores"},
       kMoeRouteSortSmallSrc,
       kMoeHeader);
@@ -397,14 +398,15 @@ std::unique_ptr<MoeSortOut> op_moe_route_and_sort_small(
   }
   mx::array x_c = mx::contiguous(x.inner);
   mx::array l_c = mx::contiguous(router_logits.inner);
-  mx::array h_arr(static_cast<std::int32_t>(h), mx::int32);
+  std::int32_t p_vals[2] = {static_cast<std::int32_t>(h), static_cast<std::int32_t>(seq_l)};
+  mx::array params_arr(p_vals, mx::Shape{2}, mx::int32);
   auto outs = k_route_sort(
-      {x_c, l_c, h_arr},
+      {x_c, l_c, params_arr},
       {mx::Shape{n_elem, 1, h}, mx::Shape{n_elem}, mx::Shape{n_elem}, mx::Shape{1, seq_l, tk}},
       {dt, mx::uint32, mx::int32, dt},
       {256, n_elem, 1},
       {256, 1, 1},
-      {{"T", dt}, {"NE", ne}, {"TOPK", tk}, {"SEQ_L", seq_l}},
+      {{"T", dt}, {"NE", ne}, {"TOPK", tk}},
       std::nullopt,
       false,
       {});

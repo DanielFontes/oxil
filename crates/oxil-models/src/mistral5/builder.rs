@@ -47,7 +47,11 @@ fn loc_to_ref(loc: &M5TensorLoc) -> Result<M5TensorRef, ModelError> {
 /// - `format = 2`: BF16 + FP32 `<prefix>.qscale_weight` (quantized on load to FP8 + UE8M0)
 /// - `format = 3`: Affine Q8 `gs=64` (`<prefix>.weight` U32/U8 + `.scales` + `.biases`)
 /// - `format = 4`: Affine Q4 `gs=64` (`<prefix>.weight` U32/U8 + `.scales` + `.biases`)
-fn linear_desc(shards: &Mistral5ShardSet, prefix: &str) -> Result<M5LinearDesc, ModelError> {
+fn linear_desc(
+    shards: &Mistral5ShardSet,
+    prefix: &str,
+    expected_in_dim: usize,
+) -> Result<M5LinearDesc, ModelError> {
     let weight_key = format!("{prefix}.weight");
     let w = shards.require(&weight_key)?;
     let &[out_dim, w_cols] = w.shape.as_slice() else {
@@ -72,7 +76,15 @@ fn linear_desc(shards: &Mistral5ShardSet, prefix: &str) -> Result<M5LinearDesc, 
                 sc.shape, bi.shape
             )));
         }
-        let in_dim = n_groups * 64;
+        if expected_in_dim == 0
+            || !expected_in_dim.is_multiple_of(n_groups)
+            || expected_in_dim / n_groups != 64
+        {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "affine linear {prefix} requires group_size=64 (in_dim={expected_in_dim}, n_groups={n_groups})"
+            )));
+        }
+        let in_dim = expected_in_dim;
         let w_row_bytes = match w.dtype {
             M5DType::U32 => w_cols * 4,
             M5DType::U8 => w_cols,
@@ -342,7 +354,7 @@ pub fn build_engine_init_desc(
         };
     let wide_readout_logit = tref(shards, "wide_residual_readout.read_logit")?;
     let final_norm = tref(shards, "norm.weight")?;
-    let lm_head = linear_desc(shards, "output")?;
+    let lm_head = linear_desc(shards, "output", cfg.dim)?;
 
     let mut blocks = Vec::with_capacity(cfg.blocks.len());
     for b in &cfg.blocks {
@@ -375,10 +387,14 @@ pub fn build_engine_init_desc(
         };
 
         if bd.is_dsa {
-            bd.dsa_wq = linear_desc(shards, &format!("{mp}.attention.wq"))?;
-            bd.dsa_wk = linear_desc(shards, &format!("{mp}.attention.wk"))?;
-            bd.dsa_wv = linear_desc(shards, &format!("{mp}.attention.wv"))?;
-            bd.dsa_wo = linear_desc(shards, &format!("{mp}.attention.wo"))?;
+            bd.dsa_wq = linear_desc(shards, &format!("{mp}.attention.wq"), cfg.dim)?;
+            bd.dsa_wk = linear_desc(shards, &format!("{mp}.attention.wk"), cfg.dim)?;
+            bd.dsa_wv = linear_desc(shards, &format!("{mp}.attention.wv"), cfg.dim)?;
+            bd.dsa_wo = linear_desc(
+                shards,
+                &format!("{mp}.attention.wo"),
+                cfg.n_heads * cfg.head_dim,
+            )?;
             if b.has_indexer {
                 bd.idx_q_ln_w = tref(
                     shards,
@@ -387,19 +403,27 @@ pub fn build_engine_init_desc(
                 bd.idx_q_ln_b = tref(shards, &format!("{mp}.attention.indexer.q_input_norm.bias"))?;
                 bd.idx_k_ln_w = tref(shards, &format!("{mp}.attention.indexer.k_norm.weight"))?;
                 bd.idx_k_ln_b = tref(shards, &format!("{mp}.attention.indexer.k_norm.bias"))?;
-                bd.idx_wq_b = linear_desc(shards, &format!("{mp}.attention.indexer.wq_b"))?;
-                bd.idx_wk = linear_desc(shards, &format!("{mp}.attention.indexer.wk"))?;
-                bd.idx_w_proj =
-                    linear_desc(shards, &format!("{mp}.attention.indexer.weights_proj"))?;
+                bd.idx_wq_b =
+                    linear_desc(shards, &format!("{mp}.attention.indexer.wq_b"), cfg.dim)?;
+                bd.idx_wk = linear_desc(shards, &format!("{mp}.attention.indexer.wk"), cfg.dim)?;
+                bd.idx_w_proj = linear_desc(
+                    shards,
+                    &format!("{mp}.attention.indexer.weights_proj"),
+                    cfg.dim,
+                )?;
             }
         } else {
-            bd.gdp_wq = linear_desc(shards, &format!("{mp}.attention.wq"))?;
-            bd.gdp_wk = linear_desc(shards, &format!("{mp}.attention.wk"))?;
-            bd.gdp_wv = linear_desc(shards, &format!("{mp}.attention.wv"))?;
-            bd.gdp_wo_gate = linear_desc(shards, &format!("{mp}.attention.wo_gate"))?;
-            bd.gdp_w_decay = linear_desc(shards, &format!("{mp}.attention.w_decay"))?;
-            bd.gdp_w_beta = linear_desc(shards, &format!("{mp}.attention.w_beta"))?;
-            bd.gdp_wo = linear_desc(shards, &format!("{mp}.attention.wo"))?;
+            bd.gdp_wq = linear_desc(shards, &format!("{mp}.attention.wq"), cfg.dim)?;
+            bd.gdp_wk = linear_desc(shards, &format!("{mp}.attention.wk"), cfg.dim)?;
+            bd.gdp_wv = linear_desc(shards, &format!("{mp}.attention.wv"), cfg.dim)?;
+            bd.gdp_wo_gate = linear_desc(shards, &format!("{mp}.attention.wo_gate"), cfg.dim)?;
+            bd.gdp_w_decay = linear_desc(shards, &format!("{mp}.attention.w_decay"), cfg.dim)?;
+            bd.gdp_w_beta = linear_desc(shards, &format!("{mp}.attention.w_beta"), cfg.dim)?;
+            bd.gdp_wo = linear_desc(
+                shards,
+                &format!("{mp}.attention.wo"),
+                bd.gdp_wv.out_dim as usize,
+            )?;
             bd.gdp_q_conv = tref(shards, &format!("{mp}.attention.q_conv1d.weight"))?;
             bd.gdp_k_conv = tref(shards, &format!("{mp}.attention.k_conv1d.weight"))?;
             bd.gdp_v_conv = tref(shards, &format!("{mp}.attention.v_conv1d.weight"))?;
@@ -427,8 +451,12 @@ pub fn build_engine_init_desc(
                     &format!("{fp}.ffn_connection.writer.discount.retention_logit"),
                 )?;
                 bd.ffn_norm = tref(shards, &format!("{fp}.ffn_norm.weight"))?;
-                bd.dense_w1 = linear_desc(shards, &format!("{fp}.ffn.ffn.w1"))?;
-                bd.dense_w2 = linear_desc(shards, &format!("{fp}.ffn.ffn.w2"))?;
+                bd.dense_w1 = linear_desc(shards, &format!("{fp}.ffn.ffn.w1"), cfg.dim)?;
+                bd.dense_w2 = linear_desc(
+                    shards,
+                    &format!("{fp}.ffn.ffn.w2"),
+                    bd.dense_w1.out_dim as usize,
+                )?;
             }
             Mistral5FfnKind::ShortcutMoE => {
                 bd.ffn_read_logit =
@@ -443,13 +471,22 @@ pub fn build_engine_init_desc(
                 bd.shortcut_read_logit =
                     tref(shards, &format!("{mp}.shortcut_moe_reader.read_logit"))?;
                 bd.shortcut_norm = tref(shards, &format!("{mp}.shortcut_moe_pre_norm.weight"))?;
-                bd.moe_gate = linear_desc(shards, &format!("{mp}.gate"))?;
+                bd.moe_gate = linear_desc(shards, &format!("{mp}.gate"), cfg.dim)?;
                 bd.moe_router_bias = tref(shards, &format!("{mp}.router_biases"))?;
-                bd.moe_down = linear_desc(shards, &format!("{mp}.routed_expert_down_proj"))?;
-                bd.moe_up = linear_desc(shards, &format!("{mp}.routed_expert_up_proj"))?;
+                bd.moe_down =
+                    linear_desc(shards, &format!("{mp}.routed_expert_down_proj"), cfg.dim)?;
+                bd.moe_up = linear_desc(
+                    shards,
+                    &format!("{mp}.routed_expert_up_proj"),
+                    cfg.moe_latent_dim,
+                )?;
                 bd.moe_latent_norm = tref(shards, &format!("{mp}.routed_expert_norm.weight"))?;
-                bd.shared_w1 = linear_desc(shards, &format!("{mp}.shared_experts.w1"))?;
-                bd.shared_w2 = linear_desc(shards, &format!("{mp}.shared_experts.w2"))?;
+                bd.shared_w1 = linear_desc(shards, &format!("{mp}.shared_experts.w1"), cfg.dim)?;
+                bd.shared_w2 = linear_desc(
+                    shards,
+                    &format!("{mp}.shared_experts.w2"),
+                    bd.shared_w1.out_dim as usize,
+                )?;
                 let (expert_format, experts, fitq_experts) = collect_experts(
                     shards,
                     &mp,
@@ -476,6 +513,12 @@ pub fn build_engine_init_desc(
             cfg.moe_latent_dim,
             cfg.moe_expert_hidden_dim,
         )?;
+        let mtp_sh_w1 = linear_desc(shards, &format!("{p}.shared_experts.w1"), cfg.dim)?;
+        let mtp_sh_w2 = linear_desc(
+            shards,
+            &format!("{p}.shared_experts.w2"),
+            mtp_sh_w1.out_dim as usize,
+        )?;
         M5MtpDesc {
             enabled: true,
             depth: to_u32(cfg.mtp_depth, "mtp_depth")?,
@@ -484,13 +527,17 @@ pub fn build_engine_init_desc(
             norm_e: tref(shards, "mtp_norm_e.weight")?,
             norm_h: tref(shards, "mtp_norm_h.weight")?,
             final_norm: tref(shards, "mtp_norm.weight")?,
-            input_proj: linear_desc(shards, "mtp_linear")?,
+            input_proj: linear_desc(shards, "mtp_linear", cfg.dim * 2)?,
             attn_norm: tref(shards, &format!("{p}.attention_norm.weight"))?,
             ffn_norm: tref(shards, &format!("{p}.ffn_norm.weight"))?,
-            dsa_wq: linear_desc(shards, &format!("{p}.attention.wq"))?,
-            dsa_wk: linear_desc(shards, &format!("{p}.attention.wk"))?,
-            dsa_wv: linear_desc(shards, &format!("{p}.attention.wv"))?,
-            dsa_wo: linear_desc(shards, &format!("{p}.attention.wo"))?,
+            dsa_wq: linear_desc(shards, &format!("{p}.attention.wq"), cfg.dim)?,
+            dsa_wk: linear_desc(shards, &format!("{p}.attention.wk"), cfg.dim)?,
+            dsa_wv: linear_desc(shards, &format!("{p}.attention.wv"), cfg.dim)?,
+            dsa_wo: linear_desc(
+                shards,
+                &format!("{p}.attention.wo"),
+                cfg.n_heads * cfg.head_dim,
+            )?,
             idx_q_ln_w: tref(
                 shards,
                 &format!("{p}.attention.indexer.q_input_norm.weight"),
@@ -498,17 +545,25 @@ pub fn build_engine_init_desc(
             idx_q_ln_b: tref(shards, &format!("{p}.attention.indexer.q_input_norm.bias"))?,
             idx_k_ln_w: tref(shards, &format!("{p}.attention.indexer.k_norm.weight"))?,
             idx_k_ln_b: tref(shards, &format!("{p}.attention.indexer.k_norm.bias"))?,
-            idx_wq_b: linear_desc(shards, &format!("{p}.attention.indexer.wq_b"))?,
-            idx_wk: linear_desc(shards, &format!("{p}.attention.indexer.wk"))?,
-            idx_w_proj: linear_desc(shards, &format!("{p}.attention.indexer.weights_proj"))?,
+            idx_wq_b: linear_desc(shards, &format!("{p}.attention.indexer.wq_b"), cfg.dim)?,
+            idx_wk: linear_desc(shards, &format!("{p}.attention.indexer.wk"), cfg.dim)?,
+            idx_w_proj: linear_desc(
+                shards,
+                &format!("{p}.attention.indexer.weights_proj"),
+                cfg.dim,
+            )?,
             shortcut_norm: tref(shards, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
-            moe_gate: linear_desc(shards, &format!("{p}.gate"))?,
+            moe_gate: linear_desc(shards, &format!("{p}.gate"), cfg.dim)?,
             moe_router_bias: tref(shards, &format!("{p}.router_biases"))?,
-            moe_down: linear_desc(shards, &format!("{p}.routed_expert_down_proj"))?,
-            moe_up: linear_desc(shards, &format!("{p}.routed_expert_up_proj"))?,
+            moe_down: linear_desc(shards, &format!("{p}.routed_expert_down_proj"), cfg.dim)?,
+            moe_up: linear_desc(
+                shards,
+                &format!("{p}.routed_expert_up_proj"),
+                cfg.moe_latent_dim,
+            )?,
             moe_latent_norm: tref(shards, &format!("{p}.routed_expert_norm.weight"))?,
-            shared_w1: linear_desc(shards, &format!("{p}.shared_experts.w1"))?,
-            shared_w2: linear_desc(shards, &format!("{p}.shared_experts.w2"))?,
+            shared_w1: mtp_sh_w1,
+            shared_w2: mtp_sh_w2,
             expert_format,
             experts,
             fitq_experts,
@@ -527,7 +582,13 @@ pub fn build_engine_init_desc(
         num_residuals: to_u32(cfg.num_residuals, "num_residuals")?,
         gdp_heads: to_u32(cfg.gdp_n_qk_heads, "gdp_heads")?,
         gdp_num_householder: to_u32(cfg.gdp_num_householder, "gdp_num_householder")?,
-        dsa_topk: to_u32(cfg.dsa_topk, "dsa_topk")?,
+        dsa_topk: {
+            let env_topk = std::env::var("OXIL_M5_DSA_TOPK")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|v| v.clamp(256, 16_384));
+            to_u32(env_topk.unwrap_or(cfg.dsa_topk), "dsa_topk")?
+        },
         dsa_idx_heads: to_u32(cfg.dsa_n_heads, "dsa_idx_heads")?,
         dsa_idx_dim: to_u32(cfg.dsa_head_dim, "dsa_idx_dim")?,
         moe_num_experts: to_u32(cfg.moe_num_experts, "moe_num_experts")?,

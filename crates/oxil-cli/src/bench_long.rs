@@ -11,8 +11,8 @@ use serde_json::json;
 use crate::bench_eval::{self, EvalReport};
 use crate::bench_helpers::{
     BenchRunOpts, HostMeta, chat_req, collect_bench_warnings, format_commas, format_ctx_k_precise,
-    format_ctx_label, format_swap_warning, read_swap_used_mb, resolve_kv_cache_bytes, round1,
-    unix_nonce, unix_now_ms,
+    format_ctx_label, format_disk_thrash_warning, format_swap_warning, read_swap_used_mb,
+    resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
 };
 use crate::bench_share::{
     self, ShareOpts, base_submission, eval_summary_from, fingerprint_checkpoint_dir,
@@ -57,6 +57,10 @@ struct LongBenchReport {
     kv_cache_mib: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     swap_delta_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_read_delta_mb: Option<f64>,
+    #[serde(skip)]
+    pressure_critical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     eval: Option<EvalReport>,
 }
@@ -111,12 +115,31 @@ pub fn cmd_bench_long(
     );
 
     let swap_before_mb = read_swap_used_mb();
-    let gates = run_long_gates(cfg, &ep.model_id, target_tokens, meta.is_m5)?;
+    let gates = run_long_gates(
+        cfg,
+        &ep.model_id,
+        target_tokens,
+        meta.is_m5,
+        health.is_universal(),
+    )?;
     let swap_after_mb = read_swap_used_mb();
     let swap_delta_mb = match (swap_before_mb, swap_after_mb) {
         (Some(b), Some(a)) => Some(round1((a - b).max(0.0))),
         _ => None,
     };
+    let health_after = client::get_health(&cfg.host, cfg.port).ok();
+    #[allow(clippy::cast_precision_loss)]
+    let disk_read_delta_mb = health_after.as_ref().and_then(|ha| {
+        (ha.disk_read_bytes >= health.disk_read_bytes
+            && (ha.disk_read_bytes > 0 || health.disk_read_bytes > 0))
+            .then(|| {
+                round1((ha.disk_read_bytes - health.disk_read_bytes) as f64 / (1024.0 * 1024.0))
+            })
+    });
+    let pressure_critical = health_after
+        .as_ref()
+        .and_then(|ha| ha.memory_pressure.as_deref())
+        .is_some_and(|p| p.eq_ignore_ascii_case("critical") || p.eq_ignore_ascii_case("hard"));
     let eval_report = if opts.eval {
         Some(bench_eval::run_eval_gates(cfg, &ep.model_id)?)
     } else {
@@ -149,6 +172,8 @@ pub fn cmd_bench_long(
         hot_decode_tok_s: gates.hot_decode_tok_s,
         kv_cache_mib: gates.kv_cache_mib,
         swap_delta_mb,
+        disk_read_delta_mb,
+        pressure_critical,
         eval: eval_report,
     };
     emit_long_report(cfg, &report, opts)
@@ -224,10 +249,12 @@ fn run_long_gates(
     model_id: &str,
     target_tokens: usize,
     is_m5: bool,
+    is_univ: bool,
 ) -> Result<LongGateMetrics, String> {
     let bench_start_ms = unix_now_ms();
     let nonce = unix_nonce();
-    let (prompt_text, needle_a, needle_b) = build_long_niah_prompt(target_tokens, is_m5, nonce);
+    let (prompt_text, needle_a, needle_b) =
+        build_long_niah_prompt(target_tokens, is_m5, is_univ, nonce);
 
     let user_msg = json!({"role": "user", "content": prompt_text});
     eprint!(
@@ -319,6 +346,11 @@ fn emit_long_report(
             )
         );
     }
+    if let Some(disk_mb) = report.disk_read_delta_mb
+        && disk_mb > 512.0
+    {
+        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
+    }
     if opts.markdown {
         println!("\n{}", format_long_markdown_card(report));
         if let Some(ref ev) = report.eval {
@@ -355,7 +387,9 @@ fn emit_long_report(
         sub.hot_decode_tok_s = Some(report.hot_decode_tok_s);
         sub.kv_cache_mib = report.kv_cache_mib;
         sub.swap_delta_mb = report.swap_delta_mb;
-        sub.zero_swap_verified = report.swap_delta_mb.is_some_and(|d| d <= 16.0);
+        sub.zero_swap_verified = report.swap_delta_mb.is_some_and(|d| d <= 16.0)
+            && report.disk_read_delta_mb.is_none_or(|d| d <= 512.0)
+            && !report.pressure_critical;
         sub.niah_recall = Some(format!("{}/{}", report.niah_found, report.niah_total));
         let niah_ok = report.niah_found == report.niah_total && report.niah_total > 0;
         sub.quality_verified = match &report.eval {
@@ -541,6 +575,7 @@ fn estimate_duration_label(
 fn build_long_niah_prompt(
     target_tokens: usize,
     is_mistral5: bool,
+    is_univ: bool,
     nonce: u64,
 ) -> (String, String, String) {
     let tag = format!("r{:08x}", nonce & 0xFFFF_FFFF);
@@ -554,9 +589,15 @@ fn build_long_niah_prompt(
         ((nonce >> 8) ^ 0x7E19) & 0xFFFF,
         ((nonce >> 24) ^ 0x91E7) & 0xFFFF
     );
-    // Calibrated against live Qwen4 (~63 tok/block) and Mistral 5 Tekken (~52 tok/block), leaving
-    // 512 tokens of headroom for chat framing + Turn 1 (256 tok) + Turn 2 (64 tok).
-    let tok_per_block = if is_mistral5 { 52 } else { 63 };
+    // Calibrated against live Qwen4 (~63 tok/block), Universal (~58 tok/block), and Mistral 5
+    // Tekken (~52 tok/block), leaving 512 tokens of headroom for chat framing + Turn 1 + Turn 2.
+    let tok_per_block = if is_mistral5 {
+        52
+    } else if is_univ {
+        58
+    } else {
+        63
+    };
     let n_blocks = (target_tokens.saturating_sub(512) / tok_per_block).max(64);
     let pos_a = (n_blocks * 15) / 100;
     let pos_b = (n_blocks * 55) / 100;

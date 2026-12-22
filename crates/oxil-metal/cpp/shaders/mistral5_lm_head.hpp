@@ -186,7 +186,7 @@ kernel void oxil_m5_q3_lm_head_argmax(
   }
 }
 
-template <uint TT>
+template <uint TT, bool ALIGNED16>
 inline void m5_fp8_lm_rows(
     const device ushort* x, const device uint8_t* w, const device uint8_t* scales,
     uint r_begin, uint r_end, uint sg, uint blk_lane, uint sub_off, uint n_blocks_k, size_t K,
@@ -202,39 +202,71 @@ inline void m5_fp8_lm_rows(
     const device uint8_t* srb = scales + size_t(sr1) * size_t(n_blocks_k);
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-    for (uint blk = blk_lane; blk < n_blocks_k; blk += 8u) {
+    for (uint blk = blk_lane; blk < n_blocks_k; blk += 16u) {
       const float sca = m5_ue8m0(sra[blk]);
       const float scb = m5_ue8m0(srb[blk]);
       const uint k0 = (blk << 5u) + sub_off;
-      const uint2 qa = *reinterpret_cast<const device uint2*>(wra + k0);
-      const uint2 qb = *reinterpret_cast<const device uint2*>(wrb + k0);
-      const half4 wa0 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.x));
-      const half4 wa1 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.y));
-      const half4 wb0 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.x));
-      const half4 wb1 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.y));
+      const uint4 qa = ALIGNED16 ? *reinterpret_cast<const device uint4*>(wra + k0) : m5_ld_uint4_safe(wra + k0);
+      const uint4 qb = ALIGNED16 ? *reinterpret_cast<const device uint4*>(wrb + k0) : m5_ld_uint4_safe(wrb + k0);
       {
-        const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0));
-        const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0 + 4u));
-        a0 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a0);
-        b0 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b0);
+        const half4 wa0 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.x));
+        const half4 wa1 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.y));
+        const half4 wb0 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.x));
+        const half4 wb1 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.y));
+        {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0 + 4u));
+          a0 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a0);
+          b0 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b0);
+        }
+        if (TT > 1u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0 + 4u));
+          a1 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a1);
+          b1 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b1);
+        }
+        if (TT > 2u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0 + 4u));
+          a2 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a2);
+          b2 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b2);
+        }
+        if (TT > 3u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0 + 4u));
+          a3 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a3);
+          b3 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b3);
+        }
       }
-      if (TT > 1u) {
-        const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0));
-        const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0 + 4u));
-        a1 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a1);
-        b1 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b1);
-      }
-      if (TT > 2u) {
-        const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0));
-        const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0 + 4u));
-        a2 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a2);
-        b2 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b2);
-      }
-      if (TT > 3u) {
-        const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0));
-        const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0 + 4u));
-        a3 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a3);
-        b3 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b3);
+      {
+        const half4 wa0 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.z));
+        const half4 wa1 = m5_fp8_e4m3_h4(as_type<uchar4>(qa.w));
+        const half4 wb0 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.z));
+        const half4 wb1 = m5_fp8_e4m3_h4(as_type<uchar4>(qb.w));
+        {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0 + 8u));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + k0 + 12u));
+          a0 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a0);
+          b0 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b0);
+        }
+        if (TT > 1u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0 + 8u));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + K + k0 + 12u));
+          a1 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a1);
+          b1 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b1);
+        }
+        if (TT > 2u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0 + 8u));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 2u * K + k0 + 12u));
+          a2 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a2);
+          b2 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b2);
+        }
+        if (TT > 3u) {
+          const float4 x0 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0 + 8u));
+          const float4 x1 = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + 3u * K + k0 + 12u));
+          a3 = fma(metal::dot(float4(wa0), x0) + metal::dot(float4(wa1), x1), sca, a3);
+          b3 = fma(metal::dot(float4(wb0), x0) + metal::dot(float4(wb1), x1), scb, b3);
+        }
       }
     }
     a0 = simd_sum(a0); b0 = simd_sum(b0);
@@ -275,15 +307,23 @@ kernel void oxil_m5_fp8_lm_head_argmax(
   const uint r_end = metal::min(p.V, r_begin + rows_per_tg);
   const uint n_blocks_k = p.K >> 5u;
   const size_t K = size_t(p.K);
-  const uint blk_lane = lane >> 2u;
-  const uint sub_off = (lane & 3u) << 3u;
+  const uint blk_lane = lane >> 1u;
+  const uint sub_off = (lane & 1u) << 4u;
 
   float bv0 = -1e38f, bv1 = -1e38f, bv2 = -1e38f, bv3 = -1e38f;
   uint  bi0 = 0u,     bi1 = 0u,     bi2 = 0u,     bi3 = 0u;
-  if (p.T == 1u)      m5_fp8_lm_rows<1u>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
-  else if (p.T == 2u) m5_fp8_lm_rows<2u>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
-  else if (p.T == 3u) m5_fp8_lm_rows<3u>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
-  else                m5_fp8_lm_rows<4u>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+  const bool aligned16 = ((ulong(w) & 15ULL) == 0ULL) && ((K & 15u) == 0u);
+  if (aligned16) {
+    if (p.T == 1u)      m5_fp8_lm_rows<1u, true>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else if (p.T == 2u) m5_fp8_lm_rows<2u, true>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else if (p.T == 3u) m5_fp8_lm_rows<3u, true>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else                m5_fp8_lm_rows<4u, true>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+  } else {
+    if (p.T == 1u)      m5_fp8_lm_rows<1u, false>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else if (p.T == 2u) m5_fp8_lm_rows<2u, false>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else if (p.T == 3u) m5_fp8_lm_rows<3u, false>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+    else                m5_fp8_lm_rows<4u, false>(x, w, scales, r_begin, r_end, sg, blk_lane, sub_off, n_blocks_k, K, bv0, bv1, bv2, bv3, bi0, bi1, bi2, bi3);
+  }
 
   threadgroup float sv[4][4];
   threadgroup uint si[4][4];
@@ -320,13 +360,13 @@ inline void m5_bf16_lm_rows(
     const uint r1 = r0 + 1u;
     const bool ok1 = (r1 < r_end);
     const uint sr1 = ok1 ? r1 : r0;
-    const device ushort4* wa = reinterpret_cast<const device ushort4*>(w + size_t(r0) * K);
-    const device ushort4* wb = reinterpret_cast<const device ushort4*>(w + size_t(sr1) * K);
+    const device ushort* wa = w + size_t(r0) * K;
+    const device ushort* wb = w + size_t(sr1) * K;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     for (uint i = lane; i < k_vec; i += 32u) {
-      const float4 wfa = m5_bf16x4_ld(wa[i]);
-      const float4 wfb = m5_bf16x4_ld(wb[i]);
+      const float4 wfa = m5_bf16x4_ld(m5_ld_ushort4_safe(wa + (i << 2u)));
+      const float4 wfb = m5_bf16x4_ld(m5_ld_ushort4_safe(wb + (i << 2u)));
       { const float4 xf = m5_bf16x4_ld(x0[i]); a0 += metal::dot(wfa, xf); b0 += metal::dot(wfb, xf); }
       if (TT > 1u) { const float4 xf = m5_bf16x4_ld(x1[i]); a1 += metal::dot(wfa, xf); b1 += metal::dot(wfb, xf); }
       if (TT > 2u) { const float4 xf = m5_bf16x4_ld(x2[i]); a2 += metal::dot(wfa, xf); b2 += metal::dot(wfb, xf); }

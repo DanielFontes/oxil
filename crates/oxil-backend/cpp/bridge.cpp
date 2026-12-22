@@ -267,7 +267,7 @@ std::unique_ptr<SafetensorsExport> safetensors_prepare_export(SafetensorsMap& ma
     hdr += std::to_string(offset) + "]}";
   }
   hdr.push_back('}');
-  while ((8 + hdr.size()) % 8 != 0) hdr.push_back(' ');
+  while ((8 + hdr.size()) % 16 != 0) hdr.push_back(' ');
   exp->header_json = std::move(hdr);
   return exp;
 }

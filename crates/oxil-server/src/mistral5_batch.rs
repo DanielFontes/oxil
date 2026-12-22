@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use oxil_engine::StructuredOutputConstraint;
 use oxil_models::{
-    M5_MAX_BATCH_STREAMS, M5PrefillReport, M5SlotCheckpoint, M5YieldableOutcome,
-    Mistral5BatchSlotGuard, Mistral5DecodeStats, Mistral5Model, Mistral5SampleParams,
-    Mistral5SessionManager, ModelError, SplitMix64,
+    M5_MAX_BATCH_STREAMS, M5PrefillReport, M5SlotCheckpoint, M5ThinkBudgetGuard,
+    M5YieldableOutcome, Mistral5BatchSlotGuard, Mistral5DecodeStats, Mistral5Model,
+    Mistral5SampleParams, Mistral5SessionManager, ModelError, SplitMix64,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -73,6 +73,7 @@ struct ActiveBatchStream<S = Mistral5BatchSlotGuard> {
     job: M5BatchJob,
     next_input_token: u32,
     rng: SplitMix64,
+    think_guard: M5ThinkBudgetGuard,
     generated_count: usize,
     stats: Mistral5DecodeStats,
     prefill: M5PrefillReport,
@@ -313,12 +314,16 @@ fn apply_batch_step_outputs<S, F>(
             None
         };
         row += 1;
-        let next_tok = Mistral5Model::sample_batch_row(
+        let sampled_tok = Mistral5Model::sample_batch_row(
             argmax,
             logits_row,
             active[i].job.sample,
             &mut active[i].rng,
         );
+        let gen_so_far = active[i].generated_count;
+        let next_tok = active[i]
+            .think_guard
+            .filter_and_observe(sampled_tok, gen_so_far);
         active[i].stats.verify_steps += 1;
         active[i].stats.verify_ms += step_ms;
         active[i].generated_count += 1;
@@ -354,6 +359,8 @@ fn run_worker_loop(
     let mut logits_buf: Vec<f32> = Vec::new();
     let model = Arc::clone(sessions.model());
     let eos = model.tokenizer.eos_id().0;
+    let think_open = model.tokenizer.special_id("[THINK]").map_or(34, |t| t.0);
+    let think_close = model.tokenizer.special_id("[/THINK]").map_or(35, |t| t.0);
     let vocab = model.config.vocab_size;
 
     let mut commit_finished = |slot: Mistral5BatchSlotGuard,
@@ -432,6 +439,7 @@ fn run_worker_loop(
                     batch_slot,
                     next_input_token,
                     rng,
+                    think_guard,
                     generated_count,
                     stats,
                     prefill,
@@ -441,6 +449,7 @@ fn run_worker_loop(
                         job,
                         next_input_token,
                         rng,
+                        think_guard,
                         generated_count,
                         stats,
                         prefill,
@@ -508,11 +517,16 @@ fn run_worker_loop(
                         );
                         continue;
                     }
-                    let first_tok = Mistral5Model::sample_batch_row(
-                        prep.first_argmax,
-                        need_logits.then_some(prep.first_logits.as_slice()),
-                        job.sample,
-                        &mut rng,
+                    let mut think_guard =
+                        M5ThinkBudgetGuard::new(think_open, think_close, eos, job.max_tokens);
+                    let first_tok = think_guard.filter_and_observe(
+                        Mistral5Model::sample_batch_row(
+                            prep.first_argmax,
+                            need_logits.then_some(prep.first_logits.as_slice()),
+                            job.sample,
+                            &mut rng,
+                        ),
+                        0,
                     );
                     stats.completion_tokens = 1;
                     let ok_send = job.event_tx.send(M5StreamEvent::Token(first_tok)).is_ok();
@@ -537,6 +551,7 @@ fn run_worker_loop(
                             job,
                             next_input_token: first_tok,
                             rng,
+                            think_guard,
                             generated_count: 1,
                             stats,
                             prefill: prep.prefill,
@@ -637,6 +652,7 @@ mod tests {
             },
             next_input_token: 10,
             rng: SplitMix64::new(42),
+            think_guard: M5ThinkBudgetGuard::with_enabled(34, 35, 2, max_tokens, true),
             generated_count: 0,
             stats: Mistral5DecodeStats::default(),
             prefill: M5PrefillReport::default(),

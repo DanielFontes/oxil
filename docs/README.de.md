@@ -73,7 +73,7 @@ Gemessen auf demselben **M1 Max 64 GB (Direct Metal 4, `kv=tq4`, `0 MB` Swap)**:
 
 ## Coding-Agenten, GPU-Quantisierer & Mac-Leaderboard
 
-- **14+ unterstützte Coding-Agenten & Apps** (natives Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`, Reasoning-Stufen `off / low / medium / high / xhigh / max`): **Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
+- **14+ unterstützte Coding-Agenten & Apps** (natives Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`, Reasoning-Stufen `off / low / medium / high / xhigh / max`): **Claude Code** (`oxil launch claude`) · **GitHub Copilot CLI** (`oxil launch copilot`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
 - **Verifizierte Evals & Mac-Leaderboard**: `oxil bench --eval --share` prüft 4 deterministische Qualitäts-Gates und übermittelt per Opt-in einen SHA-256-signierten Bericht an [oxil.dev/leaderboard](https://oxil.dev/leaderboard) (ohne Dateipfade oder PII).
 - **Lokaler Metal-4-Quantisierer**: `oxil quantize <in> <out> --preset 48gb` (oder `m5-q3-mixed`, `--dry-run` unterstützt).
 

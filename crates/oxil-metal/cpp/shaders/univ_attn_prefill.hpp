@@ -14,24 +14,31 @@ namespace oxil::metal {
 // Grid: {num_splits, (M * gqa + 63) / 64, n_kv}, TG: {512, 1, 1}.
 inline std::string build_univ_attn_prefill_source() {
   return R"(
-kernel void univ_flash_attn_prefill_bq64(
-    const device OxilBfT* q_buf [[buffer(0)]],
-    const device uint8_t* k_cache [[buffer(1)]],
-    const device uint8_t* v_cache [[buffer(2)]],
-    device OxilBfT* direct_out [[buffer(3)]],
-    device float* partial_out [[buffer(4)]],
-    device float* partial_m [[buffer(5)]],
-    device float* partial_l [[buffer(6)]],
-    constant UnivAttnParams& p [[buffer(7)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <uint BQ, uint NSG>
+inline void univ_flash_attn_prefill_impl(
+    const device OxilBfT* q_buf,
+    const device uint8_t* k_cache,
+    const device uint8_t* v_cache,
+    device OxilBfT* direct_out,
+    device float* partial_out,
+    device float* partial_m,
+    device float* partial_l,
+    constant UnivAttnParams& p,
+    uint3 tgp,
+    uint sg,
+    uint lane,
+    threadgroup OxilAttnMmaT* KV_s,
+    threadgroup float* S_s,
+    threadgroup OxilAttnMmaT* P_s,
+    threadgroup float* diag_m,
+    threadgroup atomic_uint* need_rescale_s) {
   constexpr uint KV_STRIDE = 136u;
   constexpr uint S_STRIDE = 8u;
   constexpr uint S_SG = 256u;
   constexpr uint Q_STRIDE = 128u;
+  constexpr uint NQ_SG = NSG >> 1u;
+  constexpr uint LD_PASSES = (NSG == 16u) ? 1u : 2u;
   const uint split_id = tgp.x;
-  const uint q_tile = tgp.y;
   const uint kvh = tgp.z;
   const uint D = p.head_dim;
   const uint n_blks = D >> 5u;
@@ -40,10 +47,12 @@ kernel void univ_flash_attn_prefill_bq64(
   const uint d_half = D >> 1u;
   const uint gqa = p.n_q / p.n_kv;
   const uint total_q = p.M * gqa;
-  const uint q_tile_base = q_tile * 64u;
+  const uint num_q_tiles = (total_q + BQ - 1u) / BQ;
+  const uint q_tile = (p.is_sliding == 0u && tgp.y < num_q_tiles) ? (num_q_tiles - 1u - tgp.y) : tgp.y;
+  const uint q_tile_base = q_tile * BQ;
   if (q_tile_base >= total_q) return;
 
-  const uint q_idx_max = metal::min(total_q - 1u, q_tile_base + 63u);
+  const uint q_idx_max = metal::min(total_q - 1u, q_tile_base + BQ - 1u);
   const uint tok_min = q_tile_base / gqa;
   const uint tok_max = q_idx_max / gqa;
   const uint min_q_pos_tile = p.pos_base + tok_min;
@@ -57,19 +66,13 @@ kernel void univ_flash_attn_prefill_bq64(
   const uint s_begin = min_k_start + split_id * chunk;
   const uint s_end = metal::min(max_k_end, s_begin + chunk);
 
-  alignas(16) threadgroup half KV_s[32 * KV_STRIDE];
-  alignas(16) threadgroup float S_s[16 * S_SG];
-  alignas(16) threadgroup half P_s[64 * 32];
-  alignas(16) threadgroup float diag_m[8 * 64];
-  threadgroup atomic_uint need_rescale_s[8];
-
   const uint tid = sg * 32u + lane;
   const uint sg_q = sg >> 1u;
   const uint sg_d = sg & 1u;
   diag_m[tid] = 0.0f;
 
-  // Stage Q (64 rows x D) into S_s (16,384 B exact for 64 x 128 half!).
-  threadgroup half* Q_init = reinterpret_cast<threadgroup half*>(S_s);
+  // Stage Q (BQ rows x D) into S_s (BQ * 128 mma_t == NSG * 256 float exact!).
+  threadgroup OxilAttnMmaT* Q_init = reinterpret_cast<threadgroup OxilAttnMmaT*>(S_s);
   float q_unscale[4], m_i[4], l_i[4];
   uint q_pos_r[4], k_start_r[4];
   bool q_ok_r[4];
@@ -77,7 +80,7 @@ kernel void univ_flash_attn_prefill_bq64(
     const uint local_q = sg * 4u + rr;
     const uint q_idx = q_tile_base + local_q;
     q_ok_r[rr] = (q_idx < total_q);
-    m_i[rr] = -INFINITY;
+    m_i[rr] = -1e30f;
     l_i[rr] = 0.0f;
     if (q_ok_r[rr]) {
       const uint tok = q_idx / gqa;
@@ -87,6 +90,12 @@ kernel void univ_flash_attn_prefill_bq64(
           ? (q_pos_r[rr] + 1u - p.sliding_window) : 0u;
       const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
       const float q_scale = p.attn_scale * 1.4426950408889634f;
+#if OXIL_USE_BF16_HW
+      q_unscale[rr] = 1.0f;
+      for (uint b = 0u; b < n_blks; ++b) {
+        Q_init[local_q * Q_STRIDE + b * 32u + lane] = bfloat(bf_ld(qp[b * 32u + lane]) * q_scale);
+      }
+#else
       float qv[4];
       float qmx = 0.0f;
       for (uint b = 0u; b < n_blks; ++b) {
@@ -99,18 +108,19 @@ kernel void univ_flash_attn_prefill_bq64(
       for (uint b = 0u; b < n_blks; ++b) {
         Q_init[local_q * Q_STRIDE + b * 32u + lane] = half(qv[b] * qs);
       }
+#endif
     } else {
       q_pos_r[rr] = 0u;
       k_start_r[rr] = 0u;
       q_unscale[rr] = 1.0f;
       for (uint b = 0u; b < n_blks; ++b) {
-        Q_init[local_q * Q_STRIDE + b * 32u + lane] = half(0.0h);
+        Q_init[local_q * Q_STRIDE + b * 32u + lane] = OxilAttnMmaT(0.0f);
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  simdgroup_half8x8 q_mat_t[8];
+  OxilAttnSgm q_mat_t[8];
   simdgroup_float8x8 o_acc[8];
 #pragma unroll
   for (uint c = 0u; c < 8u; ++c) {
@@ -137,10 +147,14 @@ kernel void univ_flash_attn_prefill_bq64(
 
   for (uint kb = s_begin; kb < s_end; kb += 32u) {
     const uint k_cnt = metal::min(32u, s_end - kb);
-    if (tid < 8u) atomic_store_explicit(&need_rescale_s[tid], 0u, memory_order_relaxed);
+    if (tid < NQ_SG) atomic_store_explicit(&need_rescale_s[tid], 0u, memory_order_relaxed);
     if (dh < n_halves) {
-      load_kv_tile_8(kc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
-                     p.kv_mode, kv_head_bytes, kr, kc8, KV_s + kr * KV_STRIDE + dh * 64u + kc8);
+#pragma unroll
+      for (uint pass = 0u; pass < LD_PASSES; ++pass) {
+        const uint r = pass * 16u + kr;
+        load_kv_tile_8(kc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
+                       p.kv_mode, kv_head_bytes, r, kc8, KV_s + r * KV_STRIDE + dh * 64u + kc8);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -152,7 +166,7 @@ kernel void univ_flash_attn_prefill_bq64(
     for (uint c = 0u; c < 8u; ++c) {
       if (c >= n_d8) break;
       const uint d_off = sg_d * d_half + c * 8u;
-      simdgroup_half8x8 k0, k1, k2, k3;
+      OxilAttnSgm k0, k1, k2, k3;
       simdgroup_load(k0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -177,26 +191,35 @@ kernel void univ_flash_attn_prefill_bq64(
       const bool valid = q_ok_r[rr] && (full_interior || ((lane < k_cnt) && (kp <= q_pos_r[rr]) && (kp >= k_start_r[rr])));
       const float sv = valid
           ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
-          : -INFINITY;
+          : -1e30f;
       const float rmax = simd_max(sv);
       const float new_m = metal::max(m_i[rr], rmax);
-      const float alp = (m_i[rr] == -INFINITY || new_m == -INFINITY) ? 0.0f
+      const float alp = (m_i[rr] <= -1e29f || new_m <= -1e29f) ? 0.0f
           : ((new_m > m_i[rr]) ? metal::fast::exp2(m_i[rr] - new_m) : 1.0f);
-      const float pv = (valid && new_m != -INFINITY) ? metal::fast::exp2(sv - new_m) : 0.0f;
+      const float pv = (valid && new_m > -1e29f) ? metal::fast::exp2(sv - new_m) : 0.0f;
       const float rsum = simd_sum(pv);
+      const bool had_prev = (l_i[rr] > 0.0f);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
-      P_s[local_q * 32u + lane] = half(pv);
+#if OXIL_USE_BF16_HW
+      P_s[local_q * 32u + lane] = bfloat(pv);
+#else
+      P_s[local_q * 32u + lane] = half(pv * 1024.0f);
+#endif
       if (lane == 0u) {
         diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
-        if (alp != 1.0f && l_i[rr] > rsum) {
+        if (had_prev && alp != 1.0f) {
           atomic_store_explicit(&need_rescale_s[sg_q_r], 1u, memory_order_relaxed);
         }
       }
     }
     if (dh < n_halves) {
-      load_kv_tile_8(vc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
-                     p.kv_mode, kv_head_bytes, kr, kc8, KV_s + kr * KV_STRIDE + dh * 64u + kc8);
+#pragma unroll
+      for (uint pass = 0u; pass < LD_PASSES; ++pass) {
+        const uint r = pass * 16u + kr;
+        load_kv_tile_8(vc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
+                       p.kv_mode, kv_head_bytes, r, kc8, KV_s + r * KV_STRIDE + dh * 64u + kc8);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -211,7 +234,7 @@ kernel void univ_flash_attn_prefill_bq64(
         o_acc[c] = scaled;
       }
     }
-    simdgroup_half8x8 pm0, pm1, pm2, pm3;
+    OxilAttnSgm pm0, pm1, pm2, pm3;
     simdgroup_load(pm0, P_s + (sg_q * 8u) * 32u +  0u, 32u);
     simdgroup_load(pm1, P_s + (sg_q * 8u) * 32u +  8u, 32u);
     simdgroup_load(pm2, P_s + (sg_q * 8u) * 32u + 16u, 32u);
@@ -220,7 +243,7 @@ kernel void univ_flash_attn_prefill_bq64(
     for (uint c = 0u; c < 8u; ++c) {
       if (c >= n_d8) break;
       const uint d_off = sg_d * d_half + c * 8u;
-      simdgroup_half8x8 v0, v1, v2, v3;
+      OxilAttnSgm v0, v1, v2, v3;
       simdgroup_load(v0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -233,10 +256,12 @@ kernel void univ_flash_attn_prefill_bq64(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // 2-pass epilogue reusing S_s (16,384 B = 32 rows x 128 floats): pass 0 = sg_q 0..3, pass 1 = sg_q 4..7.
+  // 2-pass epilogue reusing S_s (BQ/2 rows x 128 floats): pass 0 = first half sg_q, pass 1 = second half.
+  constexpr uint HALF_SG_Q = NQ_SG >> 1u;
+  constexpr uint HALF_BQ = BQ >> 1u;
   for (uint ep = 0u; ep < 2u; ++ep) {
-    const uint q_base_ep = ep * 4u;
-    const bool in_ep = (sg_q >= q_base_ep) && (sg_q < q_base_ep + 4u);
+    const uint q_base_ep = ep * HALF_SG_Q;
+    const bool in_ep = (sg_q >= q_base_ep) && (sg_q < q_base_ep + HALF_SG_Q);
     if (in_ep) {
 #pragma unroll
       for (uint c = 0u; c < 8u; ++c) {
@@ -249,12 +274,17 @@ kernel void univ_flash_attn_prefill_bq64(
       for (uint rr = 0u; rr < 4u; ++rr) {
         if (!q_ok_r[rr]) continue;
         const uint local_q = sg * 4u + rr;
-        const uint ep_q = local_q - ep * 32u;
+        const uint ep_q = local_q - ep * HALF_BQ;
         const uint q_idx = q_tile_base + local_q;
         const uint tok = q_idx / gqa;
         const uint qh = kvh * gqa + (q_idx % gqa);
+#if OXIL_USE_BF16_HW
+        constexpr float kPUnscale = 1.0f;
+#else
+        constexpr float kPUnscale = 1.0f / 1024.0f;
+#endif
         if (p.num_splits == 1u) {
-          const float inv_l = (l_i[rr] > 0.0f) ? (1.0f / l_i[rr]) : 0.0f;
+          const float inv_l = (l_i[rr] > 0.0f) ? (kPUnscale / l_i[rr]) : 0.0f;
           device OxilBfT* dst = direct_out + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
           for (uint b = 0u; b < n_blks; ++b) {
             const uint d = b * 32u + lane;
@@ -263,19 +293,64 @@ kernel void univ_flash_attn_prefill_bq64(
         } else {
           const size_t base_idx = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits) + size_t(split_id);
           if (lane == 0u) {
-            partial_m[base_idx] = (m_i[rr] == -INFINITY) ? -INFINITY : (m_i[rr] * 0.6931471805599453f);
+            partial_m[base_idx] = (m_i[rr] <= -1e29f) ? -1e30f : (m_i[rr] * 0.6931471805599453f);
             partial_l[base_idx] = l_i[rr];
           }
           device float* dst = partial_out + base_idx * size_t(D);
           for (uint b = 0u; b < n_blks; ++b) {
             const uint d = b * 32u + lane;
-            dst[d] = S_s[ep_q * Q_STRIDE + d];
+            dst[d] = S_s[ep_q * Q_STRIDE + d] * kPUnscale;
           }
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+kernel void univ_flash_attn_prefill_bq64(
+    const device OxilBfT* q_buf [[buffer(0)]],
+    const device uint8_t* k_cache [[buffer(1)]],
+    const device uint8_t* v_cache [[buffer(2)]],
+    device OxilBfT* direct_out [[buffer(3)]],
+    device float* partial_out [[buffer(4)]],
+    device float* partial_m [[buffer(5)]],
+    device float* partial_l [[buffer(6)]],
+    constant UnivAttnParams& p [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * 136];
+  alignas(16) threadgroup float S_s[16 * 256];
+  alignas(16) threadgroup OxilAttnMmaT P_s[64 * 32];
+  alignas(16) threadgroup float diag_m[8 * 64];
+  threadgroup atomic_uint need_rescale_s[8];
+  univ_flash_attn_prefill_impl<64u, 16u>(
+      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, tgp, sg, lane,
+      KV_s, S_s, P_s, diag_m, need_rescale_s);
+}
+
+// Spill-safe M1/M2 (Apple7/8) prefill variant: BQ=32, BKV=32, TG=256 (19.5 KB SRAM!).
+kernel void univ_flash_attn_prefill_bq32(
+    const device OxilBfT* q_buf [[buffer(0)]],
+    const device uint8_t* k_cache [[buffer(1)]],
+    const device uint8_t* v_cache [[buffer(2)]],
+    device OxilBfT* direct_out [[buffer(3)]],
+    device float* partial_out [[buffer(4)]],
+    device float* partial_m [[buffer(5)]],
+    device float* partial_l [[buffer(6)]],
+    constant UnivAttnParams& p [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * 136];
+  alignas(16) threadgroup float S_s[8 * 256];
+  alignas(16) threadgroup OxilAttnMmaT P_s[32 * 32];
+  alignas(16) threadgroup float diag_m[4 * 64];
+  threadgroup atomic_uint need_rescale_s[4];
+  univ_flash_attn_prefill_impl<32u, 8u>(
+      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, tgp, sg, lane,
+      KV_s, S_s, P_s, diag_m, need_rescale_s);
 }
 )";
 }

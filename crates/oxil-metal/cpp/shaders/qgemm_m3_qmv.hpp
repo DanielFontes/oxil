@@ -62,7 +62,7 @@ inline float oxil_qdot16_f32(
 #else
   float4 q0, q1, q2, q3;
 #if OXIL_BITS == 8
-  const uint4 wv = ((const device uint4*)wp)[0];
+  const uint4 wv = oxil_ld_u4_a8(wp);
   q0 = float4(as_type<uchar4>(wv.x)); q1 = float4(as_type<uchar4>(wv.y));
   q2 = float4(as_type<uchar4>(wv.z)); q3 = float4(as_type<uchar4>(wv.w));
 #elif OXIL_BITS == 5
@@ -125,20 +125,34 @@ inline void oxil_qmv_dot32_pair(
     float sc0, float bi0, float sc1, float bi1, thread float& acc0, thread float& acc1) {
   float qsum0 = 0.0f, qsum1 = 0.0f, xsum = 0.0f;
 #if OXIL_BITS == 4
-  const uint4 wv0 = ((const device uint4*)wp0)[0], wv1 = ((const device uint4*)wp1)[0];
-  uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w}, wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+  const uint4 wv0 = oxil_ld_u4_a8(wp0), wv1 = oxil_ld_u4_a8(wp1);
+  const uint32_t wa[4] = {wv0.x, wv0.y, wv0.z, wv0.w}, wb[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+  float2 q0 = float2(0.0f), q1 = float2(0.0f);
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float4 v0 = oxil_ld16x4(xp[j * 2], x_f16), v1 = oxil_ld16x4(xp[j * 2 + 1], x_f16);
     const float4 sv = v0 + v1; xsum += (sv.x + sv.y) + (sv.z + sv.w);
-    const float x0 = v0.x, x1 = v0.y * (1.0f / 16.0f), x2 = v0.z * (1.0f / 256.0f), x3 = v0.w * (1.0f / 4096.0f);
-    const float x4 = v1.x, x5 = v1.y * (1.0f / 16.0f), x6 = v1.z * (1.0f / 256.0f), x7 = v1.w * (1.0f / 4096.0f);
-    const uint32_t a_lo = wa[j], a_hi = a_lo >> 16u, b_lo = wb[j], b_hi = b_lo >> 16u;
-    qsum0 += fma(x0, float(a_lo & 0x000Fu), fma(x1, float(a_lo & 0x00F0u), fma(x2, float(a_lo & 0x0F00u), x3 * float(a_lo & 0xF000u))))
-           + fma(x4, float(a_hi & 0x000Fu), fma(x5, float(a_hi & 0x00F0u), fma(x6, float(a_hi & 0x0F00u), x7 * float(a_hi & 0xF000u))));
-    qsum1 += fma(x0, float(b_lo & 0x000Fu), fma(x1, float(b_lo & 0x00F0u), fma(x2, float(b_lo & 0x0F00u), x3 * float(b_lo & 0xF000u))))
-           + fma(x4, float(b_hi & 0x000Fu), fma(x5, float(b_hi & 0x00F0u), fma(x6, float(b_hi & 0x0F00u), x7 * float(b_hi & 0xF000u))));
+    const float2 x04 = float2(v0.x, v1.x), x15 = float2(v0.y, v1.y);
+    const float2 x26 = float2(v0.z, v1.z), x37 = float2(v0.w, v1.w);
+    {
+      const uint32_t u = wa[j];
+      const half2 n04 = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n15 = as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n26 = as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n37 = as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      q0 = fma(float2(n04), x04, fma(float2(n15), x15, fma(float2(n26), x26, fma(float2(n37), x37, q0))));
+    }
+    {
+      const uint32_t u = wb[j];
+      const half2 n04 = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n15 = as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n26 = as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      const half2 n37 = as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+      q1 = fma(float2(n04), x04, fma(float2(n15), x15, fma(float2(n26), x26, fma(float2(n37), x37, q1))));
+    }
   }
+  qsum0 = q0.x + q0.y;
+  qsum1 = q1.x + q1.y;
 #elif OXIL_BITS == 3
   const device uint32_t* ua = (const device uint32_t*)wp0;
   const device uint32_t* ub = (const device uint32_t*)wp1;
@@ -158,7 +172,7 @@ inline void oxil_qmv_dot32_pair(
            + fma(x4, float(b_hi & 0x007u), fma(x5, float(b_hi & 0x038u), fma(x6, float(b_hi & 0x1C0u), x7 * float(b_hi & 0xE00u))));
   }
 #elif OXIL_BITS == 2
-  const uint2 wv0 = ((const device uint2*)wp0)[0], wv1 = ((const device uint2*)wp1)[0];
+  const uint2 wv0 = oxil_ld_u2_s(wp0), wv1 = oxil_ld_u2_s(wp1);
   const uint32_t wa[4] = {wv0.x, wv0.x >> 16u, wv0.y, wv0.y >> 16u};
   const uint32_t wb[4] = {wv1.x, wv1.x >> 16u, wv1.y, wv1.y >> 16u};
 #pragma unroll
@@ -194,11 +208,9 @@ inline void oxil_qmv_dot32_pair(
     }
   }
 #elif OXIL_BITS == 8
-  const device uint4* ua = (const device uint4*)wp0;
-  const device uint4* ub = (const device uint4*)wp1;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    const uint4 wa = ua[h], wb = ub[h];
+    const uint4 wa = oxil_ld_u4_s(wp0 + h * 16), wb = oxil_ld_u4_s(wp1 + h * 16);
     const float4 v0 = oxil_ld16x4(xp[h * 4 + 0], x_f16), v1 = oxil_ld16x4(xp[h * 4 + 1], x_f16);
     const float4 v2 = oxil_ld16x4(xp[h * 4 + 2], x_f16), v3 = oxil_ld16x4(xp[h * 4 + 3], x_f16);
     const float4 sv = (v0 + v1) + (v2 + v3); xsum += (sv.x + sv.y) + (sv.z + sv.w);

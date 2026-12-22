@@ -15,6 +15,14 @@ namespace oxil::metal {
 inline std::string build_qwen4_qsa_attn_source(bool use_bf16_hw, bool act_is_f16) {
   std::string src = build_qwen4_act_preamble(use_bf16_hw, act_is_f16);
   src += build_qwen4_tq4_helpers();
+  src += R"(
+constant half kQ4Tq4CentroidsH[16] = {
+    -2.7325896h, -2.0690172h, -1.6180464h, -1.2562312h,
+    -0.9423405h, -0.6567591h, -0.3880483h, -0.1283950h,
+     0.1283950h,  0.3880483h,  0.6567591h,  0.9423405h,
+     1.2562312h,  1.6180464h,  2.0690172h,  2.7325896h,
+};
+)";
   if (!act_is_f16 && use_bf16_hw) {
     src += R"(
 #define OXIL_QSA_MMA_BF16 1
@@ -30,12 +38,6 @@ inline bfloat qsa_mma_st(float v) { return bfloat(v); }
 using OxilQsaMmaT = half;
 using OxilQsaSgm = simdgroup_half8x8;
 inline half qsa_mma_st(float v) { return half(metal::clamp(v, -65504.0f, 65504.0f)); }
-constant half kQ4Tq4CentroidsH[16] = {
-    -2.7325896h, -2.0690172h, -1.6180464h, -1.2562312h,
-    -0.9423405h, -0.6567591h, -0.3880483h, -0.1283950h,
-     0.1283950h,  0.3880483h,  0.6567591h,  0.9423405h,
-     1.2562312h,  1.6180464h,  2.0690172h,  2.7325896h,
-};
 )";
   }
   src += R"(
@@ -96,7 +98,10 @@ inline void qsa_mma_tq4_stage_kv_pos(
       d2[w * 4u + 3u] = half2(kQ4Tq4CentroidsH[b3 & 0x0Fu], kQ4Tq4CentroidsH[b3 >> 4u]) * sc2;
     }
 #else
-    const float sc = float(scales_head[size_t(tpos) * 4u + size_t(sub >> 1u)]);
+    // `scales_head` is already FP16 (`half`) and centroids are in `[-2.73, 2.73]`, so 2x-rate
+    // `half2` multiplication before `bfloat2` cast is exact and halves dequant ALU on Apple9/10!
+    const half2 sc2 = half2(scales_head[size_t(tpos) * 4u + size_t(sub >> 1u)]);
+    threadgroup bfloat2* d2 = reinterpret_cast<threadgroup bfloat2*>(dst);
 #pragma unroll
     for (uint w = 0u; w < 4u; ++w) {
       const uint u = words[w];
@@ -104,14 +109,10 @@ inline void qsa_mma_tq4_stage_kv_pos(
       const uint b1 = (u >> 8u) & 0xFFu;
       const uint b2 = (u >> 16u) & 0xFFu;
       const uint b3 = u >> 24u;
-      dst[w * 8u + 0u] = bfloat(kQ4Tq4Centroids[b0 & 0x0Fu] * sc);
-      dst[w * 8u + 1u] = bfloat(kQ4Tq4Centroids[b0 >> 4u] * sc);
-      dst[w * 8u + 2u] = bfloat(kQ4Tq4Centroids[b1 & 0x0Fu] * sc);
-      dst[w * 8u + 3u] = bfloat(kQ4Tq4Centroids[b1 >> 4u] * sc);
-      dst[w * 8u + 4u] = bfloat(kQ4Tq4Centroids[b2 & 0x0Fu] * sc);
-      dst[w * 8u + 5u] = bfloat(kQ4Tq4Centroids[b2 >> 4u] * sc);
-      dst[w * 8u + 6u] = bfloat(kQ4Tq4Centroids[b3 & 0x0Fu] * sc);
-      dst[w * 8u + 7u] = bfloat(kQ4Tq4Centroids[b3 >> 4u] * sc);
+      d2[w * 4u + 0u] = bfloat2(half2(kQ4Tq4CentroidsH[b0 & 0x0Fu], kQ4Tq4CentroidsH[b0 >> 4u]) * sc2);
+      d2[w * 4u + 1u] = bfloat2(half2(kQ4Tq4CentroidsH[b1 & 0x0Fu], kQ4Tq4CentroidsH[b1 >> 4u]) * sc2);
+      d2[w * 4u + 2u] = bfloat2(half2(kQ4Tq4CentroidsH[b2 & 0x0Fu], kQ4Tq4CentroidsH[b2 >> 4u]) * sc2);
+      d2[w * 4u + 3u] = bfloat2(half2(kQ4Tq4CentroidsH[b3 & 0x0Fu], kQ4Tq4CentroidsH[b3 >> 4u]) * sc2);
     }
 #endif
   } else {

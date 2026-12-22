@@ -410,10 +410,11 @@ void encode_dflash_draft_body(
         *eng.stream, *eng.arena, x_norm, eng.dflash.selector_hidden_proj, h_proj, S, h_px, h_pu);
     eng.stream->barrier();
 
-    // CandidateSelector bilinear codebooks were calibrated on raw unscaled `lm_head` logits!
+    // CandidateSelector bilinear codebooks were calibrated on raw unscaled lm_head logits!
     DfSelectParamsHost sp{
         S, eng.vocab_size, R, anchor_id,
-        1.0f, 0.0f, eng.dflash.selector_cb_is_f16 ? 1u : 0u, 0u};
+        1.0f, 0.0f,
+        eng.dflash.selector_cb_is_f16 ? 1u : 0u, 0u};
     eng.stream->set_pipeline(eng.psos.df_topk16_s1);
     eng.stream->set_buffer(l_bf, 0);
     eng.stream->set_buffer(tile_vals, 1);
@@ -557,6 +558,10 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
 
   auto& sl = active_slot();
   ensure_slot_dflash_ring(sl);
+  if (sl.df_ctx_len > 0u && sl.df_ctx_pos != start_pos) {
+    sl.df_ctx_len = 0u;
+    sl.df_write_head = 0u;
+  }
   // Wave 1: All DFlash layer k_proj + v_proj concurrently (1 barrier instead of 5, shares ctx_h in L2!).
   for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
     const auto& ly = dflash.layers[li];
@@ -618,6 +623,11 @@ void UnivEngineImpl::run_dflash_draft(
     }
     auto& sl = active_slot();
     ensure_slot_dflash_ring(sl);
+    if (sl.df_ctx_len > 0u && sl.df_ctx_pos != static_cast<std::int32_t>(sl.kv_pos)) {
+      sl.df_ctx_len = 0u;
+      sl.df_write_head = 0u;
+      sl.df_ctx_pos = static_cast<std::int32_t>(sl.kv_pos);
+    }
     const std::uint32_t B = std::clamp(block_size, 2u, std::min(dflash.block_size, 32u));
     ensure_logits_buf(B);
     arena->reset_scratch();

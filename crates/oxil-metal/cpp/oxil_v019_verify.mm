@@ -725,34 +725,40 @@ void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
       }
     }
   }
-  for (std::uint32_t m : {8u, 12u, 16u, 24u, 32u}) {
-    for (std::uint32_t n : {257u, 2048u}) {
+  for (std::uint32_t m : {1u, 2u, 8u, 12u, 16u, 24u, 32u, 64u}) {
+    for (std::uint32_t n : {1u, 4u, 8u, 128u, 257u, 2048u}) {
       constexpr std::uint32_t K = 256u;
+      const bool strided = (n == 128u) && (m == 1u || m == 2u || m == 32u);
+      const std::uint32_t ys = strided ? (n + 32u) : n, ycol = strided ? 32u : 0u;
       OxilArena arena(dev, 4ULL << 20, 4ULL << 20);
       OxilCommandStream stream(false, /*attach_weights=*/false);
       SharedBump shb;
-      const std::uint64_t bx = std::uint64_t(m) * K * 2u, bw = std::uint64_t(n) * K * 2u, by = std::uint64_t(m) * n * 2u;
+      const std::uint64_t bx = std::uint64_t(m) * K * 2u, bw = std::uint64_t(n) * K * 2u, by = std::uint64_t(m) * ys * 2u;
       const auto ox = shb.alloc(bx), ow = shb.alloc(bw), oy = shb.alloc(by);
       VerifyRng19 rng;
       rng.fill_bf(arena, ox, bx / 2u, 1.0f); rng.fill_bf(arena, ow, bw / 2u, 0.2f);
+      if (strided) std::memset(arena.shared_ptr(oy), 0, by);
       stream.begin();
       encode_dense_bf16_auto(stream, arena, arena.shared_ref(ox, bx), arena.shared_ref(ow, bw),
-                             arena.shared_ref(oy, by), m, n, K);
+                             arena.shared_ref(oy, by), m, n, K, nullptr, nullptr, 0u, strided ? ys : 0u, ycol);
       stream.commit_and_wait();
       const auto* xp = static_cast<const std::uint16_t*>(arena.shared_ptr(ox));
       const auto* wp = static_cast<const std::uint16_t*>(arena.shared_ptr(ow));
       const auto* yp = static_cast<const std::uint16_t*>(arena.shared_ptr(oy));
       double err2 = 0.0, ref2 = 0.0;
       for (std::uint32_t r = 0; r < m; ++r) {
+        for (std::uint32_t c = 0; c < ycol; ++c) {
+          if (yp[r * ys + c] != 0u) throw std::runtime_error("Coup2 dense strided clobbered prefix");
+        }
         for (std::uint32_t c = 0; c < n; c += (n > 512u ? 13u : 1u)) {
           double acc = 0.0;
           for (std::uint32_t k = 0; k < K; ++k) acc += double(bf16_to_f32_v(xp[r * K + k])) * double(bf16_to_f32_v(wp[c * K + k]));
-          const double e = double(bf16_to_f32_v(yp[r * n + c])) - acc;
+          const double e = double(bf16_to_f32_v(yp[r * ys + ycol + c])) - acc;
           err2 += e * e; ref2 += acc * acc;
         }
       }
       if (std::sqrt(err2) / (std::sqrt(ref2) + 1e-12) >= 6e-3) {
-        throw std::runtime_error("Coup2 dense BF16 parity failed");
+        throw std::runtime_error("Coup2 dense BF16 parity failed m=" + std::to_string(m) + " n=" + std::to_string(n));
       }
     }
   }

@@ -9,6 +9,9 @@ use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::{AttentionLayerCache, Qwen4Cache};
 use crate::qwen4::decode::{AttnRollbackSnap, restore_attn_cache_exact, snapshot_attn_cache};
+use crate::qwen4::dflash_config::DFlashTapMode;
+use crate::qwen4::direct_scratch::DecodeScratchGuard;
+use crate::qwen4::direct_spec_ops::{VerifyBackendState, sync_direct_qwen4};
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
 
@@ -278,6 +281,7 @@ impl MtpDraftModel {
             mtp_state.cache.offset + max_new_tokens.min(4_096) + 16,
         )?;
 
+        let mut scratch = DecodeScratchGuard::new();
         let mut cur_tok = first_token;
         let mut pending_h = first_hidden;
         let mut pending_toks = vec![first_token];
@@ -290,6 +294,8 @@ impl MtpDraftModel {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
                 let tv = Instant::now();
+                sync_direct_qwen4()?;
+                scratch.invalidate_qwen4();
                 let (logits, h_out, _) =
                     model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
                 let next_id = u32::try_from(backend.argmax_last_token(&logits)?)
@@ -330,8 +336,43 @@ impl MtpDraftModel {
             let mut verify_toks = Vec::with_capacity(1 + step_k);
             verify_toks.push(cur_tok);
             verify_toks.extend_from_slice(&drafts);
-            let (target_preds, target_hiddens, verify_state) =
-                model.forward_verify_batch(backend, &verify_toks, target_cache)?;
+            let mut parents = Vec::with_capacity(verify_toks.len());
+            parents.push(-1i8);
+            for i in 1..verify_toks.len() {
+                parents.push(i8::try_from(i - 1).unwrap_or(0));
+            }
+            let (target_preds, target_hiddens, v_state) = if let Some(dir) = model
+                .try_forward_verify_direct_cached(
+                    backend,
+                    &verify_toks,
+                    &parents,
+                    target_cache,
+                    &[],
+                    DFlashTapMode::PostNextHcMix,
+                    false,
+                    true,
+                    Some(&mut scratch.qwen4_caches),
+                )? {
+                let preds: Vec<TokenId> = dir.argmax_tokens.into_iter().map(TokenId).collect();
+                let h = dir.target_hiddens.ok_or_else(|| {
+                    ModelError::InvalidShape("missing direct MTP target_hiddens".into())
+                })?;
+                (preds, h, VerifyBackendState::Direct(Box::new(dir.state)))
+            } else {
+                sync_direct_qwen4()?;
+                scratch.invalidate_qwen4();
+                let (preds, h, state) =
+                    model.forward_verify_batch(backend, &verify_toks, target_cache)?;
+                (
+                    preds,
+                    h,
+                    VerifyBackendState::Mlx {
+                        state,
+                        taps: None,
+                        used_tree: false,
+                    },
+                )
+            };
             verify_secs += tv.elapsed().as_secs_f64();
 
             let mut accepted = 0usize;
@@ -365,7 +406,22 @@ impl MtpDraftModel {
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
-            model.commit_verify_state(backend, target_cache, verify_state, keep)?;
+            match v_state {
+                VerifyBackendState::Direct(d_state) => {
+                    let commit_indices: Vec<usize> = (0..keep).collect();
+                    let _ = model.commit_verify_direct(
+                        backend,
+                        target_cache,
+                        &d_state,
+                        &commit_indices,
+                        0,
+                        false,
+                    )?;
+                }
+                VerifyBackendState::Mlx { state, .. } => {
+                    model.commit_verify_state(backend, target_cache, state, keep)?;
+                }
+            }
             committed_tokens.extend_from_slice(&verify_toks[..keep]);
             if step_k > 1 {
                 restore_attn_cache_exact(&mut mtp_state.cache, mtp_snap);
@@ -375,7 +431,11 @@ impl MtpDraftModel {
             proposed_drafts += step_k;
             accepted_drafts += accepted;
             if verify_steps.is_multiple_of(64) {
-                target_cache.materialize_quest(backend)?;
+                if target_cache.has_quest_bounds() {
+                    sync_direct_qwen4()?;
+                    scratch.invalidate_all();
+                    target_cache.materialize_quest(backend)?;
+                }
                 mtp_state.materialize_quest(backend)?;
             }
 
@@ -392,6 +452,7 @@ impl MtpDraftModel {
                 break;
             }
             if should_yield() {
+                sync_direct_qwen4()?;
                 yielded = true;
                 commit_secs += tc.elapsed().as_secs_f64();
                 break;
@@ -403,7 +464,9 @@ impl MtpDraftModel {
             pending_toks.extend_from_slice(&drafts[..emitted_drafts]);
             pending_toks.push(bonus_or_fix);
         }
-
+        let loop_secs = t_start.elapsed().as_secs_f64();
+        drop(scratch);
+        sync_direct_qwen4()?;
         backend.synchronize()?;
         Ok(SpecDecodeOutcome {
             stats: build_mtp_stats(
@@ -412,7 +475,7 @@ impl MtpDraftModel {
                 produced,
                 proposed_drafts,
                 accepted_drafts,
-                t_start.elapsed().as_secs_f64(),
+                loop_secs,
                 draft_secs,
                 verify_secs,
                 commit_secs,

@@ -194,6 +194,7 @@ pub(crate) mod raw_univ {
         fn oxil_metal_univ_slot_mem_bytes(handle: u64, slot_id: u32) -> Result<u64>;
         fn oxil_metal_univ_slot_reset(handle: u64, slot_id: u32) -> Result<()>;
         fn oxil_metal_univ_slot_truncate(handle: u64, slot_id: u32, keep_pos: u32) -> Result<()>;
+        fn oxil_metal_univ_slot_reserve_kv(handle: u64, slot_id: u32, min_cap: u32) -> Result<()>;
         fn oxil_metal_univ_slot_clone_prefix(
             handle: u64,
             src_slot: u32,

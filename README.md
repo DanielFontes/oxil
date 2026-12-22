@@ -244,6 +244,8 @@ brew install zach0028/oxil/oxil
 curl -fsSL https://raw.githubusercontent.com/zach0028/oxil/main/scripts/install.sh | sh
 ```
 
+> **Note (`libmlx >= 0.33.0`)**: Prebuilt macOS binaries require Homebrew `mlx >= 0.33.0`. If you have an older `mlx` installed (e.g. `0.32.5`), run `brew upgrade mlx` (`oxil doctor` verifies the exact ABI match).
+
 **Or build from source:**
 
 ```bash
@@ -358,6 +360,7 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
 | Tool | Command | How it connects |
 |---|---|---|
 | **Claude Code** | `oxil launch claude` | Native Anthropic `/v1/messages` + `count_tokens` + adaptive thinking (env-only) |
+| **GitHub Copilot CLI** | `oxil launch copilot` | BYOK env vars (`COPILOT_PROVIDER_BASE_URL`, `COPILOT_MODEL`, vision + 1M context auto-detected) |
 | **OpenCode** | `oxil code ~/my-project` | Auto-configures `opencode.json` (1M context, vision, thinking variants) + backup |
 | **OpenCode Desktop** | `oxil launch opencode-desktop` | Syncs `opencode.json` + opens `OpenCode.app` |
 | **Aider** | `oxil launch aider` | OpenAI `/v1` with `--edit-format diff` and `--set-env` overrides (env-only) |
@@ -375,7 +378,7 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
 | **Open WebUI** | `oxil launch open-webui` | Launches `open-webui serve` on port `3000` wired to `OPENAI_API_BASE_URL` |
 | **Cherry Studio** | `oxil launch cherry-studio` | Starts `oxil`, prints provider fields, opens `Cherry Studio.app` |
 | **Msty** | `oxil launch msty` | Starts `oxil`, prints provider fields, opens `Msty.app` |
-| **VS Code Copilot / Roo / Continue / Zed / JetBrains** | `oxil launch copilot` *(or `editor`)* | Prints ready-to-paste OpenAI & Anthropic endpoint settings (1M context) |
+| **VS Code Copilot / Roo / Continue / Zed / JetBrains** | `oxil launch editor` *(or `vscode`)* | Prints ready-to-paste OpenAI & Anthropic endpoint settings (1M context) |
 
 `oxil launch list` reports installed/connected status for every tool above, `--dry-run` prints the exact command and environment without launching, and `oxil disconnect <opencode|openclaw|hermes>` restores your original config.
 
@@ -430,7 +433,7 @@ OXIL serves `Qwen4-35B-A3B` at its full `1,048,576` (`1M`) context natively and 
 }
 ```
 
-Run `oxil launch copilot` to print your active Base URL, model ID, and exact context window.
+Run `oxil launch editor` to print your active Base URL, model ID, and exact context window.
 
 </details>
 

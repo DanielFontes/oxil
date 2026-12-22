@@ -424,7 +424,7 @@ pub fn build_univ_init_desc(
         UnivDFlashDesc::default()
     };
 
-    Ok(UnivInitDesc {
+    let mut desc = UnivInitDesc {
         shard_paths: reg.paths,
         hidden_size: h as u32,
         intermediate_size: inter as u32,
@@ -451,7 +451,112 @@ pub fn build_univ_init_desc(
         lm_head,
         layers,
         dflash,
-    })
+    };
+    compact_referenced_shards(&mut desc);
+    Ok(desc)
+}
+
+/// Visits every active shard index inside `desc` (shared by shard-mark and shard-remap passes).
+fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
+    fn visit_buf(b: &mut UnivBufDesc, f: &mut impl FnMut(&mut u32)) {
+        if b.present {
+            f(&mut b.shard);
+        }
+    }
+    fn visit_lin(l: &mut UnivLinearDesc, f: &mut impl FnMut(&mut u32)) {
+        if l.present {
+            f(&mut l.w_shard);
+            if l.bits > 0 {
+                f(&mut l.s_shard);
+                f(&mut l.b_shard);
+            }
+        }
+    }
+    visit_lin(&mut desc.embed_tokens, &mut f);
+    visit_buf(&mut desc.final_norm, &mut f);
+    visit_lin(&mut desc.lm_head, &mut f);
+    for l in &mut desc.layers {
+        for b in [
+            &mut l.input_norm,
+            &mut l.post_attn_norm,
+            &mut l.pre_ffn_norm,
+            &mut l.post_ffn_norm,
+            &mut l.q_norm,
+            &mut l.k_norm,
+        ] {
+            visit_buf(b, &mut f);
+        }
+        for lin in [
+            &mut l.q_proj,
+            &mut l.k_proj,
+            &mut l.v_proj,
+            &mut l.o_proj,
+            &mut l.attn_gate_proj,
+            &mut l.gate_proj,
+            &mut l.up_proj,
+            &mut l.down_proj,
+        ] {
+            visit_lin(lin, &mut f);
+        }
+    }
+    if desc.dflash.enabled {
+        let df = &mut desc.dflash;
+        visit_lin(&mut df.fc, &mut f);
+        visit_buf(&mut df.hidden_norm, &mut f);
+        visit_buf(&mut df.final_norm, &mut f);
+        visit_lin(&mut df.selector_hidden_proj, &mut f);
+        visit_buf(&mut df.selector_pred_cb, &mut f);
+        visit_buf(&mut df.selector_succ_cb, &mut f);
+        for l in &mut df.layers {
+            for b in [
+                &mut l.input_norm,
+                &mut l.post_attn_norm,
+                &mut l.q_norm,
+                &mut l.k_norm,
+                &mut l.attn_conv_base,
+                &mut l.mlp_conv_base,
+            ] {
+                visit_buf(b, &mut f);
+            }
+            for lin in [
+                &mut l.q_proj,
+                &mut l.k_proj,
+                &mut l.v_proj,
+                &mut l.o_proj,
+                &mut l.gate_proj,
+                &mut l.up_proj,
+                &mut l.down_proj,
+                &mut l.attn_conv_proj,
+                &mut l.mlp_conv_proj,
+            ] {
+                visit_lin(lin, &mut f);
+            }
+        }
+    }
+}
+
+/// Prunes unreferenced safetensors shards (e.g. 3.5 GB vision-only shards on VLM checkpoints)
+/// so Metal never opens, mmaps, or pins unused files, and remaps all shard indices densely.
+fn compact_referenced_shards(desc: &mut UnivInitDesc) {
+    let mut used = vec![false; desc.shard_paths.len()];
+    for_each_shard_mut(desc, |s| {
+        if let Some(slot) = used.get_mut(*s as usize) {
+            *slot = true;
+        }
+    });
+    if used.iter().all(|&x| x) {
+        return;
+    }
+    let mut remap = vec![0u32; desc.shard_paths.len()];
+    let mut next_paths = Vec::with_capacity(desc.shard_paths.len());
+    for (old_idx, path) in desc.shard_paths.drain(..).enumerate() {
+        if used[old_idx] {
+            remap[old_idx] = u32::try_from(next_paths.len()).unwrap_or(0);
+            next_paths.push(path);
+        }
+    }
+    desc.shard_paths = next_paths;
+    for_each_shard_mut(desc, |s| *s = remap[*s as usize]);
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -651,6 +756,8 @@ mod tests {
             assert!(desc.layers[0].attn_gate_proj.present);
             assert!(desc.layers[0].is_sliding && desc.layers[0].has_rope);
             assert!(!desc.layers[3].is_sliding && !desc.layers[3].has_rope);
+            // Vision-only shard 4 (3.5 GB) must be pruned so only 3 text + 1 draft shard remain.
+            assert_eq!(desc.shard_paths.len(), 4);
         }
         let qwen3 = PathBuf::from(&home).join("models/mlx-community/Qwen3-4B-4bit");
         if qwen3.is_dir() {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::client::{self, ServerEndpoint};
 use crate::discover::{
     expand_tilde, find_server_bin, home_dir, is_mistral5_dir, lsof_listener_pid, pid_alive,
-    read_log_tail, resolve_dflash_dir, resolve_model_dir, send_signal,
+    read_log_tail, resolve_model_dir, send_signal,
 };
 use crate::update;
 use crate::user_config;
@@ -478,7 +478,8 @@ pub(crate) fn build_server_args(
         && !cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
-        && let Some(df) = resolve_dflash_dir(cfg)
+        && let Some(ref df) = cfg.dflash_dir
+        && df.join("config.json").is_file()
     {
         args.push("--dflash-dir".to_owned());
         args.push(df.to_string_lossy().into_owned());

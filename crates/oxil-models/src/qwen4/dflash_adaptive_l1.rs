@@ -99,7 +99,8 @@ where
         .map(|_| HashSet::from([first_token.0]));
 
     let tail_start = committed_tokens.len().saturating_sub(64);
-    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
+    let mut policy =
+        AdaptivePolicy::new_l1_fallback(first_token, committed_tokens.len(), is_stochastic);
     policy.seed_prompt_context(&committed_tokens[tail_start..], first_token);
     ring.observe_token_ids(&committed_tokens[tail_start..]);
     ring.observe_token_ids(&[first_token]);
@@ -116,7 +117,7 @@ where
     let direct_l16 = model.supports_direct_l16(backend, target_cache);
     let use_adaptive_tree = direct_l16 && spec_tree_enabled();
     let mut spec_budget = VerifyBudget::new(is_stochastic);
-    let mut step_costs = StepCosts::new();
+    let mut step_costs = StepCosts::for_context(target_cache.offset());
     let mut cur_tok = first_token;
     let (mut verify_steps, mut proposed_drafts, mut accepted_drafts, mut produced) = (0, 0, 0, 0);
     let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -532,6 +533,7 @@ where
             }
         }
     }
+    let loop_secs = t_start.elapsed().as_secs_f64();
 
     if yielded {
         sync_direct_qwen4()?;
@@ -561,7 +563,7 @@ where
             produced,
             proposed_drafts,
             accepted_drafts,
-            t_start.elapsed().as_secs_f64(),
+            loop_secs,
             draft_secs,
             verify_secs,
             commit_secs,

@@ -201,6 +201,7 @@ impl Qwen4MoeModel {
         load_mtp: bool,
     ) -> Result<(Self, Option<MtpDraftModel>), ModelError> {
         let model_cfg = ModelConfig::from_dir(model_dir)?;
+        let _ = oxil_backend::oxil_metal::probe_caps();
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {
             return Err(ModelError::UnsupportedArchitecture(model_cfg.model_id));
         };

@@ -20,7 +20,7 @@ impl Qwen4MoeModel {
     /// 32x 128-token uncached bursts land in a single packed prefill wave.
     #[must_use]
     pub fn prefill_pack_token_cap(&self, backend: &MlxBackend) -> usize {
-        const HIGH_RAM_WS: u64 = 96 * 1024 * 1024 * 1024;
+        const HIGH_RAM_WS: u64 = 92 * 1024 * 1024 * 1024;
         let base = self.live_prefill_step_tokens(backend);
         if crate::qwen4::hypic_ops::prefill_step_tokens_override().is_none()
             && backend.recommended_working_set_bytes().as_bytes() >= HIGH_RAM_WS

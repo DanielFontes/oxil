@@ -43,9 +43,9 @@ kernel void oxil_m5_moe_router(
     const float lg = row[e];
     const float sc = m5_sigmoid(lg);
     const float bi = bias[e];
-    scores[e] = metal::isfinite(sc) ? sc : 0.0f;
+    scores[e] = ((as_type<uint>(sc) & 0x7F800000u) != 0x7F800000u) ? sc : 0.0f;
     const float raw_k = (p.bias_on_score != 0u) ? (sc + bi) : (lg + bi);
-    keys[e] = metal::isfinite(raw_k) ? raw_k : -1e37f;
+    keys[e] = ((as_type<uint>(raw_k) & 0x7F800000u) != 0x7F800000u) ? raw_k : -1e37f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -78,7 +78,7 @@ kernel void oxil_m5_moe_router(
       if (fi >= p.num_experts) fi = 0u;
       chosen_ids[k] = fi;
       chosen_sc[k] = scores[fi];
-      keys[fi] = -INFINITY;
+      keys[fi] = -3e38f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

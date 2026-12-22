@@ -174,6 +174,7 @@ pub(crate) fn run_single_turn(
             max_tokens,
             &rt.memory_guard,
             &rt.gpu_active_bytes,
+            rt.base_gpu_bytes,
         ),
     };
     let mut prefill = match prefill_res {

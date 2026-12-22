@@ -89,6 +89,7 @@ pub(crate) fn run_adaptive_prefill(
     max_tokens: usize,
     memory_guard: &MemoryGuard,
     gpu_active_bytes: &AtomicU64,
+    base_gpu_bytes: u64,
 ) -> Result<PrefillRun, EngineError> {
     let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
     let reserve_total =
@@ -196,8 +197,11 @@ pub(crate) fn run_adaptive_prefill(
                 gpu_active_bytes.store(gpu.as_bytes(), Ordering::Relaxed);
                 let phys = current_phys_footprint();
                 let ws = backend.recommended_working_set_bytes().as_bytes();
+                let res_soft = (ws / 100)
+                    .saturating_mul(85)
+                    .max(base_gpu_bytes.saturating_add(2 * 1024 * 1024 * 1024));
                 let over_ws_soft =
-                    ws >= 16 * 1024 * 1024 * 1024 && gpu.as_bytes() > (ws / 100).saturating_mul(85);
+                    ws >= 4 * 1024 * 1024 * 1024 && gpu.as_bytes() > res_soft;
                 if memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok || over_ws_soft {
                     if st.has_ssd_tier() {
                         let _ = st.evict_ram_to_budget(0);

@@ -95,11 +95,13 @@ M5ScratchLayout compute_scratch_layout(
   L.ws10 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * e.head_dim * 4u, std::size_t(T) * H * HH * 4u));
   L.ws11 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
   L.ws12 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
-  // Compact active-expert dedup tables (used for T = 2..15 & FITQ/Batching).
-  L.dedup_eids = alloc(std::size_t(e.moe_num_experts) * sizeof(std::uint32_t));
-  L.dedup_offs = alloc((std::size_t(e.moe_num_experts) + 1u) * sizeof(std::uint32_t));
+  // Compact active-expert dedup tables (used for T = 2..15 & FITQ single||multi / Batching).
+  // `dedup_eids` holds `[0..512)` combined/single + `[512..1024)` multi; `dedup_offs` holds
+  // `[0..513)` + `[576..1089)`; `dedup_ind` holds 8 x 16-byte aligned indirect dispatch args.
+  L.dedup_eids = alloc(std::max<std::size_t>(1024u, std::size_t(e.moe_num_experts) * 2u) * sizeof(std::uint32_t));
+  L.dedup_offs = alloc(std::max<std::size_t>(1152u, std::size_t(e.moe_num_experts) * 2u + 128u) * sizeof(std::uint32_t));
   L.dedup_slots = alloc(std::size_t(T) * e.moe_top_k * sizeof(std::uint32_t));
-  L.dedup_ind = alloc(64u);  // 4 x 16-byte aligned indirect dispatch args
+  L.dedup_ind = alloc(128u);  // 8 x 16-byte aligned indirect dispatch args
   // FITQ decode FP16 (`half4`) x_rot scratch (T <= 15, plus T == 16 when sync_mtp_prefill runs T-1=15).
   const std::size_t t_fitq_rot =
       (T <= 15u) ? std::size_t(T) : ((T == 16u && e.mtp.enabled) ? 15u : 0u);
@@ -141,9 +143,14 @@ void m5_ensure_exact_scratch(
 #endif
   }
   constexpr std::size_t kDsaShrinkMin = 32ULL * 1024ULL * 1024ULL;
+  constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
   if (total_kv > e.dsa_topk) {
-    // Sub-tiled DSA indexer/topk (`T_sub <= 64`) caps `dsa_scores_buf` at 128 MiB even at 500K!
-    const std::size_t t_cap = std::min<std::size_t>(T, 64u);
+    // Dynamic sub-tile: 1 single pass for `total_kv <= 32K` (zero extra barriers or idx_k reloads!),
+    // scaling down to `T_sub = 64` at 500K so `dsa_scores_buf` stays strictly `<= 128 MiB`!
+    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    const std::size_t t_cap = (max_t >= T)
+        ? std::size_t(T)
+        : std::max<std::size_t>(64u, std::min<std::size_t>(T, max_t & ~std::size_t(15u)));
     const std::size_t sc_need =
         ((t_cap * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
     const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
@@ -419,8 +426,13 @@ void m5_encode_dsa_core(
   s.barrier();
 
   if (run_sparse) {
-    for (std::uint32_t t0 = 0u; t0 < T; t0 += 64u) {
-      const std::uint32_t t_sub = std::min<std::uint32_t>(64u, T - t0);
+    constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
+    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    const std::uint32_t t_step = (max_t >= T)
+        ? T
+        : static_cast<std::uint32_t>(std::max<std::size_t>(64u, std::min<std::size_t>(T, max_t & ~std::size_t(15u))));
+    for (std::uint32_t t0 = 0u; t0 < T; t0 += t_step) {
+      const std::uint32_t t_sub = std::min<std::uint32_t>(t_step, T - t0);
       M5DsaParamsHost dp_sub = dp;
       dp_sub.pad0 = t0;
       dp_sub.pad1 = t_sub;

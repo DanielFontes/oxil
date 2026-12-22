@@ -229,14 +229,22 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> q4_gemm_m8 = nil;
   id<MTLComputePipelineState> q4_gemm_mma = nil;
   id<MTLComputePipelineState> q4_lm_head_argmax = nil;
-  // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`matmul2d` NAX)
+  // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`matmul2d` NAX: TM in {8,16,32,64})
   id<MTLComputePipelineState> bf16_gemm_nax = nil;
+  id<MTLComputePipelineState> bf16_gemm_m32_nax = nil;
+  id<MTLComputePipelineState> bf16_gemm_m16_nax = nil;
   id<MTLComputePipelineState> bf16_gemm_m8_nax = nil;
   id<MTLComputePipelineState> fp8_gemm_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_m32_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_m16_nax = nil;
   id<MTLComputePipelineState> fp8_gemm_m8_nax = nil;
   id<MTLComputePipelineState> q8_gemm_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_m32_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_m16_nax = nil;
   id<MTLComputePipelineState> q8_gemm_m8_nax = nil;
   id<MTLComputePipelineState> q4_gemm_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_m32_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_m16_nax = nil;
   id<MTLComputePipelineState> q4_gemm_m8_nax = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
@@ -369,6 +377,7 @@ struct Mistral5EngineImpl {
   bool mtp_res_requested = false;
   bool engine_res_dirty = true;
   bool scratch_res_requested = false;
+  std::uint64_t last_stream_res_gen = 0;
   bool slot_bucket_dirty[kSlotResBuckets] = {true, true, true, true, true, true, true, true};
 #endif
 
@@ -464,6 +473,7 @@ void m5_encode_fitq_moe_routed_tail(
 
 struct M5FitqBasePsos {
   id<MTLComputePipelineState> rot_pairs = nil;
+  id<MTLComputePipelineState> rot_pairs_sm = nil;
 };
 
 struct M5FitqExecPsos {
@@ -735,13 +745,20 @@ void m5_encode_mtp_layer(
     std::uint32_t T,
     std::uint32_t mtp_pos_start);
 
-// Optional calibration Hessian & residual sensitivity collector (`OXIL_M5_CAL_DUMP_DIR`).
+// Optional calibration Hessian, activation-alignment & per-expert w2_diag collectors
+// (`OXIL_M5_CAL_DUMP_DIR`, `OXIL_M5_ACT_DUMP_DIR`, `OXIL_M5_W2_DIAG_DIR`).
 const char* m5_cal_dump_dir();
+const char* m5_act_dump_dir();
+const char* m5_w2_diag_dir();
 void m5_cal_record_pre_moe(
-    std::uint32_t block_idx, const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
+    std::uint32_t block_idx, std::uint32_t shared_inter_dim,
+    const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
 void m5_cal_record_post_moe(
-    std::uint32_t block_idx, const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
-void m5_cal_flush_to_disk(const char* dir);
+    std::uint32_t block_idx, std::uint8_t expert_format,
+    const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
+void m5_cal_record_final_h(
+    const Mistral5EngineImpl& eng, const M5ScratchLayout& L, std::uint32_t T);
+void m5_cal_flush_to_disk(const char* cal_dir, const char* act_dir, const char* w2_dir);
 
 #endif
 

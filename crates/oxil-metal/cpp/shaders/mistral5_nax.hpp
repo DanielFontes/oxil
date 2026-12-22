@@ -59,7 +59,17 @@ constant float kM5NaxFp4Lut[16] = {
 };
 
 inline float m5_nax_ue8m0(uint8_t e) {
-  return (e == 0u) ? 0.0f : as_type<float>(uint(e) << 23u);
+  return (e == 0u || e == 255u) ? 0.0f : as_type<float>(uint(e) << 23u);
+}
+
+constant constexpr uint kM5NaxLd = 72u;
+
+inline uint2 m5_nax_swizzle_tgp(uint2 tgp, uint n_tiles_x, uint m_tiles_y) {
+  if (n_tiles_x < 2u || m_tiles_y < 4u) return tgp;
+  const uint grp_y = tgp.y >> 2u;
+  const uint h = min(4u, m_tiles_y - (grp_y << 2u));
+  const uint idx = (tgp.y & 3u) * n_tiles_x + tgp.x;
+  return uint2(idx / h, (grp_y << 2u) + (idx % h));
 }
 
 inline float m5_nax_ld16(ushort v, bool is_f16) {
@@ -118,6 +128,9 @@ inline void m5_bf16_gemm_nax_impl(
     uint2 tgp) {
   constexpr ushort TN = 64;
   constexpr ushort BK = 64;
+  if constexpr (TM >= 32) {
+    tgp = m5_nax_swizzle_tgp(tgp, (p.N + uint(TN) - 1u) / uint(TN), (p.T + uint(TM) - 1u) / uint(TM));
+  }
   const uint n0 = tgp.x * uint(TN);
   const uint m0 = tgp.y * uint(TM);
   if (n0 >= p.N || m0 >= p.T) return;
@@ -155,226 +168,195 @@ inline void m5_bf16_gemm_nax_impl(
   }
 }
 
-kernel void oxil_m5_bf16_gemm_nax(
-    device bfloat* x [[buffer(0)]],
-    device bfloat* w [[buffer(1)]],
-    device uint8_t* y_raw [[buffer(2)]],
-    constant M5LinearParams& p [[buffer(3)]],
-    uint2 tgp [[threadgroup_position_in_grid]]) {
-  m5_bf16_gemm_nax_impl<64>(x, w, y_raw, p, tgp);
+#define M5_NAX_BF16_KERNEL(NAME, TM)                                                            \
+kernel void NAME(                                                                               \
+    device bfloat* x [[buffer(0)]], device bfloat* w [[buffer(1)]],                             \
+    device uint8_t* y_raw [[buffer(2)]], constant M5LinearParams& p [[buffer(3)]],              \
+    uint2 tgp [[threadgroup_position_in_grid]]) {                                               \
+  m5_bf16_gemm_nax_impl<TM>(x, w, y_raw, p, tgp);                                               \
 }
-
-kernel void oxil_m5_bf16_gemm_m8_nax(
-    device bfloat* x [[buffer(0)]],
-    device bfloat* w [[buffer(1)]],
-    device uint8_t* y_raw [[buffer(2)]],
-    constant M5LinearParams& p [[buffer(3)]],
-    uint2 tgp [[threadgroup_position_in_grid]]) {
-  m5_bf16_gemm_nax_impl<8>(x, w, y_raw, p, tgp);
-}
+M5_NAX_BF16_KERNEL(oxil_m5_bf16_gemm_nax, 64)
+M5_NAX_BF16_KERNEL(oxil_m5_bf16_gemm_m32_nax, 32)
+M5_NAX_BF16_KERNEL(oxil_m5_bf16_gemm_m16_nax, 16)
+M5_NAX_BF16_KERNEL(oxil_m5_bf16_gemm_m8_nax, 8)
+#undef M5_NAX_BF16_KERNEL
 
 // ============================================================================
-// 2. FP8 E4M3 + UE8M0 Linear NAX (`TM in {8, 64}, TN = 64, BK = 64`, 8 KB SRAM)
-// Direct device BF16 `ta` x cooperative unpacked `threadgroup bfloat wb[64*64]`.
-// Grid: {ceil(N/64), ceil(T/TM), 1}, TG: {128, 1, 1}.
-// ============================================================================
+// 2. Double-Buffered FP8 E4M3 + UE8M0 Linear NAX (`TM in {8, 16, 32, 64}, TN = 64, BK = 64`)
+// 1 barrier per K-step: overlaps next-K FP8 unpack with current-K M5 NAX `matmul2d`!
+inline void m5_fp8_nax_unpack_k(
+    const device uint8_t* w, const device uint8_t* scales, uint n0, uint k, uint tid,
+    uint n_blocks, constant M5LinearParams& p, threadgroup bfloat* wb) {
+#pragma unroll
+  for (uint iter = 0u; iter < 4u; ++iter) {
+    const uint idx = tid + iter * 128u;
+    const uint r = idx >> 3u, c = (idx & 7u) << 3u;
+    const uint gn = n0 + r, gk = k + c;
+    threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(wb + r * kM5NaxLd + c);
+    if (gn < p.N && (gk + 7u) < p.K) {
+      const float sc = m5_nax_ue8m0(scales[ulong(gn) * ulong(n_blocks) + ulong(gk >> 5u)]);
+      const uint2 q = m5_nax_ld_u2(w + ulong(gn) * ulong(p.K) + ulong(gk));
+      dst[0] = m5_nax_fp8_e4m3_bf4(as_type<uchar4>(q.x), sc);
+      dst[1] = m5_nax_fp8_e4m3_bf4(as_type<uchar4>(q.y), sc);
+    } else {
+      dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf);
+    }
+  }
+}
+
 template <ushort TM>
 inline void m5_fp8_gemm_nax_impl(
-    device bfloat* x,
-    const device uint8_t* w,
-    const device uint8_t* scales,
-    device uint8_t* y_raw,
-    constant M5LinearParams& p,
-    uint2 tgp,
-    uint tid,
-    threadgroup bfloat* wb) {
+    device bfloat* x, const device uint8_t* w, const device uint8_t* scales,
+    device uint8_t* y_raw, constant M5LinearParams& p, uint2 tgp, uint tid,
+    threadgroup bfloat* wb0, threadgroup bfloat* wb1) {
   constexpr ushort TN = 64;
   constexpr ushort BK = 64;
-  const uint n0 = tgp.x * uint(TN);
-  const uint m0 = tgp.y * uint(TM);
+  if constexpr (TM >= 32) {
+    tgp = m5_nax_swizzle_tgp(tgp, (p.N + uint(TN) - 1u) / uint(TN), (p.T + uint(TM) - 1u) / uint(TM));
+  }
+  const uint n0 = tgp.x * uint(TN), m0 = tgp.y * uint(TM);
   if (n0 >= p.N || m0 >= p.T) return;
-
-  const int m_rem = int(min(uint(TM), p.T - m0));
-  const int n_rem = int(min(uint(TN), p.N - n0));
+  const int m_rem = int(min(uint(TM), p.T - m0)), n_rem = int(min(uint(TN), p.N - n0));
   const uint n_blocks = p.K >> 5u;
 
   auto ta = tensor(x + ulong(m0) * p.K, dextents<int, 2>{int(p.K), m_rem}, array<int, 2>{1, int(p.K)});
-  auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      wb, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(BK)});
+  auto tb0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(wb0, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(kM5NaxLd)});
+  auto tb1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(wb1, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(kM5NaxLd)});
 
   constexpr auto desc = matmul2d_descriptor(
       TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto a0 = ta.template slice<BK, dynamic_extent>(0, 0);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb), float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb0), float>();
 #pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-  }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) { if (acc.is_valid_element(i)) acc[i] = 0.0f; }
 
-  // 128 threads cooperatively unpack [64 x 64] FP8 -> 4 iters/thread x 8 weights (`uint2`).
+  if (p.K > 0u) m5_fp8_nax_unpack_k(w, scales, n0, 0u, tid, n_blocks, p, wb0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint buf = 0u;
   for (uint k = 0u; k < p.K; k += uint(BK)) {
-#pragma unroll
-    for (uint iter = 0u; iter < 4u; ++iter) {
-      const uint idx = tid + iter * 128u;  // 0..511
-      const uint r = idx >> 3u;            // 0..63
-      const uint c = (idx & 7u) << 3u;     // 0, 8, ..., 56
-      const uint gn = n0 + r;
-      const uint gk = k + c;
-      threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(wb + r * uint(BK) + c);
-      if (gn < p.N && (gk + 7u) < p.K) {
-        const uint blk = gk >> 5u;
-        const float sc = m5_nax_ue8m0(scales[ulong(gn) * ulong(n_blocks) + ulong(blk)]);
-        const uint2 q = m5_nax_ld_u2(w + ulong(gn) * ulong(p.K) + ulong(gk));
-        dst[0] = m5_nax_fp8_e4m3_bf4(as_type<uchar4>(q.x), sc);
-        dst[1] = m5_nax_fp8_e4m3_bf4(as_type<uchar4>(q.y), sc);
-      } else {
-        dst[0] = bfloat4(0.0bf);
-        dst[1] = bfloat4(0.0bf);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    const uint k_next = k + uint(BK);
+    if (k_next < p.K) m5_fp8_nax_unpack_k(w, scales, n0, k_next, tid, n_blocks, p, (buf == 0u) ? wb1 : wb0);
     auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
-    op.run(sa, tb, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (buf == 0u) op.run(sa, tb0, acc); else op.run(sa, tb1, acc);
+    buf ^= 1u;
+    if (k_next < p.K) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
     auto idx = acc.get_multidimensional_index(i);
-    const uint r = m0 + uint(idx[1]);
-    const uint c = n0 + uint(idx[0]);
-    if (r < p.T && c < p.N) {
-      m5_nax_store_out(y_raw, r, c, acc[i], p);
+    const uint r = m0 + uint(idx[1]), c = n0 + uint(idx[0]);
+    if (r < p.T && c < p.N) m5_nax_store_out(y_raw, r, c, acc[i], p);
+  }
+}
+
+#define M5_NAX_FP8_KERNEL(NAME, TM)                                                             \
+kernel void NAME(                                                                               \
+    device bfloat* x [[buffer(0)]], const device uint8_t* w [[buffer(1)]],                      \
+    const device uint8_t* scales [[buffer(2)]], device uint8_t* y_raw [[buffer(3)]],            \
+    constant M5LinearParams& p [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]],       \
+    uint tid [[thread_index_in_threadgroup]]) {                                                 \
+  alignas(16) threadgroup bfloat wb0[64 * 72], wb1[64 * 72];                                    \
+  m5_fp8_gemm_nax_impl<TM>(x, w, scales, y_raw, p, tgp, tid, wb0, wb1);                         \
+}
+M5_NAX_FP8_KERNEL(oxil_m5_fp8_gemm_nax, 64)
+M5_NAX_FP8_KERNEL(oxil_m5_fp8_gemm_m32_nax, 32)
+M5_NAX_FP8_KERNEL(oxil_m5_fp8_gemm_m16_nax, 16)
+M5_NAX_FP8_KERNEL(oxil_m5_fp8_gemm_m8_nax, 8)
+#undef M5_NAX_FP8_KERNEL
+
+// 3. Double-Buffered MLX Affine Q8 / Q4 (g=64) Linear NAX (`TM in {8, 16, 32, 64}, TN = 64, BK = 64`)
+template <uint BITS>
+inline void m5_aff_nax_unpack_k(
+    const device uint8_t* w, const device ushort* scales, const device ushort* biases,
+    uint n0, uint k, uint r_half, uint c16, ulong w_row_bytes, ulong n_groups, bool w_f16,
+    constant M5LinearParams& p, threadgroup bfloat* wb) {
+  const uint g = k >> 6u;
+#pragma unroll
+  for (uint half_i = 0u; half_i < 2u; ++half_i) {
+    const uint r = r_half + half_i * 32u, gn = n0 + r, gk = k + c16 * 16u;
+    threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(wb + r * kM5NaxLd + c16 * 16u);
+    if (gn < p.N) {
+      const float sc = m5_nax_ld16(scales[ulong(gn) * n_groups + ulong(g)], w_f16);
+      const float bi = m5_nax_ld16(biases[ulong(gn) * n_groups + ulong(g)], w_f16);
+      if (BITS == 8u) {
+        const uint4 wv = m5_nax_ld_u4(w + ulong(gn) * w_row_bytes + ulong(gk));
+        dst[0] = bfloat4(fma(float4(as_type<uchar4>(wv.x)), sc, bi));
+        dst[1] = bfloat4(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
+        dst[2] = bfloat4(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
+        dst[3] = bfloat4(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
+      } else {
+        const uint2 wv = m5_nax_ld_u2(w + ulong(gn) * w_row_bytes + (ulong(gk) >> 1u));
+        const uint32_t u0 = wv.x, u1 = wv.y;
+        const bfloat2 a04 = as_type<bfloat2>((u0 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a15 = as_type<bfloat2>(((u0 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a26 = as_type<bfloat2>(((u0 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a37 = as_type<bfloat2>(((u0 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        dst[0] = bfloat4(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi));
+        dst[1] = bfloat4(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi));
+        const bfloat2 b04 = as_type<bfloat2>((u1 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b15 = as_type<bfloat2>(((u1 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b26 = as_type<bfloat2>(((u1 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b37 = as_type<bfloat2>(((u1 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        dst[2] = bfloat4(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi));
+        dst[3] = bfloat4(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi));
+      }
+    } else {
+      dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf); dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
     }
   }
 }
 
-kernel void oxil_m5_fp8_gemm_nax(
-    device bfloat* x [[buffer(0)]],
-    const device uint8_t* w [[buffer(1)]],
-    const device uint8_t* scales [[buffer(2)]],
-    device uint8_t* y_raw [[buffer(3)]],
-    constant M5LinearParams& p [[buffer(4)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat wb[64 * 64];
-  m5_fp8_gemm_nax_impl<64>(x, w, scales, y_raw, p, tgp, tid, wb);
-}
-
-kernel void oxil_m5_fp8_gemm_m8_nax(
-    device bfloat* x [[buffer(0)]],
-    const device uint8_t* w [[buffer(1)]],
-    const device uint8_t* scales [[buffer(2)]],
-    device uint8_t* y_raw [[buffer(3)]],
-    constant M5LinearParams& p [[buffer(4)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat wb[64 * 64];
-  m5_fp8_gemm_nax_impl<8>(x, w, scales, y_raw, p, tgp, tid, wb);
-}
-
-// ============================================================================
-// 3. MLX Affine Q8 / Q4 (g=64) Linear NAX (`TM in {8, 64}, TN = 64, BK = 64`)
-// Grid: {ceil(N/64), ceil(T/TM), 1}, TG: {128, 1, 1}.
-// ============================================================================
 template <uint BITS, ushort TM>
 inline void m5_affine_gemm_nax_impl(
-    device bfloat* x,
-    const device uint8_t* w,
-    const device ushort* scales,
-    const device ushort* biases,
-    device uint8_t* y_raw,
-    constant M5LinearParams& p,
-    uint2 tgp,
-    uint tid,
-    threadgroup bfloat* wb) {
+    device bfloat* x, const device uint8_t* w, const device ushort* scales,
+    const device ushort* biases, device uint8_t* y_raw, constant M5LinearParams& p,
+    uint2 tgp, uint tid, threadgroup bfloat* wb0, threadgroup bfloat* wb1) {
   constexpr ushort TN = 64;
   constexpr ushort BK = 64;
-  const uint n0 = tgp.x * uint(TN);
-  const uint m0 = tgp.y * uint(TM);
+  if constexpr (TM >= 32) {
+    tgp = m5_nax_swizzle_tgp(tgp, (p.N + uint(TN) - 1u) / uint(TN), (p.T + uint(TM) - 1u) / uint(TM));
+  }
+  const uint n0 = tgp.x * uint(TN), m0 = tgp.y * uint(TM);
   if (n0 >= p.N || m0 >= p.T) return;
-
-  const int m_rem = int(min(uint(TM), p.T - m0));
-  const int n_rem = int(min(uint(TN), p.N - n0));
+  const int m_rem = int(min(uint(TM), p.T - m0)), n_rem = int(min(uint(TN), p.N - n0));
   const bool w_f16 = ((p.scale_is_f32 & 2u) != 0u);
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
   const ulong n_groups = ulong(p.K >> 6u);
 
   auto ta = tensor(x + ulong(m0) * p.K, dextents<int, 2>{int(p.K), m_rem}, array<int, 2>{1, int(p.K)});
-  auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      wb, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(BK)});
+  auto tb0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(wb0, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(kM5NaxLd)});
+  auto tb1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(wb1, dextents<int, 2>{int(BK), n_rem}, array<int, 2>{1, int(kM5NaxLd)});
 
   constexpr auto desc = matmul2d_descriptor(
       TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto a0 = ta.template slice<BK, dynamic_extent>(0, 0);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb), float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tb0), float>();
 #pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-  }
+  for (ushort i = 0; i < acc.get_capacity(); ++i) { if (acc.is_valid_element(i)) acc[i] = 0.0f; }
 
-  // 128 threads x 2 iters = 256 chunks of 16 weights = [64 x 64].
-  const uint r_half = tid >> 2u;  // 0..31
-  const uint c16 = tid & 3u;      // 0..3
+  const uint r_half = tid >> 2u, c16 = tid & 3u;
+  if (p.K > 0u) m5_aff_nax_unpack_k<BITS>(w, scales, biases, n0, 0u, r_half, c16, w_row_bytes, n_groups, w_f16, p, wb0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint buf = 0u;
   for (uint k = 0u; k < p.K; k += uint(BK)) {
-    const uint g = k >> 6u;
-#pragma unroll
-    for (uint half_i = 0u; half_i < 2u; ++half_i) {
-      const uint r = r_half + half_i * 32u;
-      const uint gn = n0 + r;
-      const uint gk = k + c16 * 16u;
-      threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(wb + r * uint(BK) + c16 * 16u);
-      if (gn < p.N) {
-        const float sc = m5_nax_ld16(scales[ulong(gn) * n_groups + ulong(g)], w_f16);
-        const float bi = m5_nax_ld16(biases[ulong(gn) * n_groups + ulong(g)], w_f16);
-        if constexpr (BITS == 8u) {
-          const uint4 wv = m5_nax_ld_u4(w + ulong(gn) * w_row_bytes + ulong(gk));
-          dst[0] = bfloat4(fma(float4(as_type<uchar4>(wv.x)), sc, bi));
-          dst[1] = bfloat4(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
-          dst[2] = bfloat4(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
-          dst[3] = bfloat4(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
-        } else {
-          const uint2 wv = m5_nax_ld_u2(w + ulong(gn) * w_row_bytes + (ulong(gk) >> 1u));
-          const uint32_t u0 = wv.x;
-          const bfloat2 a04 = as_type<bfloat2>((u0 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 a15 = as_type<bfloat2>(((u0 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 a26 = as_type<bfloat2>(((u0 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 a37 = as_type<bfloat2>(((u0 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          dst[0] = bfloat4(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi));
-          dst[1] = bfloat4(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi));
-          const uint32_t u1 = wv.y;
-          const bfloat2 b04 = as_type<bfloat2>((u1 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 b15 = as_type<bfloat2>(((u1 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 b26 = as_type<bfloat2>(((u1 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          const bfloat2 b37 = as_type<bfloat2>(((u1 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-          dst[2] = bfloat4(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi));
-          dst[3] = bfloat4(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi));
-        }
-      } else {
-        dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf);
-        dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
-      }
+    const uint k_next = k + uint(BK);
+    if (k_next < p.K) {
+      m5_aff_nax_unpack_k<BITS>(w, scales, biases, n0, k_next, r_half, c16, w_row_bytes, n_groups, w_f16, p, (buf == 0u) ? wb1 : wb0);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
-    op.run(sa, tb, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (buf == 0u) op.run(sa, tb0, acc); else op.run(sa, tb1, acc);
+    buf ^= 1u;
+    if (k_next < p.K) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
     auto idx = acc.get_multidimensional_index(i);
-    const uint r = m0 + uint(idx[1]);
-    const uint c = n0 + uint(idx[0]);
-    if (r < p.T && c < p.N) {
-      m5_nax_store_out(y_raw, r, c, acc[i], p);
-    }
+    const uint r = m0 + uint(idx[1]), c = n0 + uint(idx[0]);
+    if (r < p.T && c < p.N) m5_nax_store_out(y_raw, r, c, acc[i], p);
   }
 }
 
@@ -384,13 +366,17 @@ kernel void NAME(                                                               
     const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],       \
     device uint8_t* y_raw [[buffer(4)]], constant M5LinearParams& p [[buffer(5)]],              \
     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
-  alignas(16) threadgroup bfloat wb[64 * 64];                                                   \
-  m5_affine_gemm_nax_impl<BITS, TM>(x, w, scales, biases, y_raw, p, tgp, tid, wb);              \
+  alignas(16) threadgroup bfloat wb0[64 * 72], wb1[64 * 72];                                    \
+  m5_affine_gemm_nax_impl<BITS, TM>(x, w, scales, biases, y_raw, p, tgp, tid, wb0, wb1);        \
 }
 
 M5_NAX_AFFINE_KERNEL(oxil_m5_q8_gemm_nax, 8u, 64)
+M5_NAX_AFFINE_KERNEL(oxil_m5_q8_gemm_m32_nax, 8u, 32)
+M5_NAX_AFFINE_KERNEL(oxil_m5_q8_gemm_m16_nax, 8u, 16)
 M5_NAX_AFFINE_KERNEL(oxil_m5_q8_gemm_m8_nax, 8u, 8)
 M5_NAX_AFFINE_KERNEL(oxil_m5_q4_gemm_nax, 4u, 64)
+M5_NAX_AFFINE_KERNEL(oxil_m5_q4_gemm_m32_nax, 4u, 32)
+M5_NAX_AFFINE_KERNEL(oxil_m5_q4_gemm_m16_nax, 4u, 16)
 M5_NAX_AFFINE_KERNEL(oxil_m5_q4_gemm_m8_nax, 4u, 8)
 #undef M5_NAX_AFFINE_KERNEL
 
@@ -408,7 +394,7 @@ inline void m5_nax_gather_as64(
   for (uint idx = tid; idx < n_loads; idx += 128u) {
     const uint a_r = idx >> 4u;          // 0..63
     const uint a_c = (idx & 15u) << 2u;  // 0..60 step 4
-    threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(As + a_r * 64u + a_c);
+    threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(As + a_r * kM5NaxLd + a_c);
     if (a_r < nb) {
       *dst = *reinterpret_cast<const device bfloat4*>(
           src + ulong(batch_row[a_r]) * ulong(src_cols) + ulong(kb + a_c));
@@ -423,7 +409,7 @@ inline void m5_nax_unpack16_mxfp4_bf(
     const device uint8_t* sp,
     uint gn, uint N, uint K, uint kb, uint q, uint r,
     threadgroup bfloat* Bs) {
-  threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(Bs + r * 64u + (q << 4u));
+  threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(Bs + r * kM5NaxLd + (q << 4u));
   if (gn >= N) {
     dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf);
     dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
@@ -451,7 +437,7 @@ inline void m5_nax_unpack16_q3_bf(
     const device ushort* wb,
     uint gn, uint N, uint n_groups, uint g, uint q, uint r,
     threadgroup bfloat* Bs) {
-  threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(Bs + r * 64u + (q << 4u));
+  threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(Bs + r * kM5NaxLd + (q << 4u));
   if (gn >= N) {
     dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf);
     dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
@@ -488,9 +474,10 @@ kernel void oxil_m5_moe_w1_mxfp4_grp_nax(
   const uint eid = td.x;
   const uint b0 = td.y >> 8u;
   const uint nb = td.y & 0xFFu;
+  if (nb == 0u) return;
 
-  alignas(16) threadgroup bfloat As[64 * 64];
-  alignas(16) threadgroup bfloat Bs[64 * 64];
+  alignas(16) threadgroup bfloat As[64 * 72];
+  alignas(16) threadgroup bfloat Bs[64 * 72];
   threadgroup uint batch_sl[64];
   threadgroup uint batch_row[64];
   if (tid < 64u) {
@@ -511,9 +498,9 @@ kernel void oxil_m5_moe_w1_mxfp4_grp_nax(
       64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, int(kM5NaxLd)});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, int(kM5NaxLd)});
   auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -559,9 +546,10 @@ kernel void oxil_m5_moe_w2_mxfp4_grp_nax(
   const uint eid = td.x;
   const uint b0 = td.y >> 8u;
   const uint nb = td.y & 0xFFu;
+  if (nb == 0u) return;
 
-  alignas(16) threadgroup bfloat As[64 * 64];
-  alignas(16) threadgroup bfloat Bs[64 * 64];
+  alignas(16) threadgroup bfloat As[64 * 72];
+  alignas(16) threadgroup bfloat Bs[64 * 72];
   threadgroup uint batch_sl[64];
   threadgroup float batch_w[64];
   if (tid < 64u) {
@@ -582,9 +570,9 @@ kernel void oxil_m5_moe_w2_mxfp4_grp_nax(
       64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, int(kM5NaxLd)});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, int(kM5NaxLd)});
   auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -628,9 +616,10 @@ kernel void oxil_m5_moe_w1_q3_grp_nax(
   const uint eid = td.x;
   const uint b0 = td.y >> 8u;
   const uint nb = td.y & 0xFFu;
+  if (nb == 0u) return;
 
-  alignas(16) threadgroup bfloat As[64 * 64];
-  alignas(16) threadgroup bfloat Bs[64 * 64];
+  alignas(16) threadgroup bfloat As[64 * 72];
+  alignas(16) threadgroup bfloat Bs[64 * 72];
   threadgroup uint batch_sl[64];
   threadgroup uint batch_row[64];
   if (tid < 64u) {
@@ -653,9 +642,9 @@ kernel void oxil_m5_moe_w1_q3_grp_nax(
       64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, int(kM5NaxLd)});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, int(kM5NaxLd)});
   auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -701,9 +690,10 @@ kernel void oxil_m5_moe_w2_q3_grp_nax(
   const uint eid = td.x;
   const uint b0 = td.y >> 8u;
   const uint nb = td.y & 0xFFu;
+  if (nb == 0u) return;
 
-  alignas(16) threadgroup bfloat As[64 * 64];
-  alignas(16) threadgroup bfloat Bs[64 * 64];
+  alignas(16) threadgroup bfloat As[64 * 72];
+  alignas(16) threadgroup bfloat Bs[64 * 72];
   threadgroup uint batch_sl[64];
   threadgroup float batch_w[64];
   if (tid < 64u) {
@@ -726,9 +716,9 @@ kernel void oxil_m5_moe_w2_q3_grp_nax(
       64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto ta = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, 64});
+      As, dextents<int, 2>{64, int(nb)}, array<int, 2>{1, int(kM5NaxLd)});
   auto tb = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, 64});
+      Bs, dextents<int, 2>{64, n_rem}, array<int, 2>{1, int(kM5NaxLd)});
   auto acc = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {

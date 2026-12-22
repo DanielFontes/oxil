@@ -36,7 +36,7 @@ inline float w16_ld(ushort bits, bool is_f16) {
 using OxilActT = ushort;
 inline float act_ld(ushort v) { return as_type<float>(uint32_t(v) << 16u); }
 inline ushort act_st(float v) {
-  if (isnan(v)) return 0x7FC0u;
+  if ((as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);

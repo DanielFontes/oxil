@@ -46,6 +46,7 @@ pub fn build_launch_plan(
             push_claude_env(ep, &mut env_set, &mut env_remove);
             args.extend(rest.iter().cloned());
         }
+        AgentKind::Copilot => push_copilot_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Aider => push_aider_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Cline => {
             if let Some(IsolatedConfig::Cline(iso)) = isolated {
@@ -145,6 +146,38 @@ fn push_claude_env(
     ] {
         env_set.push((k.to_owned(), v));
     }
+}
+
+/// BYOK provider env vars for the `GitHub Copilot CLI` (`copilot`), mirroring the
+/// `COPILOT_PROVIDER_*` / `COPILOT_MODEL` contract documented by `copilot help providers-env`.
+///
+/// Only the prompt budget is pinned to the full server context (`COPILOT_PROVIDER_MAX_PROMPT_TOKENS`);
+/// no output cap is set, because oxil rejects requests where `prompt_tokens + max_tokens` exceeds the
+/// context window, and a full-length output budget would overflow for any prompt. Copilot's default
+/// output limit then applies, which is well within oxil's `>= 128K` contexts.
+fn push_copilot_plan(
+    base_v1: &str,
+    ep: &ServerEndpoint,
+    rest: &[String],
+    args: &mut Vec<String>,
+    env_set: &mut Vec<(String, String)>,
+) {
+    for (k, v) in [
+        ("COPILOT_PROVIDER_BASE_URL", base_v1.to_owned()),
+        ("COPILOT_PROVIDER_TYPE", "openai".to_owned()),
+        ("COPILOT_PROVIDER_API_KEY", "oxil".to_owned()),
+        ("COPILOT_MODEL", ep.model_id.clone()),
+        (
+            "COPILOT_PROVIDER_MAX_PROMPT_TOKENS",
+            ep.context_length.to_string(),
+        ),
+    ] {
+        env_set.push((k.to_owned(), v));
+    }
+    if ep.vision_loaded {
+        env_set.push(("COPILOT_PROVIDER_VISION".to_owned(), "true".to_owned()));
+    }
+    args.extend(rest.iter().cloned());
 }
 
 fn push_aider_plan(

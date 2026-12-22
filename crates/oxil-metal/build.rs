@@ -102,6 +102,7 @@ fn main() {
         "cpp/oxil_univ_batch.mm",
         "cpp/shaders/univ_ops.hpp",
         "cpp/shaders/univ_attn.hpp",
+        "cpp/shaders/univ_attn_prefill.hpp",
         "cpp/shaders/univ_dflash.hpp",
         "cpp/oxil_cohere_asr.hpp",
         "cpp/oxil_cohere_asr.mm",

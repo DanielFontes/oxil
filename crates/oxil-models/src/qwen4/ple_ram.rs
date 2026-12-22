@@ -38,7 +38,7 @@ pub(super) fn lookup_ram(
     seq_len: usize,
     ple_embed_dim: usize,
 ) -> Result<Tensor, ModelError> {
-    if (1..=32).contains(&seq_len)
+    if (1..=2048).contains(&seq_len)
         && let Some(fast) = lookup_ram_small_batch_cpu(
             backend,
             shard_offsets,
@@ -158,6 +158,9 @@ fn collect_ram_quant_rows<'a>(
     shards: &'a [EmbeddingWeights],
     flat_ids: &[usize],
 ) -> Result<Option<(CpuQuantLayout<'a>, Vec<u8>, Vec<u8>, Vec<u8>)>, ModelError> {
+    if flat_ids.len() > 8 {
+        return collect_ram_quant_rows_batched(backend, shard_offsets, shards, flat_ids);
+    }
     let (mut w_bytes, mut s_bytes, mut b_bytes) = (Vec::new(), Vec::new(), Vec::new());
     let mut layout: Option<CpuQuantLayout<'a>> = None;
     for &global_id in flat_ids {
@@ -214,12 +217,151 @@ fn collect_ram_quant_rows<'a>(
     Ok(layout.map(|l| (l, w_bytes, s_bytes, b_bytes)))
 }
 
+#[allow(clippy::type_complexity)]
+fn collect_ram_quant_rows_batched<'a>(
+    backend: &MlxBackend,
+    shard_offsets: &[usize],
+    shards: &'a [EmbeddingWeights],
+    flat_ids: &[usize],
+) -> Result<Option<(CpuQuantLayout<'a>, Vec<u8>, Vec<u8>, Vec<u8>)>, ModelError> {
+    let n = flat_ids.len();
+    let mut per_shard: BTreeMap<usize, (Vec<usize>, Vec<i32>)> = BTreeMap::new();
+    for (pos, &global_id) in flat_ids.iter().enumerate() {
+        let (sid, local) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
+        let entry = per_shard.entry(sid).or_default();
+        entry.0.push(pos);
+        entry.1.push(to_i32(local)?);
+    }
+    let mut layout: Option<CpuQuantLayout<'a>> = None;
+    let (mut w_rb, mut s_rb) = (0usize, 0usize);
+    let (mut w_out, mut s_out, mut b_out) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut w_tmp, mut s_tmp, mut b_tmp) = (Vec::new(), Vec::new(), Vec::new());
+    for (sid, (positions, local_ids)) in per_shard {
+        let Some(EmbeddingWeights::Quantized {
+            weight,
+            scales,
+            biases,
+            bits,
+            group_size,
+            mode,
+        }) = shards.get(sid)
+        else {
+            return Ok(None);
+        };
+        w_tmp.clear();
+        s_tmp.clear();
+        b_tmp.clear();
+        let Some(w_dt) = backend.append_rows_raw_bytes(weight, &local_ids, &mut w_tmp)? else {
+            return Ok(None);
+        };
+        let Some(s_dt) = backend.append_rows_raw_bytes(scales, &local_ids, &mut s_tmp)? else {
+            return Ok(None);
+        };
+        let has_b = if let Some(b) = biases.as_ref() {
+            let Some(b_dt) = backend.append_rows_raw_bytes(b, &local_ids, &mut b_tmp)? else {
+                return Ok(None);
+            };
+            if b_dt != s_dt {
+                return Ok(None);
+            }
+            true
+        } else {
+            false
+        };
+        let cnt = positions.len();
+        let w_cols = weight.shape().get(1).copied().unwrap_or(0);
+        let s_cols = scales.shape().get(1).copied().unwrap_or(0);
+        if cnt == 0
+            || w_cols == 0
+            || s_cols == 0
+            || !w_tmp.len().is_multiple_of(cnt)
+            || !s_tmp.len().is_multiple_of(cnt)
+            || (has_b && b_tmp.len() != s_tmp.len())
+        {
+            return Ok(None);
+        }
+        let cur = CpuQuantLayout {
+            bits: *bits,
+            group_size: *group_size,
+            mode: mode.as_str(),
+            w_cols,
+            s_cols,
+            w_dt,
+            s_dt,
+            has_b,
+        };
+        if let Some(prev) = layout {
+            if prev != cur || w_tmp.len() != cnt * w_rb || s_tmp.len() != cnt * s_rb {
+                return Ok(None);
+            }
+        } else {
+            w_rb = w_tmp.len() / cnt;
+            s_rb = s_tmp.len() / cnt;
+            w_out = vec![0u8; n * w_rb];
+            s_out = vec![0u8; n * s_rb];
+            if has_b {
+                b_out = vec![0u8; n * s_rb];
+            }
+            layout = Some(cur);
+        }
+        for (k, &pos) in positions.iter().enumerate() {
+            w_out[pos * w_rb..(pos + 1) * w_rb].copy_from_slice(&w_tmp[k * w_rb..(k + 1) * w_rb]);
+            s_out[pos * s_rb..(pos + 1) * s_rb].copy_from_slice(&s_tmp[k * s_rb..(k + 1) * s_rb]);
+            if has_b {
+                b_out[pos * s_rb..(pos + 1) * s_rb]
+                    .copy_from_slice(&b_tmp[k * s_rb..(k + 1) * s_rb]);
+            }
+        }
+    }
+    Ok(layout.map(|l| (l, w_out, s_out, b_out)))
+}
+
 fn collect_ram_dense_rows(
     backend: &MlxBackend,
     shard_offsets: &[usize],
     shards: &[EmbeddingWeights],
     flat_ids: &[usize],
 ) -> Result<Option<(usize, RawDType, Vec<u8>)>, ModelError> {
+    if flat_ids.len() > 8 {
+        let n = flat_ids.len();
+        let mut per_shard: BTreeMap<usize, (Vec<usize>, Vec<i32>)> = BTreeMap::new();
+        for (pos, &global_id) in flat_ids.iter().enumerate() {
+            let (sid, local) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
+            let entry = per_shard.entry(sid).or_default();
+            entry.0.push(pos);
+            entry.1.push(to_i32(local)?);
+        }
+        let mut layout: Option<(usize, RawDType)> = None;
+        let mut rb = 0usize;
+        let (mut w_out, mut w_tmp) = (Vec::new(), Vec::new());
+        for (sid, (positions, local_ids)) in per_shard {
+            let Some(EmbeddingWeights::Dense(weight)) = shards.get(sid) else {
+                return Ok(None);
+            };
+            w_tmp.clear();
+            let Some(w_dt) = backend.append_rows_raw_bytes(weight, &local_ids, &mut w_tmp)? else {
+                return Ok(None);
+            };
+            let cnt = positions.len();
+            let cols = weight.shape().get(1).copied().unwrap_or(0);
+            if cnt == 0 || cols == 0 || !w_tmp.len().is_multiple_of(cnt) {
+                return Ok(None);
+            }
+            if let Some(prev) = layout {
+                if prev != (cols, w_dt) || w_tmp.len() != cnt * rb {
+                    return Ok(None);
+                }
+            } else {
+                rb = w_tmp.len() / cnt;
+                w_out = vec![0u8; n * rb];
+                layout = Some((cols, w_dt));
+            }
+            for (k, &pos) in positions.iter().enumerate() {
+                w_out[pos * rb..(pos + 1) * rb].copy_from_slice(&w_tmp[k * rb..(k + 1) * rb]);
+            }
+        }
+        return Ok(layout.map(|(cols, dt)| (cols, dt, w_out)));
+    }
     let mut w_bytes = Vec::new();
     let mut layout: Option<(usize, RawDType)> = None;
     for &global_id in flat_ids {

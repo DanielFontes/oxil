@@ -2,6 +2,7 @@
 #import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
+#include <libproc.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,7 +10,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
+#include <mach/mach.h>
 #include <sstream>
+#include <sys/sysctl.h>
 #include <stdexcept>
 
 namespace oxil::metal {
@@ -103,15 +106,12 @@ std::uint32_t detect_apple_family(id<MTLDevice> dev) noexcept {
     }
   }
   if (@available(macOS 26.0, *)) {
-    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
-      fam = 10;
-    } else {
-      return fam;
-    }
-  }
-  if (@available(macOS 27.0, *)) {
-    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1011)]) {
-      fam = 11;
+    for (std::uint32_t f = 10; f <= 15; ++f) {
+      if ([dev supportsFamily:static_cast<MTLGPUFamily>(1000 + f)]) {
+        fam = f;
+      } else {
+        break;
+      }
     }
   }
   return fam;
@@ -122,6 +122,38 @@ std::uint32_t detect_apple_family(id<MTLDevice> dev) noexcept {
 OxilContext& OxilContext::instance() {
   static auto* ctx = new OxilContext();
   return *ctx;
+}
+
+std::uint64_t OxilContext::avail_ram_bytes() noexcept {
+  std::uint64_t total_ram = 0ULL;
+  std::size_t sz = sizeof(total_ram);
+  if (sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0) != 0 || total_ram == 0ULL) {
+    return 0ULL;
+  }
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+  vm_size_t page_sz = 16384u;
+  host_page_size(mach_host_self(), &page_sz);
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                        reinterpret_cast<host_info64_t>(&vm), &cnt) != KERN_SUCCESS) {
+    return 0ULL;
+  }
+  const std::uint64_t non_purge_anon =
+      (vm.internal_page_count > vm.purgeable_count)
+          ? (vm.internal_page_count - vm.purgeable_count)
+          : 0ULL;
+  const std::uint64_t unavail =
+      (std::uint64_t(vm.wire_count) + std::uint64_t(vm.compressor_page_count) + non_purge_anon) *
+      std::uint64_t(page_sz);
+  std::uint64_t avail = (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+  // Add back this process's own anonymous footprint so already-loaded MLX/owned weights are
+  // never double-subtracted when `OxilContext::instance()` initializes after model load!
+  rusage_info_v4 ru{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ru)) == 0) {
+    const std::uint64_t self_fp = ru.ri_phys_footprint;
+    avail = (self_fp >= total_ram - avail) ? total_ram : (avail + self_fp);
+  }
+  return avail;
 }
 
 OxilContext::OxilContext() {
@@ -141,21 +173,36 @@ OxilContext::OxilContext() {
     caps_.os_patch = os.patchVersion > 0 ? static_cast<std::uint32_t>(os.patchVersion) : 0;
 
     caps_.has_metal32_bfloat = (caps_.apple_family >= 9 && caps_.os_major >= 15);
+    init_binary_archive();
 
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       queue_m4_ = [device_ newMTL4CommandQueue];
       caps_.has_metal4_queue = (queue_m4_ != nil);
-      if (caps_.apple_family >= 10 && caps_.has_metal4_queue) {
+      const char* no_nax = std::getenv("OXIL_NO_METAL4_NAX");
+      const bool allow_nax = (!no_nax || no_nax[0] == '\0' || no_nax[0] == '0');
+      if (allow_nax && caps_.apple_family >= 10 && caps_.has_metal4_queue) {
         if (@available(macOS 26.2, *)) {
-          // Probe-compile NAX Metal 4.0 shader cleanly before enabling hardware NAX dispatch.
+          // Tiny 7-line NAX probe (~10ms vs ~400ms full qgemm compile) to verify MPP matmul2d.
+          static constexpr const char* kNaxProbeSrc =
+              "#include <metal_stdlib>\n"
+              "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+              "using namespace metal; using namespace mpp::tensor_ops;\n"
+              "kernel void oxil_nax_probe(device half* a [[buffer(0)]], device half* b [[buffer(1)]], device float* c [[buffer(2)]]) {\n"
+              "  auto ta = tensor(a, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
+              "  auto tb = tensor(b, dextents<int,2>{16,16}, array<int,2>{1,16});\n"
+              "  constexpr auto d = matmul2d_descriptor(16,16,16,false,true,false,matmul2d_descriptor::mode::multiply);\n"
+              "  matmul2d<d, execution_simdgroups<1>> op; auto acc = op.template get_destination_cooperative_tensor<decltype(ta),decltype(tb),float>();\n"
+              "  op.run(ta, tb, acc); if (acc.is_valid_element(0)) c[0] = acc[0];\n"
+              "}\n";
           MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];
           probe_opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
           NSError* perr = nil;
-          NSString* psrc = [NSString stringWithUTF8String:kQgemmM4NaxSource];
+          NSString* psrc = [NSString stringWithUTF8String:kNaxProbeSrc];
           id<MTLLibrary> plib = [device_ newLibraryWithSource:psrc options:probe_opts error:&perr];
-          id<MTLFunction> pfn = plib ? [plib newFunctionWithName:@"oxil_qgemm_q4_nax_m4"] : nil;
-          caps_.has_metal4_nax = (pfn != nil);
+          id<MTLFunction> pfn = plib ? [plib newFunctionWithName:@"oxil_nax_probe"] : nil;
+          id<MTLComputePipelineState> ppso = pfn ? [device_ newComputePipelineStateWithFunction:pfn error:&perr] : nil;
+          caps_.has_metal4_nax = (ppso != nil);
         }
       }
     }
@@ -169,7 +216,6 @@ OxilContext::OxilContext() {
       caps_.tier = GpuTier::Apple78Metal31;
     }
 
-    init_binary_archive();
     init_residency();
   }
 }
@@ -184,7 +230,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v021r3_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v022r7_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -234,8 +280,17 @@ void OxilContext::init_residency() {
     }
     // Hard-cap weight residency shards at 16 (well below Metal's 32-set-per-queue limit,
     // leaving 16+ slots free for OxilBatchResidency's <= 10 per-CB sets on all Macs up to 512 GB).
+    // Note: `requestResidency` (wired pinning) is separately gated by `pin_budget` in
+    // `ensure_weight_residency_m4()`, so address-table registration only needs a generous ceiling
+    // to keep Metal 4 + NAX active on tight-RAM M5/M6 Macs without forcing persistent wiring.
     constexpr std::uint64_t kMaxWeightShards = 16ULL;
-    max_residency_bytes_ = (caps_.recommended_working_set_bytes * 85ULL) / 100ULL;
+    const std::uint64_t ws = caps_.recommended_working_set_bytes;
+    std::uint64_t total_ram = 0ULL;
+    std::size_t ram_sz = sizeof(total_ram);
+    if (sysctlbyname("hw.memsize", &total_ram, &ram_sz, nullptr, 0) != 0) total_ram = ws;
+    const std::uint64_t ram_floor =
+        (total_ram > (3ULL << 30)) ? (total_ram - (3ULL << 30)) : ((ws * 85ULL) / 100ULL);
+    max_residency_bytes_ = std::max(ws, ram_floor);
     const std::uint64_t target =
         (max_residency_bytes_ > 0ULL) ? (max_residency_bytes_ / kMaxWeightShards) : (2048ULL << 20);
     shard_cap_bytes_ = std::max<std::uint64_t>(target, 512ULL << 20);
@@ -296,13 +351,35 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
     opts.fastMathEnabled = YES;
 #endif
 
+    const std::uint32_t eff_lv = (lang_ver >= 40u) ? 40u : ((lang_ver >= 32u) ? 32u : 31u);
+    const std::size_t src_len = std::strlen(source_utf8);
+    std::uint64_t src_h = 14695981039346656037ULL;
+    std::uint64_t src_h2 = 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < src_len; ++i) {
+      const std::uint64_t ch = static_cast<std::uint64_t>(static_cast<unsigned char>(source_utf8[i]));
+      src_h = (src_h ^ ch) * 1099511628211ULL;
+      src_h2 = (src_h2 ^ (ch + (i & 255u))) * 0xBF58476D1CE4E5B9ULL;
+    }
+    const std::uint64_t lib_key = src_h ^ (static_cast<std::uint64_t>(eff_lv) * 0x9E3779B97F4A7C15ULL);
+    id<MTLLibrary> lib = nil;
+    {
+      std::lock_guard<std::mutex> lk(pso_mu_);
+      auto lit = lib_cache_.find(lib_key);
+      if (lit != lib_cache_.end() && lit->second.len == src_len && lit->second.h2 == src_h2) {
+        lib = lit->second.lib;
+      }
+    }
     NSError* err = nil;
-    NSString* src = [NSString stringWithUTF8String:source_utf8];
-    id<MTLLibrary> lib = [device_ newLibraryWithSource:src options:opts error:&err];
     if (!lib) {
-      throw std::runtime_error(
-          "oxil-metal shader compile failed (" + cache_key + "): " +
-          ns_to_std(err.localizedDescription));
+      NSString* src = [NSString stringWithUTF8String:source_utf8];
+      lib = [device_ newLibraryWithSource:src options:opts error:&err];
+      if (!lib) {
+        throw std::runtime_error(
+            "oxil-metal shader compile failed (" + cache_key + "): " +
+            ns_to_std(err.localizedDescription));
+      }
+      std::lock_guard<std::mutex> lk(pso_mu_);
+      lib_cache_[lib_key] = LibCacheEntry{src_len, src_h2, lib};
     }
     NSString* fn_str = [NSString stringWithUTF8String:fn_name_utf8];
     id<MTLFunction> fn = [lib newFunctionWithName:fn_str];
@@ -551,10 +628,18 @@ void OxilContext::ensure_weight_residency_m4() {
     weight_m3_ready_.store(false, std::memory_order_release);
     const std::uint64_t ws_lim = caps_.recommended_working_set_bytes;
     const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
-    const std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
+    std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
+    const std::uint64_t avail = avail_ram_bytes();
+    if (avail > 0ULL) {
+      const std::uint64_t os_cap = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : 0ULL;
+      pin_budget = std::min(pin_budget, os_cap);
+    }
     const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
-    const bool allow_pin = (pin_env != nullptr && pin_env[0] == '1') &&
-                           (weight_bytes_ > 0ULL && weight_bytes_ <= pin_budget);
+    const bool force_off = (pin_env != nullptr && pin_env[0] == '0');
+    const bool force_on = (pin_env != nullptr && pin_env[0] == '1');
+    const std::uint64_t auto_budget = std::min((ws_lim * 82ULL) / 100ULL, pin_budget);
+    const bool allow_pin = !force_off && weight_bytes_ > 0ULL &&
+                           (force_on ? (weight_bytes_ <= pin_budget) : (weight_bytes_ <= auto_budget));
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;

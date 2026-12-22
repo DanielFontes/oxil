@@ -97,7 +97,12 @@ impl GlimmerStreamRouter {
                 self.state = GlimmerRouteState::Tool;
                 continue;
             }
-            // Keep up to 24 bytes buffered so partial `<|eom|>` / `<atem:function_calls>` never leak.
+            if !self.pending.contains('<') {
+                let chunk = std::mem::take(&mut self.pending);
+                self.emit_body(&chunk, on_event);
+                break;
+            }
+            // Keep up to 24 bytes buffered while a `<` prefix might complete `<|eom|>` / `<atem:function_calls>`.
             self.emit_safe_prefix(24, on_event);
             break;
         }
@@ -419,17 +424,13 @@ where
                 &mut st.rng,
                 &mut emitted,
             );
-            st.accepted_total += n_commit;
-            st.slot_tokens.extend_from_slice(&draft[..n_commit]);
-            if let Some(seen) = st.seen_tokens.as_mut() {
-                seen.extend(&emitted[..n_commit]);
-            }
-
             let mut hit_stop = false;
+            let mut consumed = 0usize;
             for &tok in &emitted[..n_commit] {
                 if st.comp_ids.len() >= params.max_tokens {
                     break;
                 }
+                consumed += 1;
                 if st.push_token(tok, config, tokenizer, &params.stop, on_event) {
                     st.finish_reason = "stop";
                     st.stopped = true;
@@ -437,8 +438,14 @@ where
                     break;
                 }
             }
-            st.next_tok = emitted[n_commit - 1];
-            let n_commit_u32 = u32::try_from(n_commit).unwrap_or(1);
+            let commit_n = consumed.clamp(1, n_commit);
+            st.accepted_total += commit_n;
+            st.slot_tokens.extend_from_slice(&draft[..commit_n]);
+            if let Some(seen) = st.seen_tokens.as_mut() {
+                seen.extend(&emitted[..commit_n]);
+            }
+            st.next_tok = emitted[commit_n - 1];
+            let n_commit_u32 = u32::try_from(commit_n).unwrap_or(1);
             if hit_stop || st.comp_ids.len() >= params.max_tokens || is_cancelled() {
                 engine
                     .dflash_commit(n_commit_u32)

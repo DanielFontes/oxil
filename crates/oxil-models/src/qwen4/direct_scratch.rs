@@ -425,6 +425,13 @@ impl Qwen4MoeModel {
         let mut quest_active = vec![false; n_layers];
         let mut ev = backend.eval_batch();
         let mut need_eval = false;
+        let mut cleared_res = false;
+        let mut clear_res_once = || {
+            if !cleared_res {
+                oxil_metal::clear_transient_residency();
+                cleared_res = true;
+            }
+        };
 
         // Pass 1: allocate any missing/undersized/wrong-dtype cache slots (batched eval).
         for (li, (layer, slot)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
@@ -484,7 +491,7 @@ impl Qwen4MoeModel {
                         false
                     };
                     if cur_cap < needed || dtype_mismatch {
-                        oxil_metal::clear_transient_residency();
+                        clear_res_once();
                         reserve_attention_cache_typed(backend, c, &self.config, needed, act_f16)?;
                     }
                     let cr = fa.indexer.compress_ratio;
@@ -502,7 +509,7 @@ impl Qwen4MoeModel {
                         .and_then(|t| t.shape().get(2).copied())
                         .unwrap_or(0);
                     if pooled_wrong_dt || cur_pool_cap < min_blks {
-                        oxil_metal::clear_transient_residency();
+                        clear_res_once();
                         let cap_b = min_blks
                             .max(cur_pool_cap.saturating_mul(2))
                             .next_multiple_of(1024);
@@ -549,7 +556,7 @@ impl Qwen4MoeModel {
                             .unwrap_or(0)
                             < cr
                     {
-                        oxil_metal::clear_transient_residency();
+                        clear_res_once();
                         let fresh =
                             alloc_zeros_act(backend, &[1, to_i32(cr)?, to_i32(idx_dim)?], act_f16)?;
                         let next = if let Some(old) = c.raw_index_tail.take()
@@ -584,7 +591,7 @@ impl Qwen4MoeModel {
                         && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
                     quest_active[li] = use_quest;
                     if use_quest && c.pooled_blocks / QUEST_PAGE_BLOCKS > c.quest_pages {
-                        oxil_metal::clear_transient_residency();
+                        clear_res_once();
                         QsaIndexer::flush_quest_pages(backend, c)?;
                     }
                     if use_quest

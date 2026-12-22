@@ -137,23 +137,25 @@ impl AttentionLayerCache {
             return Ok(None);
         }
 
-        let combined = match self.raw_index_tail.take() {
-            Some(tail) if self.raw_index_tail_len > 0 => {
+        let prev_buf = self.raw_index_tail.take();
+        let prev_len = self.raw_index_tail_len;
+        let combined = match prev_buf.as_ref() {
+            Some(tail) if prev_len > 0 => {
                 let tail_cap = tail.shape().get(1).copied().unwrap_or(0);
-                let active_tail = if tail_cap > self.raw_index_tail_len {
+                let active_tail = if tail_cap > prev_len {
                     backend.slice(
-                        &tail,
+                        tail,
                         &[0, 0, 0],
-                        &[to_i32(b)?, to_i32(self.raw_index_tail_len)?, to_i32(dim)?],
+                        &[to_i32(b)?, to_i32(prev_len)?, to_i32(dim)?],
                     )?
                 } else {
-                    tail
+                    tail.clone()
                 };
                 backend.concat2(&active_tail, new_raw, 1)?
             }
             _ => new_raw.clone(),
         };
-        let combined_len = self.raw_index_tail_len + add_len;
+        let combined_len = prev_len + add_len;
         let complete_blocks = combined_len / compress_ratio;
         let aligned_len = complete_blocks * compress_ratio;
         let rem = combined_len - aligned_len;
@@ -161,22 +163,42 @@ impl AttentionLayerCache {
         self.raw_index_len += add_len;
         self.raw_index_tail_len = rem;
 
+        // Keep `raw_index_tail` permanently allocated at `[B, compress_ratio, dim]` so Direct Metal
+        // decode step 1 NEVER hits a 10-layer realloc + sync eval. Never mutate `prev_buf` in-place
+        // while `combined` lazily references `active_tail` (allocate a fresh 2 KB buffer instead).
+        let b_i = to_i32(b)?;
+        let cr_i = to_i32(compress_ratio)?;
+        let d_i = to_i32(dim)?;
+        if rem == 0 {
+            self.raw_index_tail = Some(backend.zeros_like_dtype(&[b_i, cr_i, d_i], new_raw)?);
+        } else {
+            let rem_i = to_i32(rem)?;
+            let tail_slice = if complete_blocks == 0 {
+                combined.clone()
+            } else {
+                backend.slice(
+                    &combined,
+                    &[0, to_i32(aligned_len)?, 0],
+                    &[b_i, to_i32(combined_len)?, d_i],
+                )?
+            };
+            let fresh_tail = backend.zeros_like_dtype(&[b_i, cr_i, d_i], new_raw)?;
+            let updated_tail = backend.slice_update_inplace(
+                fresh_tail,
+                &tail_slice,
+                &[0, 0, 0],
+                &[b_i, rem_i, d_i],
+            )?;
+            self.raw_index_tail = Some(updated_tail);
+        }
+
         if complete_blocks == 0 {
-            self.raw_index_tail = Some(combined);
             return Ok(None);
         }
         if rem == 0 {
-            self.raw_index_tail = None;
             return Ok(Some(combined));
         }
-
-        let b_i = to_i32(b)?;
-        let d_i = to_i32(dim)?;
-        let aligned_i = to_i32(aligned_len)?;
-        let comb_i = to_i32(combined_len)?;
-        let aligned = backend.slice(&combined, &[0, 0, 0], &[b_i, aligned_i, d_i])?;
-        let next_tail = backend.slice(&combined, &[0, aligned_i, 0], &[b_i, comb_i, d_i])?;
-        self.raw_index_tail = Some(next_tail);
+        let aligned = backend.slice(&combined, &[0, 0, 0], &[b_i, to_i32(aligned_len)?, d_i])?;
         Ok(Some(aligned))
     }
 
@@ -399,14 +421,23 @@ impl Qwen4Cache {
         act_is_f16: bool,
     ) -> Result<(), ModelError> {
         let was_populated = self.offset() > 0;
-        let mut grew = false;
-        for slot in &mut self.layers {
-            if let LayerCache::Attention(attn) = slot {
-                grew |=
-                    reserve_attention_cache_typed(backend, attn, config, total_tokens, act_is_f16)?;
+        let mut grew_since_eval = 0usize;
+        for idx in 0..self.layers.len() {
+            let grew = if let LayerCache::Attention(attn) = &mut self.layers[idx] {
+                reserve_attention_cache_typed(backend, attn, config, total_tokens, act_is_f16)?
+            } else {
+                false
+            };
+            if grew && was_populated {
+                grew_since_eval += 1;
+                if grew_since_eval >= 2 {
+                    self.materialize(backend)?;
+                    backend.clear_cache();
+                    grew_since_eval = 0;
+                }
             }
         }
-        if was_populated && grew {
+        if was_populated && grew_since_eval > 0 {
             self.materialize(backend)?;
             backend.clear_cache();
         }

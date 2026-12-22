@@ -112,6 +112,9 @@ M5StepOut m5_forward_core(
     const auto t0 = std::chrono::steady_clock::now();
     auto& s = *eng->stream;
     const char* cal_dir = (T >= 16u && !save_spec_snapshots) ? m5_cal_dump_dir() : nullptr;
+    const char* act_dir = (T >= 16u && !save_spec_snapshots) ? m5_act_dump_dir() : nullptr;
+    const char* w2_dir = (T >= 16u && !save_spec_snapshots) ? m5_w2_diag_dir() : nullptr;
+    const bool any_probe = (cal_dir != nullptr) || (act_dir != nullptr) || (w2_dir != nullptr);
     static const bool prof = []() {
       const char* p = std::getenv("OXIL_M5_PROFILE");
       return p && p[0] != '0' && p[0] != '\0';
@@ -139,6 +142,9 @@ M5StepOut m5_forward_core(
 
     const bool need_logits_buf =
         (copy_last_logits || copy_all_logits) && !out_logits.empty();
+    // Sampled MTP verify (`copy_all_logits && save_spec_snapshots`) consumes `out_logits` directly
+    // on CPU and never reads `argmax_tokens` -> skip redundant 4.2 MB argmax scan + 2 barriers!
+    const bool skip_argmax = need_logits_buf && copy_all_logits && save_spec_snapshots;
 
     for (std::size_t si = 0u; si < eng->stages.size(); ++si) {
       const auto& st = eng->stages[si];
@@ -245,15 +251,15 @@ M5StepOut m5_forward_core(
           s.barrier();
           prof_sync(prof_dense, si);
         } else if (!b.stream_experts_ondemand) {
-          if (prof || cal_dir) {
+          if (prof || any_probe) {
             m5_encode_moe_router_and_shared(
                 s, psos, *eng,
                 b.moe_gate, b.moe_router_bias_f32, b.moe_down,
                 b.shared_w1, b.shared_w2,
                 sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
-            if (cal_dir) {
+            if (any_probe) {
               s.commit_and_wait();
-              m5_cal_record_pre_moe(b.block_idx, *eng, L, T);
+              m5_cal_record_pre_moe(b.block_idx, b.shared_w1.out_dim, *eng, L, T);
               s.begin();
               eng->sync_residency_and_attach_stage(s, si);
             } else {
@@ -265,9 +271,9 @@ M5StepOut m5_forward_core(
                 b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
                 b.fitq_shared_w1_isign,
                 sc, L.upd1, L, T);
-            if (cal_dir) {
+            if (any_probe) {
               s.commit_and_wait();
-              m5_cal_record_post_moe(b.block_idx, *eng, L, T);
+              m5_cal_record_post_moe(b.block_idx, b.expert_format, *eng, L, T);
               s.begin();
               eng->sync_residency_and_attach_stage(s, si);
             } else {
@@ -295,7 +301,7 @@ M5StepOut m5_forward_core(
               b.shared_w1, b.shared_w2,
               sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
           s.commit_and_wait();
-          if (cal_dir) m5_cal_record_pre_moe(b.block_idx, *eng, L, T);
+          if (any_probe) m5_cal_record_pre_moe(b.block_idx, b.shared_w1.out_dim, *eng, L, T);
 
           const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
               static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
@@ -348,9 +354,9 @@ M5StepOut m5_forward_core(
               b.moe_up, b.moe_latent_norm,
               eng->staged_eptrs_buf, 0u, -1, -1, false,
               sc, L.upd1, L, T);
-          if (cal_dir) {
+          if (any_probe) {
             s.commit_and_wait();
-            m5_cal_record_post_moe(b.block_idx, *eng, L, T);
+            m5_cal_record_post_moe(b.block_idx, b.expert_format, *eng, L, T);
             s.begin();
             eng->sync_residency_and_attach_stage(s, si);
           }
@@ -386,22 +392,27 @@ M5StepOut m5_forward_core(
                 T_lm, eng->vocab_size);
           } else {
             m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
-            s.barrier();
-            m5_encode_argmax(
-                s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-                eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+            if (!skip_argmax) {
+              s.barrier();
+              m5_encode_argmax(
+                  s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
+                  eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+            }
           }
         }
       }
 
       s.commit_and_wait();
+      if (act_dir && st.includes_head) {
+        m5_cal_record_final_h(*eng, L, T);
+      }
       if (prof && st.includes_head) {
         const auto now = std::chrono::steady_clock::now();
         prof_head += std::chrono::duration<double, std::milli>(now - prof_t).count();
         prof_t = now;
       }
     }
-    if (cal_dir) m5_cal_flush_to_disk(cal_dir);
+    if (any_probe) m5_cal_flush_to_disk(cal_dir, act_dir, w2_dir);
     if (prof) {
       std::fprintf(stderr,
           "[M5_PROF] T=%u gdp=%.2f dsa=%.2f dense=%.2f moe_rs=%.2f moe_rt=%.2f head=%.2f sum=%.2fms\n",
@@ -489,12 +500,18 @@ M5StepOut m5_forward_core(
 
     rust::Vec<std::uint32_t> argmax_out;
     if (!skip_lm_head) {
-      argmax_out.reserve(T_lm);
-      const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
       bool saw_high = false;
-      for (std::uint32_t i = 0u; i < T_lm; ++i) {
-        argmax_out.push_back(am[i]);
-        if (am[i] >= 65536u) saw_high = true;
+      if (!skip_argmax) {
+        argmax_out.reserve(T_lm);
+        const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
+        for (std::uint32_t i = 0u; i < T_lm; ++i) {
+          argmax_out.push_back(am[i]);
+          if (am[i] >= 65536u) saw_high = true;
+        }
+      } else {
+        for (std::uint32_t i = 0u; i < T; ++i) {
+          if (tokens[i] >= 65536u) saw_high = true;
+        }
       }
       if (saw_high) {
         eng->mtp_recent_high_tok = 8u;

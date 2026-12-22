@@ -677,19 +677,31 @@ fn check_server_port(cfg: &ServerConfig) -> CheckRow {
         let kv = h.kv_mode.as_deref().unwrap_or("-");
         let ple = h.ple_offload.as_deref().unwrap_or("-");
         let ram = format_bytes(h.phys_footprint_bytes);
+        let mapped = if h.mapped_weight_bytes > 0 {
+            format!(" + {} mmap", format_bytes(h.mapped_weight_bytes))
+        } else {
+            String::new()
+        };
         let pres = h.memory_pressure.as_deref().unwrap_or("Normal");
         let backend = h
             .decode_backend
             .as_deref()
             .map_or_else(String::new, |b| format!(" | backend={b}"));
         let detail = format!(
-            "running at {} | model={model}{backend} | kv={kv} | ple={ple} | ram={ram} ({pres})",
+            "running at {} | model={model}{backend} | kv={kv} | ple={ple} | ram={ram}{mapped} ({pres})",
             cfg.base_url()
         );
         if let Some(msg) =
             update::server_version_mismatch(h.version.as_deref(), update::CURRENT_VERSION)
         {
             return CheckRow::warn("Server", detail, msg);
+        }
+        if !pres.eq_ignore_ascii_case("ok") && !pres.eq_ignore_ascii_case("normal") {
+            return CheckRow::warn(
+                "Server",
+                detail,
+                "macOS memory pressure is elevated — close heavy apps or switch to a smaller quant",
+            );
         }
         return CheckRow::ok("Server", detail);
     }

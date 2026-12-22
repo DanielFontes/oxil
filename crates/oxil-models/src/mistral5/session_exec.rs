@@ -258,6 +258,7 @@ impl Mistral5SessionManager {
             DecodeSlotResult::Yielded {
                 next_input_token,
                 rng,
+                think_guard,
                 generated_count,
                 stats,
             } => {
@@ -275,6 +276,7 @@ impl Mistral5SessionManager {
                     batch_slot,
                     next_input_token,
                     rng,
+                    think_guard,
                     generated_count,
                     stats,
                     prefill: report,
@@ -544,7 +546,7 @@ impl Mistral5SessionManager {
             // Sub-tiled DSA indexer/topk (`T_sub = 64`) caps `dsa_scores_buf` at 128 MiB even at
             // 500K, so full `T = 1024` MoE/GEMM batching holds all the way to 500K+!
             let max_step =
-                if oxil_metal::probe_caps().recommended_working_set_bytes >= (36u64 << 30) {
+                if oxil_metal::probe_caps().recommended_working_set_bytes >= (34u64 << 30) {
                     1024
                 } else {
                     512

@@ -124,9 +124,18 @@ inline void m5_aff_gemv_impl(
 }
 
 // ============================================================================
-// T = 2..4 Multi-Token SRAM-Cached GEMV (8 rows/TG, single weight read across T!)
+// T = 2..4 Spill-Free Multi-Token SRAM-Cached GEMV (8 rows/TG, 1 weight read!)
+// Explicit scalar accumulators + 4-reg streaming unpack -> ZERO register spills!
 // Grid: {ceil(N/8), 1, 1}, TG: {128, 1, 1} (4 SGs x 2 rows/SG).
 // ============================================================================
+inline float4 m5_aff_q4_u16_f4_t4(uint packed16, float sc, float bi) {
+  const uint p0 = ((packed16 & 0x000Fu) | ((packed16 & 0x00F0u) << 12u)) | 0x64006400u;
+  const uint p1 = (((packed16 >> 8u) & 0x000Fu) | ((packed16 & 0xF000u) << 4u)) | 0x64006400u;
+  const half2 h0 = as_type<half2>(p0) - half2(1024.0h);
+  const half2 h1 = as_type<half2>(p1) - half2(1024.0h);
+  return fma(float4(h0.x, h0.y, h1.x, h1.y), sc, bi);
+}
+
 template <uint BITS>
 inline void m5_aff_gemv_t4_impl(
     const device ushort* x,
@@ -153,18 +162,17 @@ inline void m5_aff_gemv_t4_impl(
   const device ushort* sb = scales + size_t(sr1) * n_groups;
   const device ushort* bb = biases + size_t(sr1) * n_groups;
 
-  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const uint T = p.T;
+  float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+  float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
 
   for (uint kb = 0u; kb < p.K; kb += 512u) {
-    for (uint t = 0u; t < p.T; ++t) {
-      const uint c = tid * 4u;
-      if (kb + c + 3u < p.K) {
-        *reinterpret_cast<threadgroup ushort4*>(&Xs[t][c]) =
-            *reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(kb + c));
-      } else {
-        *reinterpret_cast<threadgroup ushort4*>(&Xs[t][c]) = ushort4(0u);
-      }
+    const uint c = tid * 4u;
+    const bool c_ok = (kb + c + 3u < p.K);
+    for (uint t = 0u; t < T; ++t) {
+      *reinterpret_cast<threadgroup ushort4*>(&Xs[t][c]) = c_ok
+          ? *reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(kb + c))
+          : ushort4(0u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -174,49 +182,58 @@ inline void m5_aff_gemv_t4_impl(
       const uint g = k0 >> 6u;
       const float sc0 = m5_aff_ld16(sa[g], w_f16), bi0 = m5_aff_ld16(ba[g], w_f16);
       const float sc1 = m5_aff_ld16(sb[g], w_f16), bi1 = m5_aff_ld16(bb[g], w_f16);
-      float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+      const threadgroup ushort4* xp0 = reinterpret_cast<const threadgroup ushort4*>(&Xs[0][k_loc]);
+      const threadgroup ushort4* xp1 = reinterpret_cast<const threadgroup ushort4*>(&Xs[1][k_loc]);
+      const threadgroup ushort4* xp2 = reinterpret_cast<const threadgroup ushort4*>(&Xs[2][k_loc]);
+      const threadgroup ushort4* xp3 = reinterpret_cast<const threadgroup ushort4*>(&Xs[3][k_loc]);
       if (BITS == 8u) {
         const uint4 w0 = m5_ld_uint4_safe(wa + k0);
         const uint4 w1 = m5_ld_uint4_safe(wb + k0);
-        wa0 = fma(float4(as_type<uchar4>(w0.x)), sc0, bi0);
-        wa1 = fma(float4(as_type<uchar4>(w0.y)), sc0, bi0);
-        wa2 = fma(float4(as_type<uchar4>(w0.z)), sc0, bi0);
-        wa3 = fma(float4(as_type<uchar4>(w0.w)), sc0, bi0);
-        wb0 = fma(float4(as_type<uchar4>(w1.x)), sc1, bi1);
-        wb1 = fma(float4(as_type<uchar4>(w1.y)), sc1, bi1);
-        wb2 = fma(float4(as_type<uchar4>(w1.z)), sc1, bi1);
-        wb3 = fma(float4(as_type<uchar4>(w1.w)), sc1, bi1);
+        const uint w0a[4] = {w0.x, w0.y, w0.z, w0.w};
+        const uint w1a[4] = {w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+          const float4 va = fma(float4(as_type<uchar4>(w0a[q])), sc0, bi0);
+          const float4 vb = fma(float4(as_type<uchar4>(w1a[q])), sc1, bi1);
+          const float4 x0 = m5_bf16x4_ld(xp0[q]);
+          a0_0 += metal::dot(va, x0); a1_0 += metal::dot(vb, x0);
+          if (T >= 2u) { const float4 x1 = m5_bf16x4_ld(xp1[q]); a0_1 += metal::dot(va, x1); a1_1 += metal::dot(vb, x1); }
+          if (T >= 3u) { const float4 x2 = m5_bf16x4_ld(xp2[q]); a0_2 += metal::dot(va, x2); a1_2 += metal::dot(vb, x2); }
+          if (T >= 4u) { const float4 x3 = m5_bf16x4_ld(xp3[q]); a0_3 += metal::dot(va, x3); a1_3 += metal::dot(vb, x3); }
+        }
       } else {
         const uint2 w0 = m5_ld_uint2_safe(wa + (k0 >> 1u));
         const uint2 w1 = m5_ld_uint2_safe(wb + (k0 >> 1u));
-        const uint a0 = w0.x, a1 = w0.y, b0 = w1.x, b1 = w1.y;
-        wa0 = fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc0, bi0);
-        wa1 = fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc0, bi0);
-        wa2 = fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc0, bi0);
-        wa3 = fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc0, bi0);
-        wb0 = fma(float4(float(b0 & 15u), float((b0 >> 4u) & 15u), float((b0 >> 8u) & 15u), float((b0 >> 12u) & 15u)), sc1, bi1);
-        wb1 = fma(float4(float((b0 >> 16u) & 15u), float((b0 >> 20u) & 15u), float((b0 >> 24u) & 15u), float((b0 >> 28u) & 15u)), sc1, bi1);
-        wb2 = fma(float4(float(b1 & 15u), float((b1 >> 4u) & 15u), float((b1 >> 8u) & 15u), float((b1 >> 12u) & 15u)), sc1, bi1);
-        wb3 = fma(float4(float((b1 >> 16u) & 15u), float((b1 >> 20u) & 15u), float((b1 >> 24u) & 15u), float((b1 >> 28u) & 15u)), sc1, bi1);
-      }
-      for (uint t = 0u; t < p.T; ++t) {
-        const threadgroup ushort4* xp = reinterpret_cast<const threadgroup ushort4*>(&Xs[t][k_loc]);
-        const float4 x0 = m5_bf16x4_ld(xp[0]), x1 = m5_bf16x4_ld(xp[1]);
-        const float4 x2 = m5_bf16x4_ld(xp[2]), x3 = m5_bf16x4_ld(xp[3]);
-        acc0[t] += (metal::dot(wa0, x0) + metal::dot(wa1, x1)) + (metal::dot(wa2, x2) + metal::dot(wa3, x3));
-        acc1[t] += (metal::dot(wb0, x0) + metal::dot(wb1, x1)) + (metal::dot(wb2, x2) + metal::dot(wb3, x3));
+        const uint p0a[4] = {w0.x & 0xFFFFu, w0.x >> 16u, w0.y & 0xFFFFu, w0.y >> 16u};
+        const uint p1a[4] = {w1.x & 0xFFFFu, w1.x >> 16u, w1.y & 0xFFFFu, w1.y >> 16u};
+#pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+          const float4 va = m5_aff_q4_u16_f4_t4(p0a[q], sc0, bi0);
+          const float4 vb = m5_aff_q4_u16_f4_t4(p1a[q], sc1, bi1);
+          const float4 x0 = m5_bf16x4_ld(xp0[q]);
+          a0_0 += metal::dot(va, x0); a1_0 += metal::dot(vb, x0);
+          if (T >= 2u) { const float4 x1 = m5_bf16x4_ld(xp1[q]); a0_1 += metal::dot(va, x1); a1_1 += metal::dot(vb, x1); }
+          if (T >= 3u) { const float4 x2 = m5_bf16x4_ld(xp2[q]); a0_2 += metal::dot(va, x2); a1_2 += metal::dot(vb, x2); }
+          if (T >= 4u) { const float4 x3 = m5_bf16x4_ld(xp3[q]); a0_3 += metal::dot(va, x3); a1_3 += metal::dot(vb, x3); }
+        }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kb + 512u < p.K) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (uint t = 0u; t < p.T; ++t) {
-    const float s0 = simd_sum(acc0[t]);
-    const float s1 = simd_sum(acc1[t]);
-    if (lane == 0u) {
-      if (ok0) m5_aff_store(y_raw, t, r0, s0, p);
-      if (ok1) m5_aff_store(y_raw, t, r1, s1, p);
-    }
+  const float s0_0 = simd_sum(a0_0), s1_0 = simd_sum(a1_0);
+  if (lane == 0u) { if (ok0) m5_aff_store(y_raw, 0u, r0, s0_0, p); if (ok1) m5_aff_store(y_raw, 0u, r1, s1_0, p); }
+  if (T >= 2u) {
+    const float s0 = simd_sum(a0_1), s1 = simd_sum(a1_1);
+    if (lane == 0u) { if (ok0) m5_aff_store(y_raw, 1u, r0, s0, p); if (ok1) m5_aff_store(y_raw, 1u, r1, s1, p); }
+  }
+  if (T >= 3u) {
+    const float s0 = simd_sum(a0_2), s1 = simd_sum(a1_2);
+    if (lane == 0u) { if (ok0) m5_aff_store(y_raw, 2u, r0, s0, p); if (ok1) m5_aff_store(y_raw, 2u, r1, s1, p); }
+  }
+  if (T >= 4u) {
+    const float s0 = simd_sum(a0_3), s1 = simd_sum(a1_3);
+    if (lane == 0u) { if (ok0) m5_aff_store(y_raw, 3u, r0, s0, p); if (ok1) m5_aff_store(y_raw, 3u, r1, s1, p); }
   }
 }
 
@@ -342,6 +359,142 @@ inline void m5_aff_gemm_mma_impl(
 }
 
 // ============================================================================
+// T >= 16 High-Throughput `simdgroup_matrix` Tiled GEMM (`BM=64, BN=64, BK=32`)
+// 4x4 accs/SG, L2 SW=4 band swizzle, 10.0 KB SRAM (< 16 KB -> 2 TGs/core on Apple7!).
+// Grid: {ceil(N/64), ceil(T/64), 1}, TG: {128, 1, 1}.
+// ============================================================================
+template <uint BITS>
+inline void m5_aff_gemm_m64_impl(
+    const device ushort* x,
+    const device uint8_t* w,
+    const device ushort* scales,
+    const device ushort* biases,
+    device uint8_t* y_raw,
+    constant M5LinearParams& p,
+    uint2 tgp, uint tid, uint sg,
+    threadgroup half* As,
+    threadgroup half* Bs) {
+  constexpr uint BM = 64u, BN = 64u, BK = 32u, STRIDE = 40u, SW = 4u;
+  const uint grid_n = (p.N + 63u) >> 6u;
+  const uint grid_m = (p.T + 63u) >> 6u;
+  const uint lin = tgp.y * grid_n + tgp.x;
+  const uint grp = lin / (SW * grid_n);
+  const uint rem = lin - grp * (SW * grid_n);
+  const uint sw_m = metal::min(SW, grid_m - grp * SW);
+  const uint m0 = (grp * SW + (rem % sw_m)) * BM;
+  const uint n0 = (rem / sw_m) * BN;
+  if (n0 >= p.N || m0 >= p.T) return;
+  const bool w_f16 = ((p.scale_is_f32 & 2u) != 0u);
+  const size_t n_groups = size_t(p.K >> 6u);
+  const size_t row_bytes = size_t(p.K) * size_t(BITS) / 8u;
+
+  const uint sg_m = (sg >> 1u) * 32u;
+  const uint sg_n = (sg & 1u) * 32u;
+  const uint lane = tid & 31u;
+  const uint r0 = tid >> 3u;
+  const uint c4 = (tid & 7u) << 2u;
+  const uint wr = tid >> 1u;
+  const uint wc16 = (tid & 1u) << 4u;
+  const uint gn_w = n0 + wr;
+  const bool w_ok = (gn_w < p.N);
+  const device uint8_t* w_row = w + size_t(w_ok ? gn_w : 0u) * row_bytes;
+  const device ushort* s_row = scales + size_t(w_ok ? gn_w : 0u) * n_groups;
+  const device ushort* b_row = biases + size_t(w_ok ? gn_w : 0u) * n_groups;
+  threadgroup half4* w_dst = reinterpret_cast<threadgroup half4*>(Bs + wr * STRIDE + wc16);
+
+  simdgroup_float8x8 acc[4][4];
+#pragma unroll
+  for (uint i = 0u; i < 4u; ++i)
+#pragma unroll
+    for (uint j = 0u; j < 4u; ++j)
+      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (uint kb = 0u; kb < p.K; kb += BK) {
+    const uint gk = kb + c4;
+    const bool k_ok = ((gk + 3u) < p.K);
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      const uint r = s * 16u + r0;
+      const uint gm = m0 + r;
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(As + r * STRIDE + c4);
+      if (gm < p.T && k_ok) {
+        const float4 xf = m5_bf16x4_ld(*reinterpret_cast<const device ushort4*>(x + size_t(gm) * size_t(p.K) + size_t(gk)));
+        *dst = half4(metal::clamp(xf, -65504.0f, 65504.0f));
+      } else {
+        *dst = half4(0.0h);
+      }
+    }
+    if (w_ok) {
+      const uint g = kb >> 6u;
+      const uint gk_w = kb + wc16;
+      const float sc = m5_aff_ld16(s_row[g], w_f16);
+      const float bi = m5_aff_ld16(b_row[g], w_f16);
+      if (BITS == 8u) {
+        const uint4 wv = m5_ld_uint4_safe(w_row + size_t(gk_w));
+        w_dst[0] = half4(fma(float4(as_type<uchar4>(wv.x)), sc, bi));
+        w_dst[1] = half4(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
+        w_dst[2] = half4(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
+        w_dst[3] = half4(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
+      } else {
+        const uint2 wv = m5_ld_uint2_safe(w_row + size_t(gk_w >> 1u));
+        const uint a0 = wv.x, a1 = wv.y;
+        w_dst[0] = half4(fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bi));
+        w_dst[1] = half4(fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bi));
+        w_dst[2] = half4(fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bi));
+        w_dst[3] = half4(fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bi));
+      }
+    } else {
+      w_dst[0] = half4(0.0h); w_dst[1] = half4(0.0h);
+      w_dst[2] = half4(0.0h); w_dst[3] = half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const threadgroup half* xs_sg = As + sg_m * STRIDE;
+    const threadgroup half* ws_sg = Bs + sg_n * STRIDE;
+#pragma unroll
+    for (uint kk = 0u; kk < BK; kk += 8u) {
+      simdgroup_half8x8 ma[4], mb[4];
+#pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        simdgroup_load(ma[i], xs_sg + (i * 8u) * STRIDE + kk, STRIDE);
+        simdgroup_load(mb[i], ws_sg + (i * 8u) * STRIDE + kk, STRIDE, ulong2(0), true);
+      }
+#pragma unroll
+      for (uint i = 0u; i < 4u; ++i)
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+          simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(As) + sg * 256u;
+  const uint m_sg = m0 + sg_m;
+  const uint n_sg = n0 + sg_n;
+  for (uint im = 0u; im < 4u; ++im) {
+    const uint m_row_base = m_sg + im * 8u;
+    if (m_row_base >= p.T) break;
+    const uint m_cnt = metal::min(8u, p.T - m_row_base);
+    simdgroup_store(acc[im][0], out_s + 0u,   8u);
+    simdgroup_store(acc[im][1], out_s + 64u,  8u);
+    simdgroup_store(acc[im][2], out_s + 128u, 8u);
+    simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = lane; e < 64u; e += 32u) {
+      const uint r = e >> 3u, c = e & 7u;
+      if (r < m_cnt) {
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          const uint gn = n_sg + j * 8u + c;
+          if (gn < p.N) m5_aff_store(y_raw, m_row_base + r, gn, out_s[j * 64u + e], p);
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ============================================================================
 // Fused Dual-Row Affine Q8 / Q4 `lm_head` + Stage-1 Argmax (`T = 1..4`)
 // 2 rows/SG -> 2x fewer `x` reads + FP16-trick Q4 nibble unpack (`0x64006400u - 1024.0h`)!
 // Grid: {256, 1, 1}, TG: {128, 1, 1}.
@@ -394,36 +547,39 @@ inline void m5_aff_lm_head_argmax_impl(
         const uint g = k0 >> 6u;
         const float sc0 = m5_aff_ld16(sa[g], w_f16), bi0 = m5_aff_ld16(ba[g], w_f16);
         const float sc1 = m5_aff_ld16(sb[g], w_f16), bi1 = m5_aff_ld16(bb[g], w_f16);
-        float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+        // Stream 1 `float4` weight pair at a time across `t=0..p.T-1` (-24 live float regs on M1/M2!).
         if (BITS == 8u) {
           const uint4 wva = m5_ld_uint4_safe(wa + k0);
           const uint4 wvb = m5_ld_uint4_safe(wb + k0);
-          wa0 = fma(float4(as_type<uchar4>(wva.x)), sc0, bi0);
-          wa1 = fma(float4(as_type<uchar4>(wva.y)), sc0, bi0);
-          wa2 = fma(float4(as_type<uchar4>(wva.z)), sc0, bi0);
-          wa3 = fma(float4(as_type<uchar4>(wva.w)), sc0, bi0);
-          wb0 = fma(float4(as_type<uchar4>(wvb.x)), sc1, bi1);
-          wb1 = fma(float4(as_type<uchar4>(wvb.y)), sc1, bi1);
-          wb2 = fma(float4(as_type<uchar4>(wvb.z)), sc1, bi1);
-          wb3 = fma(float4(as_type<uchar4>(wvb.w)), sc1, bi1);
+          const uint a4[4] = {wva.x, wva.y, wva.z, wva.w};
+          const uint b4[4] = {wvb.x, wvb.y, wvb.z, wvb.w};
+#pragma unroll
+          for (uint q = 0u; q < 4u; ++q) {
+            const float4 waq = fma(float4(as_type<uchar4>(a4[q])), sc0, bi0);
+            const float4 wbq = fma(float4(as_type<uchar4>(b4[q])), sc1, bi1);
+            for (uint t = 0u; t < p.T; ++t) {
+              const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(k0));
+              const float4 xq = m5_bf16x4_ld(xp[q]);
+              acc0[t] += metal::dot(waq, xq);
+              acc1[t] += metal::dot(wbq, xq);
+            }
+          }
         } else {
           const uint2 wva = m5_ld_uint2_safe(wa + (k0 >> 1u));
           const uint2 wvb = m5_ld_uint2_safe(wb + (k0 >> 1u));
-          wa0 = m5_aff_q4_u16_f4(wva.x & 0xFFFFu, sc0, bi0);
-          wa1 = m5_aff_q4_u16_f4(wva.x >> 16u, sc0, bi0);
-          wa2 = m5_aff_q4_u16_f4(wva.y & 0xFFFFu, sc0, bi0);
-          wa3 = m5_aff_q4_u16_f4(wva.y >> 16u, sc0, bi0);
-          wb0 = m5_aff_q4_u16_f4(wvb.x & 0xFFFFu, sc1, bi1);
-          wb1 = m5_aff_q4_u16_f4(wvb.x >> 16u, sc1, bi1);
-          wb2 = m5_aff_q4_u16_f4(wvb.y & 0xFFFFu, sc1, bi1);
-          wb3 = m5_aff_q4_u16_f4(wvb.y >> 16u, sc1, bi1);
-        }
-        for (uint t = 0u; t < p.T; ++t) {
-          const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(k0));
-          const float4 x0 = m5_bf16x4_ld(xp[0]), x1 = m5_bf16x4_ld(xp[1]);
-          const float4 x2 = m5_bf16x4_ld(xp[2]), x3 = m5_bf16x4_ld(xp[3]);
-          acc0[t] += (metal::dot(wa0, x0) + metal::dot(wa1, x1)) + (metal::dot(wa2, x2) + metal::dot(wa3, x3));
-          acc1[t] += (metal::dot(wb0, x0) + metal::dot(wb1, x1)) + (metal::dot(wb2, x2) + metal::dot(wb3, x3));
+          const uint a4[4] = {wva.x & 0xFFFFu, wva.x >> 16u, wva.y & 0xFFFFu, wva.y >> 16u};
+          const uint b4[4] = {wvb.x & 0xFFFFu, wvb.x >> 16u, wvb.y & 0xFFFFu, wvb.y >> 16u};
+#pragma unroll
+          for (uint q = 0u; q < 4u; ++q) {
+            const float4 waq = m5_aff_q4_u16_f4(a4[q], sc0, bi0);
+            const float4 wbq = m5_aff_q4_u16_f4(b4[q], sc1, bi1);
+            for (uint t = 0u; t < p.T; ++t) {
+              const device ushort4* xp = reinterpret_cast<const device ushort4*>(x + size_t(t) * size_t(p.K) + size_t(k0));
+              const float4 xq = m5_bf16x4_ld(xp[q]);
+              acc0[t] += metal::dot(waq, xq);
+              acc1[t] += metal::dot(wbq, xq);
+            }
+          }
         }
       }
     }
@@ -484,8 +640,9 @@ kernel void oxil_m5_q8_gemm_mma(
     device uint8_t* y_raw [[buffer(4)]], constant M5LinearParams& p [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup M5AffMmaSmem<32u> smem;
-  m5_aff_gemm_mma_impl<8u, 32u>(x, w, scales, biases, y_raw, p, tgp, tid, sg, smem);
+  alignas(16) threadgroup half As[64 * 40];
+  alignas(16) threadgroup half Bs[64 * 40];
+  m5_aff_gemm_m64_impl<8u>(x, w, scales, biases, y_raw, p, tgp, tid, sg, As, Bs);
 }
 
 kernel void oxil_m5_q4_gemv(
@@ -523,8 +680,9 @@ kernel void oxil_m5_q4_gemm_mma(
     device uint8_t* y_raw [[buffer(4)]], constant M5LinearParams& p [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup M5AffMmaSmem<32u> smem;
-  m5_aff_gemm_mma_impl<4u, 32u>(x, w, scales, biases, y_raw, p, tgp, tid, sg, smem);
+  alignas(16) threadgroup half As[64 * 40];
+  alignas(16) threadgroup half Bs[64 * 40];
+  m5_aff_gemm_m64_impl<4u>(x, w, scales, biases, y_raw, p, tgp, tid, sg, As, Bs);
 }
 
 kernel void oxil_m5_q8_lm_head_argmax(

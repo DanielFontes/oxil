@@ -211,10 +211,20 @@ pub fn run_mistral5_ultra26(
         .filter(|b| b.ffn == Mistral5FfnKind::ShortcutMoE)
         .map(|b| (u32::try_from(b.block_idx).unwrap_or(0), b.mixer_sublayer))
         .collect();
+    let w2_diag_dir: Option<std::path::PathBuf> = std::env::var("OXIL_M5_W2_DIAG_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     let d_lat = cfg.moe_latent_dim;
     let d_int = cfg.moe_expert_hidden_dim;
     let rot_in_w1 = choose_rot_in(d_lat);
-    let rot_in_w2 = choose_rot_in(d_int);
+    // Exact per-expert `H_w2` diagonal Block-16 LDLQ uses block-diagonal `rot_in = 128` (`32 x 128x128`
+    // exact Walsh-Hadamard blocks: 0 off-block approximation, ~0.6s LDLT/layer, faster 7-stage FWHT!).
+    let rot_in_w2 = if w2_diag_dir.is_some() {
+        128
+    } else {
+        choose_rot_in(d_int)
+    };
     let num_experts = cfg.moe_num_experts;
     let tiles_per_mat = (d_int / 16) * (d_lat / 16);
     let has_mtp_experts = shards.get("mtp_layers.0.experts.0.w1.weight").is_some();
@@ -240,7 +250,7 @@ pub fn run_mistral5_ultra26(
         }
     }
     if has_mtp_experts {
-        let mtp_c = TrellisCode::T2;
+        let mtp_c = TrellisCode::T1p5;
         trellis_n += num_experts * 2;
         total_tiles += num_experts * tiles_per_mat * 2;
         bpw_sum += (num_experts * 2) as f64 * f64::from(mtp_c.bits_per_weight());
@@ -314,8 +324,25 @@ pub fn run_mistral5_ultra26(
         writer.push(t, true)?;
     }
 
+    let reuse_shards = match std::env::var("OXIL_M5_REUSE_DIR") {
+        Ok(ref dir) if !dir.is_empty() => Some(Mistral5ShardSet::open(std::path::Path::new(dir))?),
+        _ => None,
+    };
+    let reencode_subs: Option<HashSet<usize>> = std::env::var("OXIL_M5_REENCODE_SUBLAYERS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .collect()
+        });
+    let reuse_w1_all = matches!(
+        std::env::var("OXIL_M5_REUSE_W1").as_deref(),
+        Ok("1" | "true" | "TRUE")
+    );
     let ctx = ExpertLayerCtx {
         shards: &shards,
+        reuse_shards: reuse_shards.as_ref(),
         d_lat,
         d_int,
         rot_in_w1,
@@ -339,7 +366,14 @@ pub fn run_mistral5_ultra26(
             .get(&sub)
             .copied()
             .unwrap_or((default_code, TrellisCode::T2));
-        let ldlq_plan = if use_ldlq_w1 {
+        let target_layer = reencode_subs.as_ref().is_none_or(|set| set.contains(&sub));
+        let do_reuse_w1 = reuse_w1_all || !target_layer;
+        let do_reuse_w2 = if w2_diag_dir.is_some() {
+            !target_layer
+        } else {
+            !target_layer || reuse_shards.is_some()
+        };
+        let ldlq_plan = if use_ldlq_w1 && !do_reuse_w1 {
             let cal_blk = cal_map.get(&bidx).ok_or_else(|| {
                 format!("missing calibration Hessian for MoE block_idx={bidx} (layers.{sub})")
             })?;
@@ -349,12 +383,37 @@ pub fn run_mistral5_ultra26(
         } else {
             None
         };
+        let w2_diag_vec: Option<Vec<f32>> = if !do_reuse_w2 && let Some(ref wdir) = w2_diag_dir {
+            let p = wdir.join(format!("w2_diag_b{bidx}.f32"));
+            if p.is_file() {
+                let raw = fs::read(&p)?;
+                if raw.len() == num_experts * d_int * 4 {
+                    Some(
+                        raw.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (s1, s2) = encode_m5_expert_layer(
             &ctx,
             &format!("layers.{sub}"),
             c1,
             c2,
             ldlq_plan.as_ref(),
+            w2_diag_vec.as_deref(),
+            ldlq_damp,
+            do_reuse_w1,
+            do_reuse_w2,
             &mut oqh_tensors,
             &mut writer,
             &mut ctr,
@@ -364,12 +423,25 @@ pub fn run_mistral5_ultra26(
         let tps = ctr.done_tiles as f64 / dt;
         let eta_min = (total_tiles.saturating_sub(ctr.done_tiles) as f64 / tps.max(1.0)) / 60.0;
         eprintln!(
-            "[fitq-m5-ultra26] layer {:2}/{} (layers.{sub:2}): w1={}{}({s1:.2}dB) w2={}({s2:.2}dB) | {:.1}K tiles/s | ETA {:.1}m",
+            "[fitq-m5-ultra26] layer {:2}/{} (layers.{sub:2}): w1={}{}({s1:.2}dB) w2={}{}({s2:.2}dB) | {:.1}K tiles/s | ETA {:.1}m",
             l_idx + 1,
             moe_blocks.len(),
             c1.as_str(),
-            if ldlq_plan.is_some() { "+ldlq" } else { "" },
+            if ldlq_plan.is_some() {
+                "+ldlq"
+            } else if do_reuse_w1 {
+                "(reuse)"
+            } else {
+                ""
+            },
             c2.as_str(),
+            if w2_diag_vec.is_some() {
+                "+h2"
+            } else if do_reuse_w2 {
+                "(reuse)"
+            } else {
+                ""
+            },
             tps / 1000.0,
             eta_min
         );
@@ -397,18 +469,23 @@ pub fn run_mistral5_ultra26(
         writer.push(t, false)?;
     }
     if has_mtp_experts {
+        let reuse_mtp = reuse_shards.is_some() && (reuse_w1_all || reencode_subs.is_some());
         let (ms1, ms2) = encode_m5_expert_layer(
             &ctx,
             "mtp_layers.0",
-            TrellisCode::T2,
-            TrellisCode::T2,
+            TrellisCode::T1p5,
+            TrellisCode::T1p5,
             None,
+            None,
+            ldlq_damp,
+            reuse_mtp,
+            reuse_mtp,
             &mut oqh_tensors,
             &mut writer,
             &mut ctr,
             false,
         )?;
-        eprintln!("[fitq-m5-ultra26] mtp_layers.0 FITQ t2: w1={ms1:.2}dB w2={ms2:.2}dB");
+        eprintln!("[fitq-m5-ultra26] mtp_layers.0 FITQ t1p5: w1={ms1:.2}dB w2={ms2:.2}dB");
     }
     writer.flush()?;
 

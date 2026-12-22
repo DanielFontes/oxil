@@ -268,7 +268,7 @@ void verify_m5_affine_parity(id<MTLDevice> dev) {
   RngV21 rng;
   constexpr std::uint32_t N = 136u, K = 256u;
   constexpr std::uint32_t NG = K / 64u;
-  const std::uint32_t ts[4] = {1u, 3u, 8u, 32u};
+  const std::uint32_t ts[5] = {1u, 3u, 8u, 32u, 73u};
 
   for (int bits : {8, 4}) {
     for (bool sb_f16 : {false, true}) {
@@ -426,6 +426,137 @@ void verify_m5_affine_parity(id<MTLDevice> dev) {
         if (!std::isfinite(bf16_to_f32_v21(q3s[i])) || !std::isfinite(bf16_to_f32_v21(q3b[i]))) {
           throw std::runtime_error("v0.2.1 quant_lm_head_q3 produced non-finite scale/bias");
         }
+      }
+    }
+  }
+
+  // Also verify BF16 (`format=0`) & FP8 E4M3+UE8M0 (`format=1`) `gemv_t4` (multi-1024-chunk SRAM)
+  // + `BM=64, BN=64, BK=32` 4x4 L2-swizzled `gemm_mma` + `fp8_lm_head_argmax`!
+  constexpr std::uint32_t FK = 1088u;  // 1024 + 64 tail -> exercises 2 SRAM chunks & partial tail!
+  constexpr std::uint32_t FNB = FK / 32u;
+  auto decode_fp8_cpu = [](std::uint8_t b) -> float {
+    const std::uint32_t u = b;
+    const std::uint32_t s = (u & 0x80u) << 24u;
+    const std::uint32_t em = u & 0x7Fu;
+    if (em == 0x7Fu) return 0.0f;
+    if (em < 8u) {
+      float f = float(em) * (1.0f / 512.0f);
+      std::uint32_t bits = 0u;
+      std::memcpy(&bits, &f, 4u);
+      bits |= s;
+      std::memcpy(&f, &bits, 4u);
+      return f;
+    }
+    const std::uint32_t bits = s | ((em + 960u) << 20u);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4u);
+    return f;
+  };
+  auto decode_ue8m0_cpu = [](std::uint8_t e) -> float {
+    if (e == 0u || e == 255u) return 0.0f;
+    const std::uint32_t bits = std::uint32_t(e) << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4u);
+    return f;
+  };
+  for (std::uint8_t fmt : {std::uint8_t(0), std::uint8_t(1)}) {
+    const std::size_t w_bytes = (fmt == 0u) ? (N * FK * 2u) : (N * FK);
+    id<MTLBuffer> fw_buf = [dev newBufferWithLength:w_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> fs_buf = (fmt == 1u)
+        ? [dev newBufferWithLength:N * FNB options:MTLResourceStorageModeShared]
+        : nil;
+    if (fmt == 0u) {
+      auto* wp0 = static_cast<std::uint16_t*>(fw_buf.contents);
+      for (std::size_t i = 0u; i < N * FK; ++i) wp0[i] = f32_to_bf16_v21(rng.next_f() * 0.25f);
+    } else {
+      auto* wp1 = static_cast<std::uint8_t*>(fw_buf.contents);
+      auto* sp1 = static_cast<std::uint8_t*>(fs_buf.contents);
+      for (std::size_t i = 0u; i < N * FK; ++i) wp1[i] = rng.next_u8();
+      for (std::size_t i = 0u; i < N * FNB; ++i) sp1[i] = static_cast<std::uint8_t>(120u + (rng.next_u8() & 7u));
+    }
+    M5GpuLinear flin;
+    flin.w_buf = fw_buf;
+    flin.s_buf = fs_buf;
+    flin.out_dim = N;
+    flin.in_dim = FK;
+    flin.format = fmt;
+    for (std::uint32_t T : {1u, 4u, 73u}) {
+      id<MTLBuffer> x_buf = [dev newBufferWithLength:T * FK * 2u options:MTLResourceStorageModeShared];
+      id<MTLBuffer> y_buf = [dev newBufferWithLength:T * N * 4u options:MTLResourceStorageModeShared];
+      id<MTLBuffer> av_buf = [dev newBufferWithLength:4u * 256u * 4u options:MTLResourceStorageModeShared];
+      id<MTLBuffer> ai_buf = [dev newBufferWithLength:4u * 256u * 4u options:MTLResourceStorageModeShared];
+      id<MTLBuffer> ao_buf = [dev newBufferWithLength:4u * 4u options:MTLResourceStorageModeShared];
+      auto* xp = static_cast<std::uint16_t*>(x_buf.contents);
+      for (std::size_t i = 0u; i < std::size_t(T) * FK; ++i) xp[i] = f32_to_bf16_v21(rng.next_f() * 0.4f);
+
+      OxilCommandStream stream(prefer_m4, false);
+      stream.begin();
+#if OXIL_HAS_METAL32_SDK
+      id<MTLResidencySet> rset = nil;
+      if (@available(macOS 15.0, *)) {
+        if (ctx.caps().has_residency_set) {
+          MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+          desc.initialCapacity = 16;
+          NSError* rerr = nil;
+          rset = [dev newResidencySetWithDescriptor:desc error:&rerr];
+          if (rset) {
+            id<MTLBuffer> all[] = {x_buf, fw_buf, y_buf, av_buf, ai_buf, ao_buf};
+            for (id<MTLBuffer> b : all) [rset addAllocation:b];
+            if (fs_buf) [rset addAllocation:fs_buf];
+            stream.add_internal_residency(rset);
+            [rset commit];
+            stream.use_residency_set(rset);
+          }
+        }
+      }
+#endif
+      m5_encode_linear(stream, psos, x_buf, 0u, flin, y_buf, 0u, T, false, true, 16.0f);
+      if (T <= 4u) {
+        stream.barrier();
+        m5_encode_lm_head_argmax(stream, psos, x_buf, 0u, flin, av_buf, ai_buf, ao_buf, 0u, T, N);
+      }
+      stream.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+      if (@available(macOS 15.0, *)) {
+        if (rset) { [rset removeAllAllocations]; [rset commit]; }
+      }
+#endif
+      const auto* yp = static_cast<const float*>(y_buf.contents);
+      const auto* aop = static_cast<const std::uint32_t*>(ao_buf.contents);
+      float max_abs = 0.0f;
+      for (std::uint32_t t = 0u; t < T; ++t) {
+        float best_v = -1e38f;
+        std::uint32_t best_i = 0u;
+        for (std::uint32_t r = 0u; r < N; ++r) {
+          double acc = 0.0;
+          if (fmt == 0u) {
+            const auto* wr = static_cast<const std::uint16_t*>(fw_buf.contents) + std::size_t(r) * FK;
+            for (std::uint32_t k = 0u; k < FK; ++k) {
+              acc += double(bf16_to_f32_v21(xp[t * FK + k])) * double(bf16_to_f32_v21(wr[k]));
+            }
+          } else {
+            const auto* wr = static_cast<const std::uint8_t*>(fw_buf.contents) + std::size_t(r) * FK;
+            const auto* sr = static_cast<const std::uint8_t*>(fs_buf.contents) + std::size_t(r) * FNB;
+            for (std::uint32_t k = 0u; k < FK; ++k) {
+              acc += double(bf16_to_f32_v21(xp[t * FK + k])) *
+                     (double(decode_fp8_cpu(wr[k])) * double(decode_ue8m0_cpu(sr[k >> 5u])));
+            }
+          }
+          const float ref = static_cast<float>(acc);
+          max_abs = std::max(max_abs, std::fabs(yp[t * N + r] - ref));
+          if (ref > best_v) { best_v = ref; best_i = r; }
+        }
+        if (T <= 4u && aop[t] != best_i) {
+          throw std::runtime_error(
+              "v0.2.2 fp8/bf16 lm_head_argmax mismatch: fmt=" + std::to_string(int(fmt)) +
+              " T=" + std::to_string(T) + " got=" + std::to_string(aop[t]) +
+              " expected=" + std::to_string(best_i));
+        }
+      }
+      if (!(max_abs < 3e-2f)) {
+        throw std::runtime_error(
+            "v0.2.2 fp8/bf16 linear parity failed: fmt=" + std::to_string(int(fmt)) +
+            " T=" + std::to_string(T) + " max_abs=" + std::to_string(max_abs));
       }
     }
   }

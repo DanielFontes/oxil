@@ -111,27 +111,39 @@ struct UnivLogitsParamsHost {
 
 }  // namespace
 
-// Attention kernel mode: 0 = scalar split, 1 = vectorized GQA M=1, 2 = BQ=16 MMA, 3 = BQ=64 prefill MMA.
+// Attention kernel mode: 0 = scalar split, 1 = vectorized GQA M=1, 2 = BQ=16 MMA, 3 = BQ=64/32 prefill MMA.
 std::uint32_t univ_choose_attn_splits(
     std::uint32_t m, std::uint32_t n_q, std::uint32_t n_kv, std::uint32_t span, std::uint32_t mode) {
+  const auto& caps = OxilContext::instance().caps();
+  const std::uint32_t gpu_cores = std::max<std::uint32_t>(caps.gpu_cores, 8u);
   const std::uint32_t gqa = std::max(1u, n_q / std::max(1u, n_kv));
   if (mode == 0u) {
-    if (m > 16u || span <= 512u) return 1u;
-    if (span <= 2048u) return 4u;
-    if (span <= 8192u) return 8u;
-    if (span <= 32768u) return 16u;
-    return 32u;
+    if (span <= 512u) return 1u;
+    const std::uint32_t target = std::clamp(gpu_cores * 4u, 32u, 320u);
+    const std::uint32_t base = std::max(1u, m * n_q);
+    if (base >= target) return 1u;
+    const std::uint32_t need = (target + base - 1u) / base;
+    const std::uint32_t cap_sp = (m > 16u) ? 4u : 32u;
+    return std::clamp(need, 1u, std::min<std::uint32_t>(cap_sp, std::max(1u, span / 256u)));
   }
-  const std::uint32_t base_tgs = (mode == 3u)
-      ? (((m * gqa + 63u) / 64u) * n_kv)
-      : ((mode == 2u)
-          ? (((m * gqa + 15u) / 16u) * n_kv)
-          : (m * ((gqa + 3u) / 4u) * n_kv));
-  if (base_tgs >= 64u || span <= 128u) return 1u;
-  if (span <= 512u) return (base_tgs < 16u) ? 4u : 1u;
-  if (span <= 2048u) return (base_tgs < 16u) ? 8u : 4u;
-  if (span <= 8192u) return (base_tgs < 16u) ? 16u : 8u;
-  return 32u;
+  if (mode == 3u) {
+    const std::uint32_t bq = 64u;
+    const std::uint32_t base_tgs = ((m * gqa + bq - 1u) / bq) * n_kv;
+    const std::uint32_t target = std::clamp(gpu_cores * 2u, 16u, 160u);
+    if (base_tgs >= target || span <= 512u) return 1u;
+    const std::uint32_t need = (target + base_tgs - 1u) / base_tgs;
+    const std::uint32_t cap_sp = (span <= 4096u) ? 2u : 4u;
+    return std::clamp(need, 1u, std::min(cap_sp, std::max(1u, span / 512u)));
+  }
+  const std::uint32_t base_tgs = (mode == 2u)
+      ? (((m * gqa + 15u) / 16u) * n_kv)
+      : (m * ((gqa + 3u) / 4u) * n_kv);
+  const std::uint32_t target = std::clamp(gpu_cores * 4u, 32u, 320u);
+  const std::uint32_t min_keys = (mode == 2u) ? 512u : 256u;
+  if (base_tgs >= target || span <= min_keys) return 1u;
+  const std::uint32_t need = (target + base_tgs - 1u) / base_tgs;
+  const std::uint32_t max_sp = (mode == 2u) ? 16u : 32u;
+  return std::clamp(need, 1u, std::min(max_sp, std::max(1u, span / min_keys)));
 }
 
 void encode_univ_linear(
@@ -190,7 +202,7 @@ void UnivEngineImpl::run_target_forward(
           : (pos_base + m);
       max_splits = std::max(max_splits, univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode));
     }
-    ensure_attn_partials(m, max_splits);
+    ensure_attn_partials(m, max_splits, true);
 
     std::memcpy(tok_ids_buf.contents, tokens, std::size_t(m) * sizeof(std::uint32_t));
 
@@ -335,8 +347,9 @@ void UnivEngineImpl::run_target_forward(
             ? OxilArena::wrap(attn_partial_m, 0, attn_partial_m.length) : attn_out;
         const BufRef pl = (splits > 1u)
             ? OxilArena::wrap(attn_partial_l, 0, attn_partial_l.length) : attn_out;
+        const bool use_bq32 = (psos.attn_prefill.maxTotalThreadsPerThreadgroup < 512u);
         stream->set_pipeline(
-            attn_mode == 3u ? psos.attn_prefill
+            attn_mode == 3u ? (use_bq32 ? psos.attn_prefill_bq32 : psos.attn_prefill)
                             : (attn_mode == 2u ? psos.attn_mma
                                                : (attn_mode == 1u ? psos.attn_gqa_m1 : psos.attn_split)));
         stream->set_buffer(q_buf, 0);
@@ -348,8 +361,9 @@ void UnivEngineImpl::run_target_forward(
         stream->set_buffer(pl, 6);
         stream->set_bytes(&ap, sizeof(ap), 7);
         if (attn_mode == 3u) {
-          const std::uint32_t q_tiles = (m * gqa + 63u) / 64u;
-          stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(512, 1, 1));
+          const std::uint32_t bq = use_bq32 ? 32u : 64u;
+          const std::uint32_t q_tiles = (m * gqa + bq - 1u) / bq;
+          stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(use_bq32 ? 256 : 512, 1, 1));
         } else if (attn_mode == 2u) {
           const std::uint32_t q_tiles = (m * gqa + 15u) / 16u;
           stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(128, 1, 1));
@@ -421,6 +435,7 @@ void UnivEngineImpl::run_target_forward(
       // 2g. MLP gate/up + activation (1-kernel fused Q4 M=1 SwiGLU/GELU or 2-kernel MMA) + down_proj
       if (m == 1u && ly.gate_proj.bits == 4u && ly.up_proj.bits == 4u &&
           ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
+          (ly.gate_proj.w.offset % 8u) == 0u && (ly.up_proj.w.offset % 8u) == 0u &&
           (hidden_size & 255u) == 0u) {
         const std::uint32_t f_flags =
             (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
@@ -494,6 +509,12 @@ void UnivEngineImpl::run_target_forward(
             break;
           }
         }
+      }
+      // Split long-context (>=32K) prefill CBs every 8 layers to avoid macOS 5s GPU watchdog timeout!
+      if (m >= 64u && pos_base >= 32768u && (li + 1u) < num_layers && ((li + 1u) & 7u) == 0u) {
+        stream->commit_and_wait();
+        stream->begin();
+        attach_residency(capture_taps && dflash.enabled);
       }
     }
 
@@ -585,16 +606,26 @@ void UnivEngineImpl::run_target_forward(
 void warmup_univ_engine(UnivEngineImpl& eng) {
   @autoreleasepool {
     if (eng.num_layers == 0u) return;
-    // 1. Pre-compile active QGEMM/QMV/argmax PSOs into the binary archive before first HTTP request.
-    const auto& ly0 = eng.layers[0];
-    warmup_qgemm_psos(ly0.q_proj.bits, ly0.q_proj.gs);
-    if (eng.lm_head.bits != ly0.q_proj.bits || eng.lm_head.gs != ly0.q_proj.gs) {
-      warmup_qgemm_psos(eng.lm_head.bits, eng.lm_head.gs);
+    // 1. Pre-compile every unique (bits, gs) across target, lm_head, and DFlash layers.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> warmed;
+    auto maybe_warm = [&](const UnivGpuLinear& lin) {
+      if (!lin.present) return;
+      const auto key = std::make_pair(lin.bits, lin.gs);
+      if (std::find(warmed.begin(), warmed.end(), key) == warmed.end()) {
+        warmed.push_back(key);
+        warmup_qgemm_psos(lin.bits, lin.gs);
+      }
+    };
+    for (const auto& ly : eng.layers) {
+      maybe_warm(ly.q_proj); maybe_warm(ly.k_proj); maybe_warm(ly.v_proj); maybe_warm(ly.o_proj);
+      maybe_warm(ly.gate_proj); maybe_warm(ly.up_proj); maybe_warm(ly.down_proj);
     }
-    if (eng.dflash.enabled && !eng.dflash.layers.empty()) {
-      const auto& dly0 = eng.dflash.layers[0];
-      if (dly0.q_proj.bits != ly0.q_proj.bits || dly0.q_proj.gs != ly0.q_proj.gs) {
-        warmup_qgemm_psos(dly0.q_proj.bits, dly0.q_proj.gs);
+    maybe_warm(eng.lm_head);
+    if (eng.dflash.enabled) {
+      maybe_warm(eng.dflash.fc);
+      for (const auto& dly : eng.dflash.layers) {
+        maybe_warm(dly.q_proj); maybe_warm(dly.k_proj); maybe_warm(dly.v_proj); maybe_warm(dly.o_proj);
+        maybe_warm(dly.gate_proj); maybe_warm(dly.up_proj); maybe_warm(dly.down_proj);
       }
     }
     OxilContext::instance().flush_binary_archive();
@@ -613,6 +644,26 @@ void warmup_univ_engine(UnivEngineImpl& eng) {
   }
 }
 
+namespace {
+std::uint32_t univ_prefill_chunk_cap(const UnivEngineImpl& eng) {
+  const std::uint64_t q_dim = std::uint64_t(eng.num_heads) * eng.head_dim;
+  const std::uint64_t prescale_row = OxilContext::instance().caps().has_metal32_bfloat
+      ? 0ULL
+      : std::max<std::uint64_t>(eng.hidden_size, std::max<std::uint64_t>(q_dim, eng.intermediate_size));
+  const std::uint64_t row_est =
+      (std::uint64_t(eng.hidden_size) * 4u + q_dim * 3u +
+       std::uint64_t(eng.intermediate_size) * 3u + prescale_row + 4096u) * 2ULL;
+  // Wide hidden/FFN models (e.g. Glimmer 30B: row_est ~240 KB) thrash SLC above 512 tokens.
+  const std::uint64_t arena_cap = eng.arena ? eng.arena->private_capacity() : (256ULL << 20);
+  const std::uint64_t scratch_budget = (arena_cap * 7ULL) / 8ULL;
+  const std::uint32_t min_chunk = (arena_cap <= (128ULL << 20)) ? 128u : 256u;
+  const std::uint32_t max_chunk = (row_est > (180ULL << 10)) ? 512u : 1024u;
+  return std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(scratch_budget / std::max<std::uint64_t>(row_est, 1ULL)),
+      min_chunk, max_chunk);
+}
+}  // namespace
+
 std::uint32_t oxil_metal_univ_prefill(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> token_ids,
@@ -627,12 +678,7 @@ std::uint32_t oxil_metal_univ_prefill(
   const std::uint32_t total = static_cast<std::uint32_t>(token_ids.size());
   // Pre-reserve full KV capacity ONCE before chunking (eliminates 10+ full-KV reallocs at 500K!).
   eng.ensure_slot_kv_capacity(eng.active_slot(), eng.active_slot().kv_pos + total + 16u);
-  const std::uint64_t row_est =
-      (std::uint64_t(eng.hidden_size) * 4u + std::uint64_t(eng.num_heads) * eng.head_dim * 3u +
-       std::uint64_t(eng.intermediate_size) * 3u + 4096u) * 2ULL;
-  const std::uint32_t kChunk = std::clamp<std::uint32_t>(
-      static_cast<std::uint32_t>((220ULL << 20) / std::max<std::uint64_t>(row_est, 1ULL)),
-      256u, 1024u);
+  const std::uint32_t kChunk = univ_prefill_chunk_cap(eng);
   std::uint32_t next_tok = 0u;
 
   for (std::uint32_t off = 0u; off < total; off += kChunk) {
@@ -661,19 +707,24 @@ std::uint32_t oxil_metal_univ_prefill_chunk(
     rust::Slice<float> out_logits) {
   auto& eng = require_univ_engine(handle);
   std::lock_guard<std::mutex> lk(eng.mu);
-  const std::uint32_t len = static_cast<std::uint32_t>(token_ids.size());
-  if (len == 0u || len > 1024u) {
+  const std::uint32_t total = static_cast<std::uint32_t>(token_ids.size());
+  if (total == 0u || total > 1024u) {
     throw std::runtime_error("oxil-metal univ: prefill_chunk requires 1 <= len <= 1024");
   }
   if (return_logits && out_logits.size() < eng.vocab_size) {
     throw std::runtime_error("oxil-metal univ: out_logits buffer too small");
   }
   const bool capture = capture_taps && eng.dflash.enabled;
+  const std::uint32_t kChunk = univ_prefill_chunk_cap(eng);
   std::uint32_t next_tok = 0u;
-  eng.run_target_forward(
-      token_ids.data(), len, capture, true, return_logits,
-      return_logits ? out_logits.data() : nullptr, &next_tok);
-  if (capture) eng.scatter_dflash_taps(len, eng.dflash.last_tap_start_pos);
+  for (std::uint32_t off = 0u; off < total; off += kChunk) {
+    const std::uint32_t len = std::min(kChunk, total - off);
+    const bool is_last = (off + len == total);
+    eng.run_target_forward(
+        token_ids.data() + off, len, capture, true, is_last && return_logits,
+        (is_last && return_logits) ? out_logits.data() : nullptr, is_last ? &next_tok : nullptr);
+    if (capture) eng.scatter_dflash_taps(len, eng.dflash.last_tap_start_pos);
+  }
   return next_tok;
 }
 
@@ -696,7 +747,7 @@ rust::Vec<std::uint32_t> oxil_metal_univ_decode_step(
   for (std::uint32_t i = 0u; i < m; ++i) argmax.push_back(0u);
   eng.run_target_forward(
       token_ids.data(), m, eng.dflash.enabled, false, return_logits,
-      return_logits ? out_logits.data() : nullptr, return_logits ? nullptr : argmax.data());
+      return_logits ? out_logits.data() : nullptr, argmax.data());
   // For standard M=1 decode with DFlash enabled, caller commits via dflash_commit(n_accepted).
   return argmax;
 }

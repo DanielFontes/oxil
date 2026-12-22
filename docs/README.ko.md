@@ -73,7 +73,7 @@ oxil launch claude               # 또는: oxil code .  |  oxil bench --eval --s
 
 ## 에이전트 연동, GPU 양자화 CLI 및 Mac 리더보드
 
-- **14+ 코딩 에이전트 및 데스크톱 앱 원클릭 연동** (네이티브 Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`, `off / low / medium / high / xhigh / max` 추론 강도): **Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
+- **14+ 코딩 에이전트 및 데스크톱 앱 원클릭 연동** (네이티브 Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`, `off / low / medium / high / xhigh / max` 추론 강도): **Claude Code** (`oxil launch claude`) · **GitHub Copilot CLI** (`oxil launch copilot`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
 - **검증된 평가 및 리더보드 공유**: `oxil bench --eval --share`로 4개 품질 게이트를 검증하고 SHA-256 증명과 함께 [oxil.dev/leaderboard](https://oxil.dev/leaderboard)에 옵트인 제출할 수 있습니다(로컬 경로·개인정보 없음).
 - **로컬 Metal 4 GPU 양자화기**: `oxil quantize <in> <out> --preset 48gb` (또는 `m5-q3-mixed`, `--dry-run` 지원).
 

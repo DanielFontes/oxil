@@ -10,8 +10,9 @@ use serde_json::json;
 
 use crate::bench_eval::{self, EvalReport};
 use crate::bench_helpers::{
-    BenchRunOpts, chat_req, collect_bench_warnings, format_ctx_k_precise, format_swap_warning,
-    read_swap_used_mb, resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
+    BenchRunOpts, chat_req, collect_bench_warnings, format_ctx_k_precise,
+    format_disk_thrash_warning, format_swap_warning, read_swap_used_mb, resolve_kv_cache_bytes,
+    round1, unix_nonce, unix_now_ms,
 };
 use crate::bench_share::{
     self, ShareOpts, base_submission, eval_summary_from, fingerprint_checkpoint_dir,
@@ -53,6 +54,8 @@ struct BenchReport {
     hypic_edit_ttft_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     swap_delta_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_read_delta_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     eval: Option<EvalReport>,
 }
@@ -123,6 +126,19 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
         (Some(b), Some(a)) => Some(round1((a - b).max(0.0))),
         _ => None,
     };
+    let health_after = client::get_health(&cfg.host, cfg.port).ok();
+    #[allow(clippy::cast_precision_loss)]
+    let disk_read_delta_mb = health_after.as_ref().and_then(|ha| {
+        (ha.disk_read_bytes >= health.disk_read_bytes
+            && (ha.disk_read_bytes > 0 || health.disk_read_bytes > 0))
+            .then(|| {
+                round1((ha.disk_read_bytes - health.disk_read_bytes) as f64 / (1024.0 * 1024.0))
+            })
+    });
+    let pressure_ok = health_after
+        .as_ref()
+        .and_then(|ha| ha.memory_pressure.as_deref())
+        .is_none_or(|p| !p.eq_ignore_ascii_case("critical") && !p.eq_ignore_ascii_case("hard"));
     let eval_report = if opts.eval {
         Some(bench_eval::run_eval_gates(cfg, &ep.model_id)?)
     } else {
@@ -154,6 +170,7 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
         hypic_edit_tokens,
         hypic_edit_ttft_ms,
         swap_delta_mb,
+        disk_read_delta_mb,
         eval: eval_report,
     };
 
@@ -178,6 +195,11 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
                 report.dflash_loaded && report.mtp_loaded
             )
         );
+    }
+    if let Some(disk_mb) = disk_read_delta_mb
+        && disk_mb > 512.0
+    {
+        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
     }
     if opts.markdown {
         println!("\n{}", format_markdown_card(&report));
@@ -218,7 +240,9 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
         sub.hot_decode_tok_s = report.hot_decode_tok_s;
         sub.kv_cache_mib = report.kv_cache_mib;
         sub.swap_delta_mb = report.swap_delta_mb;
-        sub.zero_swap_verified = report.swap_delta_mb.is_some_and(|d| d <= 16.0);
+        sub.zero_swap_verified = report.swap_delta_mb.is_some_and(|d| d <= 16.0)
+            && report.disk_read_delta_mb.is_none_or(|d| d <= 512.0)
+            && pressure_ok;
         if let Some(ref ev) = report.eval {
             sub.quality_verified = ev.quality_verified;
             sub.eval = Some(eval_summary_from(ev));
@@ -656,6 +680,8 @@ mod tests {
             max_context_tokens: Some(1_048_576),
             phys_footprint_bytes: 22_000_000_000,
             gpu_active_bytes: 21_500_000_000,
+            disk_read_bytes: 0,
+            mapped_weight_bytes: 0,
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
         };
@@ -727,6 +753,8 @@ mod tests {
             max_context_tokens: Some(1_048_576),
             phys_footprint_bytes: 1_000_000_000,
             gpu_active_bytes: 0,
+            disk_read_bytes: 0,
+            mapped_weight_bytes: 0,
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
         };

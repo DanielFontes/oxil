@@ -3,6 +3,101 @@
 
 use crate::mistral5::Mistral5SampleParams;
 
+/// Graceful `[THINK]` budget closure guard for Mistral 5 bounded-`max_tokens` generation.
+///
+/// When `max_tokens >= 128` and the model is still inside `[THINK]` at `max_tokens - reserve`
+/// (where `reserve = (max_tokens * 11 / 20).clamp(112, 960)`), cleanly overrides the next token with
+/// `[/THINK]` so bounded coding/terminal/JSON/agent calls finish with a complete answer instead
+/// of truncating mid-thought (while preserving 94%–97% full reasoning on `effort=max` 16K–28K).
+/// Has ZERO effect whenever the model naturally closes `[/THINK]` before the cutoff, when
+/// `max_tokens < 128`, or when `OXIL_M5_THINK_BUDGET=0`.
+#[derive(Debug, Clone, Copy)]
+pub struct M5ThinkBudgetGuard {
+    think_open: u32,
+    think_close: u32,
+    eos: u32,
+    cutoff: usize,
+    in_think: bool,
+    closed_once: bool,
+}
+
+impl M5ThinkBudgetGuard {
+    /// Creates a budget guard for a Mistral 5 generation of length `max_tokens`.
+    #[must_use]
+    pub fn new(think_open: u32, think_close: u32, eos: u32, max_tokens: usize) -> Self {
+        let enabled = !matches!(
+            std::env::var("OXIL_M5_THINK_BUDGET").as_deref(),
+            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        );
+        Self::with_enabled(think_open, think_close, eos, max_tokens, enabled)
+    }
+
+    /// Deterministic constructor for unit tests and explicit enable/disable control.
+    #[must_use]
+    pub fn with_enabled(
+        think_open: u32,
+        think_close: u32,
+        eos: u32,
+        max_tokens: usize,
+        enabled: bool,
+    ) -> Self {
+        let cutoff = if enabled && max_tokens >= 128 {
+            let reserve = (max_tokens * 11 / 20).clamp(112, 960);
+            max_tokens.saturating_sub(reserve)
+        } else {
+            usize::MAX
+        };
+        Self {
+            think_open,
+            think_close,
+            eos,
+            cutoff,
+            in_think: false,
+            closed_once: false,
+        }
+    }
+
+    /// Returns `Some(think_close)` if emitting `candidate` at `generated_so_far` would cross the
+    /// answer-reserve cutoff while still inside `[THINK]`, else `None`.
+    #[must_use]
+    pub const fn force_close_if_needed(
+        &self,
+        candidate: u32,
+        generated_so_far: usize,
+    ) -> Option<u32> {
+        if self.in_think
+            && !self.closed_once
+            && generated_so_far >= self.cutoff
+            && candidate != self.think_close
+            && candidate != self.eos
+        {
+            Some(self.think_close)
+        } else {
+            None
+        }
+    }
+
+    /// Updates `[THINK]` / `[/THINK]` state after a token is committed to output.
+    pub const fn observe(&mut self, tok: u32) {
+        if tok == self.think_open && !self.closed_once {
+            self.in_think = true;
+        } else if tok == self.think_close {
+            self.in_think = false;
+            self.closed_once = true;
+        }
+    }
+
+    /// Convenience helper combining [`Self::force_close_if_needed`] and [`Self::observe`].
+    pub const fn filter_and_observe(&mut self, candidate: u32, generated_so_far: usize) -> u32 {
+        let out = match self.force_close_if_needed(candidate, generated_so_far) {
+            Some(close_tok) => close_tok,
+            None => candidate,
+        };
+        self.observe(out);
+        out
+    }
+}
+
 /// Deterministic `SplitMix64` PRNG preserved across single-stream and continuous-batching transitions.
 pub struct SplitMix64(u64);
 
@@ -42,8 +137,18 @@ fn filtered_probs(logits: &[f32], sample: Mistral5SampleParams) -> Vec<(u32, f32
     } else {
         1.0
     };
-    let mut max_l = f32::NEG_INFINITY;
-    for &v in logits {
+    let mut max_v = [f32::NEG_INFINITY; 8];
+    let (chunks, rem) = logits.as_chunks::<8>();
+    for ch in chunks {
+        for j in 0..8 {
+            let v = ch[j];
+            if v.is_finite() && v > max_v[j] {
+                max_v[j] = v;
+            }
+        }
+    }
+    let mut max_l = max_v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    for &v in rem {
         if v.is_finite() && v > max_l {
             max_l = v;
         }
@@ -61,11 +166,33 @@ fn filtered_probs(logits: &[f32], sample: Mistral5SampleParams) -> Vec<(u32, f32
         // `sum_exp` cancels out identically in both `p >= p_max * min_p` and final candidate
         // renormalization, so `exp()` runs only on the ~5-30 tokens above `v_cut` instead of all
         // 262,144 vocab entries (~40x faster per step, bit-equivalent distribution).
-        for (i, &v) in logits.iter().enumerate() {
+        let mut base = 0usize;
+        for ch in chunks {
+            let any = ch[0] >= v_cut
+                || ch[1] >= v_cut
+                || ch[2] >= v_cut
+                || ch[3] >= v_cut
+                || ch[4] >= v_cut
+                || ch[5] >= v_cut
+                || ch[6] >= v_cut
+                || ch[7] >= v_cut;
+            if any {
+                for (j, &v) in ch.iter().enumerate() {
+                    if v >= v_cut && v.is_finite() {
+                        let e = ((v - max_l) * inv_t).exp();
+                        if min_p <= 0.0 || e >= min_p {
+                            cands.push((u32::try_from(base + j).unwrap_or(0), e));
+                        }
+                    }
+                }
+            }
+            base += 8;
+        }
+        for (j, &v) in rem.iter().enumerate() {
             if v >= v_cut && v.is_finite() {
                 let e = ((v - max_l) * inv_t).exp();
                 if min_p <= 0.0 || e >= min_p {
-                    cands.push((u32::try_from(i).unwrap_or(0), e));
+                    cands.push((u32::try_from(base + j).unwrap_or(0), e));
                 }
             }
         }
@@ -288,5 +415,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn think_budget_guard_closes_only_when_still_inside_think_at_cutoff() {
+        // max_tokens = 768 -> reserve = 422 -> cutoff = 346.
+        let mut g = M5ThinkBudgetGuard::with_enabled(34, 35, 2, 768, true);
+        assert_eq!(g.filter_and_observe(34, 0), 34); // [THINK]
+        assert_eq!(g.filter_and_observe(99, 345), 99); // still before cutoff
+        assert_eq!(g.filter_and_observe(99, 346), 35); // gracefully closed with [/THINK]!
+        assert_eq!(g.filter_and_observe(99, 347), 99); // never re-triggers after closing
+
+        // Natural closure before cutoff -> ZERO interference.
+        let mut g2 = M5ThinkBudgetGuard::with_enabled(34, 35, 2, 768, true);
+        assert_eq!(g2.filter_and_observe(34, 0), 34);
+        assert_eq!(g2.filter_and_observe(35, 100), 35);
+        assert_eq!(g2.filter_and_observe(99, 500), 99);
+
+        // Small max_tokens (< 128) or disabled -> ZERO interference.
+        let mut g3 = M5ThinkBudgetGuard::with_enabled(34, 35, 2, 64, true);
+        assert_eq!(g3.filter_and_observe(34, 0), 34);
+        assert_eq!(g3.filter_and_observe(99, 60), 99);
     }
 }

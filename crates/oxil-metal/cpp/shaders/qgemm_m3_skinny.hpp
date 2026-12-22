@@ -45,7 +45,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
 }
 inline ushort oxil_st16(float v, bool is_f16) {
   if (is_f16) return as_type<ushort>(half(v));
-  if (isnan(v)) return 0x7FC0u;
+  if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
@@ -291,8 +291,10 @@ inline float4 oxil_qreduce4(float4 v) {
 
 #if OXIL_BITS == 4
 #define OXIL_STEP32_2ROWS(WP0, WP1, XS, QL, Q0L, Q0H, Q1L, Q1H) { \
-  const uint4 _v0 = ((const device uint4*)(WP0))[0]; \
-  const uint4 _v1 = ((const device uint4*)(WP1))[0]; \
+  const device uint2* _q0 = (const device uint2*)(WP0); \
+  const device uint2* _q1 = (const device uint2*)(WP1); \
+  const uint4 _v0 = uint4(_q0[0], _q0[1]); \
+  const uint4 _v1 = uint4(_q1[0], _q1[1]); \
   half4 _w0l, _w0h, _w1l, _w1h; \
   OXIL_UNPACK8_Q4(_v0.x, _w0l, _w0h); OXIL_UNPACK8_Q4(_v1.x, _w1l, _w1h); OXIL_MAC_2ROWS(0u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
   OXIL_UNPACK8_Q4(_v0.y, _w0l, _w0h); OXIL_UNPACK8_Q4(_v1.y, _w1l, _w1h); OXIL_MAC_2ROWS(1u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
@@ -300,7 +302,8 @@ inline float4 oxil_qreduce4(float4 v) {
   OXIL_UNPACK8_Q4(_v0.w, _w0l, _w0h); OXIL_UNPACK8_Q4(_v1.w, _w1l, _w1h); OXIL_MAC_2ROWS(3u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
 }
 #define OXIL_STEP32_1ROW(WP0, XS, QL, Q0L, Q0H) { \
-  const uint4 _v0 = ((const device uint4*)(WP0))[0]; \
+  const device uint2* _q0 = (const device uint2*)(WP0); \
+  const uint4 _v0 = uint4(_q0[0], _q0[1]); \
   half4 _w0l, _w0h; \
   OXIL_UNPACK8_Q4(_v0.x, _w0l, _w0h); OXIL_MAC_1ROW(0u, _w0l, _w0h, XS, QL, Q0L, Q0H); \
   OXIL_UNPACK8_Q4(_v0.y, _w0l, _w0h); OXIL_MAC_1ROW(1u, _w0l, _w0h, XS, QL, Q0L, Q0H); \
@@ -351,9 +354,10 @@ inline float4 oxil_qreduce4(float4 v) {
 }
 #elif OXIL_BITS == 8
 #define OXIL_STEP32_2ROWS(WP0, WP1, XS, QL, Q0L, Q0H, Q1L, Q1H) { \
-  const device uint4* _p0 = (const device uint4*)(WP0); \
-  const device uint4* _p1 = (const device uint4*)(WP1); \
-  const uint4 _a0 = _p0[0], _b0 = _p0[1], _a1 = _p1[0], _b1 = _p1[1]; \
+  const device uint2* _p0 = (const device uint2*)(WP0); \
+  const device uint2* _p1 = (const device uint2*)(WP1); \
+  const uint4 _a0 = uint4(_p0[0], _p0[1]), _b0 = uint4(_p0[2], _p0[3]); \
+  const uint4 _a1 = uint4(_p1[0], _p1[1]), _b1 = uint4(_p1[2], _p1[3]); \
   half4 _w0l, _w0h, _w1l, _w1h; \
   OXIL_UNPACK8_Q8(_a0.x, _a0.y, _w0l, _w0h); OXIL_UNPACK8_Q8(_a1.x, _a1.y, _w1l, _w1h); OXIL_MAC_2ROWS(0u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
   OXIL_UNPACK8_Q8(_a0.z, _a0.w, _w0l, _w0h); OXIL_UNPACK8_Q8(_a1.z, _a1.w, _w1l, _w1h); OXIL_MAC_2ROWS(1u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
@@ -361,8 +365,8 @@ inline float4 oxil_qreduce4(float4 v) {
   OXIL_UNPACK8_Q8(_b0.z, _b0.w, _w0l, _w0h); OXIL_UNPACK8_Q8(_b1.z, _b1.w, _w1l, _w1h); OXIL_MAC_2ROWS(3u, _w0l, _w0h, _w1l, _w1h, XS, QL, Q0L, Q0H, Q1L, Q1H); \
 }
 #define OXIL_STEP32_1ROW(WP0, XS, QL, Q0L, Q0H) { \
-  const device uint4* _p0 = (const device uint4*)(WP0); \
-  const uint4 _a0 = _p0[0], _b0 = _p0[1]; \
+  const device uint2* _p0 = (const device uint2*)(WP0); \
+  const uint4 _a0 = uint4(_p0[0], _p0[1]), _b0 = uint4(_p0[2], _p0[3]); \
   half4 _w0l, _w0h; \
   OXIL_UNPACK8_Q8(_a0.x, _a0.y, _w0l, _w0h); OXIL_MAC_1ROW(0u, _w0l, _w0h, XS, QL, Q0L, Q0H); \
   OXIL_UNPACK8_Q8(_a0.z, _a0.w, _w0l, _w0h); OXIL_MAC_1ROW(1u, _w0l, _w0h, XS, QL, Q0L, Q0H); \
@@ -639,7 +643,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
 }
 inline ushort oxil_st16(float v, bool is_f16) {
   if (is_f16) return as_type<ushort>(half(v));
-  if (isnan(v)) return 0x7FC0u;
+  if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);

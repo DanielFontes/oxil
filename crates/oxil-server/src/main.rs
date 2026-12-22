@@ -331,6 +331,30 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             Some(ucfg.vocab_size),
             home.as_deref(),
         );
+        // Guard auto-discovered companion DFlash2 against pushing tight Macs (e.g. 24 GB)
+        // over 80% physical RAM; explicit `--dflash-dir` is always honored.
+        let df_resolved = match df_resolved {
+            Some((ref p, true)) if phys_ram > 0 => {
+                let target_b = dir_safetensors_bytes(&model_root);
+                let draft_b = dir_safetensors_bytes(p);
+                let ram_cap = phys_ram.saturating_mul(80) / 100;
+                if target_b.saturating_add(draft_b) > ram_cap {
+                    let target_mib = target_b >> 20;
+                    let draft_mib = draft_b >> 20;
+                    warn!(
+                        dflash_dir = %p.display(),
+                        target_gib = format!("{:.2}", f64::from(u32::try_from(target_mib).unwrap_or(u32::MAX)) / 1024.0),
+                        draft_gib = format!("{:.2}", f64::from(u32::try_from(draft_mib).unwrap_or(u32::MAX)) / 1024.0),
+                        ram_gib = phys_ram / 1_073_741_824,
+                        "skipping auto-discovered DFlash2 drafter to preserve macOS RAM headroom (pass --dflash-dir to force)"
+                    );
+                    None
+                } else {
+                    df_resolved
+                }
+            }
+            other => other,
+        };
         let df_dir = df_resolved.as_ref().map(|(p, _)| p.as_path());
         if let Some((ref p, true)) = df_resolved {
             info!(
@@ -508,6 +532,22 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         })
         .await?;
     Ok(())
+}
+
+/// Sums top-level `.safetensors` sizes in `dir` for pre-flight RAM headroom checks.
+fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+        })
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .sum()
 }
 
 #[cfg(test)]

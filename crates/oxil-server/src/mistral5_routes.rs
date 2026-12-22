@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_backend::TokenId;
-use oxil_engine::current_phys_footprint;
+use oxil_engine::{current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level};
 use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
@@ -292,7 +292,7 @@ pub(crate) async fn prepare_m5_prompt(
         }
         (ids, img_tok, mm_embeds_bf16, spans)
     };
-    if prompt_ids.len() > state.model.config.max_position_embeddings {
+    if prompt_ids.len() >= state.model.config.max_position_embeddings {
         return Err(ApiError(oxil_engine::EngineError::ContextOverflow {
             requested: prompt_ids.len(),
             limit: state.model.config.max_position_embeddings,
@@ -420,8 +420,13 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
     } else {
         "direct-metal3"
     };
+    let vm_pressure = match macos_vm_pressure_level() {
+        4 => "critical",
+        2 => "warn",
+        _ => "ok",
+    };
     Json(json!({
-        "status": "ok",
+        "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": "mistral5_nemochonk",
@@ -440,6 +445,9 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         },
         "max_context_tokens": state.model.config.max_position_embeddings,
         "phys_footprint_bytes": current_phys_footprint().as_bytes(),
+        "disk_read_bytes": current_disk_read_bytes(),
+        "mapped_weight_bytes": state.model.mapped_weight_bytes(),
+        "owned_weight_bytes": state.model.owned_weight_bytes(),
         "kv_cache_bytes": pool.hot_pool_bytes,
         "hot_slots_active": pool.hot_slots_active,
         "hot_slots_max": pool.hot_slots_max,
@@ -451,7 +459,7 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         "max_batch_size": batch.max_batch_size,
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
-        "memory_pressure": "ok",
+        "memory_pressure": vm_pressure,
     }))
 }
 
@@ -564,6 +572,14 @@ async fn m5_chat_handler(
     let completion_id = format!("chatcmpl-oxil-m5-{}", req_id.0);
     let created = unix_timestamp_secs();
     let prepared = prepare_m5_prompt(&state, &messages, &tools, effort).await?;
+    let max_tokens = max_tokens.min(
+        state
+            .model
+            .config
+            .max_position_embeddings
+            .saturating_sub(prepared.prompt_ids.len())
+            .max(1),
+    );
 
     if req.stream {
         let cancel = CancellationToken::new();

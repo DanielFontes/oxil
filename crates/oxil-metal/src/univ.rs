@@ -214,6 +214,12 @@ impl DirectUnivEngine {
             .map_err(MetalError::from)
     }
 
+    /// Pre-reserves KV cache capacity on `slot_id` in one allocation before chunked prefill.
+    pub fn slot_reserve_kv(&self, slot_id: u32, min_cap: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_slot_reserve_kv(self.handle, slot_id, min_cap)
+            .map_err(MetalError::from)
+    }
+
     /// Clones `[0..prefix_tokens)` KV state from `src_slot` into `dst_slot` (`HotFork`).
     /// Returns `Ok(false)` cleanly if sliding-window wraparound already overwrote required history.
     pub fn slot_clone_prefix(
@@ -342,6 +348,47 @@ mod tests {
             qwen3_sum_l12 / 1000.0,
             1e6 / qwen3_sum_l12
         );
+        let mut gl_auto = 0.0_f64;
+        let mut gl_skinny = 0.0_f64;
+        let mut gl_wn4 = 0.0_f64;
+        for &(label, mult, m, n, k) in &[
+            ("gl q/ag/o M=8", 168u32, 8u32, 6_656u32, 6_656u32),
+            ("gl k/v    M=8", 112, 8, 512, 6_656),
+            ("gl g/u    M=8", 112, 8, 26_624, 6_656),
+            ("gl down   M=8", 56, 8, 6_656, 26_624),
+            ("gl lm     M=8", 1, 8, 131_072, 6_656),
+        ] {
+            let r0 = bench_qgemm(m, n, k, 4, 64, 8, true, 0)?;
+            let r7 = bench_qgemm(m, n, k, 4, 64, 8, true, 7)?;
+            let r1 = bench_qgemm(m, n, k, 4, 64, 8, true, 1)?;
+            gl_auto += r0.median_us * f64::from(mult);
+            gl_skinny += r7.median_us * f64::from(mult);
+            gl_wn4 += r1.median_us * f64::from(mult);
+            eprintln!(
+                "  {label} x{mult:3} | auto={:7.1}us ({:5.1} GB/s) skinny={:7.1}us ({:5.1} GB/s) wn4={:7.1}us ({:5.1} GB/s)",
+                r0.median_us,
+                r0.achieved_gb_s,
+                r7.median_us,
+                r7.achieved_gb_s,
+                r1.median_us,
+                r1.achieved_gb_s
+            );
+        }
+        eprintln!(
+            "  => Glimmer M=8 total GEMM sum: auto={:.2} ms | skinny={:.2} ms | wn4={:.2} ms",
+            gl_auto / 1000.0,
+            gl_skinny / 1000.0,
+            gl_wn4 / 1000.0
+        );
+        for &(label, m, n, k) in &[
+            ("gl g/u   M=512", 512u32, 26_624u32, 6_656u32),
+            ("gl down  M=512", 512, 6_656, 26_624),
+            ("q3 g/u   M=512", 512, 9_728, 2_560),
+        ] {
+            let r0 = bench_qgemm(m, n, k, 4, 64, 6, true, 0)?;
+            let tf = 2.0 * f64::from(m) * f64::from(n) * f64::from(k) / (r0.median_us * 1e6);
+            eprintln!("  {label} | m64_4x4={:8.1}us ({:.2} TF)", r0.median_us, tf);
+        }
         Ok(())
     }
 }

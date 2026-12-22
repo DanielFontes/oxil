@@ -193,6 +193,39 @@ pub fn current_phys_footprint() -> ByteBudget {
     ByteBudget(0)
 }
 
+/// Reads cumulative process disk read bytes (`ri_diskio_bytesread`) from Darwin `proc_pid_rusage`.
+/// Detects silent `mmap` weight page-cache thrashing even when macOS `vm.swapusage` stays `0 MB`.
+#[cfg(target_os = "macos")]
+#[must_use]
+#[allow(unsafe_code)]
+pub fn current_disk_read_bytes() -> u64 {
+    use std::mem::MaybeUninit;
+
+    let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: `proc_pid_rusage` initializes `info` for `RUSAGE_INFO_V4` when returning 0.
+    let rc = unsafe {
+        let pid = libc::getpid();
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc == 0 {
+        // SAFETY: kernel returned 0, guaranteeing `rusage_info_v4` is fully initialized.
+        unsafe { info.assume_init() }.ri_diskio_bytesread
+    } else {
+        0
+    }
+}
+
+/// Fallback disk-read reader on non-macOS hosts.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn current_disk_read_bytes() -> u64 {
+    0
+}
+
 /// Reads total unified physical memory (`hw.memsize`) on macOS (`0` if unavailable).
 #[cfg(target_os = "macos")]
 #[must_use]
@@ -264,8 +297,14 @@ pub fn default_memory_ceiling(physical_bytes: u64) -> ByteBudget {
     if physical_bytes == 0 {
         return ByteBudget::from_gib(56);
     }
+    if physical_bytes <= 10 * GIB {
+        return ByteBudget((physical_bytes * 70 / 100).max(4 * GIB));
+    }
+    if physical_bytes <= 20 * GIB {
+        return ByteBudget(physical_bytes.saturating_sub(5 * GIB).max(8 * GIB));
+    }
     if physical_bytes <= 28 * GIB {
-        return ByteBudget(physical_bytes.saturating_sub(7 * GIB).max(8 * GIB));
+        return ByteBudget(physical_bytes.saturating_sub(7 * GIB).max(12 * GIB));
     }
     let reserve_15_pct = physical_bytes.saturating_mul(15) / 100;
     let os_reserve = reserve_15_pct.clamp(6 * GIB, 16 * GIB);

@@ -73,7 +73,7 @@ oxil launch claude               # 或: oxil code .  |  oxil bench --eval --shar
 
 ## 開發代理生態、GPU 量化器與 Mac 排行榜
 
-- **支援 14+ 款主流 AI 開發代理與桌面應用**（原生 Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`，支援 `off / low / medium / high / xhigh / max` 推理強度）：**Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`)。
+- **支援 14+ 款主流 AI 開發代理與桌面應用**（原生 Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`，支援 `off / low / medium / high / xhigh / max` 推理強度）：**Claude Code** (`oxil launch claude`) · **GitHub Copilot CLI** (`oxil launch copilot`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`)。
 - **確定性評測與可分享排行榜**：執行 `oxil bench --eval --share` 完成 4 項品質驗證並選擇性提交帶 SHA-256 驗證的成績至 [oxil.dev/leaderboard](https://oxil.dev/leaderboard)（無本機路徑或隱私資料）。
 - **本機 Metal 4 GPU 量化器**：`oxil quantize <in> <out> --preset 48gb`（或 `m5-q3-mixed`，支援 `--dry-run`）。
 

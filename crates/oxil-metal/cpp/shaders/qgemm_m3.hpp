@@ -45,7 +45,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
 }
 inline ushort oxil_st16(float v, bool is_f16) {
   if (is_f16) return as_type<ushort>(half(v));
-  if (isnan(v)) return 0x7FC0u;
+  if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
@@ -173,16 +173,34 @@ inline void oxil_dequant16_q4_u2(
 }
 #endif
 
+inline uint4 oxil_ld_u4_a8(const device uint8_t* p) {
+  const device uint2* q = (const device uint2*)p;
+  return uint4(q[0], q[1]);
+}
+inline uint32_t oxil_ld_u32_s(const device uint8_t* p) {
+  if ((ulong(p) & 3ULL) == 0ULL) return ((const device uint32_t*)p)[0];
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+inline uint2 oxil_ld_u2_s(const device uint8_t* p) {
+  if ((ulong(p) & 7ULL) == 0ULL) return ((const device uint2*)p)[0];
+  return uint2(oxil_ld_u32_s(p), oxil_ld_u32_s(p + 4));
+}
+inline uint4 oxil_ld_u4_s(const device uint8_t* p) {
+  if ((ulong(p) & 15ULL) == 0ULL) return ((const device uint4*)p)[0];
+  if ((ulong(p) & 7ULL) == 0ULL) { const device uint2* q = (const device uint2*)p; return uint4(q[0], q[1]); }
+  return uint4(oxil_ld_u32_s(p), oxil_ld_u32_s(p + 4), oxil_ld_u32_s(p + 8), oxil_ld_u32_s(p + 12));
+}
+
 // Pure 2x-rate FP16-pipe (Apple7/8) / 38-op BF16 (Apple9+) dequant of 16 weights -> SRAM!
 inline void oxil_dequant16_fast(
     const device uint8_t* p, float sf_raw, float bf_raw, threadgroup vec<OxilMmaT, 4>* dst) {
 #if OXIL_BITS == 4
-  oxil_dequant16_q4_u2(((const device uint2*)p)[0], sf_raw, bf_raw, dst);
+  oxil_dequant16_q4_u2(oxil_ld_u2_s(p), sf_raw, bf_raw, dst);
 #elif !OXIL_USE_BF16_HW
   const half sc = half(sf_raw * 64.0f);
   const half bi = half(bf_raw * 64.0f);
 #if OXIL_BITS == 8
-  const uint4 wv = ((const device uint4*)p)[0];
+  const uint4 wv = oxil_ld_u4_s(p);
   dst[0] = fma(half4(as_type<uchar4>(wv.x)), sc, bi);
   dst[1] = fma(half4(as_type<uchar4>(wv.y)), sc, bi);
   dst[2] = fma(half4(as_type<uchar4>(wv.z)), sc, bi);
@@ -246,7 +264,7 @@ inline void oxil_dequant16_fast(
 #else
   // Apple9+ (M3/M4): native HW bfloat dequant (`OXIL_BITS == 4` handled above).
 #if OXIL_BITS == 8
-  const uint4 wv = ((const device uint4*)p)[0];
+  const uint4 wv = oxil_ld_u4_s(p);
   dst[0] = bfloat4(fma(float4(as_type<uchar4>(wv.x)), sf_raw, bf_raw));
   dst[1] = bfloat4(fma(float4(as_type<uchar4>(wv.y)), sf_raw, bf_raw));
   dst[2] = bfloat4(fma(float4(as_type<uchar4>(wv.z)), sf_raw, bf_raw));
@@ -540,13 +558,13 @@ kernel void oxil_qgemm_mma_wn4(
   const bool y_f16 = ((p.flags & 4u) != 0u);
   uint buf = 0u;
 #if OXIL_BITS == 4
-  if ((p.K & 127u) == 0u) {
+  if ((p.K & 127u) == 0u && (ulong(w) & 7ULL) == 0ULL) {
     const uint col_sub = ((c16 & 1u) * 2u + (c16 >> 1u)) * 16u;
     threadgroup vec<OxilMmaT, 4>* wd_sub =
         reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + col_sub);
     const device uint8_t* wp128 = w + size_t(src_r) * w_row_bytes + size_t(c16 * 16u);
     for (uint k_base = 0u; k_base < p.K; k_base += 128u) {
-      const uint4 wv = ok ? ((const device uint4*)wp128)[0] : uint4(0u);
+      const uint4 wv = ok ? oxil_ld_u4_a8(wp128) : uint4(0u);
       const uint2 sh_hi = uint2(simd_shuffle_xor(wv.z, 2), simd_shuffle_xor(wv.w, 2));
       const uint2 sh_lo = uint2(simd_shuffle_xor(wv.x, 2), simd_shuffle_xor(wv.y, 2));
       const uint2 w_c[2] = {
@@ -721,7 +739,7 @@ kernel void oxil_qgemm_mma_wn4(
   hdr += build_qgemm_m3_argmax_source();
   hdr += build_qgemm_m3_qmv_source();
   hdr += build_qgemm_m3_qmv_m2_source();
-  if (bits == 4) hdr += build_qgemm_m3_fast_q4_source();
+  hdr += build_qgemm_m3_fast_q4_source();
   return hdr;
 }
 

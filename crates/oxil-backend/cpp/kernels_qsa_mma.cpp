@@ -162,7 +162,7 @@ const std::string kTq4MmaSrc = R"(
       const bool masked_trunk = is_alt_q
           && (tpos_s > past_len + fork_idx) && (tpos_s < past_len + trunk_len);
       const bool valid = base_valid && !masked_trunk;
-      float sc = -INFINITY;
+      float sc = -1e30f;
       if (valid) {
         const uint idx = r * BK + t;
         sc = (s_sg[idx] + s_sg[128u + idx] + s_sg[256u + idx] + s_sg[384u + idx]) * scale;
@@ -174,9 +174,9 @@ const std::string kTq4MmaSrc = R"(
       tmax = metal::max(tmax, simd_shuffle_xor(tmax, 1));
       const float old_m = row_m[r];
       const float new_m = metal::max(old_m, tmax);
-      const float alpha = (old_m == -INFINITY) ? 0.0f : metal::exp(old_m - new_m);
-      const float p = (sc == -INFINITY) ? 0.0f : metal::exp(sc - new_m);
-      const half ph = half(p);
+      const float alpha = (old_m <= -1e29f || new_m <= -1e29f) ? 0.0f : metal::exp(old_m - new_m);
+      const float p = (sc <= -1e29f || new_m <= -1e29f) ? 0.0f : metal::exp(sc - new_m);
+      const half ph = half(p * 1024.0f);
       float tsum = float(ph);
       tsum += simd_shuffle_xor(tsum, 8);
       tsum += simd_shuffle_xor(tsum, 4);
@@ -184,7 +184,7 @@ const std::string kTq4MmaSrc = R"(
       tsum += simd_shuffle_xor(tsum, 1);
       p_s[r * BK + t] = ph;
       if (t == 0u) {
-        if (old_m != -INFINITY && new_m > old_m) {
+        if (old_m > -1e29f && new_m > old_m) {
           atomic_store_explicit(&need_rescale, 1u, memory_order_relaxed);
         }
         diag_m[r * 8u + r] = alpha;

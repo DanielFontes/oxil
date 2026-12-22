@@ -9,6 +9,8 @@ pub enum AgentKind {
     OpencodeDesktop,
     /// `Claude Code` via `oxil-server`'s native Anthropic `/v1/messages` API.
     Claude,
+    /// `GitHub Copilot CLI` via BYOK `COPILOT_PROVIDER_*` environment variables.
+    Copilot,
     /// `Aider` AI pair programmer via `OpenAI` `/v1`.
     Aider,
     /// `Cline` CLI with an isolated `oxil` profile.
@@ -40,6 +42,7 @@ impl AgentKind {
             "opencode" => Some(Self::Opencode),
             "opencode-desktop" | "opencode-app" => Some(Self::OpencodeDesktop),
             "claude" | "claude-code" => Some(Self::Claude),
+            "copilot" | "copilot-cli" | "gh-copilot" => Some(Self::Copilot),
             "aider" => Some(Self::Aider),
             "cline" => Some(Self::Cline),
             "kilo" | "kilocode" => Some(Self::Kilo),
@@ -50,7 +53,7 @@ impl AgentKind {
             "open-webui" | "openwebui" | "webui" => Some(Self::OpenWebui),
             "cherry-studio" | "cherry" | "cherrystudio" => Some(Self::CherryStudio),
             "msty" | "msty-studio" => Some(Self::Msty),
-            "editor" | "ide" | "roo" | "vscode" | "copilot" => Some(Self::Editor),
+            "editor" | "ide" | "roo" | "vscode" => Some(Self::Editor),
             _ => None,
         }
     }
@@ -61,6 +64,7 @@ impl AgentKind {
             Self::Opencode => "opencode",
             Self::OpencodeDesktop => "opencode-desktop",
             Self::Claude => "claude",
+            Self::Copilot => "copilot",
             Self::Aider => "aider",
             Self::Cline => "cline",
             Self::Kilo => "kilo",
@@ -81,6 +85,7 @@ impl AgentKind {
             Self::Opencode => "OpenCode",
             Self::OpencodeDesktop => "OpenCode Desktop",
             Self::Claude => "Claude Code",
+            Self::Copilot => "GitHub Copilot CLI",
             Self::Aider => "Aider",
             Self::Cline => "Cline",
             Self::Kilo => "Kilo Code",
@@ -100,6 +105,7 @@ impl AgentKind {
         match self {
             Self::Opencode => Some("opencode"),
             Self::Claude => Some("claude"),
+            Self::Copilot => Some("copilot"),
             Self::Aider => Some("aider"),
             Self::Cline => Some("cline"),
             Self::Kilo => Some("kilo"),
@@ -132,6 +138,7 @@ impl AgentKind {
             Self::Opencode => Some("OPENCODE_BIN"),
             Self::OpencodeDesktop => Some("OPENCODE_DESKTOP_APP"),
             Self::Claude => Some("CLAUDE_BIN"),
+            Self::Copilot => Some("COPILOT_BIN"),
             Self::Aider => Some("AIDER_BIN"),
             Self::Cline => Some("CLINE_BIN"),
             Self::Kilo => Some("KILO_BIN"),
@@ -152,6 +159,9 @@ impl AgentKind {
             Self::Opencode => "https://opencode.ai (brew install anomalyco/tap/opencode)",
             Self::OpencodeDesktop => "https://opencode.ai/download (macOS Desktop app)",
             Self::Claude => "https://docs.anthropic.com/en/docs/claude-code",
+            Self::Copilot => {
+                "https://docs.github.com/en/copilot/how-tos/copilot-cli (brew install --cask copilot-cli or npm i -g @github/copilot)"
+            }
             Self::Aider => "https://aider.chat (brew install aider)",
             Self::Cline => "https://cline.bot (npm i -g cline)",
             Self::Kilo => "https://kilocode.ai (npm i -g @kilocode/cli)",
@@ -167,10 +177,11 @@ impl AgentKind {
     }
 
     /// All launchable agents and apps in display order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Opencode,
         Self::OpencodeDesktop,
         Self::Claude,
+        Self::Copilot,
         Self::Aider,
         Self::Cline,
         Self::Kilo,
@@ -190,10 +201,17 @@ mod tests {
     use super::AgentKind;
 
     #[test]
-    fn parses_vscode_and_copilot_aliases_to_editor() {
+    fn parses_editor_aliases_to_editor() {
         assert_eq!(AgentKind::parse("editor"), Some(AgentKind::Editor));
         assert_eq!(AgentKind::parse("vscode"), Some(AgentKind::Editor));
-        assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Editor));
-        assert_eq!(AgentKind::parse("COPILOT"), Some(AgentKind::Editor));
+        assert_eq!(AgentKind::parse("ROO"), Some(AgentKind::Editor));
+    }
+
+    #[test]
+    fn parses_copilot_cli_aliases_case_insensitively() {
+        assert_eq!(AgentKind::parse("copilot"), Some(AgentKind::Copilot));
+        assert_eq!(AgentKind::parse("COPILOT"), Some(AgentKind::Copilot));
+        assert_eq!(AgentKind::parse("copilot-cli"), Some(AgentKind::Copilot));
+        assert_eq!(AgentKind::parse("gh-copilot"), Some(AgentKind::Copilot));
     }
 }

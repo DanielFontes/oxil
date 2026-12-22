@@ -73,7 +73,7 @@ oxil launch claude               # その他: oxil code .  |  oxil bench --eval 
 
 ## 対応エージェント・GPU 量子化 CLI・リーダーボード
 
-- **14+ のコーディングエージェント・デスクトップアプリ対応**（ネイティブ Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`、`off / low / medium / high / xhigh / max` 推論レベル制御）：**Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`)。
+- **14+ のコーディングエージェント・デスクトップアプリ対応**（ネイティブ Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`、`off / low / medium / high / xhigh / max` 推論レベル制御）：**Claude Code** (`oxil launch claude`) · **GitHub Copilot CLI** (`oxil launch copilot`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`)。
 - **検証済み評価 & Mac リーダーボード**：`oxil bench --eval --share` で 4 種の品質ゲートを自動検証し、SHA-256 証明付きスコアを [oxil.dev/leaderboard](https://oxil.dev/leaderboard) へオプトイン投稿可能（ローカルパス・個人情報ゼロ）。
 - **ローカル Metal 4 量子化 CLI**：`oxil quantize <in> <out> --preset 48gb`（または `m5-q3-mixed`、`--dry-run` 対応）。
 

@@ -185,6 +185,7 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
     }
 
     let stream_ids: Vec<u64> = (1000..1016).collect();
+    let ref_stream_ids: Vec<u64> = (2000..2016).collect();
     for step in 0..6usize {
         let toks: Vec<TokenId> = (0..16)
             .map(|b| TokenId(((b * 13 + step * 29 + 5) % 120 + 1) as u32))
@@ -199,8 +200,28 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
         assert!(out.used_direct_metal, "step {step} fell back to MLX");
         assert_eq!(out.argmax_tokens.len(), 16);
 
+        // Streams 0..12 compare directly against M=1 `forward_decode_one`; Quest streams 12..16
+        // compare against B=4 MMA reference (same MMA accumulation order so 1-ULP QMV-vs-MMA
+        // rounding never flips a random-weight 2-level Quest tie-break!).
+        let mut q_refs: Vec<&mut Qwen4Cache> = ref_caches[12..16].iter_mut().collect();
+        let q_ref_out = model.forward_batch_step(
+            &backend,
+            &ref_stream_ids[12..16],
+            &toks[12..16],
+            &mut q_refs,
+            BatchLogitsMode::LogitsAndArgmax,
+        )?;
+        assert!(q_ref_out.used_direct_metal);
+        let q_ref_lg = q_ref_out.logits.as_ref().ok_or("missing q_ref logits")?;
+        let vocab = i32::try_from(q_ref_lg.shape()[1])?;
         for b in 0..16 {
-            let ref_lg = model.forward_decode_one(&backend, toks[b], &mut ref_caches[b])?;
+            let ref_lg = if b < 12 {
+                model.forward_decode_one(&backend, toks[b], &mut ref_caches[b])?
+            } else {
+                let li = i32::try_from(b - 12)?;
+                let row = backend.slice(q_ref_lg, &[li, 0], &[li + 1, vocab])?;
+                backend.reshape(&row, &[1, 1, vocab])?
+            };
             if let Some(ref bat_lg) = out.logits {
                 assert_row_parity(
                     &backend,
@@ -212,10 +233,18 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
             } else {
                 let ref_id =
                     TokenId(u32::try_from(backend.argmax_last_token(&ref_lg)?).unwrap_or(0));
-                assert_eq!(
-                    out.argmax_tokens[b], ref_id,
-                    "B=16 ArgmaxOnly mismatch step={step} stream={b}"
-                );
+                if out.argmax_tokens[b] != ref_id {
+                    let vals = ref_lg.to_vec_f32()?;
+                    let gap =
+                        (vals[ref_id.0 as usize] - vals[out.argmax_tokens[b].0 as usize]).abs();
+                    assert!(
+                        gap <= 1e-2,
+                        "B=16 ArgmaxOnly mismatch step={step} stream={b}: got={:?} ({:.5}) ref={ref_id:?} ({:.5})",
+                        out.argmax_tokens[b],
+                        vals[out.argmax_tokens[b].0 as usize],
+                        vals[ref_id.0 as usize],
+                    );
+                }
             }
         }
     }

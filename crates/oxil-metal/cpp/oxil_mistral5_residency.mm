@@ -512,11 +512,14 @@ void m5_build_stages(
     const std::vector<std::vector<id<MTLBuffer>>>& dense_block_bufs,
     const std::vector<std::vector<id<MTLBuffer>>>& expert_block_bufs,
     const std::vector<id<MTLBuffer>>& head_bufs) {
-  const std::uint64_t ws = OxilContext::instance().caps().recommended_working_set_bytes;
-  // Single-CB budget = 92% of recommended working set (~33.12 GiB on 48 GB Mac -> 32.75 GiB FITQ
-  // pack runs in 1 single CB with 14.8 GiB OS headroom; ~44.2 GiB on 64 GB Mac -> Q3-Mixed is 1 CB!).
-  // Stream budget = 72% (~34.6 GiB -> leaves ~14.5 GiB free for OS + warm RAM file cache for overflow MXFP4!).
-  const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws) * 0.92);
+  const std::uint64_t ws_hw = OxilContext::instance().caps().recommended_working_set_bytes;
+  const std::uint64_t avail = OxilContext::avail_ram_bytes();
+  const std::uint64_t os_cap = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : (1ULL << 30);
+  const std::uint64_t ws = (avail > 0ULL) ? std::min(ws_hw, os_cap) : ws_hw;
+  // Single-CB budget = 92% of hardware recommended working set (44.16 GiB on 64 GB -> BOTH 35 GiB
+  // Q2.5-FITQ AND 44 GiB Q3-MTP stay 1 CB even under macOS file-cache pressure; 33.12 GiB on 48 GB
+  // -> Ultra-26G stays 1 CB while 35 GiB Q2.5 cleanly stages for Issue #37!).
+  const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws_hw) * 0.92);
   const std::uint64_t stream_budget = static_cast<std::uint64_t>(double(ws) * 0.72);
   const std::uint64_t stage_budget = static_cast<std::uint64_t>(double(ws) * 0.55);
   const std::uint32_t n_blocks = static_cast<std::uint32_t>(dense_block_bufs.size());
@@ -699,8 +702,10 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
       // scratch + KV under recommendedMaxWorkingSetSize) resident across CB transitions.
       if (stages.size() == 1u) {
         const std::uint64_t ws_lim = OxilContext::instance().caps().recommended_working_set_bytes;
-        const std::uint64_t kv_scratch_reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
-        const std::uint64_t pin_budget = (ws_lim > kv_scratch_reserve) ? (ws_lim - kv_scratch_reserve) : ws_lim;
+        const std::uint64_t ws_cap = (ws_lim > (2ULL << 30)) ? (ws_lim - (2ULL << 30)) : ws_lim;
+        const std::uint64_t avail = OxilContext::avail_ram_bytes();
+        const std::uint64_t os_headroom = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : 0ULL;
+        const std::uint64_t pin_budget = (avail > 0ULL) ? std::min(ws_cap, os_headroom) : ws_cap;
         const std::uint64_t st0_sz =
             stages[0].res_set ? static_cast<std::uint64_t>(stages[0].res_set.allocatedSize) : 0ULL;
         if (stages[0].res_set && !stage0_res_requested && st0_sz <= pin_budget) {
@@ -721,7 +726,8 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
       weights_res_dirty = false;
     }
     // Tier 2: shared engine scratch / logits / argmax / uniform ring
-    if (engine_res_dirty || !scratch_res_set) {
+    const std::uint64_t stream_res_gen = s.residency_gen();
+    if (engine_res_dirty || !scratch_res_set || stream_res_gen != last_stream_res_gen) {
       if (!scratch_res_set) {
         MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
         desc.label = @"oxil.m5.scratch";
@@ -737,6 +743,7 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
         [scratch_res_set requestResidency];
         scratch_res_requested = true;
       }
+      last_stream_res_gen = stream_res_gen;
       engine_res_dirty = false;
     }
     // Tier 3: <= 8 slot residency buckets (max 10 sets total per CB even at B=32!)

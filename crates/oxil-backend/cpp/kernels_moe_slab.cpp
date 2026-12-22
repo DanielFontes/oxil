@@ -226,7 +226,7 @@ const std::string kMoeSlabGuBigSrc = R"(
   const uint tid = sg * 32u + lane;
   const uint pair_base = tg_y * 16u;
 
-  threadgroup OxilMmaT x_s[8 * X_STRIDE];
+  alignas(16) threadgroup OxilMmaT x_s[8 * X_STRIDE];
   alignas(16) threadgroup OxilMmaT w_s[4 * 8 * W_STRIDE];
   threadgroup uint tg_toks[8];
   if (tid < count) tg_toks[tid] = is_shared ? tid : slot_info[(start + tid) * 2u];
@@ -454,7 +454,7 @@ const std::string kMoeSlabDnBigSrc = R"(
   const uint tid = sg * 32u + lane;
   const uint h_base = tg_y * 32u;
 
-  threadgroup OxilMmaT x_s[8 * X_STRIDE];
+  alignas(16) threadgroup OxilMmaT x_s[8 * X_STRIDE];
   alignas(16) threadgroup OxilMmaT w_s[4 * 8 * W_STRIDE];
   threadgroup uint tg_dst_slot[8];
   threadgroup float tg_w[8];
@@ -703,7 +703,12 @@ std::unique_ptr<MlxArray> op_moe_grouped_l8(
     throw std::invalid_argument("op_moe_grouped_l8 unsupported geometry or dtype");
   }
 
-  bool use_bf16_mma = (dt == mx::bfloat16 && direct_has_metal32_bfloat());
+  // Keep 11-bit `simdgroup_half8x8` when either routed or shared weights are >=6-bit so Q6/Q8
+  // precision is never truncated to 7-bit `bfloat` on Apple9/10.
+  const bool use_bf16_gu =
+      (dt == mx::bfloat16 && bits_r <= 5 && bits_s <= 5 && direct_has_metal32_bfloat());
+  const bool use_bf16_dn =
+      (dt == mx::bfloat16 && bits_rd <= 5 && bits_sd <= 5 && direct_has_metal32_bfloat());
   mx::array l_arr(static_cast<std::int32_t>(l_seq), mx::int32);
   mx::array xc = mx::contiguous(x.inner);
   mx::array rlc_raw = router_logits.inner.dtype() == dt
@@ -742,7 +747,7 @@ std::unique_ptr<MlxArray> op_moe_grouped_l8(
       {{"T", dt}, {"K", h}, {"NI", ni}, {"BITS_R", bits_r}, {"GS_R", gs_r}},
       std::nullopt, false, {});
 
-  const auto& k_gu_bg = use_bf16_mma ? k_gu_bg_bf16 : k_gu_bg_f16;
+  const auto& k_gu_bg = use_bf16_gu ? k_gu_bg_bf16 : k_gu_bg_f16;
   auto l2_bg = k_gu_bg(
       {xc, rgu_w1, rgu_s1, rgu_b1, sgu_w.inner, sgu_s.inner, sgu_b.inner, l1.at(1), l1.at(2)},
       {mx::Shape{64 + l_seq, ni}}, {dt},
@@ -759,7 +764,7 @@ std::unique_ptr<MlxArray> op_moe_grouped_l8(
        {"BITS_RD", bits_rd}, {"GS_RD", gs_rd}},
       std::nullopt, false, {});
 
-  const auto& k_dn_bg = use_bf16_mma ? k_dn_bg_bf16 : k_dn_bg_f16;
+  const auto& k_dn_bg = use_bf16_dn ? k_dn_bg_bf16 : k_dn_bg_f16;
   auto l3_bg = k_dn_bg(
       {l2_bg.at(0), rdn_w1, rdn_s1, rdn_b1, sdn_w.inner, sdn_s.inner, sdn_b.inner,
        l1.at(5), l1.at(1), l1.at(2), l1.at(3)},

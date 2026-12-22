@@ -30,6 +30,9 @@ const CODE_FENCE_ID: u32 = 71_093;
 const SPACE_CODE_FENCE_ID: u32 = 52_451;
 /// Consecutive `DFlash2` steps evaluated outside code blocks before dropping down to `MTP`.
 const DFLASH_EVAL_WINDOW: usize = 6;
+/// Evaluation window for long-context (`> 2048` tok) non-code prose: kept at 6 steps so
+/// transient 1-2 step variance never ejects DFlash2 into a slow fallback on 16K-500K prompts.
+const DFLASH_LONG_CTX_EVAL_WINDOW: usize = 6;
 /// Wider evaluation window inside fenced code blocks so one hard line never ejects `DFlash2`.
 const DFLASH_CODE_EVAL_WINDOW: usize = 8;
 /// Wider evaluation window under stochastic sampling (`temperature > 0.0`) or `<think>` traces.
@@ -46,6 +49,18 @@ pub(super) const MAX_DEFERRED_MTP_TOKENS: usize = 1_024;
 pub(super) const MAX_DEFERRED_DFLASH_TOKENS: usize = 512;
 /// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (Direct Metal `~27ms / ~20ms`).
 const DEFAULT_STEP_TIME_RATIO: f64 = 1.35;
+/// Chip-aware long-context (`> 2048` tok sparse QSA) priors for `(DFlash2/MTP, DFlash2/L1)` step
+/// latency so Apple9/Apple10+ NAX never over-penalizes DFlash2 at 18K+ context!
+fn long_ctx_step_ratios() -> (f64, f64) {
+    let caps = oxil_backend::oxil_metal::probe_caps();
+    if caps.has_metal4_nax {
+        (1.18, 1.48)
+    } else if caps.has_metal32_bfloat {
+        (1.25, 1.58)
+    } else {
+        (1.35, 1.75)
+    }
+}
 /// Relative margin below `MTP` expected tok/s before switching `DFlash2 -> MTP` (prose / code).
 const SWITCH_TO_MTP_RATIO: f64 = 0.88;
 const SWITCH_TO_MTP_CODE_RATIO: f64 = 0.78;
@@ -66,6 +81,7 @@ pub(super) enum ActiveDrafter {
 pub(super) struct AdaptivePolicy {
     pub(super) active: ActiveDrafter,
     stochastic: bool,
+    long_ctx: bool,
     in_tool_call: bool,
     in_code_fence: bool,
     in_think: bool,
@@ -83,24 +99,45 @@ pub(super) struct AdaptivePolicy {
 }
 
 impl AdaptivePolicy {
-    pub(super) fn new(first_tok: TokenId, _prompt_len: usize, stochastic: bool) -> Self {
+    pub(super) fn new(first_tok: TokenId, prompt_len: usize, stochastic: bool) -> Self {
         let mtp_ema_al = if stochastic { 1.70 } else { 1.85 };
+        let long_ctx = prompt_len > 2_048;
+        let default_ratio = if long_ctx {
+            long_ctx_step_ratios().0
+        } else {
+            DEFAULT_STEP_TIME_RATIO
+        };
         Self::with_fallback(
             first_tok,
             stochastic,
+            long_ctx,
             mtp_ema_al,
-            DEFAULT_STEP_TIME_RATIO,
+            default_ratio,
             (1.10, 3.00),
         )
     }
 
-    pub(super) fn new_l1_fallback(first_tok: TokenId, stochastic: bool) -> Self {
-        Self::with_fallback(first_tok, stochastic, 1.0, 1.85, (1.25, 3.0))
+    pub(super) fn new_l1_fallback(first_tok: TokenId, prompt_len: usize, stochastic: bool) -> Self {
+        let long_ctx = prompt_len > 2_048;
+        let default_ratio = if long_ctx {
+            long_ctx_step_ratios().1
+        } else {
+            1.85
+        };
+        Self::with_fallback(
+            first_tok,
+            stochastic,
+            long_ctx,
+            1.0,
+            default_ratio,
+            (1.25, 3.0),
+        )
     }
 
     fn with_fallback(
         first_tok: TokenId,
         stochastic: bool,
+        long_ctx: bool,
         fallback_al: f64,
         default_step_ratio: f64,
         ratio_bounds: (f64, f64),
@@ -118,6 +155,7 @@ impl AdaptivePolicy {
                 ActiveDrafter::DFlash
             },
             stochastic,
+            long_ctx,
             in_tool_call,
             in_code_fence,
             in_think,
@@ -204,9 +242,12 @@ impl AdaptivePolicy {
         self.df_win_secs += step_secs;
         // Treat fenced code, long `<tool_call>` bodies, and `<think>` reasoning traces with wider
         // tolerance so brief high-entropy steps never prematurely eject `DFlash2` to `MTP` (`k=1`).
+        // Also require a 2-window streak at long context (`> 2048` tok) so short 20-token hot turns
+        // never pay the 28 ms `mtp_state.ensure_synced()` cliff mid-sentence.
         let code_like = self.in_code_fence || self.in_tool_call || self.in_think;
-        let require_streak = self.stochastic || (self.in_think && !self.in_tool_call);
-        let (eval_win, ratio) = if require_streak {
+        let wide_win = self.stochastic || (self.in_think && !self.in_tool_call);
+        let require_streak = wide_win || self.long_ctx;
+        let (eval_win, ratio) = if wide_win {
             (
                 DFLASH_STOCHASTIC_EVAL_WINDOW,
                 if code_like {
@@ -217,6 +258,8 @@ impl AdaptivePolicy {
             )
         } else if code_like {
             (DFLASH_CODE_EVAL_WINDOW, SWITCH_TO_MTP_CODE_RATIO)
+        } else if self.long_ctx {
+            (DFLASH_LONG_CTX_EVAL_WINDOW, SWITCH_TO_MTP_RATIO)
         } else {
             (DFLASH_EVAL_WINDOW, SWITCH_TO_MTP_RATIO)
         };
@@ -519,7 +562,7 @@ mod tests {
         assert_eq!(p.active, ActiveDrafter::Mtp);
         assert!(p.observe_mtp(&[TokenId(THINK_CLOSE_ID), TokenId(42)], 0.026));
         assert_eq!(p.active, ActiveDrafter::DFlash);
-        for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
+        for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(5), TokenId(6)], 0.055));
@@ -530,8 +573,8 @@ mod tests {
     fn adaptive_policy_backs_off_on_prose_and_triggers_on_open_code_fence() {
         let mut p = AdaptivePolicy::new(TokenId(42), 60_000, false);
         assert_eq!(p.active, ActiveDrafter::DFlash);
-        // Fail initial cold DFlash2 window (before MTP latency measured): stay at min interval 24.
-        for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
+        // Fail initial cold DFlash2 2-window streak (before MTP latency measured): stay at min interval 24.
+        for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(3), TokenId(4)], 0.055));
@@ -545,8 +588,8 @@ mod tests {
         assert!(p.observe_mtp(&[TokenId(10), TokenId(11)], 0.028));
         assert_eq!(p.active, ActiveDrafter::DFlash);
 
-        // Fail re-probe immediately once MTP has been measured -> backs off 24 -> 48 (capped).
-        for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
+        // Fail re-probe (2 consecutive windows) once MTP has been measured -> backs off 24 -> 48 (capped).
+        for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(3), TokenId(4)], 0.055));
@@ -599,13 +642,21 @@ mod tests {
         }
         assert_eq!(slow.active, ActiveDrafter::DFlash);
 
-        // 2x faster chip (e.g. M3 Ultra): low-AL prose (2.0 tok/step) still drops to MTP despite 77 tok/s.
+        // 2x faster chip (e.g. M3 Ultra): low-AL prose (2.0 tok/step) drops cleanly after 2 windows at 16K context.
         let mut fast = AdaptivePolicy::new(TokenId(42), 16_000, false);
-        for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
+        for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
             assert!(!fast.observe_dflash(&[TokenId(1), TokenId(2)], 0.026));
         }
         assert!(fast.observe_dflash(&[TokenId(1), TokenId(2)], 0.026));
         assert_eq!(fast.active, ActiveDrafter::Mtp);
+
+        // Long-context L=1 fallback (no MTP) ejects AL=1.17 prose cleanly after 2 long-ctx windows.
+        let mut l1_long = AdaptivePolicy::new_l1_fallback(TokenId(42), 18_000, false);
+        for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
+            assert!(!l1_long.observe_dflash(&[TokenId(1)], 0.040));
+        }
+        assert!(l1_long.observe_dflash(&[TokenId(1)], 0.040));
+        assert_eq!(l1_long.active, ActiveDrafter::Mtp);
     }
 
     #[test]
@@ -616,9 +667,9 @@ mod tests {
         }
         assert_eq!(p.active, ActiveDrafter::DFlash);
         assert!(p.in_tool_call);
-        // Inside a long `write()`/`edit()` tool-call body, DFlash2 must use the wider code window
-        // (8 steps, ratio 0.78) rather than ejecting at prose window (6 steps).
-        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+        // Inside a long `write()`/`edit()` tool-call body at 24K, DFlash2 uses the wider code window
+        // (8 steps, 2-window long-ctx streak) rather than ejecting prematurely.
+        for _ in 0..(2 * DFLASH_CODE_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert_eq!(p.active, ActiveDrafter::DFlash);
@@ -631,9 +682,9 @@ mod tests {
         let mut p = AdaptivePolicy::new(TokenId(CODE_FENCE_ID), 12_000, false);
         assert_eq!(p.active, ActiveDrafter::DFlash);
         assert!(p.in_code_fence);
-        // Cold code-fence threshold is `1.85 * 1.35 * 0.78 = 1.948`, so AL=1.0 drops after 8 steps
-        // and schedules a fast 12-step MTP re-probe instead of prose's 24 steps.
-        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+        // Cold code-fence threshold is `1.85 * 1.35 * 0.78 = 1.948`, so AL=1.0 drops after 2
+        // consecutive 8-step long-ctx windows and schedules a fast 12-step MTP re-probe.
+        for _ in 0..(2 * DFLASH_CODE_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(1)], 0.055));
@@ -646,7 +697,7 @@ mod tests {
         assert_eq!(p.active, ActiveDrafter::DFlash);
         // Failed re-probe inside fenced code backs off `12 -> 24 -> 48` so truly random fenced
         // payloads (e.g. base64/keys) stop thrashing while hard code recovers fast on first drop.
-        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+        for _ in 0..(2 * DFLASH_CODE_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(1)], 0.055));
@@ -655,7 +706,7 @@ mod tests {
             let _ = p.observe_mtp(&[TokenId(10), TokenId(11)], 0.026);
         }
         assert_eq!(p.active, ActiveDrafter::DFlash);
-        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+        for _ in 0..(2 * DFLASH_CODE_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(1)], 0.055));

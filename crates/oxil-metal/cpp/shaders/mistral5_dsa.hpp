@@ -35,7 +35,7 @@ struct M5DsaParams {
 
 // Encode FP32 value to exact OCP FP8 E4M3fn byte (RTNE, clamped to [-448, 448]).
 inline uint8_t m5_f32_to_fp8_e4m3(float v) {
-  if (!metal::isfinite(v)) return 0u;
+  if ((as_type<uint>(v) & 0x7F800000u) == 0x7F800000u) return 0u;
   v = metal::clamp(v, -448.0f, 448.0f);
   const uint bits = as_type<uint>(v);
   const uint sign = (bits >> 24u) & 0x80u;
@@ -59,7 +59,8 @@ inline uint8_t m5_f32_to_fp8_e4m3(float v) {
 }
 
 inline float m5_ue8m0_ceil_scale(float amax, float floor_val) {
-  const float a = metal::isfinite(amax) ? metal::max(amax, floor_val) : floor_val;
+  const float a = ((as_type<uint>(amax) & 0x7F800000u) != 0x7F800000u)
+      ? metal::max(amax, floor_val) : floor_val;
   const float sc = metal::min(a * (1.0f / 448.0f), as_type<float>(0x7F000000u));
   const uint bits = metal::min((as_type<uint>(sc) + 0x7FFFFFu) & 0x7F800000u, 0x7F000000u);
   return as_type<float>(bits);

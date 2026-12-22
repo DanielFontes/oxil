@@ -345,7 +345,10 @@ DFlashStepOut oxil_metal_dflash_step(
     const std::uint32_t NQ = plan.num_heads;
     const std::uint32_t NKV = plan.num_kv_heads;
     const std::uint32_t R = plan.selector_rank;
-    const std::uint32_t V_sub = (vocab_sub_n > 0u) ? vocab_sub_n : plan.vocab_size;
+    const bool narrow_ok = !(plan.lm_head.kind == 0u && plan.lm_head.bits == 0u);
+    const std::uint32_t V_sub = (narrow_ok && vocab_sub_n > 0u) ? vocab_sub_n : plan.vocab_size;
+    const std::uint32_t eff_vocab_prefix = narrow_ok ? vocab_prefix : 0u;
+    const std::uint32_t eff_vocab_tail = narrow_ok ? vocab_tail_start : 0u;
     const float neg_log2_step = static_cast<float>(-std::log2(static_cast<double>(plan.rope_theta)) / 64.0);
     const float attn_scale = 1.0f / std::sqrt(128.0f);
 
@@ -673,13 +676,13 @@ DFlashStepOut oxil_metal_dflash_step(
     if (plan.sel_hidden_proj.kind >= 2u) stream.barrier();
     encode_linear(
         stream, arena, plan.lm_head, proposal_hs, logits, S,
-        V_sub, vocab_prefix, vocab_tail_start,
+        V_sub, eff_vocab_prefix, eff_vocab_tail,
         prescale_prop ? &x_mma_big : nullptr, prescale_prop ? &x_unscale : nullptr,
         false, &fitq_x_rot, &fitq_partial);
     stream.barrier();
 
     SelectParams sp{
-        S, V_sub, R, anchor_id, vocab_prefix, vocab_tail_start,
+        S, V_sub, R, anchor_id, eff_vocab_prefix, eff_vocab_tail,
         plan.output_multiplier, plan.softcap, nf16 ? 1u : 0u, 0u};
     stream.set_pipeline(get_df_pso("oxil_dflash_topk16_s1"));
     stream.set_buffer(logits, 0);

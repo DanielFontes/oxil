@@ -11,7 +11,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_backend::ByteBudget;
 use oxil_engine::{
-    EngineError, InferenceEngine, MemoryGuard, MemoryPressureLevel, current_phys_footprint,
+    EngineError, InferenceEngine, MemoryGuard, MemoryPressureLevel, current_disk_read_bytes,
+    current_phys_footprint,
 };
 use oxil_models::{
     KvQuantMode, ModelArchitecture, ModelConfig, ReasoningEffort, ResolvedVisionMode,
@@ -160,6 +161,8 @@ pub struct HealthResponse {
     pub phys_footprint_bytes: u64,
     /// Active Metal GPU memory in bytes.
     pub gpu_active_bytes: u64,
+    /// Cumulative process disk read bytes (`ri_diskio_bytesread`, detects silent `mmap` thrashing).
+    pub disk_read_bytes: u64,
     /// Current memory pressure state.
     pub memory_pressure: &'static str,
 }
@@ -350,6 +353,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         max_context_tokens,
         phys_footprint_bytes: phys.as_bytes(),
         gpu_active_bytes: gpu.as_bytes(),
+        disk_read_bytes: current_disk_read_bytes(),
         memory_pressure: pressure_label,
     })
 }
@@ -453,6 +457,7 @@ mod tests {
                 max_context_tokens: expected.map(|_| 262_144),
                 phys_footprint_bytes: 0,
                 gpu_active_bytes: 0,
+                disk_read_bytes: 0,
                 memory_pressure: "normal",
             };
             let v = serde_json::to_value(&resp)?;

@@ -292,7 +292,7 @@ kernel void oxil_m5_bf16_gemm_m8(
       const uint gk = kb + c;
       threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&smem.ab.Bs[r][c]);
       if (gn < p.N && (gk + 3u) < p.K) {
-        const ushort4 v = *reinterpret_cast<const device ushort4*>(w + size_t(gn) * size_t(p.K) + size_t(gk));
+        const ushort4 v = m5_ld_ushort4_safe(w + size_t(gn) * size_t(p.K) + size_t(gk));
         *dst = half4(
             metal::clamp(m5_bf16_ld(v.x), -65504.0f, 65504.0f),
             metal::clamp(m5_bf16_ld(v.y), -65504.0f, 65504.0f),
@@ -385,21 +385,24 @@ kernel void oxil_m5_fp8_gemm_m8(
         *dst = half4(0.0h);
       }
     }
-    for (uint idx = tid; idx < (BN * (BK >> 3u)); idx += 128u) {
-      const uint r = idx >> 3u;
-      const uint c = (idx & 7u) << 3u;
+    // 256 coalesced uint4 loads (16 FP8 weights/load) for B [64, 64] -> only 2 iters/thread!
+    for (uint idx = tid; idx < (BN * (BK >> 4u)); idx += 128u) {
+      const uint r = idx >> 2u;
+      const uint c = (idx & 3u) << 4u;
       const uint gn = n0 + r;
       const uint gk = kb + c;
       threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&smem.ab.Bs[r][c]);
-      if (gn < p.N && (gk + 7u) < p.K) {
+      if (gn < p.N && (gk + 15u) < p.K) {
         const uint blk = gk >> 5u;
-        const half sc = half(m5_ue8m0(scales[size_t(gn) * size_t(n_blocks) + size_t(blk)]));
-        const uint2 q = *reinterpret_cast<const device uint2*>(w + size_t(gn) * size_t(p.K) + size_t(gk));
-        dst[0] = m5_fp8_e4m3_h4(as_type<uchar4>(q.x)) * sc;
-        dst[1] = m5_fp8_e4m3_h4(as_type<uchar4>(q.y)) * sc;
+        const float sc = m5_ue8m0(scales[size_t(gn) * size_t(n_blocks) + size_t(blk)]);
+        const uint4 q = m5_ld_uint4_safe(w + size_t(gn) * size_t(p.K) + size_t(gk));
+        dst[0] = half4(metal::clamp(float4(m5_fp8_e4m3_h4(as_type<uchar4>(q.x))) * sc, -65504.0f, 65504.0f));
+        dst[1] = half4(metal::clamp(float4(m5_fp8_e4m3_h4(as_type<uchar4>(q.y))) * sc, -65504.0f, 65504.0f));
+        dst[2] = half4(metal::clamp(float4(m5_fp8_e4m3_h4(as_type<uchar4>(q.z))) * sc, -65504.0f, 65504.0f));
+        dst[3] = half4(metal::clamp(float4(m5_fp8_e4m3_h4(as_type<uchar4>(q.w))) * sc, -65504.0f, 65504.0f));
       } else {
-        dst[0] = half4(0.0h);
-        dst[1] = half4(0.0h);
+        dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+        dst[2] = half4(0.0h); dst[3] = half4(0.0h);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

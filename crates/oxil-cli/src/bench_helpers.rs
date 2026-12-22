@@ -182,9 +182,15 @@ pub(crate) fn format_swap_warning(
     dual_drafters: bool,
 ) -> String {
     if ple_offload == "n/a" {
-        format!(
-            "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or use a smaller quant (e.g. `mistral5-q3`) for peak numbers."
-        )
+        if ram_gb > 0 && ram_gb <= 48 {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or use a smaller model (e.g. `swift-qwen4`) for peak numbers on {ram_gb} GB Macs."
+            )
+        } else {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or use a smaller quant (e.g. `mistral5-q2.5`) for peak numbers."
+            )
+        }
     } else if ple_offload == "mmap" {
         if ram_gb > 0 && ram_gb <= 28 && dual_drafters {
             format!(
@@ -200,6 +206,12 @@ pub(crate) fn format_swap_warning(
             "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
         )
     }
+}
+
+pub(crate) fn format_disk_thrash_warning(disk_read_delta_mb: f64) -> String {
+    format!(
+        "server re-read +{disk_read_delta_mb:.0} MB from disk during this benchmark (silent mmap weight page-cache thrashing even if swap=0 MB). Close heavy apps, pass `--no-dflash`, or use a smaller quant."
+    )
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -312,7 +324,7 @@ pub(crate) fn collect_bench_warnings(
             );
         }
     } else if is_univ {
-        if h.is_glimmer() && !h.dflash_loaded {
+        if h.is_glimmer() && !h.dflash_loaded && (ram_gb == 0 || ram_gb >= 32) {
             warnings.push(
                 "Muse Glimmer DFlash2 is NOT loaded (~3-4x faster decode with L=16). Fix: `oxil models pull glimmer-dflash2 && oxil restart`"
                     .to_owned(),
@@ -358,8 +370,17 @@ pub(crate) fn collect_bench_warnings(
         && !p.eq_ignore_ascii_case("ok")
         && !p.eq_ignore_ascii_case("normal")
     {
+        let on_q25 = h.loaded_model.as_deref().is_some_and(|m| {
+            m.to_ascii_lowercase().contains("q2.5") || m.to_ascii_lowercase().contains("fitq")
+        });
         let hint = if is_m5 {
-            "close heavy apps or switch to `mistral5-q3`"
+            if (ram_gb > 0 && ram_gb <= 48) || on_q25 {
+                "close heavy apps (browsers/IDEs) or switch to `swift-qwen4` for headroom"
+            } else {
+                "close heavy apps or switch to `mistral5-q2.5`"
+            }
+        } else if is_univ {
+            "close heavy apps or run `oxil config set no_dflash true && oxil restart` / use a smaller model"
         } else {
             "close heavy apps or run `oxil config set ple_offload mmap && oxil restart`"
         };

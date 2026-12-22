@@ -362,6 +362,14 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let req_id = next_request_id();
     let msg_id = format!("msg_oxil_m5_{}", req_id.0);
     let prepared = prepare_m5_prompt(&state, &messages, &tools, effort).await?;
+    let max_tokens = max_tokens.min(
+        state
+            .model
+            .config
+            .max_position_embeddings
+            .saturating_sub(prepared.prompt_ids.len())
+            .max(1),
+    );
 
     let (tx, rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();

@@ -51,6 +51,12 @@ pub struct HealthInfo {
     /// Active Metal GPU memory in bytes.
     #[serde(default)]
     pub gpu_active_bytes: u64,
+    /// Cumulative process disk read bytes (`ri_diskio_bytesread`) when exposed by `/health`.
+    #[serde(default)]
+    pub disk_read_bytes: u64,
+    /// Memory-mapped weight shard bytes when exposed by `/health`.
+    #[serde(default)]
+    pub mapped_weight_bytes: u64,
     /// Live KV cache footprint in bytes when exposed by `/health`.
     #[serde(default)]
     pub kv_cache_bytes: u64,
@@ -74,11 +80,16 @@ impl HealthInfo {
     pub fn is_universal(&self) -> bool {
         self.architecture.as_deref().is_some_and(|a| {
             let l = a.to_ascii_lowercase();
+            if l.contains("mistral5") || l.contains("nemochonk") {
+                return false;
+            }
             l.contains("muse_glimmer")
                 || l.contains("universal")
                 || l.contains("glimmer")
                 || l.contains("llama")
                 || l.contains("qwen3")
+                || l.contains("qwen2")
+                || l.contains("mistral")
                 || l.contains("gemma")
         })
     }

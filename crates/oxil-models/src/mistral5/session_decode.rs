@@ -5,7 +5,8 @@ use std::time::Instant;
 use crate::ModelError;
 use crate::mistral5::hot_pool::{M5HotSlot, Mistral5SessionManager, metal_err};
 use crate::mistral5::{
-    Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits, verify_sampled_draft,
+    M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits,
+    verify_sampled_draft,
 };
 
 pub(crate) enum DecodeSlotResult {
@@ -16,6 +17,7 @@ pub(crate) enum DecodeSlotResult {
     Yielded {
         next_input_token: u32,
         rng: SplitMix64,
+        think_guard: M5ThinkBudgetGuard,
         generated_count: usize,
         stats: Mistral5DecodeStats,
     },
@@ -57,11 +59,23 @@ impl Mistral5SessionManager {
         }
 
         let eos = self.model.tokenizer.eos_id().0;
+        let think_open = self
+            .model
+            .tokenizer
+            .special_id("[THINK]")
+            .map_or(34, |t| t.0);
+        let think_close = self
+            .model
+            .tokenizer
+            .special_id("[/THINK]")
+            .map_or(35, |t| t.0);
+        let mut think_guard = M5ThinkBudgetGuard::new(think_open, think_close, eos, max_tokens);
         let mut cur_tok = if need_logits {
             sample_from_logits(first_logits, sample, &mut rng)
         } else {
             first_argmax
         };
+        cur_tok = think_guard.filter_and_observe(cur_tok, 0);
 
         let t_dec = Instant::now();
         generated.push(cur_tok);
@@ -78,6 +92,7 @@ impl Mistral5SessionManager {
             return Ok(DecodeSlotResult::Yielded {
                 next_input_token: cur_tok,
                 rng,
+                think_guard,
                 generated_count: generated.len(),
                 stats,
             });
@@ -112,11 +127,14 @@ impl Mistral5SessionManager {
                 stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
                 stats.verify_steps += 1;
 
-                let next_tok = if need_logits {
-                    sample_from_logits(&logits_buf, sample, &mut rng)
-                } else {
-                    out.argmax_tokens.first().copied().unwrap_or(eos)
-                };
+                let next_tok = think_guard.filter_and_observe(
+                    if need_logits {
+                        sample_from_logits(&logits_buf, sample, &mut rng)
+                    } else {
+                        out.argmax_tokens.first().copied().unwrap_or(eos)
+                    },
+                    generated.len(),
+                );
                 generated.push(next_tok);
                 stats.completion_tokens = generated.len();
                 if next_tok == eos || !on_token(next_tok) {
@@ -128,6 +146,7 @@ impl Mistral5SessionManager {
                     return Ok(DecodeSlotResult::Yielded {
                         next_input_token: cur_tok,
                         rng,
+                        think_guard,
                         generated_count: generated.len(),
                         stats,
                     });
@@ -193,12 +212,18 @@ impl Mistral5SessionManager {
             let mut matched_all = true;
 
             for (i, &cand) in drafts.iter().enumerate() {
+                if let Some(close_tok) = think_guard.force_close_if_needed(cand, generated.len()) {
+                    next_tok = close_tok;
+                    matched_all = false;
+                    break;
+                }
                 if need_logits {
                     let row = &verify_logits[i * v..(i + 1) * v];
                     match verify_sampled_draft(row, cand, sample, &mut rng) {
                         Ok(()) => {
                             stats.draft_accepted += 1;
                             accepted_in_verify += 1;
+                            think_guard.observe(cand);
                             generated.push(cand);
                             if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
                                 stopped = true;
@@ -217,6 +242,7 @@ impl Mistral5SessionManager {
                     if tgt == cand {
                         stats.draft_accepted += 1;
                         accepted_in_verify += 1;
+                        think_guard.observe(cand);
                         generated.push(cand);
                         if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
                             stopped = true;
@@ -252,6 +278,7 @@ impl Mistral5SessionManager {
                 break;
             }
 
+            next_tok = think_guard.filter_and_observe(next_tok, generated.len());
             generated.push(next_tok);
             stats.completion_tokens = generated.len();
             let stop_after_next =
@@ -286,6 +313,7 @@ impl Mistral5SessionManager {
                 return Ok(DecodeSlotResult::Yielded {
                     next_input_token: cur_tok,
                     rng,
+                    think_guard,
                     generated_count: generated.len(),
                     stats,
                 });

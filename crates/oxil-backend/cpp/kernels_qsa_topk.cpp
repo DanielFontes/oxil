@@ -250,7 +250,7 @@ const std::string kQsaScoreBlocksMmaL8Src = R"(
 // Kernel 2: 11-bit (2048-bin) 2-pass SRAM radix top-K (2x less DRAM than 4-pass!), with automatic
 // exact 3-pass fallback if >2048 scores fall into the threshold bin. Emits strictly ascending int32.
 const std::string kQsaSelectTopkSrc = R"(
-  constexpr uint TG = 1024;
+  constexpr uint TG = 512;
   const uint q_idx = threadgroup_position_in_grid.y;
   const uint tid = thread_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
@@ -287,7 +287,8 @@ const std::string kQsaSelectTopkSrc = R"(
 
     for (uint e = tid; e < complete; e += TG) {
       float sc = row_s[e];
-      uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      const uint sb = as_type<uint>(sc);
+      uint k = ((sb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
       if (k != 0u) {
         atomic_fetch_add_explicit(&hist2k[k >> 21u], 1u, memory_order_relaxed);
       }
@@ -324,7 +325,8 @@ const std::string kQsaSelectTopkSrc = R"(
       // Pass 2 (2nd and FINAL DRAM pass!): collect all strictly-above and threshold-bin items.
       for (uint e = tid; e < complete; e += TG) {
         float sc = row_s[e];
-        uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+        const uint sb = as_type<uint>(sc);
+        uint k = ((sb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
         if (k == 0u) continue;
         const uint b = k >> 21u;
         if (b > hi_bin) {
@@ -441,7 +443,8 @@ const std::string kQsaSelectTopkSrc = R"(
 
     for (uint e = tid; e < complete; e += TG) {
       float sc = row_s[e];
-      uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      const uint sb = as_type<uint>(sc);
+      uint k = ((sb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
       if (k != 0u && (k & mask) == pref) {
         atomic_fetch_add_explicit(&hist2k[(bank << 8u) | ((k >> shift) & 0xFFu)], 1u, memory_order_relaxed);
       }
@@ -490,7 +493,8 @@ const std::string kQsaSelectTopkSrc = R"(
     uint k = 0u;
     if (e < complete) {
       float sc = row_s[e];
-      k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : (metal::isnan(sc) ? 0xFFFFFFFFu : ((as_type<uint>(sc) << 1u) | 1u)));
+      const uint sb = as_type<uint>(sc);
+      k = ((sb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((sb << 1u) | 1u)));
     }
     const uint k24 = k & 0xFFFFFF00u;
     const bool is_gt = (e < complete) && (k != 0u) && (k24 > thresh);
@@ -500,9 +504,10 @@ const std::string kQsaSelectTopkSrc = R"(
     if (lane == 31) sg_cnt[sg] = t_local + uint(is_eq);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-      uint v = sg_cnt[lane];
-      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
-      if (lane == 31) shared_state[0] = sg_cnt[31] + v;
+      const uint v = (lane < 16u) ? sg_cnt[lane] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (lane < 16u) sg_cnt[lane] = ex;
+      if (lane == 15u) shared_state[0] = ex + v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint tie_rank = tie_base + sg_cnt[sg] + t_local;
@@ -513,9 +518,10 @@ const std::string kQsaSelectTopkSrc = R"(
     if (lane == 31) sg_cnt[sg] = p_local + uint(pick);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-      uint v = sg_cnt[lane];
-      sg_cnt[lane] = simd_prefix_exclusive_sum(v);
-      if (lane == 31) shared_state[1] = sg_cnt[31] + v;
+      const uint v = (lane < 16u) ? sg_cnt[lane] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (lane < 16u) sg_cnt[lane] = ex;
+      if (lane == 15u) shared_state[1] = ex + v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (pick) {
@@ -595,8 +601,8 @@ std::unique_ptr<MlxArray> op_qsa_select_topk_blocks(
       {scores_arr, sel_params},
       {mx::Shape{l_q, k_sel}},
       {mx::int32},
-      {1024, l_q, 1},
-      {1024, 1, 1},
+      {512, l_q, 1},
+      {512, 1, 1},
       {},
       std::nullopt, false, {});
   return std::make_unique<MlxArray>(std::move(sel.at(0)));

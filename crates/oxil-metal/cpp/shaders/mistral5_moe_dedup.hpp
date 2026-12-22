@@ -67,28 +67,50 @@ kernel void oxil_m5_moe_bucket_compact(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
     uint run = 0u;
-    uint n_act = 0u;
+    uint n_single = 0u;
+    uint n_multi = 0u;
     const bool pair_split = (p.T <= 15u && n_slots <= p.num_experts);
-    const uint max_c = (p.fitq_w2_splitk == 0u) ? 4u : 2u;
+    const uint max_c = 4u;
+    // Pass 1: emit `c == 1` single-slot experts FIRST into `[0 .. n_single)`.
     for (uint e = 0u; e < p.num_experts; ++e) {
       const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-      if (c > 0u) {
+      if (c == 1u) {
+        atomic_store_explicit(&cur[e], run, memory_order_relaxed);
+        active_eids[n_single] = e;
+        active_offsets[n_single] = run;
+        ++n_single;
+        run += 1u;
+      }
+    }
+    // Pass 2: emit `c >= 2` multi-slot experts into `[n_single .. n_act)` AND mirrored into
+    // `[512 .. 512 + n_multi)` / `active_offsets[576 .. 576 + n_multi]` for concurrent FITQ single||multi!
+    uint n_act = n_single;
+    for (uint e = 0u; e < p.num_experts; ++e) {
+      const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+      if (c >= 2u) {
         atomic_store_explicit(&cur[e], run, memory_order_relaxed);
         if (pair_split && c > max_c) {
           for (uint off = 0u; off < c; off += max_c) {
             active_eids[n_act] = e;
             active_offsets[n_act] = run + off;
             ++n_act;
+            active_eids[512u + n_multi] = e;
+            active_offsets[576u + n_multi] = run + off;
+            ++n_multi;
           }
         } else {
           active_eids[n_act] = e;
           active_offsets[n_act] = run;
           ++n_act;
+          active_eids[512u + n_multi] = e;
+          active_offsets[576u + n_multi] = run;
+          ++n_multi;
         }
         run += c;
       }
     }
     active_offsets[n_act] = run;
+    active_offsets[576u + n_multi] = run;
     // [0] off 0:  Q3/MXFP4 w1_dedup {ceil(inter/32), n_act, 1}
     ind_args[0] = (p.inter_dim + 31u) / 32u;
     ind_args[1] = n_act;
@@ -99,16 +121,37 @@ kernel void oxil_m5_moe_bucket_compact(
     ind_args[5] = n_act;
     ind_args[6] = 1u;
     ind_args[7] = 0u;
-    // [2] off 32: FITQ w1_dedup {inter/128, n_act, 1}
+    // [2] off 32: FITQ w1_all {inter/128, n_act, 1}
     ind_args[8]  = p.inter_dim / 128u;
     ind_args[9]  = n_act;
     ind_args[10] = 1u;
     ind_args[11] = 0u;
-    // [3] off 48: FITQ w2_splitk_dedup {latent/128, n_act, fitq_w2_splitk}
+    // [3] off 48: FITQ w2_all {latent/128, n_act, fitq_w2_splitk}
+    const uint w2_sk = (p.fitq_w2_splitk > 0u) ? p.fitq_w2_splitk : 1u;
     ind_args[12] = p.latent_dim / 128u;
     ind_args[13] = n_act;
-    ind_args[14] = (p.fitq_w2_splitk > 0u) ? p.fitq_w2_splitk : 1u;
+    ind_args[14] = w2_sk;
     ind_args[15] = 0u;
+    // [4] off 64: FITQ w1_single {inter/128, n_single, 1}
+    ind_args[16] = p.inter_dim / 128u;
+    ind_args[17] = n_single;
+    ind_args[18] = 1u;
+    ind_args[19] = 0u;
+    // [5] off 80: FITQ w1_multi {inter/128, n_multi, 1}
+    ind_args[20] = p.inter_dim / 128u;
+    ind_args[21] = n_multi;
+    ind_args[22] = 1u;
+    ind_args[23] = 0u;
+    // [6] off 96: FITQ w2_single {latent/128, n_single, w2_sk}
+    ind_args[24] = p.latent_dim / 128u;
+    ind_args[25] = n_single;
+    ind_args[26] = w2_sk;
+    ind_args[27] = 0u;
+    // [7] off 112: FITQ w2_multi {latent/128, n_multi, w2_sk}
+    ind_args[28] = p.latent_dim / 128u;
+    ind_args[29] = n_multi;
+    ind_args[30] = w2_sk;
+    ind_args[31] = 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < n_slots; i += 256u) {
@@ -122,67 +165,36 @@ kernel void oxil_m5_moe_bucket_compact(
 
 // Inline 28-reg Q3 dual-row dot32 for 1 OR 2 slots (zero float4 weight arrays, zero stack spill!).
 inline void m5_q3_dot32_pair_1or2(
-    const device uint* ua,
-    const device uint* ub,
-    const device ushort4* xp0,
-    const device ushort4* xp1,
-    bool has2,
+    const device uint* ua, const device uint* ub,
+    const device ushort4* xp0, const device ushort4* xp1, bool has2,
     float sc0, float bi0, float sc1, float bi1,
-    thread float& a0, thread float& b0,
-    thread float& a1, thread float& b1) {
+    thread float& a0, thread float& b0, thread float& a1, thread float& b1) {
   const uint a0w = ua[0], a1w = ua[1], a2w = ua[2];
   const uint b0w = ub[0], b1w = ub[1], b2w = ub[2];
-  const uint wa[4] = {
-      a0w,
-      (a0w >> 24u) | ((a1w & 0xFFFFu) << 8u),
-      (a1w >> 16u) | ((a2w & 0xFFu) << 16u),
-      a2w >> 8u,
-  };
-  const uint wb[4] = {
-      b0w,
-      (b0w >> 24u) | ((b1w & 0xFFFFu) << 8u),
-      (b1w >> 16u) | ((b2w & 0xFFu) << 16u),
-      b2w >> 8u,
-  };
-  float q0_0 = 0.0f, q1_0 = 0.0f, xs_0 = 0.0f;
-  float q0_1 = 0.0f, q1_1 = 0.0f, xs_1 = 0.0f;
+  const uint wa[4] = {a0w, (a0w >> 24u) | ((a1w & 0xFFFFu) << 8u), (a1w >> 16u) | ((a2w & 0xFFu) << 16u), a2w >> 8u};
+  const uint wb[4] = {b0w, (b0w >> 24u) | ((b1w & 0xFFFFu) << 8u), (b1w >> 16u) | ((b2w & 0xFFu) << 16u), b2w >> 8u};
+  float q0_0 = 0.0f, q1_0 = 0.0f, xs_0 = 0.0f, q0_1 = 0.0f, q1_1 = 0.0f, xs_1 = 0.0f;
 #pragma unroll
   for (uint j = 0u; j < 4u; ++j) {
-    const uint a_lo = wa[j], a_hi = a_lo >> 12u;
-    const uint b_lo = wb[j], b_hi = b_lo >> 12u;
-    {
-      const ushort4 u0 = xp0[j * 2u], u1 = xp0[j * 2u + 1u];
-      const float4 v0 = float4(m5_bf16_ld(u0.x), m5_bf16_ld(u0.y), m5_bf16_ld(u0.z), m5_bf16_ld(u0.w));
-      const float4 v1 = float4(m5_bf16_ld(u1.x), m5_bf16_ld(u1.y), m5_bf16_ld(u1.z), m5_bf16_ld(u1.w));
-      const float4 sv = v0 + v1;
-      xs_0 += (sv.x + sv.y) + (sv.z + sv.w);
-      const float x0 = v0.x, x1 = v0.y * (1.0f / 8.0f), x2 = v0.z * (1.0f / 64.0f), x3 = v0.w * (1.0f / 512.0f);
-      const float x4 = v1.x, x5 = v1.y * (1.0f / 8.0f), x6 = v1.z * (1.0f / 64.0f), x7 = v1.w * (1.0f / 512.0f);
-      q0_0 += fma(x0, float(a_lo & 0x007u), fma(x1, float(a_lo & 0x038u), fma(x2, float(a_lo & 0x1C0u), x3 * float(a_lo & 0xE00u))))
-            + fma(x4, float(a_hi & 0x007u), fma(x5, float(a_hi & 0x038u), fma(x6, float(a_hi & 0x1C0u), x7 * float(a_hi & 0xE00u))));
-      q1_0 += fma(x0, float(b_lo & 0x007u), fma(x1, float(b_lo & 0x038u), fma(x2, float(b_lo & 0x1C0u), x3 * float(b_lo & 0xE00u))))
-            + fma(x4, float(b_hi & 0x007u), fma(x5, float(b_hi & 0x038u), fma(x6, float(b_hi & 0x1C0u), x7 * float(b_hi & 0xE00u))));
+    const uint a_lo = wa[j], a_hi = a_lo >> 12u, b_lo = wb[j], b_hi = b_lo >> 12u;
+#define M5_Q3_P12(XP, Q0, Q1, XS) { \
+      const ushort4 u0 = (XP)[j * 2u], u1 = (XP)[j * 2u + 1u]; \
+      const float4 v0 = float4(m5_bf16_ld(u0.x), m5_bf16_ld(u0.y), m5_bf16_ld(u0.z), m5_bf16_ld(u0.w)); \
+      const float4 v1 = float4(m5_bf16_ld(u1.x), m5_bf16_ld(u1.y), m5_bf16_ld(u1.z), m5_bf16_ld(u1.w)); \
+      const float4 sv = v0 + v1; (XS) += (sv.x + sv.y) + (sv.z + sv.w); \
+      const float x0 = v0.x, x1 = v0.y * (1.0f / 8.0f), x2 = v0.z * (1.0f / 64.0f), x3 = v0.w * (1.0f / 512.0f); \
+      const float x4 = v1.x, x5 = v1.y * (1.0f / 8.0f), x6 = v1.z * (1.0f / 64.0f), x7 = v1.w * (1.0f / 512.0f); \
+      (Q0) += fma(x0, float(a_lo & 0x007u), fma(x1, float(a_lo & 0x038u), fma(x2, float(a_lo & 0x1C0u), x3 * float(a_lo & 0xE00u)))) \
+            + fma(x4, float(a_hi & 0x007u), fma(x5, float(a_hi & 0x038u), fma(x6, float(a_hi & 0x1C0u), x7 * float(a_hi & 0xE00u)))); \
+      (Q1) += fma(x0, float(b_lo & 0x007u), fma(x1, float(b_lo & 0x038u), fma(x2, float(b_lo & 0x1C0u), x3 * float(b_lo & 0xE00u)))) \
+            + fma(x4, float(b_hi & 0x007u), fma(x5, float(b_hi & 0x038u), fma(x6, float(b_hi & 0x1C0u), x7 * float(b_hi & 0xE00u)))); \
     }
-    if (has2) {
-      const ushort4 u0 = xp1[j * 2u], u1 = xp1[j * 2u + 1u];
-      const float4 v0 = float4(m5_bf16_ld(u0.x), m5_bf16_ld(u0.y), m5_bf16_ld(u0.z), m5_bf16_ld(u0.w));
-      const float4 v1 = float4(m5_bf16_ld(u1.x), m5_bf16_ld(u1.y), m5_bf16_ld(u1.z), m5_bf16_ld(u1.w));
-      const float4 sv = v0 + v1;
-      xs_1 += (sv.x + sv.y) + (sv.z + sv.w);
-      const float x0 = v0.x, x1 = v0.y * (1.0f / 8.0f), x2 = v0.z * (1.0f / 64.0f), x3 = v0.w * (1.0f / 512.0f);
-      const float x4 = v1.x, x5 = v1.y * (1.0f / 8.0f), x6 = v1.z * (1.0f / 64.0f), x7 = v1.w * (1.0f / 512.0f);
-      q0_1 += fma(x0, float(a_lo & 0x007u), fma(x1, float(a_lo & 0x038u), fma(x2, float(a_lo & 0x1C0u), x3 * float(a_lo & 0xE00u))))
-            + fma(x4, float(a_hi & 0x007u), fma(x5, float(a_hi & 0x038u), fma(x6, float(a_hi & 0x1C0u), x7 * float(a_hi & 0xE00u))));
-      q1_1 += fma(x0, float(b_lo & 0x007u), fma(x1, float(b_lo & 0x038u), fma(x2, float(b_lo & 0x1C0u), x3 * float(b_lo & 0xE00u))))
-            + fma(x4, float(b_hi & 0x007u), fma(x5, float(b_hi & 0x038u), fma(x6, float(b_hi & 0x1C0u), x7 * float(b_hi & 0xE00u))));
-    }
+    M5_Q3_P12(xp0, q0_0, q1_0, xs_0)
+    if (has2) M5_Q3_P12(xp1, q0_1, q1_1, xs_1)
+#undef M5_Q3_P12
   }
-  a0 = fma(sc0, q0_0, fma(bi0, xs_0, a0));
-  b0 = fma(sc1, q1_0, fma(bi1, xs_0, b0));
-  if (has2) {
-    a1 = fma(sc0, q0_1, fma(bi0, xs_1, a1));
-    b1 = fma(sc1, q1_1, fma(bi1, xs_1, b1));
-  }
+  a0 = fma(sc0, q0_0, fma(bi0, xs_0, a0)); b0 = fma(sc1, q1_0, fma(bi1, xs_0, b0));
+  if (has2) { a1 = fma(sc0, q0_1, fma(bi0, xs_1, a1)); b1 = fma(sc1, q1_1, fma(bi1, xs_1, b1)); }
 }
 
 // Inline 28-reg MXFP4 dual-row dot32 for 1 OR 2 slots!

@@ -97,6 +97,16 @@ kernel void oxil_m5_moe_bucket_slots(
     ind_args[5] = n_tiles;
     ind_args[6] = 1u;
     ind_args[7] = 0u;
+    // [2] off 32: FITQ NAX W1 {inter_dim / 128, n_tiles, 1}
+    ind_args[8]  = p.inter_dim / 128u;
+    ind_args[9]  = n_tiles;
+    ind_args[10] = 1u;
+    ind_args[11] = 0u;
+    // [3] off 48: FITQ NAX W2 {latent_dim / 128, n_tiles, 1}
+    ind_args[12] = p.latent_dim / 128u;
+    ind_args[13] = n_tiles;
+    ind_args[14] = 1u;
+    ind_args[15] = 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < n_slots; i += 256u) {

@@ -196,6 +196,7 @@ const std::string kQmmSmallBatchMmaSrc = R"(
   const uint total_out = uint(row_cfg[0]);
   const uint prefix_rows = uint(row_cfg[1]);
   const uint tail_start = uint(row_cfg[2]);
+  const int seq_l = row_cfg[3];
 
   const uint out_r0 = threadgroup_position_in_grid.y * 16u + sg * 2u;
   const uint out_r1 = out_r0 + 1u;
@@ -204,7 +205,7 @@ const std::string kQmmSmallBatchMmaSrc = R"(
   const uint src_r0 = oxil_map_narrow_row(out_r0, total_out, prefix_rows, tail_start);
   const uint src_r1 = oxil_map_narrow_row(out_r1, total_out, prefix_rows, tail_start);
 
-  threadgroup float x_s[SEQ_L * 8 * 33];
+  threadgroup float x_s[SEQ_CAP * 8 * 33];
 
   constexpr uint SCALE_SHIFT = (GS == 128) ? 4u : ((GS == 64) ? 3u : 2u);
   constexpr size_t ROW_IDX8 = size_t(K / 8);
@@ -225,37 +226,38 @@ const std::string kQmmSmallBatchMmaSrc = R"(
 
   for (int k0 = 0; k0 < K; k0 += 256) {
 #pragma unroll
-    for (int j = 0; j < SEQ_L; ++j) {
-      x_s[(j * 8 + int(dst_e)) * 33 + int(dst_lane)] =
-          float(x[size_t(j) * size_t(K) + size_t(k0) + size_t(tid)]);
+    for (int j = 0; j < SEQ_CAP; ++j) {
+      x_s[(j * 8 + int(dst_e)) * 33 + int(dst_lane)] = (j < seq_l)
+          ? float(x[size_t(j) * size_t(K) + size_t(k0) + size_t(tid)])
+          : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (has_r0) {
       float4 w0, w1;
       oxil_dequant_q8_f32<BITS>(wb, idx8_0, float(scales[g_idx_0]), float(biases[g_idx_0]), w0, w1);
-      if constexpr (SEQ_L > 0) oxil_dot8_tg(x_s + 0 * 264, lane, w0, w1, a0);
-      if constexpr (SEQ_L > 1) oxil_dot8_tg(x_s + 1 * 264, lane, w0, w1, a1);
-      if constexpr (SEQ_L > 2) oxil_dot8_tg(x_s + 2 * 264, lane, w0, w1, a2);
-      if constexpr (SEQ_L > 3) oxil_dot8_tg(x_s + 3 * 264, lane, w0, w1, a3);
-      if constexpr (SEQ_L > 4) oxil_dot8_tg(x_s + 4 * 264, lane, w0, w1, a4);
-      if constexpr (SEQ_L > 5) oxil_dot8_tg(x_s + 5 * 264, lane, w0, w1, a5);
-      if constexpr (SEQ_L > 6) oxil_dot8_tg(x_s + 6 * 264, lane, w0, w1, a6);
-      if constexpr (SEQ_L > 7) oxil_dot8_tg(x_s + 7 * 264, lane, w0, w1, a7);
+      if constexpr (SEQ_CAP > 0) oxil_dot8_tg(x_s + 0 * 264, lane, w0, w1, a0);
+      if constexpr (SEQ_CAP > 1) oxil_dot8_tg(x_s + 1 * 264, lane, w0, w1, a1);
+      if constexpr (SEQ_CAP > 2) oxil_dot8_tg(x_s + 2 * 264, lane, w0, w1, a2);
+      if constexpr (SEQ_CAP > 3) oxil_dot8_tg(x_s + 3 * 264, lane, w0, w1, a3);
+      if constexpr (SEQ_CAP > 4) oxil_dot8_tg(x_s + 4 * 264, lane, w0, w1, a4);
+      if constexpr (SEQ_CAP > 5) oxil_dot8_tg(x_s + 5 * 264, lane, w0, w1, a5);
+      if constexpr (SEQ_CAP > 6) oxil_dot8_tg(x_s + 6 * 264, lane, w0, w1, a6);
+      if constexpr (SEQ_CAP > 7) oxil_dot8_tg(x_s + 7 * 264, lane, w0, w1, a7);
       idx8_0 += 32u;
       g_idx_0 += size_t(256 / GS);
     }
     if (has_r1) {
       float4 w0, w1;
       oxil_dequant_q8_f32<BITS>(wb, idx8_1, float(scales[g_idx_1]), float(biases[g_idx_1]), w0, w1);
-      if constexpr (SEQ_L > 0) oxil_dot8_tg(x_s + 0 * 264, lane, w0, w1, b0);
-      if constexpr (SEQ_L > 1) oxil_dot8_tg(x_s + 1 * 264, lane, w0, w1, b1);
-      if constexpr (SEQ_L > 2) oxil_dot8_tg(x_s + 2 * 264, lane, w0, w1, b2);
-      if constexpr (SEQ_L > 3) oxil_dot8_tg(x_s + 3 * 264, lane, w0, w1, b3);
-      if constexpr (SEQ_L > 4) oxil_dot8_tg(x_s + 4 * 264, lane, w0, w1, b4);
-      if constexpr (SEQ_L > 5) oxil_dot8_tg(x_s + 5 * 264, lane, w0, w1, b5);
-      if constexpr (SEQ_L > 6) oxil_dot8_tg(x_s + 6 * 264, lane, w0, w1, b6);
-      if constexpr (SEQ_L > 7) oxil_dot8_tg(x_s + 7 * 264, lane, w0, w1, b7);
+      if constexpr (SEQ_CAP > 0) oxil_dot8_tg(x_s + 0 * 264, lane, w0, w1, b0);
+      if constexpr (SEQ_CAP > 1) oxil_dot8_tg(x_s + 1 * 264, lane, w0, w1, b1);
+      if constexpr (SEQ_CAP > 2) oxil_dot8_tg(x_s + 2 * 264, lane, w0, w1, b2);
+      if constexpr (SEQ_CAP > 3) oxil_dot8_tg(x_s + 3 * 264, lane, w0, w1, b3);
+      if constexpr (SEQ_CAP > 4) oxil_dot8_tg(x_s + 4 * 264, lane, w0, w1, b4);
+      if constexpr (SEQ_CAP > 5) oxil_dot8_tg(x_s + 5 * 264, lane, w0, w1, b5);
+      if constexpr (SEQ_CAP > 6) oxil_dot8_tg(x_s + 6 * 264, lane, w0, w1, b6);
+      if constexpr (SEQ_CAP > 7) oxil_dot8_tg(x_s + 7 * 264, lane, w0, w1, b7);
       idx8_1 += 32u;
       g_idx_1 += size_t(256 / GS);
     }
@@ -263,24 +265,24 @@ const std::string kQmmSmallBatchMmaSrc = R"(
   }
 
   if (has_r0) {
-    if constexpr (SEQ_L > 0) { float v = simd_sum(a0); if (lane == 0u) out[size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 1) { float v = simd_sum(a1); if (lane == 0u) out[size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 2) { float v = simd_sum(a2); if (lane == 0u) out[2u * size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 3) { float v = simd_sum(a3); if (lane == 0u) out[3u * size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 4) { float v = simd_sum(a4); if (lane == 0u) out[4u * size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 5) { float v = simd_sum(a5); if (lane == 0u) out[5u * size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 6) { float v = simd_sum(a6); if (lane == 0u) out[6u * size_t(total_out) + size_t(out_r0)] = T(v); }
-    if constexpr (SEQ_L > 7) { float v = simd_sum(a7); if (lane == 0u) out[7u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 0) if (0 < seq_l) { float v = simd_sum(a0); if (lane == 0u) out[size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 1) if (1 < seq_l) { float v = simd_sum(a1); if (lane == 0u) out[size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 2) if (2 < seq_l) { float v = simd_sum(a2); if (lane == 0u) out[2u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 3) if (3 < seq_l) { float v = simd_sum(a3); if (lane == 0u) out[3u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 4) if (4 < seq_l) { float v = simd_sum(a4); if (lane == 0u) out[4u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 5) if (5 < seq_l) { float v = simd_sum(a5); if (lane == 0u) out[5u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 6) if (6 < seq_l) { float v = simd_sum(a6); if (lane == 0u) out[6u * size_t(total_out) + size_t(out_r0)] = T(v); }
+    if constexpr (SEQ_CAP > 7) if (7 < seq_l) { float v = simd_sum(a7); if (lane == 0u) out[7u * size_t(total_out) + size_t(out_r0)] = T(v); }
   }
   if (has_r1) {
-    if constexpr (SEQ_L > 0) { float v = simd_sum(b0); if (lane == 0u) out[size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 1) { float v = simd_sum(b1); if (lane == 0u) out[size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 2) { float v = simd_sum(b2); if (lane == 0u) out[2u * size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 3) { float v = simd_sum(b3); if (lane == 0u) out[3u * size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 4) { float v = simd_sum(b4); if (lane == 0u) out[4u * size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 5) { float v = simd_sum(b5); if (lane == 0u) out[5u * size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 6) { float v = simd_sum(b6); if (lane == 0u) out[6u * size_t(total_out) + size_t(out_r1)] = T(v); }
-    if constexpr (SEQ_L > 7) { float v = simd_sum(b7); if (lane == 0u) out[7u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 0) if (0 < seq_l) { float v = simd_sum(b0); if (lane == 0u) out[size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 1) if (1 < seq_l) { float v = simd_sum(b1); if (lane == 0u) out[size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 2) if (2 < seq_l) { float v = simd_sum(b2); if (lane == 0u) out[2u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 3) if (3 < seq_l) { float v = simd_sum(b3); if (lane == 0u) out[3u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 4) if (4 < seq_l) { float v = simd_sum(b4); if (lane == 0u) out[4u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 5) if (5 < seq_l) { float v = simd_sum(b5); if (lane == 0u) out[5u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 6) if (6 < seq_l) { float v = simd_sum(b6); if (lane == 0u) out[6u * size_t(total_out) + size_t(out_r1)] = T(v); }
+    if constexpr (SEQ_CAP > 7) if (7 < seq_l) { float v = simd_sum(b7); if (lane == 0u) out[7u * size_t(total_out) + size_t(out_r1)] = T(v); }
   }
 )";
 
@@ -480,7 +482,7 @@ std::unique_ptr<MlxArray> op_qmv_small_batch_narrow_vocab(
     std::int32_t tail_start,
     std::int32_t tail_rows) {
   static const auto k_mma = mx::fast::metal_kernel(
-      "oxil_qmm_small_batch_mma",
+      "oxil_qmm_small_batch_mma_v2",
       {"x", "w", "scales", "biases", "row_cfg"},
       {"out"},
       kQmmSmallBatchMmaSrc,
@@ -509,9 +511,11 @@ std::unique_ptr<MlxArray> op_qmv_small_batch_narrow_vocab(
   mx::array w_c = mx::contiguous(w.inner);
   mx::array s_c = mx::contiguous(scales.inner);
   mx::array b_c = mx::contiguous(biases.inner);
-  std::int32_t cfg_vals[3] = {
-      static_cast<std::int32_t>(total_out), prefix_rows, tail_start};
-  mx::array cfg_arr(cfg_vals, mx::Shape{3}, mx::int32);
+  std::int32_t cfg_vals[4] = {
+      static_cast<std::int32_t>(total_out), prefix_rows, tail_start,
+      static_cast<std::int32_t>(seq_len)};
+  mx::array cfg_arr(cfg_vals, mx::Shape{4}, mx::int32);
+  const int seq_cap = (seq_len <= 1) ? 1 : (seq_len <= 2) ? 2 : (seq_len <= 4) ? 4 : 8;
   const int n_tgs = (total_out + 15) / 16;
   auto outs = k_mma(
       {x_c, w_c, s_c, b_c, cfg_arr},
@@ -519,7 +523,7 @@ std::unique_ptr<MlxArray> op_qmv_small_batch_narrow_vocab(
       {dt},
       {32, n_tgs * 8, 1},
       {32, 8, 1},
-      {{"T", dt}, {"K", k}, {"BITS", b}, {"GS", gs}, {"SEQ_L", seq_len}},
+      {{"T", dt}, {"K", k}, {"BITS", b}, {"GS", gs}, {"SEQ_CAP", seq_cap}},
       std::nullopt,
       false,
       {});

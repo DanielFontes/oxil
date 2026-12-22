@@ -606,7 +606,13 @@ pub fn build_mlx_engine_init_desc(
         num_residuals: to_u32(cfg.num_residuals, "num_residuals")?,
         gdp_heads: to_u32(cfg.gdp_n_qk_heads, "gdp_heads")?,
         gdp_num_householder: to_u32(cfg.gdp_num_householder, "gdp_num_householder")?,
-        dsa_topk: to_u32(cfg.dsa_topk, "dsa_topk")?,
+        dsa_topk: {
+            let env_topk = std::env::var("OXIL_M5_DSA_TOPK")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|v| v.clamp(256, 16_384));
+            to_u32(env_topk.unwrap_or(cfg.dsa_topk), "dsa_topk")?
+        },
         dsa_idx_heads: to_u32(cfg.dsa_n_heads, "dsa_idx_heads")?,
         dsa_idx_dim: to_u32(cfg.dsa_head_dim, "dsa_idx_dim")?,
         moe_num_experts: to_u32(cfg.moe_num_experts, "moe_num_experts")?,

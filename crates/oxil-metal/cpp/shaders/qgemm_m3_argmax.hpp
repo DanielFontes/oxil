@@ -72,13 +72,13 @@ kernel void oxil_lm_head_argmax_stage1(
   const bool w_f16 = ((p.flags & 2u) != 0u);
   uint buf = 0u;
 #if OXIL_BITS == 4
-  if ((p.K & 127u) == 0u) {
+  if ((p.K & 127u) == 0u && (ulong(w) & 7ULL) == 0ULL) {
     const uint col_sub = ((c16 & 1u) * 2u + (c16 >> 1u)) * 16u;
     threadgroup vec<OxilMmaT, 4>* wd_sub =
         reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + col_sub);
     const device uint8_t* wp128 = w + size_t(ok ? out_r : 0u) * w_row_bytes + size_t(c16 * 16u);
     for (uint k_base = 0u; k_base < p.K; k_base += 128u) {
-      const uint4 wv = ok ? ((const device uint4*)wp128)[0] : uint4(0u);
+      const uint4 wv = ok ? oxil_ld_u4_a8(wp128) : uint4(0u);
       const uint2 sh_hi = uint2(simd_shuffle_xor(wv.z, 2), simd_shuffle_xor(wv.w, 2));
       const uint2 sh_lo = uint2(simd_shuffle_xor(wv.x, 2), simd_shuffle_xor(wv.y, 2));
       const uint2 w_c[2] = {
@@ -345,6 +345,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
   threadgroup vec<OxilMmaT, 4>* wd =
       reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c32 * 32u);
 
+  const bool x_f16 = ((p.flags & 1u) != 0u);
   const bool w_f16 = ((p.flags & 2u) != 0u);
   constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
 
@@ -354,17 +355,27 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
 
   for (uint k_base = 0u; k_base < p.K; k_base += 64u) {
     threadgroup OxilMmaT* cur_xs = x_s + buf * (64u * X_STRIDE);
+#if OXIL_USE_BF16_HW
+    vec<OxilMmaT, 4> h = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+    if (m_base + xr < p.M) {
+      const ushort4 xv = reinterpret_cast<const device ushort4*>(
+          reinterpret_cast<const device ushort*>(x_in) + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+      h = x_f16 ? bfloat4(as_type<half4>(xv)) : as_type<bfloat4>(xv);
+    }
+#else
+    (void)x_f16;
     const vec<OxilMmaT, 4> h = (m_base + xr < p.M)
         ? reinterpret_cast<const device vec<OxilMmaT, 4>*>(
             x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0]
         : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+#endif
     cur_xs[(xc4 + 0u) * X_STRIDE + xr] = h.x;
     cur_xs[(xc4 + 1u) * X_STRIDE + xr] = h.y;
     cur_xs[(xc4 + 2u) * X_STRIDE + xr] = h.z;
     cur_xs[(xc4 + 3u) * X_STRIDE + xr] = h.w;
 
     if (ok) {
-      const uint4 wv = ((const device uint4*)wp)[0];
+      const uint4 wv = oxil_ld_u4_a8(wp);
       const uint g = (k_base + c32 * 32u) >> G_SHIFT;
       const float sf = oxil_ld16(sp[g], w_f16), bf = oxil_ld16(bp[g], w_f16);
       oxil_dequant16_q4_u2(wv.xy, sf, bf, wd);

@@ -63,13 +63,19 @@ pub struct Mistral5ShardSet {
 impl Mistral5ShardSet {
     /// Opens all safetensors shards in `model_dir` and indexes all tensor offsets.
     pub fn open(model_dir: &Path) -> Result<Self, ModelError> {
-        let shard_paths = discover_shards(model_dir)?;
+        let (shard_paths, weight_map) = discover_shards(model_dir)?;
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensors = HashMap::with_capacity(64_000);
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let sf = SafetensorsMmap::open(path)?;
             for name in sf.keys() {
+                if let Some(ref wmap) = weight_map
+                    && wmap.get(name).map(String::as_str) != Some(fname)
+                {
+                    continue;
+                }
                 if let Some(meta) = sf.meta(name) {
                     let dtype = parse_m5_dtype(&meta.dtype_name)?;
                     let byte_len = meta.file_end.saturating_sub(meta.file_start);
@@ -115,7 +121,9 @@ impl Mistral5ShardSet {
     }
 }
 
-fn discover_shards(model_dir: &Path) -> Result<Vec<PathBuf>, ModelError> {
+type DiscoveredShards = (Vec<PathBuf>, Option<HashMap<String, String>>);
+
+fn discover_shards(model_dir: &Path) -> Result<DiscoveredShards, ModelError> {
     for idx_name in [
         "consolidated.safetensors.index.json",
         "model.safetensors.index.json",
@@ -129,12 +137,16 @@ fn discover_shards(model_dir: &Path) -> Result<Vec<PathBuf>, ModelError> {
             let parsed: ShardIndexJson = serde_json::from_str(&raw)?;
             let mut names: Vec<String> = parsed
                 .weight_map
-                .into_values()
+                .values()
+                .cloned()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
             names.sort();
-            return Ok(names.into_iter().map(|n| model_dir.join(n)).collect());
+            return Ok((
+                names.into_iter().map(|n| model_dir.join(n)).collect(),
+                Some(parsed.weight_map),
+            ));
         }
     }
     let mut found = Vec::new();
@@ -155,7 +167,7 @@ fn discover_shards(model_dir: &Path) -> Result<Vec<PathBuf>, ModelError> {
             model_dir.display()
         )));
     }
-    Ok(found)
+    Ok((found, None))
 }
 
 fn parse_m5_dtype(dt: &str) -> Result<M5DType, ModelError> {

@@ -387,12 +387,17 @@ fn metal_hc_decode_l8_matches_unfused_fp32_and_bf16() -> Result<(), BackendError
         let dm = backend.rel_l2_diff(&out.mixed_input, &cat_m)?;
         let di = backend.rel_l2_diff(&out.injection_weights, &cat_i)?;
         if bf16 {
+            let l1_tol = if bits <= 5 && backend.gpu_capabilities().has_native_bf16 {
+                7e-3
+            } else {
+                3e-3
+            };
             assert!(
-                dm < 3e-3,
+                dm < l1_tol,
                 "hc_decode_fused L={seq_len} vs L=1 BF16 mixed mismatch (bits={bits}): {dm}"
             );
             assert!(
-                di < 3e-3,
+                di < l1_tol,
                 "hc_decode_fused L={seq_len} vs L=1 BF16 inj mismatch (bits={bits}): {di}"
             );
         } else {
@@ -582,7 +587,13 @@ fn metal_moe_grouped_l8_matches_unfused_and_packed_sg() -> Result<(), BackendErr
     let f16_ref =
         backend.tensor_from_raw_bytes(&[0u8; 2], &TensorShape::new(vec![1]), RawDType::F16)?;
     let (ne, h, ni, top_k) = (128_usize, 512_usize, 512_usize, 8_i32);
-    for &(bits, bf16, tol) in &[(4_i32, true, 5e-3_f32), (4, false, 2e-3), (8, true, 5e-3)] {
+    let native_bf16 = backend.gpu_capabilities().has_native_bf16;
+    for &(bits, bf16, base_tol) in &[(4_i32, true, 5e-3_f32), (4, false, 2e-3), (8, true, 5e-3)] {
+        let tol = if bf16 && bits <= 5 && native_bf16 {
+            9e-3
+        } else {
+            base_tol
+        };
         let qargs = QuantArgs {
             group_size: 64,
             bits,

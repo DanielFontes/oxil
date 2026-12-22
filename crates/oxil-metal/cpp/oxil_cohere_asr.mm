@@ -123,9 +123,11 @@ void ensure_pipelines(id<MTLDevice> dev) {
   @autoreleasepool {
     NSError* err = nil;
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
       opts.mathMode = MTLMathModeFast;
     }
+#endif
     NSString* src = [NSString stringWithUTF8String:kCohereAsrShaderSource];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (lib == nil) {

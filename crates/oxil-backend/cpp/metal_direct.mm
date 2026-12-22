@@ -138,15 +138,9 @@ std::uint32_t detect_apple_family(id<MTLDevice> dev) noexcept {
     }
   }
   if (@available(macOS 26.0, *)) {
-    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
-      family = 10;
-    } else {
-      return family;
-    }
-  }
-  if (@available(macOS 27.0, *)) {
-    if ([dev supportsFamily:static_cast<MTLGPUFamily>(1011)]) {
-      family = 11;
+    for (std::uint32_t next = 10; next <= 15; ++next) {
+      if ([dev supportsFamily:static_cast<MTLGPUFamily>(1000 + next)]) family = next;
+      else break;
     }
   }
   return family;
@@ -317,7 +311,8 @@ class OxilDirectContext {
       const MTLLanguageVersion a9_ver = (os_major_ >= 15) ? kMetal32 : kMetal31;
       q4_a9_pso_ = build_pso_from_source(kDirectApple9Shader, @"oxil_direct_q4_bf16_a9", a9_ver);
     }
-    if (apple_family_ >= 10 &&
+    const char* no_nax = std::getenv("OXIL_NO_METAL4_NAX");
+    if (!(no_nax && no_nax[0] == '1') && apple_family_ >= 10 &&
         (os_major_ > 26 || (os_major_ == 26 && os_minor_ >= 2)) &&
         [device_ supportsFamily:static_cast<MTLGPUFamily>(5002)]) {
       mpp_pso_ =

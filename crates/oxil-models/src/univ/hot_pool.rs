@@ -126,7 +126,7 @@ impl UnivBatchSlotGuard {
         initial_kv_cap: u32,
         with_dflash: bool,
     ) -> Result<Self, ModelError> {
-        let cap = initial_kv_cap.clamp(256, 65_536);
+        let cap = initial_kv_cap.clamp(256, 1_048_576);
         let slot_id = model
             .engine()
             .slot_create(cap, with_dflash)

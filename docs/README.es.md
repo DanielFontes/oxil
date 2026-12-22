@@ -73,7 +73,7 @@ Medido en el mismo **M1 Max 64 GB (Direct Metal 4, `kv=tq4`, `0 MB` swap)**:
 
 ## Agentes de código, Cuantizador GPU y Ranking Mac
 
-- **14+ agentes de código y apps en 1 comando** (Anthropic `/v1/messages` nativo + OpenAI `/v1/chat/completions`, esfuerzo `off / low / medium / high / xhigh / max`): **Claude Code** (`oxil launch claude`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
+- **14+ agentes de código y apps en 1 comando** (Anthropic `/v1/messages` nativo + OpenAI `/v1/chat/completions`, esfuerzo `off / low / medium / high / xhigh / max`): **Claude Code** (`oxil launch claude`) · **GitHub Copilot CLI** (`oxil launch copilot`) · **OpenCode** (`oxil code .`) · **Aider** · **Cline** · **Kilo Code** · **OpenClaw** · **Hermes** · **OpenHands** · **OpenWork** · **Open WebUI** · **Cherry Studio** · **Msty** · **VS Code Copilot / Zed / Roo / Continue** (`oxil launch editor`).
 - **Evaluación verificada y ranking Mac**: `oxil bench --eval --share` ejecuta 4 pruebas deterministas y publica de forma opcional un resultado firmado SHA-256 en [oxil.dev/leaderboard](https://oxil.dev/leaderboard) (sin rutas locales ni PII).
 - **Cuantizador local Metal 4**: `oxil quantize <in> <out> --preset 48gb` (o `m5-q3-mixed`, compatible con `--dry-run`).
 

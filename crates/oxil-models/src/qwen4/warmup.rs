@@ -19,8 +19,8 @@ use crate::qwen4::hyper_conn::GatedResidual;
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4DecoderLayer, Qwen4MoeModel};
 
-const WARMUP_PREFILL_LEN: usize = 16;
-const WARMUP_KV_CAP: usize = 64;
+const WARMUP_PREFILL_LEN: usize = 64;
+const WARMUP_KV_CAP: usize = 128;
 
 struct WarmupTransientGuard;
 
@@ -127,9 +127,10 @@ impl Qwen4MoeModel {
         // 4. Optional DFlash2 (L=8 verify + HC L=8 + GDN multi + QSA SPLITS=8 + 5-layer draft).
         if let Some(df) = dflash {
             self.warmup_dflash_path(backend, &rep_indices, &mut slots, df)?;
-        } else if mtp.is_none() && self.has_trellis_layers(&rep_indices) {
-            // Plain trellis mode (no MTP/DFlash2): pre-compile `MAX_CNT = 8` MoE and multi-token
-            // `L_TILE` QMV shaders at boot so Turn-2+ hot-delta (`L in 2..=8`) never stalls on JIT.
+        }
+        // Always warm MLX `L=4` (`SEQ_CAP=4`) across representative layers so short cold prompts
+        // (`L in 2..=8`) and Turn-2 hot-delta chunks never stall on MLX JIT (e.g. M1 Max 860ms TTFT).
+        {
             let tok4 = [TokenId(1); 4];
             let mut h4 = self.embed_and_tile(backend, &tok4)?;
             let mut p4 = None;
@@ -223,6 +224,44 @@ impl Qwen4MoeModel {
             let _ =
                 self.commit_verify_direct(backend, &mut dc, &out.state, &[0, 1], tap_w, false)?;
         }
+        // L=2 (MTP verify `m2_fast` / `argmax_m2`) + 4-node forked tree (`gdn_verify_tree`) + L=10
+        // (`is_l16` / NAX `_l16` for 4/6/8-bit checkpoints like `oQ8e`).
+        let toks2 = [TokenId(1); 2];
+        if let Some(out) = self.try_forward_verify_direct(
+            backend,
+            &toks2,
+            &[-1, 0],
+            &mut dc,
+            tap_layers,
+            tap_mode,
+            false,
+            mtp.is_some(),
+        )? {
+            let _ = self.commit_verify_direct(backend, &mut dc, &out.state, &[0], tap_w, false)?;
+        }
+        let toks4 = [TokenId(1); 4];
+        if let Some(out) = self.try_forward_verify_direct(
+            backend,
+            &toks4,
+            &[-1, 0, 1, 0],
+            &mut dc,
+            tap_layers,
+            tap_mode,
+            false,
+            false,
+        )? {
+            let _ = self.commit_verify_direct(backend, &mut dc, &out.state, &[0], tap_w, false)?;
+        }
+        if self.supports_direct_l16(backend, &dc) {
+            let toks10 = [TokenId(1); 10];
+            let lin10 = [-1i8, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            if let Some(out) = self.try_forward_verify_direct(
+                backend, &toks10, &lin10, &mut dc, tap_layers, tap_mode, false, false,
+            )? {
+                let _ =
+                    self.commit_verify_direct(backend, &mut dc, &out.state, &[0], tap_w, false)?;
+            }
+        }
         // Single-token L=1 direct path warmup.
         let _ = self.try_forward_decode_one_direct(backend, TokenId(1), &mut dc, false)?;
         // Pre-compile sparse QSA selection & attention PSOs (`> 2K` contexts) and persist the
@@ -300,17 +339,6 @@ impl Qwen4MoeModel {
             }
         }
         out
-    }
-
-    fn has_trellis_layers(&self, rep_indices: &[usize]) -> bool {
-        let mut sigs = Vec::new();
-        for &idx in rep_indices {
-            collect_layer_trellis_sigs(&self.layers[idx], &mut sigs);
-            if !sigs.is_empty() {
-                return true;
-            }
-        }
-        false
     }
 
     fn new_layer_cache(

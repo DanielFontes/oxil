@@ -361,6 +361,66 @@ kernel void oxil_m5_gdp_recur_h3(
   float4 S2 = reinterpret_cast<const device float4*>(sh_base + size_t(r0 + 2u) * 128u + k_off)[0];
   float4 S3 = reinterpret_cast<const device float4*>(sh_base + size_t(r0 + 3u) * 128u + k_off)[0];
 
+  // Prefill (`T >= 16, HH <= 3, !save_step_states`): 4-token cooperative SRAM prefetch (4.16 KB SRAM)
+  // lets all 4 SGs fetch 4 tokens' `(K, Q, decay, beta)` in parallel -> 4x fewer K/Q DRAM fetches!
+  if (p.T >= 16u && HH <= 3u && p.save_step_states == 0u) {
+    threadgroup ushort4 k_s[4][3][32];
+    threadgroup ushort4 q_s[4][32];
+    threadgroup float g_s[4];
+    threadgroup float b_s[4][3];
+    for (uint t0 = 0u; t0 < p.T; t0 += 4u) {
+      const uint nt = metal::min(4u, p.T - t0);
+      if (sg < nt) {
+        const uint tp = t0 + sg;
+        if (lane == 0u) {
+          g_s[sg] = g_exp[size_t(tp) * size_t(H) + size_t(h)];
+          for (uint hh = 0u; hh < HH; ++hh) {
+            b_s[sg][hh] = beta_in[(size_t(tp) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)];
+          }
+        }
+        for (uint hh = 0u; hh < HH; ++hh) {
+          const size_t k_base = ((size_t(tp) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 128u + k_off;
+          k_s[sg][hh][lane] = reinterpret_cast<const device ushort4*>(k_in + k_base)[0];
+        }
+        const size_t q_base = (size_t(tp) * size_t(H) + size_t(h)) * 128u + k_off;
+        q_s[sg][lane] = reinterpret_cast<const device ushort4*>(q_in + q_base)[0];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (uint dt = 0u; dt < nt; ++dt) {
+        const uint t = t0 + dt;
+        const float decay = g_s[dt];
+        S0 *= decay; S1 *= decay; S2 *= decay; S3 *= decay;
+        for (uint hh = 0u; hh < HH; ++hh) {
+          const ushort4 ku = k_s[dt][hh][lane];
+          const float4 k4 = float4(m5_bf16_ld(ku.x), m5_bf16_ld(ku.y), m5_bf16_ld(ku.z), m5_bf16_ld(ku.w));
+          const size_t v_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 64u + r0;
+          const ushort4 vu = reinterpret_cast<const device ushort4*>(v_in + v_base)[0];
+          const float b = b_s[dt][hh];
+          const float d0 = b * (m5_bf16_ld(vu.x) - simd_sum(metal::dot(S0, k4)));
+          const float d1 = b * (m5_bf16_ld(vu.y) - simd_sum(metal::dot(S1, k4)));
+          const float d2 = b * (m5_bf16_ld(vu.z) - simd_sum(metal::dot(S2, k4)));
+          const float d3 = b * (m5_bf16_ld(vu.w) - simd_sum(metal::dot(S3, k4)));
+          S0 = fma(float4(d0), k4, S0);
+          S1 = fma(float4(d1), k4, S1);
+          S2 = fma(float4(d2), k4, S2);
+          S3 = fma(float4(d3), k4, S3);
+        }
+        const ushort4 qu = q_s[dt][lane];
+        const float4 q4 = float4(m5_bf16_ld(qu.x), m5_bf16_ld(qu.y), m5_bf16_ld(qu.z), m5_bf16_ld(qu.w));
+        const float o0 = simd_sum(metal::dot(S0, q4));
+        const float o1 = simd_sum(metal::dot(S1, q4));
+        const float o2 = simd_sum(metal::dot(S2, q4));
+        const float o3 = simd_sum(metal::dot(S3, q4));
+        if (lane == 0u) {
+          device ushort* o_row = out_bf16 + (size_t(t) * size_t(H) + size_t(h)) * 64u + r0;
+          *reinterpret_cast<device ushort4*>(o_row) =
+              ushort4(m5_bf16_st(o0), m5_bf16_st(o1), m5_bf16_st(o2), m5_bf16_st(o3));
+        }
+      }
+      if (t0 + 4u < p.T) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  } else {
   for (uint t = 0u; t < p.T; ++t) {
     const float decay = g_exp[size_t(t) * size_t(H) + size_t(h)];
     S0 *= decay; S1 *= decay; S2 *= decay; S3 *= decay;
@@ -403,6 +463,7 @@ kernel void oxil_m5_gdp_recur_h3(
       reinterpret_cast<device float4*>(dst + size_t(r0 + 2u) * 128u + k_off)[0] = S2;
       reinterpret_cast<device float4*>(dst + size_t(r0 + 3u) * 128u + k_off)[0] = S3;
     }
+  }
   }
 
   if (p.write_state != 0u) {

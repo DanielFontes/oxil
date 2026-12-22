@@ -343,6 +343,7 @@ void UnivEngineImpl::run_batch_forward(
       // 2f. Batched MLP (fused Q4 M=1 SwiGLU when B==1, hardware MMA when B>=2).
       if (B == 1u && ly.gate_proj.bits == 4u && ly.up_proj.bits == 4u &&
           ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
+          (ly.gate_proj.w.offset % 8u) == 0u && (ly.up_proj.w.offset % 8u) == 0u &&
           (hidden_size & 255u) == 0u) {
         const std::uint32_t f_flags =
             (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);

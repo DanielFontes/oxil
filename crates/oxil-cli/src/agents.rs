@@ -222,6 +222,7 @@ fn prepare_agent_config(
             Ok(None)
         }
         AgentKind::Claude
+        | AgentKind::Copilot
         | AgentKind::Aider
         | AgentKind::Openhands
         | AgentKind::OpenWebui

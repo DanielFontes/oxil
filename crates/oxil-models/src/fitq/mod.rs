@@ -13,6 +13,7 @@ pub mod encode_matrix;
 pub mod encode_trellis;
 pub mod json_scan;
 pub mod ldlq;
+pub mod ldlq_diag;
 pub mod loader;
 mod loader_moe;
 pub mod mmap_table;
@@ -47,6 +48,7 @@ pub use ldlq::{
     Block16LdlqPlan, compute_block16_ldlt, encode_batch_packed_ldlq, eval_hessian_sqnr_db,
     rotate_hessian_in,
 };
+pub use ldlq_diag::{encode_batch_packed_diag_ldlq, walsh_diag_hessian_block};
 pub use loader::FitqWeightSource;
 pub(crate) use mmap_table::decode_fitq_ram_rows;
 pub use mmap_table::{

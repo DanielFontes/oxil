@@ -21,7 +21,7 @@ inline bfloat bf_st(float v) { return bfloat(v); }
 using OxilBfT = ushort;
 inline float bf_ld(ushort v) { return as_type<float>(uint32_t(v) << 16u); }
 inline ushort bf_st(float v) {
-  if (isnan(v)) return 0x7FC0u;
+  if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
@@ -281,10 +281,88 @@ kernel void univ_post_res_and_prenorm(
 
   const bool pf16 = (p.post_f16 != 0u);
   const float p_add = (p.post_zc != 0u) ? 1.0f : 0.0f;
-  const bool use_reg = (p.H <= 6144u);
-  OxilBfT h_reg[24];
+  const bool use_reg = (p.H <= 8192u);
+  OxilBfT h_reg[32];
   float ss2 = 0.0f;
   uint it = 0u;
+  if ((p.H & 3u) == 0u && p.H <= 8192u) {
+    const uint H4 = p.H >> 2u;
+    const device ushort4* pr4 = reinterpret_cast<const device ushort4*>(pr);
+    const device ushort4* ri4 = reinterpret_cast<const device ushort4*>(ri);
+    const device ushort4* pw4 = reinterpret_cast<const device ushort4*>(post_w);
+    device ushort4* ro4 = reinterpret_cast<device ushort4*>(ro);
+    ushort4 hr4[8];
+    for (uint c4 = tid; c4 < H4; c4 += 256u, ++it) {
+      const ushort4 pv = pr4[c4], rv = ri4[c4];
+      float4 nv = float4(bf_or_f16_ld(pv.x, false), bf_or_f16_ld(pv.y, false),
+                         bf_or_f16_ld(pv.z, false), bf_or_f16_ld(pv.w, false));
+      if (p.has_post_norm != 0u) {
+        const ushort4 wv = pw4[c4];
+        const float4 wt = float4(
+            p_add + bf_or_f16_ld(wv.x, pf16), p_add + bf_or_f16_ld(wv.y, pf16),
+            p_add + bf_or_f16_ld(wv.z, pf16), p_add + bf_or_f16_ld(wv.w, pf16));
+        nv = float4(
+            bf_ld(bf_st(nv.x * inv1 * wt.x)), bf_ld(bf_st(nv.y * inv1 * wt.y)),
+            bf_ld(bf_st(nv.z * inv1 * wt.z)), bf_ld(bf_st(nv.w * inv1 * wt.w)));
+      }
+      const OxilBfT h0 = bf_st(bf_or_f16_ld(rv.x, false) + nv.x);
+      const OxilBfT h1 = bf_st(bf_or_f16_ld(rv.y, false) + nv.y);
+      const OxilBfT h2 = bf_st(bf_or_f16_ld(rv.z, false) + nv.z);
+      const OxilBfT h3 = bf_st(bf_or_f16_ld(rv.w, false) + nv.w);
+      const ushort4 hb4 = ushort4(as_type<ushort>(h0), as_type<ushort>(h1), as_type<ushort>(h2), as_type<ushort>(h3));
+      ro4[c4] = hb4;
+      hr4[it] = hb4;
+      if (p.has_next_norm != 0u) {
+        const float4 hv = float4(bf_ld(h0), bf_ld(h1), bf_ld(h2), bf_ld(h3));
+        ss2 += dot(hv, hv);
+      }
+    }
+    if (p.has_next_norm == 0u) return;
+    ss2 = simd_sum(ss2);
+    if (lane == 0u) sm[sg] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot2 = 0.0f;
+    for (int i = 0; i < 8; ++i) tot2 += sm[i];
+    const float inv2 = metal::rsqrt(tot2 / float(p.H) + p.next_eps);
+    const bool nf16 = (p.next_f16 != 0u);
+    const float n_add = (p.next_zc != 0u) ? 1.0f : 0.0f;
+    const device ushort4* nw4 = reinterpret_cast<const device ushort4*>(next_w);
+    device ushort4* no4 = reinterpret_cast<device ushort4*>(next_out + base);
+    float mx = 0.0f;
+    it = 0u;
+    for (uint c4 = tid; c4 < H4; c4 += 256u, ++it) {
+      const ushort4 wv = nw4[c4], hv4 = hr4[it];
+      const OxilBfT n0 = bf_st(bf_or_f16_ld(hv4.x, false) * inv2 * (n_add + bf_or_f16_ld(wv.x, nf16)));
+      const OxilBfT n1 = bf_st(bf_or_f16_ld(hv4.y, false) * inv2 * (n_add + bf_or_f16_ld(wv.y, nf16)));
+      const OxilBfT n2 = bf_st(bf_or_f16_ld(hv4.z, false) * inv2 * (n_add + bf_or_f16_ld(wv.z, nf16)));
+      const OxilBfT n3 = bf_st(bf_or_f16_ld(hv4.w, false) * inv2 * (n_add + bf_or_f16_ld(wv.w, nf16)));
+      const ushort4 nb4 = ushort4(as_type<ushort>(n0), as_type<ushort>(n1), as_type<ushort>(n2), as_type<ushort>(n3));
+      no4[c4] = nb4;
+      hr4[it] = nb4;
+      if (p.emit_prescale != 0u) {
+        const float4 am = metal::abs(float4(bf_ld(n0), bf_ld(n1), bf_ld(n2), bf_ld(n3)));
+        mx = metal::max(mx, metal::max(metal::max(am.x, am.y), metal::max(am.z, am.w)));
+      }
+    }
+    if (p.emit_prescale != 0u) {
+      mx = simd_max(mx);
+      if (lane == 0u) sm[sg] = mx;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float gmax = 0.0f;
+      for (int i = 0; i < 8; ++i) gmax = metal::max(gmax, sm[i]);
+      const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
+      if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
+      device half4* mp4 = reinterpret_cast<device half4*>(x_mma + base);
+      it = 0u;
+      for (uint c4 = tid; c4 < H4; c4 += 256u, ++it) {
+        const ushort4 nb4 = hr4[it];
+        mp4[c4] = half4(
+            bf_or_f16_ld(nb4.x, false) * inv_s, bf_or_f16_ld(nb4.y, false) * inv_s,
+            bf_or_f16_ld(nb4.z, false) * inv_s, bf_or_f16_ld(nb4.w, false) * inv_s);
+      }
+    }
+    return;
+  }
   for (uint c = tid; c < p.H; c += 256u, ++it) {
     float nv = bf_ld(pr[c]);
     if (p.has_post_norm != 0u) {
@@ -431,8 +509,8 @@ kernel void univ_qk_prep_and_kv_write(
       for (uint b = 0u; b < half_blks; ++b) {
         const uint idx = b * 32u + lane;
         const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
-        const float ca = metal::precise::cos(ang);
-        const float sa = metal::precise::sin(ang);
+        float ca = 1.0f;
+        const float sa = metal::precise::sincos(ang, ca);
         const float x0 = vals[b];
         const float x1 = vals[b + half_blks];
         vals[b] = x0 * ca - x1 * sa;
@@ -466,8 +544,8 @@ kernel void univ_qk_prep_and_kv_write(
       for (uint b = 0u; b < half_blks; ++b) {
         const uint idx = b * 32u + lane;
         const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
-        const float ca = metal::precise::cos(ang);
-        const float sa = metal::precise::sin(ang);
+        float ca = 1.0f;
+        const float sa = metal::precise::sincos(ang, ca);
         const float x0 = vals[b];
         const float x1 = vals[b + half_blks];
         vals[b] = x0 * ca - x1 * sa;
@@ -536,6 +614,45 @@ kernel void univ_gated_elem(
     if (tid == 0u) x_unscale[row] = 0.0f;
     device half* mp = x_mma + base;
     for (uint c = tid; c < p.cols; c += 256u) mp[c] = half(0.0h);
+    return;
+  }
+
+  if ((p.cols & 3u) == 0u && p.cols <= 32768u) {
+    const uint C4 = p.cols >> 2u;
+    const device ushort4* a4 = reinterpret_cast<const device ushort4*>(a + base);
+    const device ushort4* b4 = reinterpret_cast<const device ushort4*>(b + base);
+    device ushort4* o4 = reinterpret_cast<device ushort4*>(out + base);
+    ushort4 o_reg[32];
+    float mx = 0.0f;
+    uint it = 0u;
+    for (uint c4 = tid; c4 < C4; c4 += 256u, ++it) {
+      const ushort4 av = a4[c4], bv = b4[c4];
+      const OxilBfT y0 = bf_st(univ_gated_val(bf_or_f16_ld(av.x, false), bf_or_f16_ld(bv.x, false), p.mode));
+      const OxilBfT y1 = bf_st(univ_gated_val(bf_or_f16_ld(av.y, false), bf_or_f16_ld(bv.y, false), p.mode));
+      const OxilBfT y2 = bf_st(univ_gated_val(bf_or_f16_ld(av.z, false), bf_or_f16_ld(bv.z, false), p.mode));
+      const OxilBfT y3 = bf_st(univ_gated_val(bf_or_f16_ld(av.w, false), bf_or_f16_ld(bv.w, false), p.mode));
+      const ushort4 yb = ushort4(as_type<ushort>(y0), as_type<ushort>(y1), as_type<ushort>(y2), as_type<ushort>(y3));
+      o4[c4] = yb;
+      o_reg[it] = yb;
+      const float4 am = metal::abs(float4(bf_ld(y0), bf_ld(y1), bf_ld(y2), bf_ld(y3)));
+      mx = metal::max(mx, metal::max(metal::max(am.x, am.y), metal::max(am.z, am.w)));
+    }
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = 0.0f;
+    for (int i = 0; i < 8; ++i) gmax = metal::max(gmax, sm[i]);
+    const float inv_s = (gmax > 1e-30f) ? (1024.0f / gmax) : 0.0f;
+    if (tid == 0u) x_unscale[row] = (gmax > 1e-30f) ? (gmax / (1024.0f * 64.0f)) : 0.0f;
+    device half4* mp4 = reinterpret_cast<device half4*>(x_mma + base);
+    it = 0u;
+    for (uint c4 = tid; c4 < C4; c4 += 256u, ++it) {
+      const ushort4 yb = o_reg[it];
+      mp4[c4] = half4(
+          bf_or_f16_ld(yb.x, false) * inv_s, bf_or_f16_ld(yb.y, false) * inv_s,
+          bf_or_f16_ld(yb.z, false) * inv_s, bf_or_f16_ld(yb.w, false) * inv_s);
+    }
     return;
   }
 

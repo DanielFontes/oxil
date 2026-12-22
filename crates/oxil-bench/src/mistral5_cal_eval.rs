@@ -56,17 +56,32 @@ struct PplKlReport {
     domains: Vec<DomainPplSummary>,
 }
 
-/// Runs the diverse multi-domain calibration corpus (~4.5K tokens) through Mistral 5 prefill.
-/// Set `OXIL_M5_CAL_DUMP_DIR=/path` to collect exact per-layer `H_w1` Hessians & sensitivity stats.
+#[derive(Debug, Deserialize)]
+struct CustomCalPassage {
+    label: String,
+    text: String,
+    #[serde(default)]
+    tokens: Option<usize>,
+}
+
+/// Runs the diverse multi-domain calibration corpus (~4.5K tokens, or custom JSON via
+/// `OXIL_M5_CAL_CORPUS_JSON`) through Mistral 5 prefill.
+/// Set `OXIL_M5_CAL_DUMP_DIR`, `OXIL_M5_ACT_DUMP_DIR`, or `OXIL_M5_W2_DIAG_DIR` to collect stats.
 #[allow(clippy::cast_precision_loss)]
 pub fn run_mistral5_calibrate(
     model: &Mistral5Model,
     opts: &Mistral5BenchOpts,
 ) -> Result<(), Box<dyn Error>> {
-    if let Ok(ref dir) = std::env::var("OXIL_M5_CAL_DUMP_DIR")
-        && !dir.is_empty()
-    {
-        std::fs::create_dir_all(dir)?;
+    for var in [
+        "OXIL_M5_CAL_DUMP_DIR",
+        "OXIL_M5_ACT_DUMP_DIR",
+        "OXIL_M5_W2_DIAG_DIR",
+    ] {
+        if let Ok(ref dir) = std::env::var(var)
+            && !dir.is_empty()
+        {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     let cal_chunk = opts.chunk_size.clamp(16, 512);
     let t0 = Instant::now();
@@ -74,8 +89,25 @@ pub fn run_mistral5_calibrate(
     let mut total_tokens = 0usize;
     let target_per_passage = 512usize;
 
-    for (idx, (label, text)) in CAL_PASSAGES.iter().enumerate() {
-        let mut ids: Vec<u32> = Vec::with_capacity(target_per_passage + 64);
+    let passages: Vec<(String, String, usize)> = if let Ok(ref path) =
+        std::env::var("OXIL_M5_CAL_CORPUS_JSON")
+        && !path.is_empty()
+    {
+        let raw = std::fs::read_to_string(path)?;
+        let parsed: Vec<CustomCalPassage> = serde_json::from_str(&raw)?;
+        parsed
+            .into_iter()
+            .map(|p| (p.label, p.text, p.tokens.unwrap_or(target_per_passage)))
+            .collect()
+    } else {
+        CAL_PASSAGES
+            .iter()
+            .map(|&(l, t)| (l.to_owned(), t.to_owned(), target_per_passage))
+            .collect()
+    };
+
+    for (idx, (label, text, target_tok)) in passages.iter().enumerate() {
+        let mut ids: Vec<u32> = Vec::with_capacity(*target_tok + 64);
         ids.push(bos);
         ids.extend(
             model
@@ -84,10 +116,8 @@ pub fn run_mistral5_calibrate(
                 .into_iter()
                 .map(|t| t.0),
         );
-        // If a passage is slightly shorter than 512 tokens, pair it with the next passage's context
-        // (unique combination, never trivial single-sentence repetition!) to hit 512 tokens cleanly.
-        if ids.len() < target_per_passage {
-            let (_, next_text) = CAL_PASSAGES[(idx + 1) % CAL_PASSAGES.len()];
+        if ids.len() < *target_tok {
+            let (_, next_text, _) = &passages[(idx + 1) % passages.len()];
             ids.extend(
                 model
                     .tokenizer
@@ -103,14 +133,14 @@ pub fn run_mistral5_calibrate(
                     .map(|t| t.0),
             );
         }
-        ids.truncate(target_per_passage);
+        ids.truncate(*target_tok);
         model.reset_cache()?;
         let _ = model.prefill(&ids, cal_chunk, false, false)?;
         total_tokens += ids.len();
         eprintln!(
             "[calibrate] {}/{} ({label}): {} tok (cumul={total_tokens})",
             idx + 1,
-            CAL_PASSAGES.len(),
+            passages.len(),
             ids.len()
         );
     }
@@ -118,7 +148,7 @@ pub fn run_mistral5_calibrate(
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let report = CalibrateReport {
         model_dir: opts.model_dir.display().to_string(),
-        passages: CAL_PASSAGES.len(),
+        passages: passages.len(),
         total_tokens,
         elapsed_ms,
         prefill_tok_s: if elapsed_ms > 0.0 {

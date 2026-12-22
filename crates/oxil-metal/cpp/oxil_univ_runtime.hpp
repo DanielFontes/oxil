@@ -160,6 +160,7 @@ struct UnivPsos {
   id<MTLComputePipelineState> attn_gqa_m1 = nil;
   id<MTLComputePipelineState> attn_mma = nil;
   id<MTLComputePipelineState> attn_prefill = nil;
+  id<MTLComputePipelineState> attn_prefill_bq32 = nil;
   id<MTLComputePipelineState> attn_reduce = nil;
   // DFlash-2 pipelines (compiled lazily when dflash.enabled):
   id<MTLComputePipelineState> df_embed = nil;
@@ -200,7 +201,7 @@ struct UnivEngineImpl {
   bool use_gelu_tanh = false;
   std::uint32_t kv_mode = 1; // 0=BF16, 1=TQ4
   bool has_sliding_layers = false;
-  std::uint32_t sliding_slack = 512;
+  std::uint32_t sliding_slack = 1024;
 
   std::vector<UnivShardMap> shards;
   std::vector<id<MTLBuffer>> owned_bufs;
@@ -246,7 +247,7 @@ struct UnivEngineImpl {
   std::uint64_t slot_mem_bytes_locked(const UnivSessionSlot& sl) const;
   std::uint64_t total_kv_bytes_locked() const;
 
-  void ensure_attn_partials(std::uint32_t m, std::uint32_t splits);
+  void ensure_attn_partials(std::uint32_t m, std::uint32_t splits, bool flat_target = false);
   void ensure_tok_buf(std::uint32_t m);
   void ensure_tap_buf(std::uint32_t m);
   void ensure_logits_buf(std::uint32_t rows);

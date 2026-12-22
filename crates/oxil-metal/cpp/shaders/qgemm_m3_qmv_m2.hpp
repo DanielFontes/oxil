@@ -292,6 +292,237 @@ kernel void oxil_lm_head_argmax_m2_stage1(
   }
 }
 #endif
+
+// Zero-SRAM full-bandwidth dense BF16/F16 QMV for M in {1, 2} (e.g. Meta BF16 DFlash2 `fc` & `k/v`
+// scatter when `n_accepted <= 2`, replacing BM=8 padded MMA with 100% coalesced 256B bursts!).
+// Grid: {1, ceil(N / 32), 1}, TG: {128, 1, 1} (4 SGs x 4 quarters x 2 rows = 32 rows/TG).
+// Requires (K & 127) == 0. Single weight read shared across both tokens when M == 2.
+kernel void oxil_dense_bf16_qmv_l12(
+    const device OxilStorageT* x [[buffer(0)]],
+    const device OxilStorageT* w [[buffer(1)]],
+    device OxilStorageT* y [[buffer(2)]],
+    constant QgemmParams& p [[buffer(3)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint q_id = lane >> 3u;
+  const uint q_lane = lane & 7u;
+  const uint r0 = tgp.y * 32u + sg * 8u + q_id * 2u;
+  if (r0 >= p.N) return;
+  const bool ok1 = (r0 + 1u < p.N);
+  const bool x_f16 = ((p.flags & 1u) != 0u);
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  const bool y_f16 = ((p.flags & 4u) != 0u);
+  const device ushort4* wp0 = (const device ushort4*)(w + size_t(r0) * size_t(p.K) + size_t(q_lane) * 16u);
+  const device ushort4* wp1 = (const device ushort4*)(w + size_t(ok1 ? (r0 + 1u) : r0) * size_t(p.K) + size_t(q_lane) * 16u);
+  const device ushort4* xp0 = (const device ushort4*)(x + size_t(q_lane) * 16u);
+  const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+  const size_t y_col_off = size_t(p.y_col_off);
+
+  if (p.M == 1u) {
+    float4 a0 = float4(0.0f), a1 = float4(0.0f);
+    for (uint kb = 0u; kb < p.K; kb += 128u) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float4 xv = oxil_ld16x4(xp0[j], x_f16);
+        a0 = fma(xv, oxil_ld16x4(wp0[j], w_f16), a0);
+        a1 = fma(xv, oxil_ld16x4(wp1[j], w_f16), a1);
+      }
+      wp0 += 32u; wp1 += 32u; xp0 += 32u;
+    }
+    float s0 = (a0.x + a0.y) + (a0.z + a0.w);
+    float s1 = (a1.x + a1.y) + (a1.z + a1.w);
+    s0 += simd_shuffle_down(s0, 4); s0 += simd_shuffle_down(s0, 2); s0 += simd_shuffle_down(s0, 1);
+    s1 += simd_shuffle_down(s1, 4); s1 += simd_shuffle_down(s1, 2); s1 += simd_shuffle_down(s1, 1);
+    if (q_lane == 0u) {
+      y[y_col_off + size_t(r0)] = oxil_st16(s0, y_f16);
+      if (ok1) y[y_col_off + size_t(r0 + 1u)] = oxil_st16(s1, y_f16);
+    }
+  } else {
+    const device ushort4* xp1 = (const device ushort4*)(x + size_t(p.K) + size_t(q_lane) * 16u);
+    float4 a00 = float4(0.0f), a10 = float4(0.0f), a01 = float4(0.0f), a11 = float4(0.0f);
+    for (uint kb = 0u; kb < p.K; kb += 128u) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float4 x0 = oxil_ld16x4(xp0[j], x_f16);
+        const float4 x1 = oxil_ld16x4(xp1[j], x_f16);
+        const float4 w0 = oxil_ld16x4(wp0[j], w_f16);
+        const float4 w1 = oxil_ld16x4(wp1[j], w_f16);
+        a00 = fma(x0, w0, a00); a10 = fma(x0, w1, a10);
+        a01 = fma(x1, w0, a01); a11 = fma(x1, w1, a11);
+      }
+      wp0 += 32u; wp1 += 32u; xp0 += 32u; xp1 += 32u;
+    }
+    float s00 = (a00.x + a00.y) + (a00.z + a00.w);
+    float s10 = (a10.x + a10.y) + (a10.z + a10.w);
+    float s01 = (a01.x + a01.y) + (a01.z + a01.w);
+    float s11 = (a11.x + a11.y) + (a11.z + a11.w);
+    s00 += simd_shuffle_down(s00, 4); s00 += simd_shuffle_down(s00, 2); s00 += simd_shuffle_down(s00, 1);
+    s10 += simd_shuffle_down(s10, 4); s10 += simd_shuffle_down(s10, 2); s10 += simd_shuffle_down(s10, 1);
+    s01 += simd_shuffle_down(s01, 4); s01 += simd_shuffle_down(s01, 2); s01 += simd_shuffle_down(s01, 1);
+    s11 += simd_shuffle_down(s11, 4); s11 += simd_shuffle_down(s11, 2); s11 += simd_shuffle_down(s11, 1);
+    if (q_lane == 0u) {
+      y[y_col_off + size_t(r0)] = oxil_st16(s00, y_f16);
+      y[y_stride + y_col_off + size_t(r0)] = oxil_st16(s01, y_f16);
+      if (ok1) {
+        y[y_col_off + size_t(r0 + 1u)] = oxil_st16(s10, y_f16);
+        y[y_stride + y_col_off + size_t(r0 + 1u)] = oxil_st16(s11, y_f16);
+      }
+    }
+  }
+}
+
+// Apple7/8/9 Dense BF16/F16 Tiled Prefill (`BM in {32, 64}, BN = 64, BK = 32`, TG=128):
+// 3-5x higher arithmetic intensity than `mma_wn4` (`BM=8/16, BN=32`) for BF16 checkpoints,
+// BF16 `lm_head`, and BF16 DFlash2 prefill!
+template <uint BM>
+inline void oxil_dense_bf16_tiled_impl(
+    const device OxilMmaT* x_in,
+    const device float* x_unscale,
+    const device OxilStorageT* w,
+    device OxilStorageT* y,
+    constant QgemmParams& p,
+    uint2 tgp, uint sg, uint lane,
+    threadgroup OxilMmaT* x_s,
+    threadgroup OxilMmaT* w_s) {
+  constexpr uint BK = 32u;
+  constexpr uint STRIDE = 40u;
+  constexpr uint M_TILES = BM / 16u;
+  const uint m_tg = tgp.x * BM;
+  const uint n_tg = tgp.y * 64u;
+  if (m_tg >= p.M || n_tg >= p.N) return;
+
+  const uint sg_m = sg >> 1u, sg_n = sg & 1u;
+  const uint m_sg = m_tg + sg_m * (BM >> 1u);
+  const uint n_sg = n_tg + sg_n * 32u;
+  const uint tid = sg * 32u + lane;
+  const uint xr0 = tid >> 3u, xc4 = (tid & 7u) * 4u;
+  const uint wr = tid >> 1u, wc16 = tid & 1u;
+  const uint out_r = n_tg + wr;
+  const bool w_ok = (out_r < p.N);
+  const device OxilStorageT* w_ptr = w + size_t(w_ok ? out_r : 0u) * size_t(p.K);
+  threadgroup vec<OxilMmaT, 4>* wd =
+      reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(w_s + wr * STRIDE + wc16 * 16u);
+  const bool x_f16 = ((p.flags & 1u) != 0u);
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  const bool y_f16 = ((p.flags & 4u) != 0u);
+#if OXIL_USE_BF16_HW
+  const device OxilStorageT* x_raw = reinterpret_cast<const device OxilStorageT*>(x_in);
+#endif
+
+  simdgroup_float8x8 acc[M_TILES][4];
+#pragma unroll
+  for (uint i = 0u; i < M_TILES; ++i) {
+#pragma unroll
+    for (uint j = 0u; j < 4u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  for (uint k_base = 0u; k_base < p.K; k_base += BK) {
+#pragma unroll
+    for (uint s = 0u; s < (BM >> 4u); ++s) {
+      const uint r = s * 16u + xr0;
+      threadgroup vec<OxilMmaT, 4>* xd =
+          reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(x_s + r * STRIDE + xc4);
+      if (m_tg + r < p.M) {
+#if OXIL_USE_BF16_HW
+        const ushort4 xv = reinterpret_cast<const device ushort4*>(
+            x_raw + size_t(m_tg + r) * size_t(p.K) + size_t(k_base + xc4))[0];
+        xd[0] = x_f16 ? bfloat4(as_type<half4>(xv)) : as_type<bfloat4>(xv);
+#else
+        xd[0] = reinterpret_cast<const device half4*>(
+            x_in + size_t(m_tg + r) * size_t(p.K) + size_t(k_base + xc4))[0];
+#endif
+      } else {
+        xd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+      }
+    }
+    if (w_ok) {
+      const device ushort4* wp =
+          reinterpret_cast<const device ushort4*>(w_ptr + size_t(k_base + wc16 * 16u));
+#pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+#if OXIL_USE_BF16_HW
+        wd[j] = w_f16 ? bfloat4(as_type<half4>(wp[j])) : as_type<bfloat4>(wp[j]);
+#else
+        wd[j] = half4(oxil_ld16x4(wp[j], w_f16) * 64.0f);
+#endif
+      }
+    } else {
+      const vec<OxilMmaT, 4> z4 = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+      wd[0] = z4; wd[1] = z4; wd[2] = z4; wd[3] = z4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const threadgroup OxilMmaT* xs_sg = x_s + (sg_m * (BM >> 1u)) * STRIDE;
+    const threadgroup OxilMmaT* ws_sg = w_s + (sg_n * 32u) * STRIDE;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      OxilSgmMat wm[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        simdgroup_load(wm[j], ws_sg + uint(j * 8) * STRIDE + uint(c) * 8u, STRIDE, ulong2(0, 0), true);
+      }
+#pragma unroll
+      for (uint i = 0u; i < M_TILES; ++i) {
+        OxilSgmMat xm;
+        simdgroup_load(xm, xs_sg + (i * 8u) * STRIDE + uint(c) * 8u, STRIDE);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          simdgroup_multiply_accumulate(acc[i][j], xm, wm[j], acc[i][j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(w_s) + sg * 256u;
+  const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+  const size_t y_col_off = size_t(p.y_col_off);
+  for (uint im = 0u; im < M_TILES; ++im) {
+    const uint m_row_base = m_sg + im * 8u;
+    if (m_row_base >= p.M) break;
+    const uint m_cnt = min(8u, p.M - m_row_base);
+    simdgroup_store(acc[im][0], out_s +   0u, 8u);
+    simdgroup_store(acc[im][1], out_s +  64u, 8u);
+    simdgroup_store(acc[im][2], out_s + 128u, 8u);
+    simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = lane; e < 64u; e += 32u) {
+      const uint r = e >> 3u, c = e & 7u;
+      if (r < m_cnt) {
+#if OXIL_USE_BF16_HW
+        const float u0 = 1.0f;
+#else
+        const float u0 = x_unscale[m_row_base + r];
+#endif
+        const size_t row_off = size_t(m_row_base + r) * y_stride + y_col_off;
+        if (n_sg +  0u + c < p.N) y[row_off + size_t(n_sg +  0u + c)] = oxil_st16(out_s[  0u + e] * u0, y_f16);
+        if (n_sg +  8u + c < p.N) y[row_off + size_t(n_sg +  8u + c)] = oxil_st16(out_s[ 64u + e] * u0, y_f16);
+        if (n_sg + 16u + c < p.N) y[row_off + size_t(n_sg + 16u + c)] = oxil_st16(out_s[128u + e] * u0, y_f16);
+        if (n_sg + 24u + c < p.N) y[row_off + size_t(n_sg + 24u + c)] = oxil_st16(out_s[192u + e] * u0, y_f16);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+kernel void oxil_dense_bf16_m32_2x4(
+    const device OxilMmaT* x_in [[buffer(0)]], const device float* x_unscale [[buffer(1)]],
+    const device OxilStorageT* w [[buffer(2)]], device OxilStorageT* y [[buffer(3)]],
+    constant QgemmParams& p [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup OxilMmaT x_s[32 * 40], w_s[64 * 40];
+  oxil_dense_bf16_tiled_impl<32u>(x_in, x_unscale, w, y, p, tgp, sg, lane, x_s, w_s);
+}
+
+kernel void oxil_dense_bf16_m64_4x4(
+    const device OxilMmaT* x_in [[buffer(0)]], const device float* x_unscale [[buffer(1)]],
+    const device OxilStorageT* w [[buffer(2)]], device OxilStorageT* y [[buffer(3)]],
+    constant QgemmParams& p [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup OxilMmaT x_s[64 * 40], w_s[64 * 40];
+  oxil_dense_bf16_tiled_impl<64u>(x_in, x_unscale, w, y, p, tgp, sg, lane, x_s, w_s);
+}
 )";
 }
 

@@ -77,32 +77,40 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
     return ctx.get_pipeline(key, src.c_str(), fn, 31u);
   };
   tbl.q8_gemv = get31("m5_q8_gemv", aff_src, "oxil_m5_q8_gemv");
-  tbl.q8_gemv_t4 = get31("m5_q8_gemv_t4", aff_src, "oxil_m5_q8_gemv_t4");
+  tbl.q8_gemv_t4 = get31("m5_q8_gemv_t4_v2", aff_src, "oxil_m5_q8_gemv_t4");
   tbl.q8_gemm_m8 = get31("m5_q8_gemm_m8", aff_src, "oxil_m5_q8_gemm_m8");
-  tbl.q8_gemm_mma = get31("m5_q8_gemm_mma", aff_src, "oxil_m5_q8_gemm_mma");
+  tbl.q8_gemm_mma = get31("m5_q8_gemm_mma_v2", aff_src, "oxil_m5_q8_gemm_mma");
   tbl.q8_lm_head_argmax = get31("m5_q8_lm_head_argmax_v2", aff_src, "oxil_m5_q8_lm_head_argmax");
   tbl.q4_gemv = get31("m5_q4_gemv", aff_src, "oxil_m5_q4_gemv");
-  tbl.q4_gemv_t4 = get31("m5_q4_gemv_t4", aff_src, "oxil_m5_q4_gemv_t4");
+  tbl.q4_gemv_t4 = get31("m5_q4_gemv_t4_v2", aff_src, "oxil_m5_q4_gemv_t4");
   tbl.q4_gemm_m8 = get31("m5_q4_gemm_m8", aff_src, "oxil_m5_q4_gemm_m8");
-  tbl.q4_gemm_mma = get31("m5_q4_gemm_mma", aff_src, "oxil_m5_q4_gemm_mma");
+  tbl.q4_gemm_mma = get31("m5_q4_gemm_mma_v2", aff_src, "oxil_m5_q4_gemm_mma");
   tbl.q4_lm_head_argmax = get31("m5_q4_lm_head_argmax_v2", aff_src, "oxil_m5_q4_lm_head_argmax");
 
   if (ctx.caps().has_metal4_nax) {
     auto get40 = [&](const char* key, const char* fn) {
       return ctx.get_pipeline(key, kMistral5NaxSource, fn, 40u);
     };
-    tbl.bf16_gemm_nax = get40("m5_bf16_gemm_nax", "oxil_m5_bf16_gemm_nax");
-    tbl.bf16_gemm_m8_nax = get40("m5_bf16_gemm_m8_nax", "oxil_m5_bf16_gemm_m8_nax");
-    tbl.fp8_gemm_nax = get40("m5_fp8_gemm_nax", "oxil_m5_fp8_gemm_nax");
-    tbl.fp8_gemm_m8_nax = get40("m5_fp8_gemm_m8_nax", "oxil_m5_fp8_gemm_m8_nax");
-    tbl.q8_gemm_nax = get40("m5_q8_gemm_nax", "oxil_m5_q8_gemm_nax");
-    tbl.q8_gemm_m8_nax = get40("m5_q8_gemm_m8_nax", "oxil_m5_q8_gemm_m8_nax");
-    tbl.q4_gemm_nax = get40("m5_q4_gemm_nax", "oxil_m5_q4_gemm_nax");
-    tbl.q4_gemm_m8_nax = get40("m5_q4_gemm_m8_nax", "oxil_m5_q4_gemm_m8_nax");
-    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax_v2", "oxil_m5_moe_w1_mxfp4_grp_nax");
-    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax_v2", "oxil_m5_moe_w2_mxfp4_grp_nax");
-    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax_v2", "oxil_m5_moe_w1_q3_grp_nax");
-    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax_v2", "oxil_m5_moe_w2_q3_grp_nax");
+    tbl.bf16_gemm_nax = get40("m5_bf16_gemm_nax_v3", "oxil_m5_bf16_gemm_nax");
+    tbl.bf16_gemm_m32_nax = get40("m5_bf16_gemm_m32_nax_v3", "oxil_m5_bf16_gemm_m32_nax");
+    tbl.bf16_gemm_m16_nax = get40("m5_bf16_gemm_m16_nax_v3", "oxil_m5_bf16_gemm_m16_nax");
+    tbl.bf16_gemm_m8_nax = get40("m5_bf16_gemm_m8_nax_v3", "oxil_m5_bf16_gemm_m8_nax");
+    tbl.fp8_gemm_nax = get40("m5_fp8_gemm_nax_v3", "oxil_m5_fp8_gemm_nax");
+    tbl.fp8_gemm_m32_nax = get40("m5_fp8_gemm_m32_nax_v3", "oxil_m5_fp8_gemm_m32_nax");
+    tbl.fp8_gemm_m16_nax = get40("m5_fp8_gemm_m16_nax_v3", "oxil_m5_fp8_gemm_m16_nax");
+    tbl.fp8_gemm_m8_nax = get40("m5_fp8_gemm_m8_nax_v3", "oxil_m5_fp8_gemm_m8_nax");
+    tbl.q8_gemm_nax = get40("m5_q8_gemm_nax_v3", "oxil_m5_q8_gemm_nax");
+    tbl.q8_gemm_m32_nax = get40("m5_q8_gemm_m32_nax_v3", "oxil_m5_q8_gemm_m32_nax");
+    tbl.q8_gemm_m16_nax = get40("m5_q8_gemm_m16_nax_v3", "oxil_m5_q8_gemm_m16_nax");
+    tbl.q8_gemm_m8_nax = get40("m5_q8_gemm_m8_nax_v3", "oxil_m5_q8_gemm_m8_nax");
+    tbl.q4_gemm_nax = get40("m5_q4_gemm_nax_v3", "oxil_m5_q4_gemm_nax");
+    tbl.q4_gemm_m32_nax = get40("m5_q4_gemm_m32_nax_v3", "oxil_m5_q4_gemm_m32_nax");
+    tbl.q4_gemm_m16_nax = get40("m5_q4_gemm_m16_nax_v3", "oxil_m5_q4_gemm_m16_nax");
+    tbl.q4_gemm_m8_nax = get40("m5_q4_gemm_m8_nax_v3", "oxil_m5_q4_gemm_m8_nax");
+    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax_v3", "oxil_m5_moe_w1_mxfp4_grp_nax");
+    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax_v3", "oxil_m5_moe_w2_mxfp4_grp_nax");
+    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax_v3", "oxil_m5_moe_w1_q3_grp_nax");
+    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax_v3", "oxil_m5_moe_w2_q3_grp_nax");
   }
 }
 
@@ -236,19 +244,24 @@ void m5_encode_linear(
     }
   };
 
-  // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`TM = 8` for T=4..15, `TM = 64` for T>=16).
+  // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`TM in {8, 16, 32, 64}` for T >= 5).
+  // `T <= 4` (MTP verify & small decode) stays on zero-SRAM-round-trip `gemv_t4`!
   const bool use_nax =
       s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
-      T >= 4u && (lin.in_dim % 64u) == 0u && psos.bf16_gemm_nax != nil;
+      T >= 5u && (lin.in_dim % 64u) == 0u && psos.bf16_gemm_nax != nil &&
+      (lin.format != 0u || (lin.w_off % 16u) == 0u);
   if (use_nax) {
-    const bool m8 = (T <= 15u);
+    const std::uint32_t tm = (T <= 8u) ? 8u : ((T <= 16u) ? 16u : ((T <= 32u) ? 32u : 64u));
+    auto pick = [&](id<MTLComputePipelineState> p8, id<MTLComputePipelineState> p16,
+                    id<MTLComputePipelineState> p32, id<MTLComputePipelineState> p64) {
+      return (tm == 8u) ? p8 : ((tm == 16u) ? p16 : ((tm == 32u) ? p32 : p64));
+    };
     id<MTLComputePipelineState> pso = nil;
-    if (lin.format == 0u) pso = m8 ? psos.bf16_gemm_m8_nax : psos.bf16_gemm_nax;
-    else if (lin.format == 1u) pso = m8 ? psos.fp8_gemm_m8_nax : psos.fp8_gemm_nax;
-    else if (lin.format == 2u) pso = m8 ? psos.q8_gemm_m8_nax : psos.q8_gemm_nax;
-    else pso = m8 ? psos.q4_gemm_m8_nax : psos.q4_gemm_nax;
+    if (lin.format == 0u) pso = pick(psos.bf16_gemm_m8_nax, psos.bf16_gemm_m16_nax, psos.bf16_gemm_m32_nax, psos.bf16_gemm_nax);
+    else if (lin.format == 1u) pso = pick(psos.fp8_gemm_m8_nax, psos.fp8_gemm_m16_nax, psos.fp8_gemm_m32_nax, psos.fp8_gemm_nax);
+    else if (lin.format == 2u) pso = pick(psos.q8_gemm_m8_nax, psos.q8_gemm_m16_nax, psos.q8_gemm_m32_nax, psos.q8_gemm_nax);
+    else pso = pick(psos.q4_gemm_m8_nax, psos.q4_gemm_m16_nax, psos.q4_gemm_m32_nax, psos.q4_gemm_nax);
     bind_linear(pso);
-    const std::uint32_t tm = m8 ? 8u : 64u;
     s.dispatch(
         MTLSizeMake((lin.out_dim + 63u) / 64u, (T + tm - 1u) / tm, 1u),
         MTLSizeMake(128u, 1u, 1u));
@@ -269,14 +282,14 @@ void m5_encode_linear(
         MTLSizeMake((lin.out_dim + rows_per_tg - 1u) / rows_per_tg, 1u, 1u),
         MTLSizeMake(tg_threads, 1u, 1u));
   } else {
-    const bool skinny = (T <= 15u);
+    const bool skinny = (T <= 24u);
     id<MTLComputePipelineState> pso = nil;
     if (lin.format == 0u) pso = skinny ? psos.bf16_gemm_m8 : psos.bf16_gemm_mma;
     else if (lin.format == 1u) pso = skinny ? psos.fp8_gemm_m8 : psos.fp8_gemm_mma;
     else if (lin.format == 2u) pso = skinny ? psos.q8_gemm_m8 : psos.q8_gemm_mma;
     else pso = skinny ? psos.q4_gemm_m8 : psos.q4_gemm_mma;
     bind_linear(pso);
-    const std::uint32_t bm = skinny ? 8u : 32u;
+    const std::uint32_t bm = skinny ? 8u : 64u;
     s.dispatch(
         MTLSizeMake((lin.out_dim + 63u) / 64u, (T + bm - 1u) / bm, 1u),
         MTLSizeMake(128u, 1u, 1u));

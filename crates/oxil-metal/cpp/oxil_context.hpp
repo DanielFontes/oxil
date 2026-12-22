@@ -45,6 +45,8 @@ class OxilContext {
   id<MTL4CommandQueue> queue_m4() const noexcept API_AVAILABLE(macos(26.0)) { return queue_m4_; }
 #endif
   const GpuCaps& caps() const noexcept { return caps_; }
+  // Live macOS available (free + inactive + purgeable) RAM in bytes (0 if unavailable).
+  static std::uint64_t avail_ram_bytes() noexcept;
 
   // Fast lock-checked cache lookup without building shader source.
   id<MTLComputePipelineState> find_pipeline(const std::string& cache_key) const;
@@ -91,8 +93,14 @@ class OxilContext {
 
   GpuCaps caps_;
 
+  struct LibCacheEntry {
+    std::size_t len = 0;
+    std::uint64_t h2 = 0;
+    id<MTLLibrary> lib = nil;
+  };
   mutable std::mutex pso_mu_;
   std::unordered_map<std::string, id<MTLComputePipelineState>> pso_cache_;
+  std::unordered_map<std::uint64_t, LibCacheEntry> lib_cache_;
   mutable std::mutex archive_mu_;
 
   struct WeightResShard {

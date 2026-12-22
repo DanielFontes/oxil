@@ -200,11 +200,18 @@ pub(super) struct StepCosts {
 impl StepCosts {
     #[must_use]
     pub(super) fn new() -> Self {
+        Self::for_context(0)
+    }
+
+    #[must_use]
+    pub(super) fn for_context(kv_len: usize) -> Self {
         let has_bf16_l16 = oxil_backend::oxil_metal::probe_caps().has_metal32_bfloat;
-        let (wide_prior_ratio, wide_floor_ratio) = if has_bf16_l16 {
-            (1.16, 1.08)
-        } else {
-            (1.30, 1.24)
+        let long_ctx = kv_len > 2_048;
+        let (wide_prior_ratio, wide_floor_ratio) = match (has_bf16_l16, long_ctx) {
+            (true, true) => (1.18, 1.10),
+            (false, true) => (1.35, 1.24),
+            (true, false) => (1.16, 1.08),
+            (false, false) => (1.30, 1.24),
         };
         Self {
             draft_ms: 4.5,

@@ -170,7 +170,7 @@ kernel void univ_df_ring_attn(
   const device OxilBfT* rk_h = ring_k + size_t(kvh) * size_t(p.max_ctx) * 128u;
   const device OxilBfT* rv_h = ring_v + size_t(kvh) * size_t(p.max_ctx) * 128u;
 
-  float m_i = -INFINITY;
+  float m_i = -1e30f;
   float l_i = 0.0f;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
@@ -193,7 +193,7 @@ kernel void univ_df_ring_attn(
                       fma(q2, bf_ld(kp[lane + 64u]), q3 * bf_ld(kp[lane + 96u]))));
     const float sc = simd_sum(dot);
     const float nm = metal::max(m_i, sc);
-    const float al = (m_i == -INFINITY) ? 0.0f : metal::precise::exp(m_i - nm);
+    const float al = (m_i <= -1e29f) ? 0.0f : metal::precise::exp(m_i - nm);
     const float bt = metal::precise::exp(sc - nm);
     l_i = l_i * al + bt;
     a0 = fma(a0, al, bt * bf_ld(vp[lane]));
@@ -218,7 +218,7 @@ kernel void univ_df_ring_attn(
     float gl = 0.0f;
     float w[4];
     for (uint s = 0u; s < 4u; ++s) {
-      if (tg_l[s] > 0.0f && gm != -INFINITY) {
+      if (tg_l[s] > 0.0f && gm > -1e29f) {
         w[s] = metal::precise::exp(tg_m[s] - gm);
         gl += tg_l[s] * w[s];
       } else {
@@ -278,7 +278,7 @@ kernel void univ_df_ring_attn_mma(
     const uint local_q = sg * 4u + rr;
     const uint q_idx = q_tile_base + local_q;
     q_ok_r[rr] = (q_idx < total_q);
-    m_i[rr] = -INFINITY;
+    m_i[rr] = -1e30f;
     l_i[rr] = 0.0f;
     if (q_ok_r[rr]) {
       const uint tok = q_idx / gqa;
@@ -335,12 +335,12 @@ kernel void univ_df_ring_attn_mma(
             : ((BLK_BUF) + (size_t(kidx - p.ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
         const device ushort4* sp = reinterpret_cast<const device ushort4*>(src) + ((dh * 64u + kc8) >> 2u); \
         const ushort4 u0 = sp[0], u1 = sp[1]; \
-        reinterpret_cast<threadgroup half4*>(dst)[0] = half4( \
+        reinterpret_cast<threadgroup half4*>(dst)[0] = half4(metal::clamp(float4( \
             bf_or_f16_ld(u0.x, false), bf_or_f16_ld(u0.y, false), \
-            bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false)); \
-        reinterpret_cast<threadgroup half4*>(dst)[1] = half4( \
+            bf_or_f16_ld(u0.z, false), bf_or_f16_ld(u0.w, false)), -65504.0f, 65504.0f)); \
+        reinterpret_cast<threadgroup half4*>(dst)[1] = half4(metal::clamp(float4( \
             bf_or_f16_ld(u1.x, false), bf_or_f16_ld(u1.y, false), \
-            bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false)); \
+            bf_or_f16_ld(u1.z, false), bf_or_f16_ld(u1.w, false)), -65504.0f, 65504.0f)); \
       } else { \
         reinterpret_cast<threadgroup half4*>(dst)[0] = half4(0.0h); \
         reinterpret_cast<threadgroup half4*>(dst)[1] = half4(0.0h); \
@@ -383,19 +383,20 @@ kernel void univ_df_ring_attn_mma(
       const bool valid = q_ok_r[rr] && (lane < k_cnt);
       const float sv = valid
           ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
-          : -INFINITY;
+          : -1e30f;
       const float rmax = simd_max(sv);
       const float new_m = metal::max(m_i[rr], rmax);
-      const float alp = (m_i[rr] == -INFINITY || new_m == -INFINITY) ? 0.0f
+      const float alp = (m_i[rr] <= -1e29f || new_m <= -1e29f) ? 0.0f
           : ((new_m > m_i[rr]) ? metal::precise::exp(m_i[rr] - new_m) : 1.0f);
-      const float pv = (valid && new_m != -INFINITY) ? metal::precise::exp(sv - new_m) : 0.0f;
+      const float pv = (valid && new_m > -1e29f) ? metal::precise::exp(sv - new_m) : 0.0f;
       const float rsum = simd_sum(pv);
+      const bool had_prev = (l_i[rr] > 0.0f);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
       P_s[local_q * 32u + lane] = half(pv);
       if (lane == 0u) {
         diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
-        if (alp != 1.0f && l_i[rr] > rsum) {
+        if (had_prev && alp != 1.0f) {
           atomic_store_explicit(&need_rescale_s[sg_q_r], 1u, memory_order_relaxed);
         }
       }

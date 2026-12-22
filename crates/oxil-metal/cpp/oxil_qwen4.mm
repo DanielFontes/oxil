@@ -315,7 +315,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       for (const auto& p : ps) s += p.out_features;
       return s;
     };
-    std::uint32_t max_qsa_blks = 4096u;
+    std::uint32_t max_qsa_blks = 16384u;
     std::uint32_t max_gdn_hv = 32u, max_gdn_cd = 8192u, max_gdn_fs = 12352u;
     std::uint32_t max_ni = 512u, max_sh_ni = 512u, max_topk = 8u;
     std::uint32_t max_nq = 16u, max_hd = 256u, max_k = HC * H;
@@ -421,29 +421,33 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       }
     }
 
+    // Pre-size private scratch arena for `L_alloc = max(L, 16)` + `>= 16K` QSA blocks (65K ctx)
+    // so hot-turn transitions (`L=1 -> 8 -> 16` or `16K -> 18K`) NEVER trigger arena reallocation
+    // or Metal 4 `MTLResidencySet` rebuilds mid-decode!
+    const std::uint32_t L_alloc = std::max<std::uint32_t>(L, 16u);
     const std::uint64_t gdn_snap_each =
-        static_cast<std::uint64_t>(L) * (max_gdn_fs + max_gdn_cd + max_gdn_hv * 3u) * 2ULL + 4096ULL;
-    const std::uint64_t qsa_scores_bytes = static_cast<std::uint64_t>(L) * max_qsa_blks * 4ULL;
+        static_cast<std::uint64_t>(L_alloc) * (max_gdn_fs + max_gdn_cd + max_gdn_hv * 3u) * 2ULL + 4096ULL;
+    const std::uint64_t qsa_scores_bytes = static_cast<std::uint64_t>(L_alloc) * max_qsa_blks * 4ULL;
     const std::uint64_t dense_lm_bytes =
         (logits_out_buf == 0ULL && !(plan.lm_head.kind == 1u && plan.lm_head.bits > 0u))
-            ? static_cast<std::uint64_t>(L) * V * 2ULL
+            ? static_cast<std::uint64_t>(L_alloc) * V * 2ULL
             : 0ULL;
-    const std::uint64_t max_p = static_cast<std::uint64_t>(L) * max_topk;
+    const std::uint64_t max_p = static_cast<std::uint64_t>(L_alloc) * max_topk;
     const std::uint64_t fitq_xrot_bytes = has_fitq
-        ? std::max(static_cast<std::uint64_t>(L) * std::max<std::uint64_t>(max_k, HC * H),
+        ? std::max(static_cast<std::uint64_t>(L_alloc) * std::max<std::uint64_t>(max_k, HC * H),
                    max_p * H) * 2ULL
         : 0ULL;
     const std::uint64_t fitq_part_bytes = has_fitq
-        ? std::max<std::uint64_t>(256ULL, static_cast<std::uint64_t>(L) * max_fitq_partial * 4ULL)
+        ? std::max<std::uint64_t>(256ULL, static_cast<std::uint64_t>(L_alloc) * max_fitq_partial * 4ULL)
         : 0ULL;
     const std::uint64_t fitq_moe_bytes = has_fitq_moe
         ? (max_p * max_ni * 2ULL + max_p * H * 4ULL
-           + static_cast<std::uint64_t>(L) * (3ULL * max_sh_ni + H) * 2ULL + 65536ULL)
+           + static_cast<std::uint64_t>(L_alloc) * (3ULL * max_sh_ni + H) * 2ULL + 65536ULL)
         : (has_sep_shared
-               ? (static_cast<std::uint64_t>(L) * 3ULL * max_sh_ni * 2ULL + 4096ULL)
+               ? (static_cast<std::uint64_t>(L_alloc) * 3ULL * max_sh_ni * 2ULL + 4096ULL)
                : 0ULL);
     const std::uint64_t lm_tile_bytes =
-        static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>((V + 15u) / 16u) * 8ULL;
+        static_cast<std::uint64_t>(L_alloc) * static_cast<std::uint64_t>((V + 15u) / 16u) * 8ULL;
     const std::uint64_t priv_need =
         static_cast<std::uint64_t>(n_gdn) * gdn_snap_each
         + qsa_scores_bytes

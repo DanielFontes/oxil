@@ -259,7 +259,7 @@ enum Commands {
         /// Print the resolved command and environment without launching the agent.
         #[arg(long)]
         dry_run: bool,
-        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
+        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
         tool: String,
         /// Additional arguments forwarded verbatim to the launched agent.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

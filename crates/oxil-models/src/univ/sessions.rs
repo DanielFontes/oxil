@@ -64,7 +64,7 @@ impl UnivSessionManager {
             .filter(|s| s.is_sliding && s.sliding_window > 0)
             .map(|s| {
                 let w = s.sliding_window as usize;
-                let req = w.saturating_add(512);
+                let req = w.saturating_add(1024);
                 let mut cap = 1024usize;
                 while cap < req {
                     cap <<= 1;
@@ -217,6 +217,9 @@ impl UnivSessionManager {
         }
         let eng = self.model.engine();
         eng.slot_bind(slot_id).map_err(metal_err)?;
+        let reserve_cap = u32::try_from(total.saturating_add(512)).unwrap_or(u32::MAX);
+        eng.slot_reserve_kv(slot_id, reserve_cap)
+            .map_err(metal_err)?;
         let mut logits = if need_logits {
             vec![0.0_f32; self.model.config.vocab_size]
         } else {
@@ -290,9 +293,9 @@ impl UnivSessionManager {
                 matched_len,
             } => {
                 let src_id = st.hot_slots[src_slot_idx].slot_id;
-                let init_cap = u32::try_from(prompt_ids.len() + 256)
-                    .unwrap_or(65_536)
-                    .clamp(1024, 65_536);
+                let init_cap = u32::try_from(prompt_ids.len() + 512)
+                    .unwrap_or(1_048_576)
+                    .clamp(512, 1_048_576);
                 let dst_id = eng.slot_create(init_cap, has_dflash).map_err(metal_err)?;
                 let cloned = eng
                     .slot_clone_prefix(
@@ -318,9 +321,9 @@ impl UnivSessionManager {
                 Ok((sid, 0, UnivCacheMode::ParkedSide, true))
             }
             UnivRoutePlan::Cold => {
-                let init_cap = u32::try_from(prompt_ids.len() + 256)
-                    .unwrap_or(65_536)
-                    .clamp(1024, 65_536);
+                let init_cap = u32::try_from(prompt_ids.len() + 512)
+                    .unwrap_or(1_048_576)
+                    .clamp(512, 1_048_576);
                 let sid = if st.hot_slots.len() >= self.cfg.max_slots {
                     let victim = st
                         .hot_slots
@@ -530,9 +533,9 @@ impl UnivSessionManager {
             return Err(ModelError::InvalidShape("empty prompt_ids".into()));
         }
         let t0 = Instant::now();
-        let init_cap = u32::try_from(prompt_ids.len() + 128)
-            .unwrap_or(65_536)
-            .clamp(512, 65_536);
+        let init_cap = u32::try_from(prompt_ids.len() + 256)
+            .unwrap_or(524_288)
+            .clamp(512, 524_288);
         let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, false)?;
 
         // Search BOTH persistent hot_slots AND active batch slots for the longest safe prefix.

@@ -142,7 +142,7 @@ where
     let direct_l16 = model.supports_direct_l16(backend, target_cache);
     let use_adaptive_tree = direct_l16 && spec_tree_enabled();
     let mut spec_budget = VerifyBudget::new(is_stochastic);
-    let mut step_costs = StepCosts::new();
+    let mut step_costs = StepCosts::for_context(target_cache.offset());
     let mut cur_tok = first_token;
     let (mut verify_steps, mut proposed_drafts, mut accepted_drafts, mut produced) = (0, 0, 0, 0);
     let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -729,6 +729,7 @@ where
             }
         }
     }
+    let loop_secs = t_start.elapsed().as_secs_f64();
 
     if yielded {
         sync_direct_qwen4()?;
@@ -758,7 +759,7 @@ where
             produced,
             proposed_drafts,
             accepted_drafts,
-            t_start.elapsed().as_secs_f64(),
+            loop_secs,
             draft_secs,
             verify_secs,
             commit_secs,

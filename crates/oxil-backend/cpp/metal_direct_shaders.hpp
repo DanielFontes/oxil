@@ -46,7 +46,7 @@ inline float4 oxil_dm_u8(uint32_t w) {
 }
 
 inline ushort oxil_dm_to_bf16(float v) {
-  if (isnan(v)) return 0x7FC0u;
+  if ((as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
@@ -344,15 +344,17 @@ kernel void oxil_direct_dense_bf16_mpp(
   constexpr auto desc = matmul2d_descriptor(
       TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
-  auto a0 = ta.template slice<BK, TM>(0, 0);
-  auto b0 = tb.template slice<BK, TN>(0, 0);
+  auto a0 = ta.template slice<BK, dynamic_extent>(0, 0);
+  auto b0 = tb.template slice<BK, dynamic_extent>(0, 0);
   auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
 #pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
 
   for (uint k = 0; k < p.K; k += BK) {
-    auto sa = ta.template slice<BK, TM>(int(k), 0);
-    auto sb = tb.template slice<BK, TN>(int(k), 0);
+    auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
+    auto sb = tb.template slice<BK, dynamic_extent>(int(k), 0);
     op.run(sa, sb, acc);
     threadgroup_barrier(mem_flags::mem_none);
   }

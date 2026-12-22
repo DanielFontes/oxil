@@ -4,12 +4,14 @@
 
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace oxil::metal {
 
@@ -136,33 +138,36 @@ void oxil_metal_fitq_encode_tiles(
     std::lock_guard<std::mutex> lock(sc.mu);
     const std::size_t max_cb_tiles =
         (effort_id == 2)
-            ? ((code_id == 2) ? 2048 : 4096)
-            : ((code_id == 2) ? 4096 : ((code_id == 1) ? 8192 : kMaxChunkTiles));
+            ? ((code_id >= 1) ? 512 : 1024)
+            : ((code_id >= 1) ? 1024 : 2048);
     const std::size_t chunk_cap = std::min<std::size_t>(n_tiles, max_cb_tiles);
     sc.ensure(dev, chunk_cap);
 
-    // Double-buffered async CB submission: overlaps CPU staging & readback with GPU beam search.
-    auto submit_chunk = [&](int slot, std::size_t off, std::size_t batch) -> id<MTLCommandBuffer> {
+    // Submits one GPU beam-search chunk; returns nullptr on transient macOS WindowServer watchdog
+    // (`ImpactingInteractivity`) so the caller can back off & retry at smaller batch size.
+    auto run_chunk_sync = [&](std::size_t off, std::size_t batch, std::string& err_out) -> bool {
       std::memcpy(
-          sc.tgt_buf[slot].contents,
+          sc.tgt_buf[0].contents,
           targets.data() + off * 256,
           batch * 256 * sizeof(float));
       std::memcpy(
-          sc.wgt_buf[slot].contents,
+          sc.wgt_buf[0].contents,
           weights.data() + off * 64,
           batch * 64 * sizeof(float));
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       if (!cb) {
-        throw std::runtime_error("oxil_metal_fitq_encode_tiles: commandBuffer creation failed");
+        err_out = "commandBuffer creation failed";
+        return false;
       }
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
       if (!enc) {
-        throw std::runtime_error("oxil_metal_fitq_encode_tiles: computeCommandEncoder failed");
+        err_out = "computeCommandEncoder failed";
+        return false;
       }
       [enc setComputePipelineState:pso];
-      [enc setBuffer:sc.tgt_buf[slot] offset:0 atIndex:0];
-      [enc setBuffer:sc.wgt_buf[slot] offset:0 atIndex:1];
-      [enc setBuffer:sc.out_buf[slot] offset:0 atIndex:2];
+      [enc setBuffer:sc.tgt_buf[0] offset:0 atIndex:0];
+      [enc setBuffer:sc.wgt_buf[0] offset:0 atIndex:1];
+      [enc setBuffer:sc.out_buf[0] offset:0 atIndex:2];
       FitqEncodeParams params{
           static_cast<std::uint32_t>(batch), code_id, effort_id, 0u};
       [enc setBytes:&params length:sizeof(params) atIndex:3];
@@ -170,57 +175,40 @@ void oxil_metal_fitq_encode_tiles(
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       [enc endEncoding];
       [cb commit];
-      return cb;
-    };
-
-    auto finish_chunk = [&](int slot, id<MTLCommandBuffer> cb, std::size_t off, std::size_t batch) {
       [cb waitUntilCompleted];
       if (cb.status != MTLCommandBufferStatusCompleted) {
         NSString* err = cb.error ? cb.error.localizedDescription : nil;
-        const char* msg = (err && err.UTF8String) ? err.UTF8String : "unknown GPU error";
-        throw std::runtime_error(
-            std::string("oxil_metal_fitq_encode_tiles GPU execution failed: ") + msg);
+        err_out = (err && err.UTF8String) ? err.UTF8String : "unknown GPU error";
+        return false;
       }
       std::memcpy(
           out_words.data() + off * tw,
-          sc.out_buf[slot].contents,
+          sc.out_buf[0].contents,
           batch * tw * sizeof(std::uint32_t));
+      return true;
     };
 
-    const std::size_t step_max = std::min(sc.cap_tiles, max_cb_tiles);
+    std::size_t step_max = std::min(sc.cap_tiles, max_cb_tiles);
     std::size_t offset = 0;
-    int cur_slot = 0;
-    std::size_t prev_off = 0, prev_batch = 0;
-    id<MTLCommandBuffer> prev_cb = nil;
-    id<MTLCommandBuffer> cur_cb = nil;
-    int prev_slot = 0;
-
-    try {
-      while (offset < n_tiles) {
-        const std::size_t batch = std::min<std::size_t>(n_tiles - offset, step_max);
-        cur_cb = submit_chunk(cur_slot, offset, batch);
-        if (prev_cb) {
-          id<MTLCommandBuffer> done_cb = prev_cb;
-          prev_cb = nil;
-          finish_chunk(prev_slot, done_cb, prev_off, prev_batch);
+    while (offset < n_tiles) {
+      std::size_t batch = std::min<std::size_t>(n_tiles - offset, step_max);
+      std::string last_err;
+      bool ok = false;
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        if (run_chunk_sync(offset, batch, last_err)) {
+          ok = true;
+          break;
         }
-        prev_cb = cur_cb;
-        cur_cb = nil;
-        prev_slot = cur_slot;
-        prev_off = offset;
-        prev_batch = batch;
-        cur_slot ^= 1;
-        offset += batch;
+        // Back off on macOS WindowServer GPU watchdog (e.g. ImpactingInteractivity) and halve batch.
+        std::this_thread::sleep_for(std::chrono::milliseconds(150 * (attempt + 1)));
+        step_max = std::max<std::size_t>(256, step_max / 2);
+        batch = std::min<std::size_t>(n_tiles - offset, step_max);
       }
-      if (prev_cb) {
-        id<MTLCommandBuffer> done_cb = prev_cb;
-        prev_cb = nil;
-        finish_chunk(prev_slot, done_cb, prev_off, prev_batch);
+      if (!ok) {
+        throw std::runtime_error(
+            std::string("oxil_metal_fitq_encode_tiles GPU execution failed: ") + last_err);
       }
-    } catch (...) {
-      if (prev_cb) [prev_cb waitUntilCompleted];
-      if (cur_cb) [cur_cb waitUntilCompleted];
-      throw;
+      offset += batch;
     }
   }
 }

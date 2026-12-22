@@ -45,10 +45,10 @@ pub(crate) fn measure_and_publish(rt: &WorkerRuntime) -> (ByteBudget, ByteBudget
     (gpu, phys)
 }
 
-/// Minimum GPU working set (`16 GiB`, covering 24+ GB Macs) above which Soft reclamation also
+/// Minimum GPU working set (`4 GiB`, covering 8+ GB Macs) above which Soft reclamation also
 /// enforces Metal's 85% working-set residency ceiling (`14.45 GiB` on 24 GB, `40.8 GiB` on 64 GB)
 /// so wired GPU usage cannot sit in the dead zone between Metal's residency cap and `MemoryGuard`.
-const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Minimum cache headroom preserved above post-boot resident weights so a 48 GB Mac running a
 /// 34+ GB 6-bit model never thrashes HYPIC/checkpoints on every turn when weights exceed `85% ws`.
 const RESIDENCY_MIN_CACHE_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
