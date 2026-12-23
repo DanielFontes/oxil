@@ -753,6 +753,7 @@ bool oxil_metal_univ_selftest() {
           st.set_buffer(OxilArena::wrap(bpm, 0, bpm.length), 5);
           st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 6);
           st.set_bytes(&ap, sizeof(ap), 7);
+          st.set_bytes(&ap, sizeof(ap), 8); // Unused ancestor masks for linear attention.
           st.dispatch(grid, MTLSizeMake(tgsz, 1, 1));
           if (sp > 1u) {
             st.barrier();

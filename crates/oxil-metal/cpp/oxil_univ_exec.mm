@@ -1,5 +1,6 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_univ_fusion.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 
@@ -175,7 +176,7 @@ void UnivEngineImpl::run_target_forward(
     bool only_last_head,
     bool return_logits,
     float* out_logits,
-    std::uint32_t* out_argmax) {
+    std::uint32_t* out_argmax, bool tree, float sparse_temp) {
   @autoreleasepool {
     if (m == 0u) return;
     auto& sl = active_slot();
@@ -191,16 +192,31 @@ void UnivEngineImpl::run_target_forward(
     // Mode 3 (BQ=64 TG=512 prefill MMA) for prefill chunks (`m >= 16 && m*gqa >= 64`, 4x fewer KV reads!);
     // Mode 2 (BQ=16 TG=128 MMA) for speculative verify (`m > 1 && m*gqa >= 8`);
     // Mode 1 (vectorized GQA-4) for `m == 1` decode (4x less KV traffic + coalesced loads!).
+    static const bool long_enabled = [] {
+      const char* flag = std::getenv("OXIL_UNIV_LONG_ATTN");
+      return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const bool wide = long_enabled && !reference_forward && !only_last_head && pos_base >= 8192u &&
+                      gqa == 16u && m >= 4u && head_dim == 128u;
     const std::uint32_t attn_mode = !d_ok ? 0u
-        : ((m >= 16u && m * gqa >= 64u)
+        : ((tree || wide || (m >= 16u && m * gqa >= 64u))
             ? 3u
             : ((m > 1u && m * gqa >= 8u) ? 2u : ((head_dim == 128u && gqa >= 2u) ? 1u : 0u)));
+    const bool use_bq32 = psos.attn_prefill.maxTotalThreadsPerThreadgroup < 512u ||
+                          (tree && m < 8u && !wide);
+    const auto choose_splits = [&](unsigned span) {
+      if (!wide || span < 8192u) return univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
+      const auto bq = use_bq32 ? 32u : 64u;
+      const auto groups = ((m * gqa + bq - 1u) / bq) * num_kv_heads;
+      const auto goal = std::max(16u, OxilContext::instance().caps().gpu_cores * 2u);
+      return std::clamp((goal + groups - 1u) / groups, 1u, std::min(span / 1024u, 16u));
+    };
     std::uint32_t max_splits = 1u;
     for (const auto& ly : layers) {
       const std::uint32_t span = ly.is_sliding
           ? std::min(pos_base + m, ly.sliding_window)
           : (pos_base + m);
-      max_splits = std::max(max_splits, univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode));
+      max_splits = std::max(max_splits, choose_splits(span));
     }
     ensure_attn_partials(m, max_splits, true);
 
@@ -298,12 +314,8 @@ void UnivEngineImpl::run_target_forward(
 
       // 2a. Q, K, V (+ optional Muse Glimmer attention gate_proj) concurrently using pre-normed &
       // pre-scaled `x_norm`/`x_mma` from layer-0 norm or previous layer's fused post+pre norm!
-      encode_univ_linear(*stream, *arena, x_norm, ly.q_proj, q_buf, m, px_ptr, pu_ptr);
-      encode_univ_linear(*stream, *arena, x_norm, ly.k_proj, k_buf, m, px_ptr, pu_ptr);
-      encode_univ_linear(*stream, *arena, x_norm, ly.v_proj, v_buf, m, px_ptr, pu_ptr);
-      if (ly.attn_gate_proj.present) {
-        encode_univ_linear(*stream, *arena, x_norm, ly.attn_gate_proj, attn_gate, m, px_ptr, pu_ptr);
-      }
+      encode_univ_group(*this, x_norm, m, px_ptr, pu_ptr, {
+          {ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}, {ly.attn_gate_proj, attn_gate}});
       stream->barrier();
 
       // 2c. Fused Q/K norm + qk_scale_factor + RoPE + BF16/TQ4 KV write
@@ -317,7 +329,8 @@ void UnivEngineImpl::run_target_forward(
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u,
             neg_log2_step, rms_norm_eps, qk_scale_factor,
-            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, kv_mode, 0u, 0u};
+            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, kv_mode,
+            tree ? dflash.tree.depths[0] : 0u, tree ? dflash.tree.depths[1] : 0u};
         stream->set_pipeline(psos.qk_prep);
         stream->set_buffer(q_buf, 0);
         stream->set_buffer(k_buf, 1);
@@ -336,18 +349,17 @@ void UnivEngineImpl::run_target_forward(
         const std::uint32_t span = ly.is_sliding
             ? std::min(pos_base + m, ly.sliding_window)
             : (pos_base + m);
-        const std::uint32_t splits = univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
+        const std::uint32_t splits = choose_splits(span);
         UnivAttnParamsHost ap{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? ly.sliding_window : 0u,
-            ly.is_sliding ? 1u : 0u, kv_mode, splits, attn_scale, 0u};
+            ly.is_sliding ? 1u : 0u, kv_mode, splits, attn_scale, tree ? 1u : 0u};
         const BufRef po = (splits > 1u)
             ? OxilArena::wrap(attn_partial_out, 0, attn_partial_out.length) : attn_out;
         const BufRef pm = (splits > 1u)
             ? OxilArena::wrap(attn_partial_m, 0, attn_partial_m.length) : attn_out;
         const BufRef pl = (splits > 1u)
             ? OxilArena::wrap(attn_partial_l, 0, attn_partial_l.length) : attn_out;
-        const bool use_bq32 = (psos.attn_prefill.maxTotalThreadsPerThreadgroup < 512u);
         stream->set_pipeline(
             attn_mode == 3u ? (use_bq32 ? psos.attn_prefill_bq32 : psos.attn_prefill)
                             : (attn_mode == 2u ? psos.attn_mma
@@ -361,6 +373,7 @@ void UnivEngineImpl::run_target_forward(
         stream->set_buffer(pl, 6);
         stream->set_bytes(&ap, sizeof(ap), 7);
         if (attn_mode == 3u) {
+          stream->set_bytes(dflash.tree.ancestors, sizeof(dflash.tree.ancestors), 8);
           const std::uint32_t bq = use_bq32 ? 32u : 64u;
           const std::uint32_t q_tiles = (m * gqa + bq - 1u) / bq;
           stream->dispatch(MTLSizeMake(splits, q_tiles, num_kv_heads), MTLSizeMake(use_bq32 ? 256 : 512, 1, 1));
@@ -445,7 +458,8 @@ void UnivEngineImpl::run_target_forward(
             ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
             mlp_gate, intermediate_size, hidden_size, ly.gate_proj.gs, f_flags);
         stream->barrier();
-      } else {
+      } else if (use_gelu_tanh || !encode_univ_swiglu(
+          *this, x_norm, m, px_ptr, pu_ptr, ly.gate_proj, ly.up_proj, mlp_gate)) {
         encode_univ_linear(*stream, *arena, x_norm, ly.gate_proj, mlp_gate, m, px_ptr, pu_ptr);
         encode_univ_linear(*stream, *arena, x_norm, ly.up_proj, mlp_up, m, px_ptr, pu_ptr);
         stream->barrier();
@@ -572,6 +586,15 @@ void UnivEngineImpl::run_target_forward(
         stream->set_buffer(l_f32, 1);
         stream->set_bytes(&lp, sizeof(lp), 2);
         stream->dispatch(MTLSizeMake((lp.count + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+        if (sparse_temp > 0.0f) {
+          stream->barrier();
+          stream->set_pipeline(get_univ_candidates());
+          stream->set_buffer(l_f32, 0);
+          stream->set_buffer(arena->shared_ref(0, head_m * kCandidateStride * 4ULL), 1);
+          stream->set_bytes(&vocab_size, sizeof(vocab_size), 2);
+          stream->set_bytes(&sparse_temp, sizeof(sparse_temp), 3);
+          stream->dispatch(MTLSizeMake(head_m, 1, 1), MTLSizeMake(256, 1, 1));
+        }
       }
     }
 
@@ -581,6 +604,7 @@ void UnivEngineImpl::run_target_forward(
     sl.kv_pos = pos_base + m;
     if (capture_taps && dflash.enabled) {
       dflash.last_tap_tokens = m;
+      if (!tree) dflash.tree.size = 0;
       dflash.last_tap_start_pos = static_cast<std::int32_t>(pos_base);
     }
 

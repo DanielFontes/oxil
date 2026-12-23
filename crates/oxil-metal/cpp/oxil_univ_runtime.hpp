@@ -22,6 +22,8 @@ namespace oxil::metal {
 #ifdef __OBJC__
 
 constexpr std::uint32_t kUnivMaxBatchSlots = 32u;
+constexpr std::uint32_t kCandidateStride = 1024u;
+id<MTLComputePipelineState> get_univ_candidates();
 
 struct UnivShardMap {
   void* mmap_ptr = nullptr;
@@ -114,6 +116,24 @@ struct UnivDfGpuLayer {
   UnivGpuLinear mlp_conv_proj;
 };
 
+struct UnivTree {
+  std::uint32_t tokens[16]{};
+  std::uint32_t parents[16]{};
+  std::uint32_t ancestors[16]{};
+  std::uint64_t paths[16]{}; // physical row at each logical depth, four bits each
+  std::uint32_t depths[2]{};
+  std::uint32_t size = 0;
+  std::uint32_t selected = 0;
+  std::uint32_t slot = 0;
+  std::uint32_t position = 0;
+};
+
+struct UnivJoinedKv {
+  unsigned count = 0, write_head = 0;
+  std::int32_t start = 0;
+  BufRef hidden, k, v, prescaled, scale;
+};
+
 struct UnivDFlashState {
   bool enabled = false;
   std::uint32_t num_layers = 0;
@@ -145,6 +165,7 @@ struct UnivDFlashState {
   id<MTLBuffer> tap_buf = nil;
   std::uint32_t tap_cap = 0;
   std::uint32_t last_tap_tokens = 0;
+  UnivTree tree;
   std::int32_t last_tap_start_pos = 0;
 };
 
@@ -180,6 +201,7 @@ struct UnivEngineImpl {
   ~UnivEngineImpl();
 
   std::mutex mu;
+  bool reference_forward = false;
   std::uint32_t hidden_size = 0;
   std::uint32_t intermediate_size = 0;
   std::uint32_t vocab_size = 0;
@@ -262,7 +284,7 @@ struct UnivEngineImpl {
       bool only_last_head,
       bool return_logits,
       float* out_logits,
-      std::uint32_t* out_argmax);
+      std::uint32_t* out_argmax, bool tree = false, float sparse_temp = 0.0f);
   void run_batch_forward(
       UnivSessionSlot* const* bslots,
       const std::uint32_t* tokens,
@@ -271,7 +293,8 @@ struct UnivEngineImpl {
       float* out_logits,
       std::uint32_t* out_argmax);
   void scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
-  void encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
+  void encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos,
+                                  UnivJoinedKv* joined = nullptr, unsigned width = 0);
   void run_dflash_draft(std::uint32_t anchor_id, std::uint32_t block_size, std::uint32_t* out_ids);
   void run_dflash_commit_and_draft(
       std::uint32_t n_accepted,
@@ -281,6 +304,9 @@ struct UnivEngineImpl {
 };
 
 UnivEngineImpl& require_univ_engine(std::uint64_t handle);
+void encode_univ_tree(UnivEngineImpl& eng, unsigned anchor, unsigned width);
+void read_univ_tree(UnivEngineImpl& eng, unsigned anchor, unsigned width);
+void compact_univ_tree(UnivEngineImpl& eng, unsigned count);
 void compile_univ_psos(UnivEngineImpl& eng);
 void warmup_univ_engine(UnivEngineImpl& eng);
 std::uint32_t univ_choose_attn_splits(

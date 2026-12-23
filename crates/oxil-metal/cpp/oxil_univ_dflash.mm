@@ -1,5 +1,6 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_univ_fusion.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 
@@ -112,7 +113,8 @@ void encode_dflash_draft_body(
     UnivSessionSlot& sl,
     std::uint32_t anchor_id,
     std::uint32_t B,
-    const BufRef& argmax_shared) {
+    const BufRef& argmax_shared,
+    const UnivJoinedKv* joined = nullptr) {
   const std::uint32_t S = B - 1u;
   const std::uint32_t H = eng.dflash.hidden_size;
   const std::uint32_t I = eng.dflash.inter_size;
@@ -134,8 +136,14 @@ void encode_dflash_draft_body(
   const BufRef conv_proj = eng.arena->alloc_scratch(
       std::uint64_t(B) * std::uint64_t(2u * eng.dflash.conv_taps * G) * 2ULL);
   const BufRef q_buf = eng.arena->alloc_scratch(std::uint64_t(B) * NQ * 128ULL * 2ULL);
-  const BufRef k_buf = eng.arena->alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
-  const BufRef v_buf = eng.arena->alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
+  const auto tail = [B](BufRef buf, unsigned cols) {
+    const auto bytes = std::uint64_t(B) * cols * 2;
+    return BufRef{buf.mtl_buf, buf.offset + buf.nbytes - bytes, bytes};
+  };
+  const BufRef k_buf = joined ? tail(joined->k, NKV * 128u)
+      : eng.arena->alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
+  const BufRef v_buf = joined ? tail(joined->v, NKV * 128u)
+      : eng.arena->alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
   const BufRef attn_out = eng.arena->alloc_scratch(std::uint64_t(B) * NQ * 128ULL * 2ULL);
   const BufRef proj_out = eng.arena->alloc_scratch(std::uint64_t(B) * H * 2ULL);
   const BufRef mlp_gate = eng.arena->alloc_scratch(std::uint64_t(B) * I * 2ULL);
@@ -173,6 +181,7 @@ void encode_dflash_draft_body(
 
   for (std::uint32_t li = 0u; li < eng.dflash.num_layers; ++li) {
     const auto& ly = eng.dflash.layers[li];
+    const BufRef qkv_in = joined ? tail(joined->hidden, H) : (ly.has_attn_conv ? x_conv : x_norm);
 
     // 2a. input_layernorm (fused emit_prescale on M1/M2 -> zero extra prescale dispatch!)
     {
@@ -182,7 +191,7 @@ void encode_dflash_draft_body(
       eng.stream->set_pipeline(eng.psos.df_rmsnorm);
       eng.stream->set_buffer(cur_h, 0);
       eng.stream->set_buffer(ly.input_norm.buf, 1);
-      eng.stream->set_buffer(x_norm, 2);
+      eng.stream->set_buffer(ly.has_attn_conv ? x_norm : qkv_in, 2);
       eng.stream->set_buffer(x_mma, 3);
       eng.stream->set_buffer(x_unscale, 4);
       eng.stream->set_bytes(&rp, sizeof(rp), 5);
@@ -190,7 +199,6 @@ void encode_dflash_draft_body(
       eng.stream->barrier();
     }
 
-    BufRef qkv_in = x_norm;
     if (ly.has_attn_conv) {
       encode_univ_linear(*eng.stream, *eng.arena, x_norm, ly.attn_conv_proj, conv_proj, B, px_ptr, pu_ptr);
       eng.stream->barrier();
@@ -202,19 +210,22 @@ void encode_dflash_draft_body(
       eng.stream->set_buffer(conv_proj, 1);
       eng.stream->set_buffer(OxilArena::wrap(ly.attn_conv_base_s0, 0, ly.attn_conv_base_s0.length), 2);
       eng.stream->set_buffer(x_norm, 3);
-      eng.stream->set_buffer(x_conv, 4);
+      eng.stream->set_buffer(qkv_in, 4);
       eng.stream->set_buffer(x_mma, 5);
       eng.stream->set_buffer(x_unscale, 6);
       eng.stream->set_bytes(&cp, sizeof(cp), 7);
       eng.stream->dispatch(MTLSizeMake(1, dispatch_b, 1), MTLSizeMake(256, 1, 1));
       eng.stream->barrier();
-      qkv_in = x_conv;
     }
 
     // 2b. Q, K, V truly concurrent using fused prescaled input!
-    encode_univ_linear(*eng.stream, *eng.arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
-    encode_univ_linear(*eng.stream, *eng.arena, qkv_in, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
-    encode_univ_linear(*eng.stream, *eng.arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
+    if (joined) {
+      encode_univ_linear(*eng.stream, *eng.arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
+      encode_joined_kv(eng, sl, *joined, li, B, neg_log2_step);
+    } else {
+      encode_univ_group(eng, qkv_in, B, px_ptr, pu_ptr, {
+          {ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}});
+    }
     eng.stream->barrier();
 
     // 2c. Q/K RMSNorm + split-half RoPE at offset = sl.kv_pos
@@ -323,10 +334,10 @@ void encode_dflash_draft_body(
       mlp_in = x_conv;
     }
 
-    encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
-    encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
-    eng.stream->barrier();
-    {
+    if (!encode_univ_swiglu(eng, mlp_in, B, px_ptr, pu_ptr, ly.gate_proj, ly.up_proj, mlp_gate)) {
+      encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
+      encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
+      eng.stream->barrier();
       DfElemParamsHost ep{B, I, 1u, fuse_prescale ? 1u : 0u};
       eng.stream->set_pipeline(eng.psos.gated_elem);
       eng.stream->set_buffer(mlp_gate, 0);
@@ -440,6 +451,7 @@ void encode_dflash_draft_body(
     eng.stream->set_buffer(pair_sh, 4);
     eng.stream->set_bytes(&sp, sizeof(sp), 5);
     eng.stream->dispatch(MTLSizeMake(1, (S * 256u + 7u) / 8u, 1), MTLSizeMake(256, 1, 1));
+    encode_univ_tree(eng, anchor_id, B);
   } else if (eng.lm_head.bits > 0u) {
     encode_lm_head_argmax(
         *eng.stream, *eng.arena, x_norm, eng.lm_head.w, eng.lm_head.s, eng.lm_head.b,
@@ -471,7 +483,9 @@ void read_dflash_draft_out(
     std::uint32_t* out_ids) {
   const std::uint32_t S = B - 1u;
   out_ids[0] = anchor_id;
+  eng.dflash.tree.size = 0;
   if (use_dflash_selector(eng, S)) {
+    read_univ_tree(eng, anchor_id, B);
     const auto* cand_ids = static_cast<const std::uint32_t*>(eng.arena->shared_ptr(0u));
     const auto* unary = static_cast<const float*>(eng.arena->shared_ptr(1024u));
     const auto* pairs = static_cast<const float*>(eng.arena->shared_ptr(2048u));
@@ -510,7 +524,8 @@ void read_dflash_draft_out(
 
 }  // namespace
 
-void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos) {
+void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos,
+                                                UnivJoinedKv* joined, unsigned width) {
   if (!dflash.enabled || n_tok == 0u) return;
   if (n_tok > dflash.last_tap_tokens) {
     throw std::runtime_error("oxil-metal univ: scatter_dflash_taps exceeds captured taps");
@@ -519,16 +534,15 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
   const std::uint32_t NKV = dflash.n_kv;
   const float neg_log2_step =
       static_cast<float>(-2.0 * std::log2(static_cast<double>(dflash.rope_theta)) / 128.0);
-  const bool fuse_prescale = !OxilContext::instance().caps().has_metal32_bfloat && (n_tok > 2u);
+  const bool fuse_prescale = !joined && !OxilContext::instance().caps().has_metal32_bfloat && (n_tok > 2u);
   const std::uint32_t n_pad = (n_tok + 7u) & ~7u;
 
   const std::uint64_t kv_bytes = std::uint64_t(n_tok) * NKV * 128ULL * 2ULL;
   const std::uint64_t kv_stride = (kv_bytes + 255ULL) & ~255ULL;
   const BufRef ctx_proj = arena->alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
-  const BufRef ctx_h = arena->alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
-  const BufRef k_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
-  const BufRef v_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
+  const BufRef ctx_h = arena->alloc_scratch(std::uint64_t(n_tok + (joined ? width : 0)) * H * 2ULL);
   const BufRef tap_ref = OxilArena::wrap(dflash.tap_buf, 0u, dflash.tap_buf.length);
+  compact_univ_tree(*this, n_tok);
   BufRef ctx_mma = ctx_h;
   BufRef ctx_unscale = ctx_h;
   if (fuse_prescale) {
@@ -562,13 +576,30 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
     sl.df_ctx_len = 0u;
     sl.df_write_head = 0u;
   }
+  const auto write_head = sl.df_write_head;
+  sl.df_write_head = (write_head + n_tok) % dflash.max_ctx;
+  sl.df_ctx_len = std::min(dflash.max_ctx, sl.df_ctx_len + n_tok);
+  sl.df_ctx_pos = start_pos + static_cast<std::int32_t>(n_tok);
+  if (joined) {
+    const auto rows = n_tok + width;
+    const auto bytes = std::uint64_t(rows) * NKV * 256u;
+    *joined = {n_tok, write_head, start_pos, ctx_h, arena->alloc_scratch(bytes),
+               arena->alloc_scratch(bytes), {}, {}};
+    if (!OxilContext::instance().caps().has_metal32_bfloat) {
+      const auto pad = (rows + 7u) & ~7u;
+      joined->prescaled = arena->alloc_scratch(std::uint64_t(pad) * H * 2u);
+      joined->scale = arena->alloc_scratch(pad * 4u);
+    }
+    return;
+  }
+  const BufRef k_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
+  const BufRef v_all = arena->alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
   // Wave 1: All DFlash layer k_proj + v_proj concurrently (1 barrier instead of 5, shares ctx_h in L2!).
   for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
     const auto& ly = dflash.layers[li];
     const BufRef k_li{k_all.mtl_buf, k_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
     const BufRef v_li{v_all.mtl_buf, v_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
-    encode_univ_linear(*stream, *arena, ctx_h, ly.k_proj, k_li, n_tok, px_ptr, pu_ptr);
-    encode_univ_linear(*stream, *arena, ctx_h, ly.v_proj, v_li, n_tok, px_ptr, pu_ptr);
+    encode_univ_group(*this, ctx_h, n_tok, px_ptr, pu_ptr, {{ly.k_proj, k_li}, {ly.v_proj, v_li}});
   }
   stream->barrier();
   // Wave 2: All DFlash layer ring scatters concurrently (1 barrier instead of 5!).
@@ -578,7 +609,7 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
     const BufRef k_li{k_all.mtl_buf, k_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
     const BufRef v_li{v_all.mtl_buf, v_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
     DfCtxScatterParamsHost sp{
-        NKV, n_tok, dflash.max_ctx, sl.df_write_head, start_pos,
+        NKV, n_tok, dflash.max_ctx, write_head, start_pos,
         neg_log2_step, dflash.rms_eps, ly.k_norm.is_f16 ? 1u : 0u};
     stream->set_buffer(k_li, 0);
     stream->set_buffer(v_li, 1);
@@ -590,9 +621,6 @@ void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_
   }
   stream->barrier();
 
-  sl.df_write_head = (sl.df_write_head + n_tok) % dflash.max_ctx;
-  sl.df_ctx_len = std::min(dflash.max_ctx, sl.df_ctx_len + n_tok);
-  sl.df_ctx_pos = start_pos + static_cast<std::int32_t>(n_tok);
 }
 
 void UnivEngineImpl::scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos) {
@@ -674,10 +702,12 @@ void UnivEngineImpl::run_dflash_commit_and_draft(
     stream->begin();
     attach_residency(true);
     // 1. Scatter accepted taps into ring K/V (updates write_head & ctx_len before draft reads them!)
-    encode_scatter_dflash_taps(n_accepted, dflash.last_tap_start_pos);
+    UnivJoinedKv joined{};
+    auto* context = can_join_draft_kv(*this, n_accepted, B) ? &joined : nullptr;
+    encode_scatter_dflash_taps(n_accepted, dflash.last_tap_start_pos, context, B);
     dflash.last_tap_tokens = 0u;
     // 2. Immediately encode next DFlash-2 draft block in the EXACT SAME command buffer!
-    encode_dflash_draft_body(*this, sl, anchor_id, B, argmax_shared);
+    encode_dflash_draft_body(*this, sl, anchor_id, B, argmax_shared, context);
     stream->commit_and_wait();
     guard.armed = false;
     read_dflash_draft_out(*this, anchor_id, B, out_ids);
@@ -713,14 +743,26 @@ rust::Vec<std::uint32_t> oxil_metal_univ_dflash_commit_and_draft(
   return out;
 }
 
-std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle) {
-  auto& eng = require_univ_engine(handle);
-  if (!eng.dflash.enabled) return 1u;
-  const std::uint32_t max_b = std::min(eng.dflash.block_size, 16u);
+static std::uint32_t manual_block(std::uint32_t max_b) {
   if (const char* env_b = std::getenv("OXIL_UNIV_DFLASH_BLOCK")) {
     const int v = std::atoi(env_b);
     if (v >= 2 && v <= static_cast<int>(max_b)) return static_cast<std::uint32_t>(v);
   }
+  return 0u;
+}
+
+bool oxil_metal_univ_adaptive_block(std::uint64_t handle) {
+  const auto& df = require_univ_engine(handle).dflash;
+  const char* flag = std::getenv("OXIL_UNIV_DFLASH_ADAPTIVE");
+  return flag && flag[0] == '1' && !flag[1] && df.enabled && df.block_size >= 8u &&
+         !manual_block(std::min(df.block_size, 16u));
+}
+
+std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle) {
+  auto& eng = require_univ_engine(handle);
+  if (!eng.dflash.enabled) return 1u;
+  const std::uint32_t max_b = std::min(eng.dflash.block_size, 16u);
+  if (const auto fixed = manual_block(max_b)) return fixed;
   const auto& caps = OxilContext::instance().caps();
   // Apple9+ (`OXIL_L16` / NAX `tm=16`) reads weights once for M=16; Apple7/8 (M1/M2) has an
   // occupancy cliff at 2 accs/SG so BM=8 single-tile `block=8` wins on wall tok/s.

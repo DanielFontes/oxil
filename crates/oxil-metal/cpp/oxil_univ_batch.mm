@@ -1,5 +1,6 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_univ_fusion.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 
@@ -197,12 +198,8 @@ void UnivEngineImpl::run_batch_forward(
       const auto& ly = layers[li];
 
       // 2a. Batched Q, K, V (+ optional Muse Glimmer attn_gate) — weights read ONCE across all B!
-      encode_univ_linear(*stream, *arena, x_norm, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
-      encode_univ_linear(*stream, *arena, x_norm, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
-      encode_univ_linear(*stream, *arena, x_norm, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
-      if (ly.attn_gate_proj.present) {
-        encode_univ_linear(*stream, *arena, x_norm, ly.attn_gate_proj, attn_gate, B, px_ptr, pu_ptr);
-      }
+      encode_univ_group(*this, x_norm, B, px_ptr, pu_ptr, {
+          {ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}, {ly.attn_gate_proj, attn_gate}});
       stream->barrier();
 
       // 2b. Concurrent per-slot QK-norm + RoPE + KV write (0 inter-slot barriers!).
@@ -359,7 +356,8 @@ void UnivEngineImpl::run_batch_forward(
             ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
             mlp_gate, intermediate_size, hidden_size, ly.gate_proj.gs, f_flags);
         stream->barrier();
-      } else {
+      } else if (use_gelu_tanh || !encode_univ_swiglu(
+          *this, x_norm, B, px_ptr, pu_ptr, ly.gate_proj, ly.up_proj, mlp_gate)) {
         encode_univ_linear(*stream, *arena, x_norm, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
         encode_univ_linear(*stream, *arena, x_norm, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
         stream->barrier();

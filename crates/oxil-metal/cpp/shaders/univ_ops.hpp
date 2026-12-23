@@ -478,8 +478,10 @@ kernel void univ_qk_prep_and_kv_write(
   const uint D = p.head_dim;
   const uint n_blks = D >> 5u; // 2, 4, or 8
   const uint half_blks = n_blks >> 1u;
-  const uint pos = p.pos_base + tok;
-  const uint slot = (p.is_sliding != 0u) ? (pos % p.kv_cap) : pos;
+  const uint physical = p.pos_base + tok;
+  const uint depths = tok < 8u ? p.pad0 : p.pad1;
+  const uint pos = p.pad0 ? p.pos_base + ((depths >> (4u * (tok & 7u))) & 15u) : physical;
+  const uint slot = (p.is_sliding != 0u) ? (physical % p.kv_cap) : physical;
   const size_t kv_head_bytes = (p.kv_mode == 0u) ? size_t(D * 2u) : size_t((D >> 1u) + n_blks * 2u);
   const bool nf16 = (p.qk_norm_is_f16 != 0u);
 

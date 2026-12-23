@@ -5,6 +5,7 @@ use crate::ffi_univ::raw_univ;
 
 pub use crate::ffi_univ::raw_univ::{
     UnivBufDesc, UnivDFlashDesc, UnivDFlashLayerDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc,
+    UnivVerification,
 };
 
 /// Pure Direct Metal 3.1/3.2/4.0 execution engine for any standard/hybrid Transformer family
@@ -255,6 +256,29 @@ impl DirectUnivEngine {
             )
             .map_err(MetalError::from)
         }
+    }
+
+    /// Verify a draft. Empty logits request greedy IDs; positive temperature enables sparse readback.
+    pub fn verify_draft(
+        &self,
+        draft: &[u32],
+        logits: &mut [f32],
+        tree: bool,
+        sparse_temp: f32,
+    ) -> Result<UnivVerification, MetalError> {
+        raw_univ::oxil_metal_univ_verify(self.handle, draft, logits, tree, sparse_temp)
+            .map_err(MetalError::from)
+    }
+
+    /// Select a verified node and its ancestors for the following commit.
+    pub fn select_leaf(&self, leaf: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_select_leaf(self.handle, leaf).map_err(MetalError::from)
+    }
+
+    /// Opt-in adaptation, unless a valid fixed block was requested.
+    #[must_use]
+    pub fn adaptive_dflash_block(&self) -> bool {
+        raw_univ::oxil_metal_univ_adaptive_block(self.handle).unwrap_or(false)
     }
 
     /// Hardware-optimal default `DFlash2` draft block size (`8` on Apple7/8 M1/M2 where `bm_tg=8`

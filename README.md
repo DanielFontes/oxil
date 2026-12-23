@@ -122,6 +122,9 @@ Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`, zero `libmlx`, b
 
 ### 4. Universal Direct Metal 4 Engine (`Muse Glimmer 1.5 30B`, `Qwen3-4B`) & Native Audio/Video (`v0.2.0`)
 
+**Fork experiments:** [Glimmer DFlash2 and Metal optimizations](docs/GLIMMER_OPTIMIZATIONS.md)
+are disabled by default. The benchmark results below predate these changes.
+
 OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, fused `BQ=64` prefill attention, `TG=128` QMV + SwiGLU fusion, `TQ4` KV cache, `DFlash2` auto-discovery, and full **`B=1..32` continuous batching + 4-slot `HotSessionPool` / `<1 ms` cross-slot `HotFork` / `ParkedSide`** across OpenAI & Anthropic SSE) plus a **native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` ASR engine (`912 MB`, `0 MiB` idle RAM)** for end-to-end **video-with-audio & audio** analysis:
 
 | Universal Engine / Media Gate (M1 Max 64 GB, Pure Direct Metal 4) | Measured Result | Memory / KV | Quality Verification |

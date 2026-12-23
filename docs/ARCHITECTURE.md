@@ -69,6 +69,8 @@ Key `libmlx` (`0.32.5–0.33.0`) hardware invariants enforced in tests:
 
 ## 5. Adaptive Lossless Speculative Decoding
 
+For Muse Glimmer's experimental Direct Metal paths, see [Glimmer optimization switches and parity checks](GLIMMER_OPTIMIZATIONS.md).
+
 - **Dual-Drafter (`DFlash2 L = 8` <-> `Lightning MTP k = 1`)**: See [ADR 0001](adr/0001-adaptive-dual-drafter-dflash2-mtp.md) for the full bandwidth-invariant switching policy and zero-overhead deferred state sync.
 - **Adaptive `DFlash2 <-> L = 1` Fallback (`dflash_adaptive_l1.rs`)**: On checkpoints without a bundled `MTP` head (such as `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`), `AdaptivePolicy` drops cleanly to `L = 1` during low-AL prose/`<think>` or `<tool_call>` bursts while deferring `DFlashKvRing` tap updates and re-engaging `DFlash2` on `</think>`, code fences, or exponential backoff.
 - **Lossless Guarantee**: Greedy decoding verifies bit-for-bit against target argmax (`129/129` exact); stochastic decoding (`temp > 0`) uses exact Leviathan rejection sampling (`TVD < 0.005` over `200K` draws).

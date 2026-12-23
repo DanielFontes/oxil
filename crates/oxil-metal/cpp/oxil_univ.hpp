@@ -12,6 +12,10 @@ struct UnivLayerDesc;
 struct UnivDFlashLayerDesc;
 struct UnivDFlashDesc;
 struct UnivInitDesc;
+struct UnivVerification;
+UnivVerification oxil_metal_univ_verify(std::uint64_t handle, rust::Slice<const std::uint32_t> draft,
+    rust::Slice<float> logits, bool tree, float sparse_temp);
+void oxil_metal_univ_select_leaf(std::uint64_t handle, std::uint32_t leaf);
 
 std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc);
 void oxil_metal_univ_destroy(std::uint64_t handle);
@@ -45,6 +49,7 @@ rust::Vec<std::uint32_t> oxil_metal_univ_dflash_commit_and_draft(
     std::uint32_t anchor_id,
     std::uint32_t block_size);
 std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle);
+bool oxil_metal_univ_adaptive_block(std::uint64_t handle);
 void oxil_metal_univ_dflash_commit(std::uint64_t handle, std::uint32_t n_accepted);
 
 // Multi-slot HotSessionPool & continuous batching (`B = 1..32`) entrypoints.

@@ -97,6 +97,12 @@ fn main() {
         "cpp/oxil_univ_runtime.hpp",
         "cpp/oxil_univ_init.mm",
         "cpp/oxil_univ_exec.mm",
+        "cpp/oxil_univ_verify.mm",
+        "cpp/oxil_univ_tree.mm",
+        "cpp/shaders/univ_tree.hpp",
+        "cpp/oxil_univ_fusion.hpp",
+        "cpp/oxil_univ_fusion.mm",
+        "cpp/shaders/univ_fusion.hpp",
         "cpp/oxil_univ_dflash.mm",
         "cpp/oxil_univ_slots.mm",
         "cpp/oxil_univ_batch.mm",
@@ -152,6 +158,9 @@ fn main() {
     .file("cpp/oxil_fitq_encode.mm")
     .file("cpp/oxil_univ_init.mm")
     .file("cpp/oxil_univ_exec.mm")
+    .file("cpp/oxil_univ_verify.mm")
+    .file("cpp/oxil_univ_tree.mm")
+    .file("cpp/oxil_univ_fusion.mm")
     .file("cpp/oxil_univ_dflash.mm")
     .file("cpp/oxil_univ_slots.mm")
     .file("cpp/oxil_univ_batch.mm")

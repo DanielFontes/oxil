@@ -153,7 +153,7 @@ inline void nax_dequant32_blk(
 
 // Double-buffered `TN = 64, BK = 64, BK_PAD = 72` hardware NAX (`18.4 KB` SRAM, 0 bank conflicts,
 // staged `fetch -> op.run() -> dequant+store` overlap + L2 tile swizzle for TM >= 32!).
-template <typename XT, uint BITS, ushort TM>
+template <typename XT, uint BITS, ushort TM, bool SwiGLU = false>
 inline void qgemm_q468_nax_impl(
     device XT* x,
     const device uint8_t* w,
@@ -184,17 +184,17 @@ inline void qgemm_q468_nax_impl(
     }
   }
   const uint row0 = tile_m * TM;
-  const uint col0 = tile_n * TN;
+  const uint col0 = tile_n * (SwiGLU ? 32u : uint(TN));
   if (row0 >= p.M || col0 >= p.N) return;
 
   const int m_rem = int(min(uint(TM), p.M - row0));
-  const int n_rem = int(min(uint(TN), p.N - col0));
+  const int n_rem = SwiGLU ? int(TN) : int(min(uint(TN), p.N - col0));
   const bool w_f16 = ((p.flags & 2u) != 0u);
   const bool y_f16 = ((p.flags & 4u) != 0u);
 
   const uint r_loc = tid >> 1u;   // 0..63
   const uint c32 = tid & 1u;      // 0..1 (each thread dequants 32 weights = 2x16)
-  const uint out_r = col0 + r_loc;
+  const uint out_r = col0 + (SwiGLU ? r_loc % 32u : r_loc);
   const bool ok = (out_r < p.N);
   const uint src_r = ok
       ? ((p.prefix_rows == 0u || out_r < p.prefix_rows) ? out_r : (p.tail_start + (out_r - p.prefix_rows)))
@@ -275,6 +275,24 @@ inline void qgemm_q468_nax_impl(
     }
   }
 
+  if constexpr (SwiGLU) {
+    threadgroup bfloat* tile = reinterpret_cast<threadgroup bfloat*>(wb0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      auto idx = acc.get_multidimensional_index(i);
+      tile[uint(idx[1]) * 64u + uint(idx[0])] = bfloat(acc[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < uint(m_rem) * 32u; e += 128u) {
+      const uint r = e / 32u, c = e & 31u;
+      const float a = float(tile[r * 64u + c]), b = float(tile[r * 64u + c + 32u]);
+      const float z = metal::precise::exp(-abs(a));
+      const float sig = a >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
+      y[ulong(row0 + r) * p.N + col0 + c] = nax_st16((a * sig) * b, false);
+    }
+    return;
+  }
   const ulong y_stride = ulong((p.y_stride != 0u) ? p.y_stride : p.N);
   const ulong y_col_off = ulong(p.y_col_off);
 #pragma unroll

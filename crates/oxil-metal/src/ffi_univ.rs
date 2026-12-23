@@ -12,6 +12,15 @@
 )]
 #[cxx::bridge(namespace = "oxil::metal")]
 pub(crate) mod raw_univ {
+    #[derive(Debug, Default)]
+    struct UnivVerification {
+        argmax: Vec<u32>,
+        nodes: [u32; 16],
+        parents: [u32; 16],
+        tree_depth: u32,
+        ids: Vec<u32>,
+        offsets: [u32; 17],
+    }
     /// Affine quantized (`bits in {2,3,4,5,6,8}`) or dense 16-bit (`bits == 0`) linear weight.
     #[derive(Debug, Clone, Copy, Default)]
     struct UnivLinearDesc {
@@ -169,6 +178,14 @@ pub(crate) mod raw_univ {
             return_logits: bool,
             out_logits: &mut [f32],
         ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_verify(
+            handle: u64,
+            draft: &[u32],
+            logits: &mut [f32],
+            tree: bool,
+            sparse_temp: f32,
+        ) -> Result<UnivVerification>;
+        fn oxil_metal_univ_select_leaf(handle: u64, leaf: u32) -> Result<()>;
         fn oxil_metal_univ_dflash_draft(
             handle: u64,
             anchor_id: u32,
@@ -181,6 +198,7 @@ pub(crate) mod raw_univ {
             block_size: u32,
         ) -> Result<Vec<u32>>;
         fn oxil_metal_univ_optimal_dflash_block(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_adaptive_block(handle: u64) -> Result<bool>;
         fn oxil_metal_univ_dflash_commit(handle: u64, n_accepted: u32) -> Result<()>;
         fn oxil_metal_univ_slot_create(
             handle: u64,

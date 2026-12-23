@@ -24,6 +24,7 @@ inline void univ_flash_attn_prefill_impl(
     device float* partial_m,
     device float* partial_l,
     constant UnivAttnParams& p,
+    constant uint* ancestors,
     uint3 tgp,
     uint sg,
     uint lane,
@@ -55,10 +56,13 @@ inline void univ_flash_attn_prefill_impl(
   const uint q_idx_max = metal::min(total_q - 1u, q_tile_base + BQ - 1u);
   const uint tok_min = q_tile_base / gqa;
   const uint tok_max = q_idx_max / gqa;
-  const uint min_q_pos_tile = p.pos_base + tok_min;
+  // Full prefix tiles share contiguous KV across queries. Only the last
+  // <=16 physical positions require a per-query ancestor bit test.
+  const bool tree = p.pad0 != 0u;
+  const uint min_q_pos_tile = p.pos_base + (tree ? 0u : tok_min);
   const uint max_k_end = p.pos_base + tok_max + 1u;
-  const uint min_k_start = (p.sliding_window > 0u && (p.pos_base + tok_min + 1u) > p.sliding_window)
-      ? (p.pos_base + tok_min + 1u - p.sliding_window) : 0u;
+  const uint min_k_start = (p.sliding_window > 0u && min_q_pos_tile + 1u > p.sliding_window)
+      ? (min_q_pos_tile + 1u - p.sliding_window) : 0u;
   const uint max_k_start_tile = (p.sliding_window > 0u && max_k_end > p.sliding_window)
       ? (max_k_end - p.sliding_window) : 0u;
   const uint tile_span = (max_k_end > min_k_start) ? (max_k_end - min_k_start) : 0u;
@@ -74,18 +78,20 @@ inline void univ_flash_attn_prefill_impl(
   // Stage Q (BQ rows x D) into S_s (BQ * 128 mma_t == NSG * 256 float exact!).
   threadgroup OxilAttnMmaT* Q_init = reinterpret_cast<threadgroup OxilAttnMmaT*>(S_s);
   float q_unscale[4], m_i[4], l_i[4];
-  uint q_pos_r[4], k_start_r[4];
+  uint q_pos_r[4], k_start_r[4], mask[4];
   bool q_ok_r[4];
   for (uint rr = 0u; rr < 4u; ++rr) {
     const uint local_q = sg * 4u + rr;
     const uint q_idx = q_tile_base + local_q;
     q_ok_r[rr] = (q_idx < total_q);
+    mask[rr] = 0u;
     m_i[rr] = -1e30f;
     l_i[rr] = 0.0f;
     if (q_ok_r[rr]) {
       const uint tok = q_idx / gqa;
       const uint qh = kvh * gqa + (q_idx % gqa);
-      q_pos_r[rr] = p.pos_base + tok;
+      mask[rr] = tree ? ancestors[tok] : 0u;
+      q_pos_r[rr] = p.pos_base + (tree ? popcount(mask[rr]) - 1u : tok);
       k_start_r[rr] = (p.sliding_window > 0u && (q_pos_r[rr] + 1u) > p.sliding_window)
           ? (q_pos_r[rr] + 1u - p.sliding_window) : 0u;
       const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
@@ -188,7 +194,9 @@ inline void univ_flash_attn_prefill_impl(
     for (uint rr = 0u; rr < 4u; ++rr) {
       const uint local_q = sg * 4u + rr;
       const uint r_loc = r_sg_off + rr;
-      const bool valid = q_ok_r[rr] && (full_interior || ((lane < k_cnt) && (kp <= q_pos_r[rr]) && (kp >= k_start_r[rr])));
+      const bool valid = q_ok_r[rr] && (full_interior || (lane < k_cnt &&
+          (tree && kp >= p.pos_base ? ((mask[rr] >> ((kp - p.pos_base) & 15u)) & 1u) != 0u
+                                     : kp <= q_pos_r[rr] && kp >= k_start_r[rr])));
       const float sv = valid
           ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
           : -1e30f;
@@ -317,6 +325,7 @@ kernel void univ_flash_attn_prefill_bq64(
     device float* partial_m [[buffer(5)]],
     device float* partial_l [[buffer(6)]],
     constant UnivAttnParams& p [[buffer(7)]],
+    constant uint* ancestors [[buffer(8)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -326,7 +335,7 @@ kernel void univ_flash_attn_prefill_bq64(
   alignas(16) threadgroup float diag_m[8 * 64];
   threadgroup atomic_uint need_rescale_s[8];
   univ_flash_attn_prefill_impl<64u, 16u>(
-      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, tgp, sg, lane,
+      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, ancestors, tgp, sg, lane,
       KV_s, S_s, P_s, diag_m, need_rescale_s);
 }
 
@@ -340,6 +349,7 @@ kernel void univ_flash_attn_prefill_bq32(
     device float* partial_m [[buffer(5)]],
     device float* partial_l [[buffer(6)]],
     constant UnivAttnParams& p [[buffer(7)]],
+    constant uint* ancestors [[buffer(8)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -349,7 +359,7 @@ kernel void univ_flash_attn_prefill_bq32(
   alignas(16) threadgroup float diag_m[4 * 64];
   threadgroup atomic_uint need_rescale_s[4];
   univ_flash_attn_prefill_impl<32u, 8u>(
-      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, tgp, sg, lane,
+      q_buf, k_cache, v_cache, direct_out, partial_out, partial_m, partial_l, p, ancestors, tgp, sg, lane,
       KV_s, S_s, P_s, diag_m, need_rescale_s);
 }
 )";

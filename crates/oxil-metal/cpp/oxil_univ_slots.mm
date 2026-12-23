@@ -130,6 +130,7 @@ void UnivEngineImpl::reset_slot_locked(UnivSessionSlot& sl, bool shrink_kv) {
   sl.df_ctx_pos = 0;
   if (sl.slot_id == active_slot_id) {
     dflash.last_tap_tokens = 0u;
+    dflash.tree.size = 0u;
   }
   if (!shrink_kv) return;
   constexpr std::uint32_t kBaseCap = 1024u;
@@ -170,6 +171,7 @@ void UnivEngineImpl::truncate_slot_locked(UnivSessionSlot& sl, std::uint32_t kee
   sl.kv_pos = keep_pos;
   if (sl.slot_id == active_slot_id) {
     dflash.last_tap_tokens = 0u;
+    dflash.tree.size = 0u;
   }
   if (dflash.enabled && sl.has_df_ring && sl.df_ctx_len > 0u) {
     const std::int32_t kp_i = static_cast<std::int32_t>(keep_pos);
@@ -284,6 +286,7 @@ void oxil_metal_univ_slot_destroy(std::uint64_t handle, std::uint32_t slot_id) {
     if (eng.active_slot_id == slot_id) {
       eng.active_slot_id = 0u;
       eng.dflash.last_tap_tokens = 0u;
+      eng.dflash.tree.size = 0u;
     }
     // Drop residency strong refs before erasing buffers so unified RAM is reclaimed immediately.
     eng.res_cache.clear();
@@ -298,6 +301,7 @@ void oxil_metal_univ_slot_bind(std::uint64_t handle, std::uint32_t slot_id) {
   if (eng.active_slot_id != slot_id) {
     eng.active_slot_id = slot_id;
     eng.dflash.last_tap_tokens = 0u;
+    eng.dflash.tree.size = 0u;
   }
 }
 
@@ -406,6 +410,7 @@ bool oxil_metal_univ_slot_clone_prefix(
     dst.df_ctx_pos = 0;
     if (dst_slot == eng.active_slot_id) {
       eng.dflash.last_tap_tokens = 0u;
+      eng.dflash.tree.size = 0u;
     }
     return true;
   }
