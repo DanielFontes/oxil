@@ -138,7 +138,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
         "\nSwitch: `oxil models use <name>` | Qwen4: `swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
     println!(
-        "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
+        "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision) | `mistral5-vision` (1.61 GB FP8 lazy Vision add-on)"
     );
     println!(
         "Universal Metal 4: `glimmer-1.5` (Meta Muse Glimmer 1.5 30B + DFlash2, 24+ GB) | `qwen3-4b` (2.8 GiB, 8+ GB) | `glimmer-dflash2`"
@@ -392,6 +392,12 @@ pub fn cmd_pull(
         );
         return Ok(());
     }
+    if repo.to_ascii_lowercase().contains("mistral5-vision") {
+        println!(
+            "Installed standalone Direct Metal 4 FP8 Vision tower (auto-detected for Mistral 5, 0 MiB idle RAM)."
+        );
+        return Ok(());
+    }
     if no_use {
         println!("Activate it later with: `oxil models use {folder}`");
     } else {
@@ -473,6 +479,9 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         "mistral5-native" | "mistral5-mxfp4" | "nemochonk" | "m5-native" => {
             "mistralai/NemoChonk-Nano-95B-A7B-Preview"
         }
+        "mistral5-vision" | "m5-vision" | "mistral5-vision-fp8" | "vision-m5" => {
+            "oxil-engine/Mistral5-Vision-FP8"
+        }
         // Meta Muse Glimmer 1.5 (30B, Apache 2.0, Direct Metal 4 + DFlash2 L=16).
         "glimmer" | "glimmer-1.5" | "muse-glimmer" | "muse-glimmer-1.5" | "glimmer-4bit" => {
             "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit"
@@ -494,7 +503,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 

@@ -29,13 +29,20 @@ pub(crate) mod raw_m5 {
     struct M5VisionLayerDesc {
         attn_norm_off: u64,
         wq_off: u64,
+        wq_scale_off: u64,
         wk_off: u64,
+        wk_scale_off: u64,
         wv_off: u64,
+        wv_scale_off: u64,
         wo_off: u64,
+        wo_scale_off: u64,
         ffn_norm_off: u64,
         w1_off: u64,
+        w1_scale_off: u64,
         w2_off: u64,
+        w2_scale_off: u64,
         w3_off: u64,
+        w3_scale_off: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -52,8 +59,11 @@ pub(crate) mod raw_m5 {
         ln_pre_off: u64,
         pre_mm_norm_off: u64,
         patch_merger_off: u64,
+        patch_merger_scale_off: u64,
         adapter_w_in_off: u64,
+        adapter_w_in_scale_off: u64,
         adapter_w_out_off: u64,
+        adapter_w_out_scale_off: u64,
         layers: Vec<M5VisionLayerDesc>,
     }
 
@@ -171,5 +181,6 @@ pub(crate) mod raw_m5 {
             gw: u32,
         ) -> Result<Vec<u16>>;
         fn oxil_metal_m5_verify_vision_vit() -> f32;
+        fn oxil_metal_m5_verify_vision_vit_fp8() -> f32;
     }
 }

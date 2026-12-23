@@ -65,7 +65,10 @@ pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
 pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
 pub use tekken::TekkenTokenizer;
-pub use vision::{M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower};
+pub use vision::{
+    M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower,
+    discover_mistral5_vision_dir, is_mistral5_vision_dir,
+};
 
 /// KV cache precision for Mistral 5's 8 DSA layers (and MTP DSA layer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

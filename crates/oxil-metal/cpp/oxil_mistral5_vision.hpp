@@ -34,4 +34,9 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
 /// + 2x2 channel-major PatchMerger + gelu_tanh adapter. Returns max relative L2 error (`< 5e-3`).
 float oxil_metal_m5_verify_vision_vit();
 
+/// Standalone GPU-vs-CPU FP32 oracle parity self-test covering the block-32 FP8 E4M3 + UE8M0
+/// Vision ViT GEMM path (`fp8_gemm_mma` for `T > 24` and `fp8_gemm_m8` for `T <= 24`).
+/// Returns max relative L2 error (`< 2.5e-2`).
+float oxil_metal_m5_verify_vision_vit_fp8();
+
 }  // namespace oxil::metal

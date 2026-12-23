@@ -94,9 +94,36 @@ struct VitTensorLoc {
   std::uint64_t len = 0u;
 };
 
+struct VitLinearLoc {
+  VitTensorLoc w;
+  VitTensorLoc scale;  // scale.len == 0 => BF16 [N, K]; scale.len > 0 => FP8 E4M3 [N, K] + UE8M0 [N, K/32]
+};
+
+inline VitLinearLoc make_linear_loc(
+    std::uint64_t w_off,
+    std::uint64_t s_off,
+    std::size_t N,
+    std::size_t K) {
+  if (s_off != 0u) {
+    if ((K % 32u) != 0u) {
+      throw std::runtime_error("oxil-metal m5 vision: FP8 linear K must be a multiple of 32");
+    }
+    return VitLinearLoc{
+        VitTensorLoc{w_off, N * K},
+        VitTensorLoc{s_off, N * (K / 32u)},
+    };
+  }
+  return VitLinearLoc{
+      VitTensorLoc{w_off, N * K * 2u},
+      VitTensorLoc{0u, 0u},
+  };
+}
+
 struct VitLayerOffsets {
-  VitTensorLoc attn_norm, wq, wk, wv, wo;
-  VitTensorLoc ffn_norm, w1, w2, w3;
+  VitTensorLoc attn_norm;
+  VitLinearLoc wq, wk, wv, wo;
+  VitTensorLoc ffn_norm;
+  VitLinearLoc w1, w2, w3;
 };
 
 struct MappedSpan {
@@ -129,7 +156,8 @@ struct Mistral5VisionImpl {
   float rope_theta = 10000.0f;
   float norm_eps = 1e-5f;
 
-  VitTensorLoc patch_conv, ln_pre, pre_mm_norm, patch_merger_w, adapter_w_in, adapter_w_out;
+  VitTensorLoc patch_conv, ln_pre, pre_mm_norm;
+  VitLinearLoc patch_merger_w, adapter_w_in, adapter_w_out;
   std::vector<VitLayerOffsets> layers;
 
   // Resident state (empty when lazy/evicted -> 0 B unified RAM!)
@@ -174,11 +202,15 @@ struct Mistral5VisionImpl {
         }
         intervals.emplace_back(static_cast<std::size_t>(l.off), static_cast<std::size_t>(l.off + l.len));
       };
+      auto push_lin = [&](const VitLinearLoc& l) {
+        push_loc(l.w);
+        push_loc(l.scale);
+      };
       push_loc(patch_conv); push_loc(ln_pre); push_loc(pre_mm_norm);
-      push_loc(patch_merger_w); push_loc(adapter_w_in); push_loc(adapter_w_out);
+      push_lin(patch_merger_w); push_lin(adapter_w_in); push_lin(adapter_w_out);
       for (const auto& ly : layers) {
-        push_loc(ly.attn_norm); push_loc(ly.wq); push_loc(ly.wk); push_loc(ly.wv); push_loc(ly.wo);
-        push_loc(ly.ffn_norm); push_loc(ly.w1); push_loc(ly.w2); push_loc(ly.w3);
+        push_loc(ly.attn_norm); push_lin(ly.wq); push_lin(ly.wk); push_lin(ly.wv); push_lin(ly.wo);
+        push_loc(ly.ffn_norm); push_lin(ly.w1); push_lin(ly.w2); push_lin(ly.w3);
       }
       std::sort(intervals.begin(), intervals.end());
 
@@ -298,22 +330,77 @@ Mistral5VisionImpl* lookup_vit(std::uint64_t h) {
   return it->second.get();
 }
 
-void encode_bf16_gemm(
+void encode_vit_gemm_raw(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
     const BufRef& x,
     const BufRef& w,
+    bool is_fp8,
+    const BufRef& scale,
     const BufRef& y,
     std::uint32_t T,
     std::uint32_t N,
     std::uint32_t K) {
   const M5VitLinearParamsHost lp{T, N, K, 0u, 0u, 0u, 16.0f, 1.0f / 16.0f};
-  s.set_pipeline(psos.bf16_gemm_mma);
-  s.set_buffer(x, 0u);
-  s.set_buffer(w, 1u);
-  s.set_buffer(y, 2u);
-  s.set_bytes(&lp, sizeof(lp), 3u);
-  s.dispatch(MTLSizeMake((N + 63u) / 64u, (T + 31u) / 32u, 1u), MTLSizeMake(128u, 1u, 1u));
+  auto bind_and_dispatch = [&](id<MTLComputePipelineState> pso, std::uint32_t bm) {
+    s.set_pipeline(pso);
+    s.set_buffer(x, 0u);
+    s.set_buffer(w, 1u);
+    if (is_fp8) {
+      s.set_buffer(scale, 2u);
+      s.set_buffer(y, 3u);
+      s.set_bytes(&lp, sizeof(lp), 4u);
+    } else {
+      s.set_buffer(y, 2u);
+      s.set_bytes(&lp, sizeof(lp), 3u);
+    }
+    s.dispatch(
+        MTLSizeMake((N + 63u) / 64u, (T + bm - 1u) / bm, 1u),
+        MTLSizeMake(128u, 1u, 1u));
+  };
+
+  const bool use_nax =
+      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+      T >= 5u && (K % 64u) == 0u &&
+      (is_fp8 ? (psos.fp8_gemm_nax != nil)
+              : (psos.bf16_gemm_nax != nil && (w.offset % 16u) == 0u));
+  if (use_nax) {
+    const std::uint32_t tm = (T <= 8u) ? 8u : ((T <= 16u) ? 16u : ((T <= 32u) ? 32u : 64u));
+    auto pick = [&](id<MTLComputePipelineState> p8, id<MTLComputePipelineState> p16,
+                    id<MTLComputePipelineState> p32, id<MTLComputePipelineState> p64) {
+      return (tm == 8u) ? p8 : ((tm == 16u) ? p16 : ((tm == 32u) ? p32 : p64));
+    };
+    id<MTLComputePipelineState> pso = is_fp8
+        ? pick(psos.fp8_gemm_m8_nax, psos.fp8_gemm_m16_nax, psos.fp8_gemm_m32_nax, psos.fp8_gemm_nax)
+        : pick(psos.bf16_gemm_m8_nax, psos.bf16_gemm_m16_nax, psos.bf16_gemm_m32_nax, psos.bf16_gemm_nax);
+    if (pso != nil) {
+      bind_and_dispatch(pso, tm);
+      return;
+    }
+  }
+
+  const bool skinny = (T <= 24u) && ((K % 64u) == 0u);
+  id<MTLComputePipelineState> pso = is_fp8
+      ? ((skinny && psos.fp8_gemm_m8 != nil) ? psos.fp8_gemm_m8 : psos.fp8_gemm_mma)
+      : ((skinny && psos.bf16_gemm_m8 != nil) ? psos.bf16_gemm_m8 : psos.bf16_gemm_mma);
+  const std::uint32_t bm = (pso == psos.fp8_gemm_m8 || pso == psos.bf16_gemm_m8) ? 8u : 64u;
+  bind_and_dispatch(pso, bm);
+}
+
+void encode_vit_gemm(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const BufRef& x,
+    const Mistral5VisionImpl& eng,
+    const VitLinearLoc& lin,
+    const BufRef& y,
+    std::uint32_t T,
+    std::uint32_t N,
+    std::uint32_t K) {
+  const bool is_fp8 = (lin.scale.len > 0u);
+  const BufRef w_ref = eng.resolve_loc(lin.w);
+  const BufRef s_ref = is_fp8 ? eng.resolve_loc(lin.scale) : BufRef{0u, 0u};
+  encode_vit_gemm_raw(s, psos, x, w_ref, is_fp8, s_ref, y, T, N, K);
 }
 
 void encode_rmsnorm(
@@ -376,22 +463,22 @@ std::uint64_t oxil_metal_m5_vision_create(const M5VisionInitDesc& desc) {
   impl->patch_conv = {desc.patch_conv_off, D * 3u * P * P * 2u};
   impl->ln_pre = {desc.ln_pre_off, D * 2u};
   impl->pre_mm_norm = {desc.pre_mm_norm_off, D * 2u};
-  impl->patch_merger_w = {desc.patch_merger_off, D * (D * 4u) * 2u};
-  impl->adapter_w_in = {desc.adapter_w_in_off, O * D * 2u};
-  impl->adapter_w_out = {desc.adapter_w_out_off, O * O * 2u};
+  impl->patch_merger_w = make_linear_loc(desc.patch_merger_off, desc.patch_merger_scale_off, D, D * 4u);
+  impl->adapter_w_in = make_linear_loc(desc.adapter_w_in_off, desc.adapter_w_in_scale_off, O, D);
+  impl->adapter_w_out = make_linear_loc(desc.adapter_w_out_off, desc.adapter_w_out_scale_off, O, O);
 
   impl->layers.reserve(desc.layers.size());
   for (const auto& ly : desc.layers) {
     VitLayerOffsets lo;
     lo.attn_norm = {ly.attn_norm_off, D * 2u};
-    lo.wq = {ly.wq_off, D * D * 2u};
-    lo.wk = {ly.wk_off, D * D * 2u};
-    lo.wv = {ly.wv_off, D * D * 2u};
-    lo.wo = {ly.wo_off, D * D * 2u};
+    lo.wq = make_linear_loc(ly.wq_off, ly.wq_scale_off, D, D);
+    lo.wk = make_linear_loc(ly.wk_off, ly.wk_scale_off, D, D);
+    lo.wv = make_linear_loc(ly.wv_off, ly.wv_scale_off, D, D);
+    lo.wo = make_linear_loc(ly.wo_off, ly.wo_scale_off, D, D);
     lo.ffn_norm = {ly.ffn_norm_off, D * 2u};
-    lo.w1 = {ly.w1_off, I * D * 2u};
-    lo.w2 = {ly.w2_off, D * I * 2u};
-    lo.w3 = {ly.w3_off, I * D * 2u};
+    lo.w1 = make_linear_loc(ly.w1_off, ly.w1_scale_off, I, D);
+    lo.w2 = make_linear_loc(ly.w2_off, ly.w2_scale_off, D, I);
+    lo.w3 = make_linear_loc(ly.w3_off, ly.w3_scale_off, I, D);
     impl->layers.push_back(lo);
   }
 
@@ -520,9 +607,9 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
       encode_rmsnorm(s, psos, mk_buf(sc, o_x), eng->resolve_loc(ly.attn_norm), mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->norm_eps);
       s.barrier();
 
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_norm), eng->resolve_loc(ly.wq), mk_buf(sc, o_qg), n_p, eng->hidden_dim, eng->hidden_dim);
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_norm), eng->resolve_loc(ly.wk), mk_buf(sc, o_ku), n_p, eng->hidden_dim, eng->hidden_dim);
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_norm), eng->resolve_loc(ly.wv), mk_buf(sc, o_vm), n_p, eng->hidden_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_norm), *eng, ly.wq, mk_buf(sc, o_qg), n_p, eng->hidden_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_norm), *eng, ly.wk, mk_buf(sc, o_ku), n_p, eng->hidden_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_norm), *eng, ly.wv, mk_buf(sc, o_vm), n_p, eng->hidden_dim, eng->hidden_dim);
       s.barrier();
 
       s.set_pipeline(vpsos.rope_2d);
@@ -541,7 +628,7 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
       s.dispatch(MTLSizeMake(eng->num_heads, (n_p + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
       s.barrier();
 
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_ao), eng->resolve_loc(ly.wo), mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_ao), *eng, ly.wo, mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->hidden_dim);
       s.barrier();
       encode_add_inplace(s, psos, mk_buf(sc, o_x), mk_buf(sc, o_norm), x_cnt);
       s.barrier();
@@ -549,8 +636,8 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
       encode_rmsnorm(s, psos, mk_buf(sc, o_x), eng->resolve_loc(ly.ffn_norm), mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->norm_eps);
       s.barrier();
 
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_norm), eng->resolve_loc(ly.w1), mk_buf(sc, o_qg), n_p, eng->intermediate_dim, eng->hidden_dim);
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_norm), eng->resolve_loc(ly.w3), mk_buf(sc, o_ku), n_p, eng->intermediate_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_norm), *eng, ly.w1, mk_buf(sc, o_qg), n_p, eng->intermediate_dim, eng->hidden_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_norm), *eng, ly.w3, mk_buf(sc, o_ku), n_p, eng->intermediate_dim, eng->hidden_dim);
       s.barrier();
 
       s.set_pipeline(vpsos.swiglu_mul);
@@ -561,7 +648,7 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
       s.dispatch(MTLSizeMake((vp.count + 255u) / 256u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
 
-      encode_bf16_gemm(s, psos, mk_buf(sc, o_qg), eng->resolve_loc(ly.w2), mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->intermediate_dim);
+      encode_vit_gemm(s, psos, mk_buf(sc, o_qg), *eng, ly.w2, mk_buf(sc, o_norm), n_p, eng->hidden_dim, eng->intermediate_dim);
       s.barrier();
       encode_add_inplace(s, psos, mk_buf(sc, o_x), mk_buf(sc, o_norm), x_cnt);
       s.barrier();
@@ -578,10 +665,10 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
     s.dispatch(MTLSizeMake((eng->hidden_dim + 63u) / 64u, n_m, 1u), MTLSizeMake(64u, 1u, 1u));
     s.barrier();
 
-    encode_bf16_gemm(s, psos, mk_buf(sc, o_vm), eng->resolve_loc(eng->patch_merger_w), mk_buf(sc, o_x), n_m, eng->hidden_dim, eng->hidden_dim * 4u);
+    encode_vit_gemm(s, psos, mk_buf(sc, o_vm), *eng, eng->patch_merger_w, mk_buf(sc, o_x), n_m, eng->hidden_dim, eng->hidden_dim * 4u);
     s.barrier();
 
-    encode_bf16_gemm(s, psos, mk_buf(sc, o_x), eng->resolve_loc(eng->adapter_w_in), mk_buf(sc, o_ao), n_m, eng->out_dim, eng->hidden_dim);
+    encode_vit_gemm(s, psos, mk_buf(sc, o_x), *eng, eng->adapter_w_in, mk_buf(sc, o_ao), n_m, eng->out_dim, eng->hidden_dim);
     s.barrier();
 
     M5VitParamsHost vp_gelu = vp;
@@ -592,7 +679,7 @@ rust::Vec<std::uint16_t> oxil_metal_m5_vision_encode(
     s.dispatch(MTLSizeMake((vp_gelu.count + 255u) / 256u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
-    encode_bf16_gemm(s, psos, mk_buf(sc, o_ao), eng->resolve_loc(eng->adapter_w_out), mk_buf(sc, o_out), n_m, eng->out_dim, eng->out_dim);
+    encode_vit_gemm(s, psos, mk_buf(sc, o_ao), *eng, eng->adapter_w_out, mk_buf(sc, o_out), n_m, eng->out_dim, eng->out_dim);
     s.commit_and_wait();
 
     const std::size_t out_elems = std::size_t(n_m) * O;
@@ -793,6 +880,170 @@ float oxil_metal_m5_verify_vision_vit() {
       ref2 += r * r;
     }
     return static_cast<float>(std::sqrt(err2 / std::max(ref2, 1e-12)));
+  }
+}
+
+float oxil_metal_m5_verify_vision_vit_fp8() {
+  @autoreleasepool {
+    auto& ctx = OxilContext::instance();
+    id<MTLDevice> dev = ctx.device();
+    const auto& psos = mistral5_psos();
+
+    auto f32_to_ue8m0_cpu = [](float s) -> std::uint8_t {
+      if (!std::isfinite(s) || s <= 0.0f) return 0u;
+      std::uint32_t bits = 0u;
+      std::memcpy(&bits, &s, 4u);
+      std::uint32_t exp = (bits >> 23u) & 0xFFu;
+      if ((bits & 0x007FFFFFu) != 0u && exp < 254u) exp += 1u;
+      return static_cast<std::uint8_t>(std::min<std::uint32_t>(exp, 254u));
+    };
+    auto ue8m0_to_f32_cpu = [](std::uint8_t e) -> float {
+      if (e == 0u || e == 255u) return 0.0f;
+      const std::uint32_t bits = static_cast<std::uint32_t>(e) << 23u;
+      float f = 0.0f;
+      std::memcpy(&f, &bits, 4u);
+      return f;
+    };
+    auto f32_to_fp8_e4m3_cpu = [](float v) -> std::uint8_t {
+      if (!std::isfinite(v)) return 0u;
+      v = std::clamp(v, -448.0f, 448.0f);
+      std::uint32_t bits = 0u;
+      std::memcpy(&bits, &v, 4u);
+      const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 24u) & 0x80u);
+      const float av = std::fabs(v);
+      if (av == 0.0f) return sign;
+      if (av < (1.0f / 64.0f)) {
+        const auto m = static_cast<std::uint8_t>(
+            std::clamp<int>(static_cast<int>(std::nearbyint(av * 512.0f)), 0, 7));
+        return static_cast<std::uint8_t>(sign | m);
+      }
+      std::uint32_t ab = 0u;
+      std::memcpy(&ab, &av, 4u);
+      int exp = static_cast<int>((ab >> 23u) & 0xFFu) - 120;
+      const std::uint32_t frac = ab & 0x007FFFFFu;
+      const std::uint32_t lsb = (frac >> 20u) & 1u;
+      std::uint32_t m = (frac + 0x7FFFFu + lsb) >> 20u;
+      if (m >= 8u) { m = 0u; exp += 1; }
+      if (exp > 15 || (exp == 15 && m >= 7u)) { exp = 15; m = 6u; }
+      if (exp <= 0) return sign;
+      return static_cast<std::uint8_t>(sign | (static_cast<std::uint8_t>(exp) << 3u) | (m & 7u));
+    };
+
+    constexpr std::uint32_t N = 128u, K = 128u, NB = K / 32u;
+    const std::uint32_t test_ts[2] = {16u, 64u};  // Covers both skinny `fp8_gemm_m8` and tiled `fp8_gemm_mma` (+ NAX)
+
+    std::uint64_t rng = 0xCAFEBABE1337C0DEULL;
+    auto next_f = [&]() -> float {
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      return (static_cast<float>((rng >> 40u) & 0xFFFFFFu) / 8388608.0f) - 1.0f;
+    };
+
+    std::vector<float> w_f32(N * K);
+    for (float& v : w_f32) v = next_f() * 0.35f;
+
+    id<MTLBuffer> w_fp8_buf = [dev newBufferWithLength:N * K options:MTLResourceStorageModeShared];
+    id<MTLBuffer> s_ue8_buf = [dev newBufferWithLength:N * NB options:MTLResourceStorageModeShared];
+    auto* w_q = static_cast<std::uint8_t*>(w_fp8_buf.contents);
+    auto* s_q = static_cast<std::uint8_t*>(s_ue8_buf.contents);
+    std::vector<float> w_deq(N * K, 0.0f);
+    auto fp8_e4m3_to_f32_cpu = [](std::uint8_t b) -> float {
+      const std::uint32_t u = b;
+      const std::uint32_t s = (u & 0x80u) << 24u;
+      const std::uint32_t em = u & 0x7Fu;
+      if (em == 0x7Fu) return 0.0f;
+      if (em < 8u) {
+        const float mag = static_cast<float>(em) * (1.0f / 512.0f);
+        return (s != 0u) ? -mag : mag;
+      }
+      const std::uint32_t bits = s | ((em + 960u) << 20u);
+      float f = 0.0f;
+      std::memcpy(&f, &bits, 4u);
+      return f;
+    };
+    for (std::uint32_t r = 0u; r < N; ++r) {
+      for (std::uint32_t b = 0u; b < NB; ++b) {
+        float amax = 0.0f;
+        for (std::uint32_t c = 0u; c < 32u; ++c) {
+          amax = std::max(amax, std::fabs(w_f32[r * K + b * 32u + c]));
+        }
+        const std::uint8_t e8 = f32_to_ue8m0_cpu(amax * (1.0f / 448.0f));
+        s_q[r * NB + b] = e8;
+        const float sc = ue8m0_to_f32_cpu(e8);
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        for (std::uint32_t c = 0u; c < 32u; ++c) {
+          const std::uint8_t qb = f32_to_fp8_e4m3_cpu(w_f32[r * K + b * 32u + c] * inv);
+          w_q[r * K + b * 32u + c] = qb;
+          w_deq[r * K + b * 32u + c] = fp8_e4m3_to_f32_cpu(qb) * sc;
+        }
+      }
+    }
+
+    float max_rel_l2 = 0.0f;
+    const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
+    OxilCommandStream stream(prefer_m4, false);
+
+    for (std::uint32_t T : test_ts) {
+      id<MTLBuffer> x_buf = [dev newBufferWithLength:T * K * 2u options:MTLResourceStorageModeShared];
+      id<MTLBuffer> y_buf = [dev newBufferWithLength:T * N * 2u options:MTLResourceStorageModeShared];
+      auto* x_h = static_cast<std::uint16_t*>(x_buf.contents);
+      std::vector<float> x_f32(T * K);
+      for (std::size_t i = 0u; i < T * K; ++i) {
+        const std::uint16_t h = f32_to_bf16(next_f() * 0.5f);
+        x_h[i] = h;
+        x_f32[i] = bf16_to_f32(h);
+      }
+
+      stream.begin();
+#if OXIL_HAS_METAL32_SDK
+      id<MTLResidencySet> rset = nil;
+      if (@available(macOS 15.0, *)) {
+        if (ctx.caps().has_residency_set) {
+          MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+          desc.initialCapacity = 8;
+          NSError* err = nil;
+          rset = [dev newResidencySetWithDescriptor:desc error:&err];
+          if (rset) {
+            for (id<MTLBuffer> b : {x_buf, w_fp8_buf, s_ue8_buf, y_buf}) [rset addAllocation:b];
+            stream.add_internal_residency(rset);
+            [rset commit];
+            stream.use_residency_set(rset);
+          }
+        }
+      }
+#endif
+      encode_vit_gemm_raw(
+          stream, psos, mk_buf(x_buf), mk_buf(w_fp8_buf), true, mk_buf(s_ue8_buf), mk_buf(y_buf), T, N, K);
+      stream.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+      if (@available(macOS 15.0, *)) { if (rset) { [rset removeAllAllocations]; [rset commit]; } }
+#endif
+
+      const auto* y_h = static_cast<const std::uint16_t*>(y_buf.contents);
+      double deq_err2 = 0.0, deq_ref2 = 0.0;
+      double raw_err2 = 0.0, raw_ref2 = 0.0;
+      for (std::uint32_t t = 0u; t < T; ++t) {
+        for (std::uint32_t n = 0u; n < N; ++n) {
+          double acc_deq = 0.0;
+          double acc_raw = 0.0;
+          for (std::uint32_t k = 0u; k < K; ++k) {
+            const double xv = static_cast<double>(x_f32[t * K + k]);
+            acc_deq += xv * static_cast<double>(w_deq[n * K + k]);
+            acc_raw += xv * static_cast<double>(w_f32[n * K + k]);
+          }
+          const double g = static_cast<double>(bf16_to_f32(y_h[t * N + n]));
+          deq_err2 += (g - acc_deq) * (g - acc_deq);
+          deq_ref2 += acc_deq * acc_deq;
+          raw_err2 += (g - acc_raw) * (g - acc_raw);
+          raw_ref2 += acc_raw * acc_raw;
+        }
+      }
+      const float deq_rel_l2 = static_cast<float>(std::sqrt(deq_err2 / std::max(deq_ref2, 1e-12)));
+      const float raw_rel_l2 = static_cast<float>(std::sqrt(raw_err2 / std::max(raw_ref2, 1e-12)));
+      // Fail loudly if quantization fidelity vs unquantized FP32 ever exceeds 4.0%.
+      const float metric = (raw_rel_l2 > 0.04f) ? raw_rel_l2 : deq_rel_l2;
+      max_rel_l2 = std::max(max_rel_l2, metric);
+    }
+    return max_rel_l2;
   }
 }
 

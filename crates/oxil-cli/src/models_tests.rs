@@ -156,6 +156,12 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
         false
     ));
 
+    let (r_vis, f_vis) = resolve_pull_spec("mistral5-vision").unwrap_or_default();
+    assert_eq!(r_vis, "oxil-engine/Mistral5-Vision-FP8");
+    assert_eq!(f_vis, "Mistral5-Vision-FP8");
+    assert_eq!(resolve_pull_spec("m5-vision").ok(), Some((r_vis.clone(), f_vis.clone())));
+    assert!(!should_bundle_dflash(&r_vis, &f_vis, false, Some(64), false));
+
     let (r_gl, f_gl) = resolve_pull_spec("glimmer-1.5").unwrap_or_default();
     assert_eq!(r_gl, "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit");
     assert!(should_bundle_dflash(&r_gl, &f_gl, false, Some(32), false));
