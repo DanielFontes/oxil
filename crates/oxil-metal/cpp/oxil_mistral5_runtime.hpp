@@ -4,6 +4,7 @@
 #include "oxil_context.hpp"
 #include "oxil_encoder.hpp"
 #include "oxil_mistral5.hpp"
+#include "oxil_mistral5_affine.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -54,8 +55,9 @@ struct M5GpuLinear {
   std::size_t b_off = 0;
   std::uint32_t out_dim = 0;
   std::uint32_t in_dim = 0;
-  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Affine Q8 g64, 3 = Affine Q4 g64
+  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Q8 g64, 3 = Q4 g64, 4 = affine
   bool sb_is_f16 = false;
+  std::uint32_t meta = 0;  // format 4: bits | log2(gs) << 4 | f16 << 8
 };
 
 struct M5BufRef {
@@ -254,6 +256,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp_nax = nil;
+  M5AffinePsos aff;
 };
 
 Mistral5PsoTable& mistral5_psos();

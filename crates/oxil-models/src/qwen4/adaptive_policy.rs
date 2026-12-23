@@ -47,8 +47,10 @@ const MTP_REPROBE_MAX_INTERVAL: usize = 48;
 pub(super) const MAX_DEFERRED_MTP_TOKENS: usize = 1_024;
 /// Max deferred tap tokens queued before a single batched `DFlashKvRing` catch-up flush.
 pub(super) const MAX_DEFERRED_DFLASH_TOKENS: usize = 512;
-/// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (Direct Metal `~27ms / ~20ms`).
+/// Calibrated short-context `DFlash2 / MTP` step-cost ratio (Direct Metal `~27ms / ~20ms`).
 const DEFAULT_STEP_TIME_RATIO: f64 = 1.35;
+/// Calibrated short-context `DFlash2 / L=1` step-cost ratio.
+const DEFAULT_L1_STEP_TIME_RATIO: f64 = 1.85;
 /// Chip-aware long-context (`> 2048` tok sparse QSA) priors for `(DFlash2/MTP, DFlash2/L1)` step
 /// latency so Apple9/Apple10+ NAX never over-penalizes DFlash2 at 18K+ context!
 fn long_ctx_step_ratios() -> (f64, f64) {
@@ -87,51 +89,46 @@ pub(super) struct AdaptivePolicy {
     in_think: bool,
     df_win_steps: usize,
     df_win_toks: usize,
-    df_win_secs: f64,
     df_windows_passed: usize,
     df_low_streak: usize,
     mtp_steps_since_probe: usize,
     mtp_reprobe_interval: usize,
     mtp_ema_al: f64,
-    mtp_ema_secs: Option<f64>,
-    default_step_ratio: f64,
-    ratio_bounds: (f64, f64),
+    mtp_observed: bool,
+    step_ratio: f64,
 }
 
 impl AdaptivePolicy {
     pub(super) fn new(first_tok: TokenId, prompt_len: usize, stochastic: bool) -> Self {
-        let mtp_ema_al = if stochastic { 1.70 } else { 1.85 };
-        let long_ctx = prompt_len > 2_048;
-        let default_ratio = if long_ctx {
+        let ratio = if prompt_len > 2_048 {
             long_ctx_step_ratios().0
         } else {
             DEFAULT_STEP_TIME_RATIO
         };
-        Self::with_fallback(
-            first_tok,
-            stochastic,
-            long_ctx,
-            mtp_ema_al,
-            default_ratio,
-            (1.10, 3.00),
-        )
+        Self::with_step_ratio(first_tok, prompt_len, stochastic, ratio)
+    }
+
+    /// `DFlash2 <-> MTP` policy with an explicit `DFlash2 / MTP` step-cost ratio. Decisions depend
+    /// only on this ratio and the token stream, so lockstep ranks given the same value stay in sync.
+    pub(super) fn with_step_ratio(
+        first_tok: TokenId,
+        prompt_len: usize,
+        stochastic: bool,
+        step_ratio: f64,
+    ) -> Self {
+        let mtp_ema_al = if stochastic { 1.70 } else { 1.85 };
+        let long_ctx = prompt_len > 2_048;
+        Self::with_fallback(first_tok, stochastic, long_ctx, mtp_ema_al, step_ratio)
     }
 
     pub(super) fn new_l1_fallback(first_tok: TokenId, prompt_len: usize, stochastic: bool) -> Self {
         let long_ctx = prompt_len > 2_048;
-        let default_ratio = if long_ctx {
+        let ratio = if long_ctx {
             long_ctx_step_ratios().1
         } else {
-            1.85
+            DEFAULT_L1_STEP_TIME_RATIO
         };
-        Self::with_fallback(
-            first_tok,
-            stochastic,
-            long_ctx,
-            1.0,
-            default_ratio,
-            (1.25, 3.0),
-        )
+        Self::with_fallback(first_tok, stochastic, long_ctx, 1.0, ratio)
     }
 
     fn with_fallback(
@@ -139,15 +136,13 @@ impl AdaptivePolicy {
         stochastic: bool,
         long_ctx: bool,
         fallback_al: f64,
-        default_step_ratio: f64,
-        ratio_bounds: (f64, f64),
+        step_ratio: f64,
     ) -> Self {
         let in_tool_call = first_tok.0 == TOOL_CALL_OPEN_ID;
         let in_code_fence = !in_tool_call && is_code_fence(first_tok.0);
         let in_think = first_tok.0 == THINK_OPEN_ID;
         // Hardware-agnostic prior: expected fallback accepted tokens/step (`1 + acc` or `1.0`).
-        // Throughput comparison uses dimensionless `(df_al / df_secs)` vs `(fb_al / fb_secs)`
-        // so switching works identically on M1 Pro, loaded M1 Max, and M3 Ultra.
+        // Throughput comparison is `df_al` vs `fb_al * step_ratio` (dimensionless, no wall clock).
         Self {
             active: if in_tool_call {
                 ActiveDrafter::Mtp
@@ -161,15 +156,13 @@ impl AdaptivePolicy {
             in_think,
             df_win_steps: 0,
             df_win_toks: 0,
-            df_win_secs: 0.0,
             df_windows_passed: 0,
             df_low_streak: 0,
             mtp_steps_since_probe: 0,
             mtp_reprobe_interval: MTP_REPROBE_MIN_INTERVAL,
             mtp_ema_al: fallback_al,
-            mtp_ema_secs: None,
-            default_step_ratio,
-            ratio_bounds,
+            mtp_observed: false,
+            step_ratio,
         }
     }
 
@@ -217,7 +210,8 @@ impl AdaptivePolicy {
         false
     }
 
-    pub(super) fn observe_dflash(&mut self, emitted: &[TokenId], step_secs: f64) -> bool {
+    /// `_step_secs` is deliberately ignored: wall-clock latency must never steer the policy.
+    pub(super) fn observe_dflash(&mut self, emitted: &[TokenId], _step_secs: f64) -> bool {
         let mut saw_tool_open = false;
         for &tok in emitted {
             if tok.0 == TOOL_CALL_OPEN_ID {
@@ -239,7 +233,6 @@ impl AdaptivePolicy {
         }
         self.df_win_steps += 1;
         self.df_win_toks += emitted.len();
-        self.df_win_secs += step_secs;
         // Treat fenced code, long `<tool_call>` bodies, and `<think>` reasoning traces with wider
         // tolerance so brief high-entropy steps never prematurely eject `DFlash2` to `MTP` (`k=1`).
         // Also require a 2-window streak at long context (`> 2048` tok) so short 20-token hot turns
@@ -266,12 +259,7 @@ impl AdaptivePolicy {
         if self.df_win_steps >= eval_win {
             #[allow(clippy::cast_precision_loss)]
             let df_al = (self.df_win_toks as f64) / (self.df_win_steps as f64);
-            #[allow(clippy::cast_precision_loss)]
-            let df_step_secs = (self.df_win_secs / (self.df_win_steps as f64)).max(1e-6);
-            let time_ratio = self.mtp_ema_secs.map_or(self.default_step_ratio, |m| {
-                (df_step_secs / m).clamp(self.ratio_bounds.0, self.ratio_bounds.1)
-            });
-            let min_df_al = self.mtp_ema_al * time_ratio * ratio;
+            let min_df_al = self.mtp_ema_al * self.step_ratio * ratio;
             self.reset_dflash_window();
             if df_al < min_df_al {
                 if require_streak {
@@ -280,8 +268,8 @@ impl AdaptivePolicy {
                         return false;
                     }
                 }
-                // Only back off on a failed re-probe once MTP latency has actually been observed.
-                let backoff = self.df_windows_passed == 0 && self.mtp_ema_secs.is_some();
+                // Only back off on a failed re-probe once MTP has actually run.
+                let backoff = self.df_windows_passed == 0 && self.mtp_observed;
                 self.switch_to_mtp(backoff);
                 return true;
             }
@@ -297,7 +285,7 @@ impl AdaptivePolicy {
         false
     }
 
-    pub(super) fn observe_mtp(&mut self, emitted: &[TokenId], step_secs: f64) -> bool {
+    pub(super) fn observe_mtp(&mut self, emitted: &[TokenId], _step_secs: f64) -> bool {
         let (mut saw_think_close, mut saw_tool_open, mut saw_tool_close, mut saw_code_open) =
             (false, false, false, false);
         for &tok in emitted {
@@ -321,9 +309,8 @@ impl AdaptivePolicy {
         }
         #[allow(clippy::cast_precision_loss)]
         let step_al = (emitted.len() as f64).clamp(1.0, 2.0);
-        let s = step_secs.max(1e-6);
         self.mtp_ema_al = 0.85 * self.mtp_ema_al + 0.15 * step_al;
-        self.mtp_ema_secs = Some(self.mtp_ema_secs.map_or(s, |prev| 0.85 * prev + 0.15 * s));
+        self.mtp_observed = true;
         if saw_tool_open || saw_tool_close {
             // Reset probe timer on `<tool_call>` / `</tool_call>` boundaries so short tool calls
             // and consecutive parallel tool-call bursts stay in MTP, while long `write`/`edit`
@@ -354,7 +341,6 @@ impl AdaptivePolicy {
     fn reset_dflash_window(&mut self) {
         self.df_win_steps = 0;
         self.df_win_toks = 0;
-        self.df_win_secs = 0.0;
     }
 
     fn switch_to_mtp(&mut self, backoff_probe: bool) {
@@ -545,9 +531,29 @@ pub(super) fn verify_mtp_k1_direct_or_mlx(
 mod tests {
     use super::*;
 
+    /// Host-independent policy: chip priors never leak into the assertions.
+    fn policy(first_tok: TokenId, prompt_len: usize, stochastic: bool) -> AdaptivePolicy {
+        AdaptivePolicy::with_step_ratio(first_tok, prompt_len, stochastic, DEFAULT_STEP_TIME_RATIO)
+    }
+
+    #[test]
+    fn adaptive_policy_decisions_ignore_wall_clock() {
+        let mut a = policy(TokenId(42), 16_000, false);
+        let mut b = policy(TokenId(42), 16_000, false);
+        for i in 0..200_u32 {
+            let toks = [TokenId(i % 7), TokenId(i % 5)];
+            let (x, y) = if a.active == ActiveDrafter::DFlash {
+                (a.observe_dflash(&toks, 1e-4), b.observe_dflash(&toks, 9.0))
+            } else {
+                (a.observe_mtp(&toks, 9.0), b.observe_mtp(&toks, 1e-4))
+            };
+            assert_eq!((x, a.active), (y, b.active), "diverged at step {i}");
+        }
+    }
+
     #[test]
     fn adaptive_policy_routes_tool_calls_to_mtp_and_reprobes_on_think_close() {
-        let mut p = AdaptivePolicy::new(TokenId(TOOL_CALL_OPEN_ID), 18_000, false);
+        let mut p = policy(TokenId(TOOL_CALL_OPEN_ID), 18_000, false);
         assert_eq!(p.active, ActiveDrafter::Mtp);
         // Short tool-call header (< 24 MTP steps) stays cleanly in MTP.
         for _ in 0..(MTP_REPROBE_MIN_INTERVAL - 1) {
@@ -571,7 +577,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_backs_off_on_prose_and_triggers_on_open_code_fence() {
-        let mut p = AdaptivePolicy::new(TokenId(42), 60_000, false);
+        let mut p = policy(TokenId(42), 60_000, false);
         assert_eq!(p.active, ActiveDrafter::DFlash);
         // Fail initial cold DFlash2 2-window streak (before MTP latency measured): stay at min interval 24.
         for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
@@ -610,7 +616,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_resists_stochastic_temp1_variance_hysteresis() {
-        let mut p = AdaptivePolicy::new(TokenId(42), 51_000, true);
+        let mut p = policy(TokenId(42), 51_000, true);
         assert_eq!(p.active, ActiveDrafter::DFlash);
         // One unlucky 10-step window at AL=1.8 (temp=1.0 variance) must NOT eject DFlash2!
         for _ in 0..DFLASH_STOCHASTIC_EVAL_WINDOW {
@@ -635,7 +641,7 @@ mod tests {
     #[test]
     fn adaptive_policy_is_hardware_bandwidth_invariant() {
         // 2x slower chip (e.g. M1 Pro / loaded Mac): DFlash2 AL=4.5 stays active despite ~41 tok/s.
-        let mut slow = AdaptivePolicy::new(TokenId(42), 16_000, false);
+        let mut slow = policy(TokenId(42), 16_000, false);
         let five = [TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5)];
         for _ in 0..DFLASH_EVAL_WINDOW {
             assert!(!slow.observe_dflash(&five, 0.110));
@@ -643,7 +649,7 @@ mod tests {
         assert_eq!(slow.active, ActiveDrafter::DFlash);
 
         // 2x faster chip (e.g. M3 Ultra): low-AL prose (2.0 tok/step) drops cleanly after 2 windows at 16K context.
-        let mut fast = AdaptivePolicy::new(TokenId(42), 16_000, false);
+        let mut fast = policy(TokenId(42), 16_000, false);
         for _ in 0..(2 * DFLASH_LONG_CTX_EVAL_WINDOW - 1) {
             assert!(!fast.observe_dflash(&[TokenId(1), TokenId(2)], 0.026));
         }
@@ -661,7 +667,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_uses_code_thresholds_inside_long_tool_call_body() {
-        let mut p = AdaptivePolicy::new(TokenId(TOOL_CALL_OPEN_ID), 24_000, false);
+        let mut p = policy(TokenId(TOOL_CALL_OPEN_ID), 24_000, false);
         for _ in 0..MTP_REPROBE_MIN_INTERVAL {
             let _ = p.observe_mtp(&[TokenId(100), TokenId(101)], 0.026);
         }
@@ -679,7 +685,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_recovers_faster_inside_complex_code_fence() {
-        let mut p = AdaptivePolicy::new(TokenId(CODE_FENCE_ID), 12_000, false);
+        let mut p = policy(TokenId(CODE_FENCE_ID), 12_000, false);
         assert_eq!(p.active, ActiveDrafter::DFlash);
         assert!(p.in_code_fence);
         // Cold code-fence threshold is `1.85 * 1.35 * 0.78 = 1.948`, so AL=1.0 drops after 2
@@ -715,7 +721,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_lookup_misses_never_eject_dflash() {
-        let mut p = AdaptivePolicy::new(TokenId(42), 16_000, false);
+        let mut p = policy(TokenId(42), 16_000, false);
         // Even 10 poor SAM steps must never eject DFlash2, while still tracking `<tool_call>`.
         for _ in 0..10 {
             assert!(!p.observe_lookup(&[TokenId(1)]));
@@ -727,7 +733,7 @@ mod tests {
 
     #[test]
     fn adaptive_policy_protects_thinking_from_premature_mtp_drop() {
-        let mut p = AdaptivePolicy::new(TokenId(42), 2_048, false);
+        let mut p = policy(TokenId(42), 2_048, false);
         p.seed_prompt_context(&[TokenId(10), TokenId(THINK_OPEN_ID)], TokenId(42));
         // A single low 10-step window during algorithmic `<think>` must NOT eject `DFlash2`.
         for _ in 0..DFLASH_STOCHASTIC_EVAL_WINDOW {

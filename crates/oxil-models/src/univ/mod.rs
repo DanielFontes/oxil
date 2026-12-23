@@ -4,10 +4,15 @@
 
 mod hot_pool;
 mod loader;
+#[allow(dead_code)]
 mod sample;
 mod sessions;
 mod solo;
+mod solo_dflash;
 mod spec;
+#[allow(dead_code)]
+mod spec_calibrator;
+mod spec_tree;
 mod template;
 
 use std::path::Path;
@@ -28,6 +33,10 @@ pub use hot_pool::{
 pub use sessions::UnivSessionManager;
 pub use solo::{GlimmerStreamRouter, SoloLoopStop, UnivDecodeState, sample_univ_batch_row};
 pub use spec::{UnivDFlashConfig, UnivFamily, UnivLayerSchedule, UniversalConfig};
+pub use spec_tree::{
+    MAX_CHILDREN, MAX_TREE_NODES, MIN_SLOT_SCORE, UnivDraftLattice, UnivSpecTreePlan,
+    UnivTreeSampleParams, UnivTreeVerifyOutcome,
+};
 pub use template::{
     UnivParsedCompletion, parse_atem_blocks, parse_glimmer_completion, parse_universal_completion,
     render_universal_prompt,
@@ -110,7 +119,7 @@ pub struct UniversalModel {
     pub tokenizer: Qwen4Tokenizer,
     /// Direct Metal 4 GPU engine (zero `libmlx`).
     engine: DirectUnivEngine,
-    /// Active KV quantization mode label (`"tq4"` or `"bf16"`).
+    /// Active KV quantization mode label (`"q4_asym"`, `"tq4"`, or `"bf16"`).
     kv_mode_label: &'static str,
     /// Exact load time in seconds.
     load_secs: f64,
@@ -129,15 +138,16 @@ impl UniversalModel {
         let t0 = Instant::now();
         let config = UniversalConfig::from_dir(model_dir)?;
         let tokenizer = Qwen4Tokenizer::load(model_dir)?;
-        let kv_mode = u32::from(kv_tq4);
+        let kv_mode = if kv_tq4 { 2 } else { 0 };
         let init_desc = loader::build_univ_init_desc(model_dir, &config, dflash_dir, kv_mode)?;
         let engine = DirectUnivEngine::create(&init_desc)
             .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        let kv_mode_label = engine.kv_mode_name();
         Ok(Self {
             config,
             tokenizer,
             engine,
-            kv_mode_label: if kv_tq4 { "tq4" } else { "bf16" },
+            kv_mode_label,
             load_secs: t0.elapsed().as_secs_f64(),
             cached_tokens: Vec::new(),
         })
@@ -155,7 +165,7 @@ impl UniversalModel {
         self.engine.has_dflash()
     }
 
-    /// Returns active KV cache mode string (`"tq4"` or `"bf16"`).
+    /// Returns active KV cache mode string (`"q4_asym"`, `"tq4"`, or `"bf16"`).
     #[must_use]
     pub const fn kv_mode_label(&self) -> &'static str {
         self.kv_mode_label

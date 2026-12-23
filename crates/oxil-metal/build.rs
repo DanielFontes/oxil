@@ -18,6 +18,14 @@ fn main() {
         "cpp/oxil_qgemm.hpp",
         "cpp/oxil_qgemm.mm",
         "cpp/oxil_qgemm_skinny.mm",
+        "cpp/oxil_nax_reg.hpp",
+        "cpp/oxil_nax_reg.mm",
+        "cpp/oxil_attn_nax.hpp",
+        "cpp/oxil_attn_nax.mm",
+        "cpp/oxil_v025_attn_verify.mm",
+        "cpp/oxil_qgemm_a9_reg.hpp",
+        "cpp/oxil_qgemm_a9_reg.mm",
+        "cpp/oxil_v025_a9_verify.mm",
         "cpp/oxil_dflash.hpp",
         "cpp/oxil_dflash.mm",
         "cpp/oxil_qwen4.hpp",
@@ -37,6 +45,9 @@ fn main() {
         "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_vision.hpp",
         "cpp/oxil_mistral5_runtime.hpp",
+        "cpp/oxil_mistral5_affine.hpp",
+        "cpp/oxil_mistral5_affine.mm",
+        "cpp/oxil_mistral5_affine_verify.mm",
         "cpp/oxil_mistral5_init.mm",
         "cpp/oxil_mistral5_linear_ops.mm",
         "cpp/oxil_mistral5_state.mm",
@@ -72,7 +83,19 @@ fn main() {
         "cpp/shaders/mistral5_fitq_nax.hpp",
         "cpp/shaders/mistral5_fitq_moe.hpp",
         "cpp/shaders/mistral5_moe_grouped.hpp",
+        "cpp/shaders/mistral5_moe_affine.hpp",
+        "cpp/shaders/mistral5_moe_affine_linear.hpp",
+        "cpp/shaders/mistral5_moe_chained_nax.hpp",
+        "cpp/shaders/nax_reg_common.hpp",
+        "cpp/shaders/oxil_table16_common.hpp",
+        "cpp/shaders/attn_nax_common.hpp",
+        "cpp/shaders/attn_splits_plan.hpp",
+        "cpp/shaders/qwen4_m5_attn_nax.hpp",
+        "cpp/shaders/qwen4_moe_chained_nax.hpp",
         "cpp/shaders/qgemm_m3.hpp",
+        "cpp/shaders/qgemm_m3_a9_reg.hpp",
+        "cpp/shaders/qgemm_m3_a9_fine.hpp",
+        "cpp/shaders/qgemm_m3_multi.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_fast_q4.hpp",
         "cpp/shaders/qgemm_m3_fast_q4_ext.hpp",
@@ -81,6 +104,8 @@ fn main() {
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
         "cpp/shaders/qgemm_m4_nax_ext.hpp",
+        "cpp/shaders/qgemm_m4_nax_multi.hpp",
+        "cpp/shaders/qgemm_m4_nax_reg.hpp",
         "cpp/shaders/dflash_1cb.hpp",
         "cpp/shaders/dflash_1cb_ops.hpp",
         "cpp/shaders/dflash_1cb_ring_q4.hpp",
@@ -104,13 +129,21 @@ fn main() {
         "cpp/oxil_univ_runtime.hpp",
         "cpp/oxil_univ_init.mm",
         "cpp/oxil_univ_exec.mm",
+        "cpp/oxil_univ_proj.mm",
+        "cpp/oxil_univ_selftest.mm",
         "cpp/oxil_univ_dflash.mm",
+        "cpp/oxil_univ_dflash_async.mm",
         "cpp/oxil_univ_slots.mm",
         "cpp/oxil_univ_batch.mm",
         "cpp/shaders/univ_ops.hpp",
+        "cpp/shaders/univ_kv_q4.hpp",
         "cpp/shaders/univ_attn.hpp",
+        "cpp/shaders/univ_attn_decode_m3.hpp",
+        "cpp/shaders/univ_attn_decode_nax.hpp",
         "cpp/shaders/univ_attn_prefill.hpp",
+        "cpp/shaders/univ_attn_prefill_nax.hpp",
         "cpp/shaders/univ_dflash.hpp",
+        "cpp/shaders/univ_dflash_async.hpp",
         "cpp/oxil_cohere_asr.hpp",
         "cpp/oxil_cohere_asr.mm",
         "cpp/shaders/cohere_asr.hpp",
@@ -134,6 +167,11 @@ fn main() {
     .file("cpp/oxil_arena.mm")
     .file("cpp/oxil_qgemm.mm")
     .file("cpp/oxil_qgemm_skinny.mm")
+    .file("cpp/oxil_nax_reg.mm")
+    .file("cpp/oxil_attn_nax.mm")
+    .file("cpp/oxil_v025_attn_verify.mm")
+    .file("cpp/oxil_qgemm_a9_reg.mm")
+    .file("cpp/oxil_v025_a9_verify.mm")
     .file("cpp/oxil_dflash.mm")
     .file("cpp/oxil_qwen4.mm")
     .file("cpp/oxil_qwen4_batch.mm")
@@ -148,6 +186,8 @@ fn main() {
     .file("cpp/oxil_v019_qsa_verify.mm")
     .file("cpp/oxil_v021_verify.mm")
     .file("cpp/oxil_mistral5_init.mm")
+    .file("cpp/oxil_mistral5_affine.mm")
+    .file("cpp/oxil_mistral5_affine_verify.mm")
     .file("cpp/oxil_mistral5_linear_ops.mm")
     .file("cpp/oxil_mistral5_state.mm")
     .file("cpp/oxil_mistral5_hypic.mm")
@@ -165,7 +205,10 @@ fn main() {
     .file("cpp/oxil_fitq_encode.mm")
     .file("cpp/oxil_univ_init.mm")
     .file("cpp/oxil_univ_exec.mm")
+    .file("cpp/oxil_univ_proj.mm")
+    .file("cpp/oxil_univ_selftest.mm")
     .file("cpp/oxil_univ_dflash.mm")
+    .file("cpp/oxil_univ_dflash_async.mm")
     .file("cpp/oxil_univ_slots.mm")
     .file("cpp/oxil_univ_batch.mm")
     .file("cpp/oxil_cohere_asr.mm")

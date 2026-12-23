@@ -1,23 +1,32 @@
 //! Content-addressed `NVMe` SSD persistence tier for `HYPIC-Qwen4` (Blake3-verified zero-copy `mmap`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use oxil_backend::{MlxBackend, SafetensorsShard};
+use oxil_backend::{MlxBackend, PreparedSafetensorsShard};
 
 use crate::KvError;
-use crate::hypic_store::{CachedChunkEntry, PrefixBoundarySnapshot};
-use crate::nvme_codec::{
-    BoundaryDiskManifest, ChunkDiskManifest, FORMAT_VERSION, load_chunk_files,
-    prepare_chunk_write_job, verify_chunk_file,
+use crate::disk::{
+    BackgroundWriter, dir_bytes, io_err, lru_victims, next_stamp, par_map, stamp_of, walk_files,
 };
-use crate::nvme_lru::{EvictedDiskEntries, dir_bytes, evict_lru_to_budget, touch_chunk_mtime};
-pub(crate) use crate::nvme_lru::{io_err, verify_file_digest};
-use crate::nvme_writer::{AsyncNvmeWriter, ManifestDraft, WriteJob};
+use crate::hypic_store::{CachedChunkEntry, PrefixBoundarySnapshot};
+use crate::nvme_boundary::{load_boundary_files, prepare_boundary_write_job};
+use crate::nvme_codec::{
+    BoundaryDiskManifest, ChunkDiskManifest, WriteJob, load_chunk_files, prepare_chunk_write_job,
+    run_write_job, verify_chunk_file,
+};
 use crate::types::ChunkHash;
+use crate::write_budget::WriteBudgetGuard;
+
+/// Chunk and boundary hashes removed from disk during LRU budget enforcement.
+#[derive(Default)]
+pub(crate) struct EvictedDiskEntries {
+    pub chunks: Vec<ChunkHash>,
+    pub boundaries: Vec<ChunkHash>,
+}
 
 /// Indexed metadata discovered during a zero-RAM cold manifest scan of an `NVMe` cache directory.
 pub(crate) struct ScannedNvmeIndex {
@@ -35,7 +44,11 @@ pub struct NvmeTier {
     boundaries_dir: PathBuf,
     max_disk_bytes: u64,
     disk_bytes: Arc<AtomicU64>,
-    writer: Mutex<AsyncNvmeWriter>,
+    writer: Mutex<BackgroundWriter<WriteJob, Option<PreparedSafetensorsShard>>>,
+    budget: Arc<WriteBudgetGuard>,
+    /// In-memory LRU stamps, seeded from manifest `mtime` at open.
+    stamps: Mutex<HashMap<ChunkHash, u64>>,
+    chunk_writes: AtomicU64,
     pending_chunks: Mutex<HashSet<ChunkHash>>,
     pending_boundaries: Mutex<HashSet<ChunkHash>>,
 }
@@ -51,21 +64,74 @@ impl NvmeTier {
         let root = root.as_ref().to_path_buf();
         let chunks_dir = root.join("chunks");
         let boundaries_dir = root.join("boundaries");
-        fs::create_dir_all(&chunks_dir).map_err(|e| KvError::Io(e.to_string()))?;
-        fs::create_dir_all(&boundaries_dir).map_err(|e| KvError::Io(e.to_string()))?;
+        fs::create_dir_all(&chunks_dir).map_err(io_err)?;
+        fs::create_dir_all(&boundaries_dir).map_err(io_err)?;
+        let budget = WriteBudgetGuard::global();
+        // Seed only this store's directories: `<root>/m5s1/` is charged by `M5NvmeStore`.
+        let mut files = Vec::new();
+        for dir in [&chunks_dir, &boundaries_dir] {
+            let found = walk_files(dir);
+            budget.seed_from_dir(dir, &found);
+            files.extend(found);
+        }
+        let stamps = files
+            .iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == "json"))
+            .filter_map(|(p, m)| {
+                let hash = ChunkHash::from_hex(p.file_stem()?.to_str()?)?;
+                Some((hash, stamp_of(m.modified().ok()?)))
+            })
+            .collect();
         let disk_bytes = Arc::new(AtomicU64::new(
-            dir_bytes(&chunks_dir)? + dir_bytes(&boundaries_dir)?,
+            dir_bytes(&chunks_dir) + dir_bytes(&boundaries_dir),
         ));
+        let counter = Arc::clone(&disk_bytes);
+        let writer = BackgroundWriter::spawn("oxil-nvme-writer", 2, move |job| {
+            let (bytes, shard) = run_write_job(job)?;
+            counter.fetch_add(bytes, Ordering::AcqRel);
+            Ok(shard)
+        });
         Ok(Self {
             root,
             chunks_dir,
             boundaries_dir,
             max_disk_bytes,
-            writer: Mutex::new(AsyncNvmeWriter::spawn(Arc::clone(&disk_bytes))),
+            writer: Mutex::new(writer),
             disk_bytes,
+            budget,
+            stamps: Mutex::new(stamps),
+            chunk_writes: AtomicU64::new(0),
             pending_chunks: Mutex::new(HashSet::new()),
             pending_boundaries: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Replaces the write budget (tests / embedders).
+    pub(crate) fn set_budget(&mut self, budget: Arc<WriteBudgetGuard>) {
+        self.budget = budget;
+    }
+
+    /// Chunk write jobs queued since open.
+    pub(crate) fn chunk_writes(&self) -> u64 {
+        self.chunk_writes.load(Ordering::Acquire)
+    }
+
+    /// Whether `hash` is persisted or queued.
+    pub(crate) fn has_chunk(&self, hash: ChunkHash) -> bool {
+        lock(&self.pending_chunks).contains(&hash)
+            || self
+                .chunks_dir
+                .join(format!("{}.json", hash.to_hex()))
+                .is_file()
+    }
+
+    /// Whether the boundary for `chain_hash` is persisted or queued.
+    pub(crate) fn has_boundary(&self, chain_hash: ChunkHash) -> bool {
+        lock(&self.pending_boundaries).contains(&chain_hash)
+            || self
+                .boundaries_dir
+                .join(format!("{}.json", chain_hash.to_hex()))
+                .is_file()
     }
 
     /// Root directory of this `NVMe` tier.
@@ -76,28 +142,15 @@ impl NvmeTier {
 
     /// Drops completed background `PreparedSafetensorsShard` GPU handles without blocking I/O.
     pub fn drain_completed_writes(&self) -> Result<usize, KvError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
-        let (_, drained) = writer.drain_nonblocking()?;
-        Ok(drained)
+        lock(&self.writer).drain_nonblocking()
     }
 
     /// Waits for every in-flight background SSD write to finish and drops recycled tensor handles.
     pub fn flush(&self) -> Result<(), KvError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
-        let _ = writer.flush()?;
-        if let Ok(mut pending) = self.pending_chunks.lock() {
-            pending.clear();
-        }
-        if let Ok(mut pending) = self.pending_boundaries.lock() {
-            pending.clear();
-        }
-        Ok(())
+        let res = lock(&self.writer).flush();
+        lock(&self.pending_chunks).clear();
+        lock(&self.pending_boundaries).clear();
+        res
     }
 
     /// Total bytes persisted on SSD across chunks and boundary manifests (flushes pending writes).
@@ -117,12 +170,12 @@ impl NvmeTier {
     pub(crate) fn scan_manifests(&mut self) -> Result<ScannedNvmeIndex, KvError> {
         self.flush()?;
         let mut chunks = Vec::new();
-        for entry in fs::read_dir(&self.chunks_dir).map_err(|e| KvError::Io(e.to_string()))? {
-            let path = entry.map_err(|e| KvError::Io(e.to_string()))?.path();
+        for entry in fs::read_dir(&self.chunks_dir).map_err(io_err)? {
+            let path = entry.map_err(io_err)?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read(&path).map_err(|e| KvError::Io(e.to_string()))?;
+            let raw = fs::read(&path).map_err(io_err)?;
             let manifest: ChunkDiskManifest =
                 serde_json::from_slice(&raw).map_err(|e| KvError::Io(e.to_string()))?;
             if let Some(hash) = ChunkHash::from_hex(&manifest.hash_hex) {
@@ -131,12 +184,12 @@ impl NvmeTier {
         }
 
         let mut boundaries = Vec::new();
-        for entry in fs::read_dir(&self.boundaries_dir).map_err(|e| KvError::Io(e.to_string()))? {
-            let path = entry.map_err(|e| KvError::Io(e.to_string()))?.path();
+        for entry in fs::read_dir(&self.boundaries_dir).map_err(io_err)? {
+            let path = entry.map_err(io_err)?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read(&path).map_err(|e| KvError::Io(e.to_string()))?;
+            let raw = fs::read(&path).map_err(io_err)?;
             let m: BoundaryDiskManifest =
                 serde_json::from_slice(&raw).map_err(|e| KvError::Io(e.to_string()))?;
             if let (Some(chain), Some(term)) = (
@@ -147,80 +200,46 @@ impl NvmeTier {
             }
         }
 
-        let total = dir_bytes(&self.chunks_dir)? + dir_bytes(&self.boundaries_dir)?;
+        let total = dir_bytes(&self.chunks_dir) + dir_bytes(&self.boundaries_dir);
         self.disk_bytes.store(total, Ordering::Release);
         Ok(ScannedNvmeIndex { chunks, boundaries })
     }
 
     /// Queues an atomic single-pass `.safetensors` + Blake3 write on the background I/O thread.
-    pub fn persist_chunk(&mut self, entry: &CachedChunkEntry) -> Result<u64, KvError> {
-        let hex = entry.hash.to_hex();
-        if self.chunks_dir.join(format!("{hex}.json")).is_file()
-            || !mark_pending(&self.pending_chunks, entry.hash)?
-        {
-            return Ok(0);
+    /// Returns `false` when already stored or the write budget is exhausted.
+    pub fn persist_chunk(&mut self, entry: &CachedChunkEntry) -> Result<bool, KvError> {
+        if self.has_chunk(entry.hash) || !self.budget.try_reserve(entry.nbytes() + 4096) {
+            return Ok(false);
         }
         let job = prepare_chunk_write_job(&self.chunks_dir, entry)?;
-        self.submit_job(job)
+        lock(&self.writer).submit(job)?;
+        lock(&self.pending_chunks).insert(entry.hash);
+        lock(&self.stamps).insert(entry.hash, next_stamp());
+        self.chunk_writes.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
     }
 
-    /// Queues an atomic prefix boundary snapshot manifest (and optional overrides) on the background thread.
-    pub fn persist_boundary(&mut self, snap: &PrefixBoundarySnapshot) -> Result<u64, KvError> {
-        let hex = snap.chain_hash.to_hex();
-        if self.boundaries_dir.join(format!("{hex}.json")).is_file()
-            || !mark_pending(&self.pending_boundaries, snap.chain_hash)?
-        {
-            return Ok(0);
+    /// Queues an atomic prefix boundary snapshot manifest (and optional overrides).
+    pub fn persist_boundary(&mut self, snap: &PrefixBoundarySnapshot) -> Result<bool, KvError> {
+        if self.has_boundary(snap.chain_hash) || !self.budget.try_reserve(snap.nbytes() + 512) {
+            return Ok(false);
         }
         let job = prepare_boundary_write_job(&self.boundaries_dir, snap)?;
-        self.submit_job(job)
-    }
-
-    fn submit_job(&self, job: WriteJob) -> Result<u64, KvError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| KvError::Io("NVMe writer lock poisoned".into()))?;
-        writer.submit(job)
+        lock(&self.writer).submit(job)?;
+        lock(&self.pending_boundaries).insert(snap.chain_hash);
+        Ok(true)
     }
 
     /// Verifies Blake3 digests of multiple chunks in parallel across CPU cores (`~10 GB/s`).
     pub fn verify_chunks_parallel(&self, hashes: &[ChunkHash]) -> Result<(), KvError> {
         self.flush()?;
-        if hashes.len() <= 1 {
-            for &h in hashes {
-                verify_chunk_file(&self.chunks_dir, h)?;
-            }
-            return Ok(());
-        }
-        let chunks_dir = &self.chunks_dir;
-        let workers = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .min(hashes.len())
-            .min(8);
-        let stride = hashes.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = hashes
-                .chunks(stride)
-                .map(|slice| {
-                    scope.spawn(move || -> Result<(), KvError> {
-                        for &h in slice {
-                            verify_chunk_file(chunks_dir, h)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle.join().map_err(|_| {
-                    KvError::Io("parallel Blake3 verification thread panicked".into())
-                })??;
-            }
-            Ok(())
-        })
+        par_map(hashes, 8, |_, &h| verify_chunk_file(&self.chunks_dir, h))
+            .into_iter()
+            .collect()
     }
 
-    /// Enforces `max_disk_bytes` by evicting oldest-used chunks/boundaries after flushing writes.
+    /// Enforces `max_disk_bytes` by evicting least-recently-used chunks (and the boundaries that
+    /// reference them) after flushing writes.
     pub(crate) fn enforce_disk_budget(
         &self,
         protected: Option<ChunkHash>,
@@ -230,18 +249,59 @@ impl NvmeTier {
             .disk_bytes
             .load(Ordering::Acquire)
             .saturating_add(incoming_bytes);
+        let mut out = EvictedDiskEntries::default();
         if self.max_disk_bytes == 0 || est_bytes <= self.max_disk_bytes {
-            return Ok(EvictedDiskEntries::default());
+            return Ok(out);
         }
         self.flush()?;
-        let (evicted, new_total) = evict_lru_to_budget(
-            &self.chunks_dir,
-            &self.boundaries_dir,
-            self.max_disk_bytes,
-            protected,
-        )?;
-        self.disk_bytes.store(new_total, Ordering::Release);
-        Ok(evicted)
+        let total = dir_bytes(&self.chunks_dir) + dir_bytes(&self.boundaries_dir);
+        let entries: Vec<(ChunkHash, u64, u64)> = {
+            let stamps = lock(&self.stamps);
+            walk_files(&self.chunks_dir)
+                .into_iter()
+                .filter(|(p, _)| p.extension().is_some_and(|e| e == "json"))
+                .filter_map(|(p, meta)| {
+                    let hash = ChunkHash::from_hex(p.file_stem()?.to_str()?)?;
+                    let st = fs::metadata(p.with_extension("safetensors")).map_or(0, |m| m.len());
+                    let stamp = stamps.get(&hash).copied().unwrap_or(0);
+                    (protected != Some(hash)).then_some((hash, stamp, meta.len() + st))
+                })
+                .collect()
+        };
+        out.chunks = lru_victims(entries, total, self.max_disk_bytes);
+        for &hash in &out.chunks {
+            remove_pair(&self.chunks_dir, hash);
+            lock(&self.stamps).remove(&hash);
+        }
+        if !out.chunks.is_empty() {
+            for (path, _) in walk_files(&self.boundaries_dir) {
+                if path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let Some(m) = fs::read(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<BoundaryDiskManifest>(&raw).ok())
+                else {
+                    continue;
+                };
+                let term = ChunkHash::from_hex(&m.terminal_chunk_hash_hex);
+                if term.is_some_and(|t| out.chunks.contains(&t))
+                    && let Some(chain) = ChunkHash::from_hex(&m.chain_hash_hex)
+                {
+                    remove_pair(&self.boundaries_dir, chain);
+                    out.boundaries.push(chain);
+                }
+            }
+        }
+        self.disk_bytes.store(
+            dir_bytes(&self.chunks_dir) + dir_bytes(&self.boundaries_dir),
+            Ordering::Release,
+        );
+        Ok(out)
+    }
+
+    fn touch(&self, hash: ChunkHash) {
+        lock(&self.stamps).insert(hash, next_stamp());
     }
 
     /// Verifies Blake3 digest and loads a chunk from `NVMe` SSD via zero-copy `mmap` safetensors.
@@ -251,7 +311,7 @@ impl NvmeTier {
         hash: ChunkHash,
     ) -> Result<CachedChunkEntry, KvError> {
         self.flush()?;
-        touch_chunk_mtime(&self.chunks_dir, hash);
+        self.touch(hash);
         load_chunk_files(&self.chunks_dir, backend, hash, false)
     }
 
@@ -262,7 +322,7 @@ impl NvmeTier {
         hash: ChunkHash,
     ) -> Result<CachedChunkEntry, KvError> {
         self.flush()?;
-        touch_chunk_mtime(&self.chunks_dir, hash);
+        self.touch(hash);
         load_chunk_files(&self.chunks_dir, backend, hash, true)
     }
 
@@ -273,111 +333,12 @@ impl NvmeTier {
     }
 }
 
-fn mark_pending(set: &Mutex<HashSet<ChunkHash>>, hash: ChunkHash) -> Result<bool, KvError> {
-    let mut guard = set
-        .lock()
-        .map_err(|_| KvError::Io("NVMe pending lock poisoned".into()))?;
-    Ok(guard.insert(hash))
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn prepare_boundary_write_job(
-    bounds_dir: &Path,
-    snap: &PrefixBoundarySnapshot,
-) -> Result<WriteJob, KvError> {
-    let hex = snap.chain_hash.to_hex();
-    let st_path = bounds_dir.join(format!("{hex}.safetensors"));
-    let st_tmp = bounds_dir.join(format!(".{hex}.tmp.safetensors"));
-    let json_path = bounds_dir.join(format!("{hex}.json"));
-    let json_tmp = bounds_dir.join(format!("{hex}.json.tmp"));
-
-    let mut override_gdn_count = 0usize;
-    let mut has_override_ple_conv = false;
-    let prepared = if snap.override_gdn_states.is_some()
-        || snap.override_conv_states.is_some()
-        || snap.override_ple_conv.is_some()
-    {
-        let mut shard = SafetensorsShard::new_empty();
-        if let Some(states) = snap.override_gdn_states.as_ref() {
-            override_gdn_count = states.len();
-            for (i, t) in states.iter().enumerate() {
-                shard.insert(&format!("ov.gdn.{i}"), t);
-            }
-        }
-        if let Some(convs) = snap.override_conv_states.as_ref() {
-            for (i, t) in convs.iter().enumerate() {
-                shard.insert(&format!("ov.conv.{i}"), t);
-            }
-        }
-        if let Some(ple) = snap.override_ple_conv.as_ref() {
-            shard.insert("ov.ple.conv", ple);
-            has_override_ple_conv = true;
-        }
-        Some(shard.prepare_streaming_export()?)
-    } else {
-        None
-    };
-
-    let manifest = BoundaryDiskManifest {
-        format_version: FORMAT_VERSION,
-        chain_hash_hex: hex,
-        total_tokens: snap.total_tokens,
-        terminal_chunk_hash_hex: snap.terminal_chunk_hash.to_hex(),
-        override_gdn_count,
-        has_override_ple_conv,
-        override_ple_history: snap.override_ple_history.clone(),
-        safetensors_blake3: None,
-    };
-    Ok(WriteJob {
-        shard: prepared,
-        st_tmp,
-        st_path,
-        json_tmp,
-        json_path,
-        manifest: ManifestDraft::Boundary(manifest),
-    })
-}
-
-fn load_boundary_files(
-    bounds_dir: &Path,
-    chain_hash: ChunkHash,
-) -> Result<PrefixBoundarySnapshot, KvError> {
-    let hex = chain_hash.to_hex();
-    let json_path = bounds_dir.join(format!("{hex}.json"));
-    let raw_json = fs::read(&json_path).map_err(io_err)?;
-    let m: BoundaryDiskManifest =
-        serde_json::from_slice(&raw_json).map_err(|e| KvError::Io(e.to_string()))?;
-    let terminal_chunk_hash = ChunkHash::from_hex(&m.terminal_chunk_hash_hex).ok_or_else(|| {
-        KvError::Io("invalid terminal_chunk_hash_hex in boundary manifest".into())
-    })?;
-
-    let (override_gdn_states, override_conv_states, override_ple_conv) =
-        if let Some(expected_digest) = m.safetensors_blake3.as_deref() {
-            let st_path = bounds_dir.join(format!("{hex}.safetensors"));
-            verify_file_digest(&st_path, expected_digest, chain_hash)?;
-            let mut shard = SafetensorsShard::load(&st_path)?;
-            let mut gdn = Vec::with_capacity(m.override_gdn_count);
-            let mut conv = Vec::with_capacity(m.override_gdn_count);
-            for i in 0..m.override_gdn_count {
-                gdn.push(shard.take(&format!("ov.gdn.{i}"))?);
-                conv.push(shard.take(&format!("ov.conv.{i}"))?);
-            }
-            let ple = if m.has_override_ple_conv {
-                Some(shard.take("ov.ple.conv")?)
-            } else {
-                None
-            };
-            (Some(gdn), Some(conv), ple)
-        } else {
-            (None, None, None)
-        };
-
-    Ok(PrefixBoundarySnapshot {
-        chain_hash,
-        total_tokens: m.total_tokens,
-        terminal_chunk_hash,
-        override_gdn_states,
-        override_conv_states,
-        override_ple_conv,
-        override_ple_history: m.override_ple_history,
-    })
+fn remove_pair(dir: &Path, hash: ChunkHash) {
+    let hex = hash.to_hex();
+    let _ = fs::remove_file(dir.join(format!("{hex}.safetensors")));
+    let _ = fs::remove_file(dir.join(format!("{hex}.json")));
 }

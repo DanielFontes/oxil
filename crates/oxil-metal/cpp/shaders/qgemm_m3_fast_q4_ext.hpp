@@ -327,11 +327,12 @@ kernel void oxil_lm_head_argmax_q4_yt_m16_n64(
   const uint c32 = lane & 1u;
   const uint out_r = n_sg + r_loc;
   const bool ok = (out_r < p.N);
+  const size_t src_r = ok ? size_t(oxil_map_row(out_r, p)) : 0u;
   const size_t w_row_bytes = size_t(p.K) >> 1u;
   const size_t n_groups = size_t(p.K / uint(OXIL_GS));
-  const device uint8_t* wp = w + size_t(ok ? out_r : 0u) * w_row_bytes + size_t(c32) * 16u;
-  const device OxilStorageT* sp = scales + size_t(ok ? out_r : 0u) * n_groups;
-  const device OxilStorageT* bp = biases + size_t(ok ? out_r : 0u) * n_groups;
+  const device uint8_t* wp = w + src_r * w_row_bytes + size_t(c32) * 16u;
+  const device OxilStorageT* sp = scales + src_r * n_groups;
+  const device OxilStorageT* bp = biases + src_r * n_groups;
   threadgroup vec<OxilMmaT, 4>* wd =
       reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c32 * 32u);
 
@@ -424,8 +425,10 @@ kernel void oxil_lm_head_argmax_q4_yt_m16_n64(
 #endif
       const float v0 = (gcol0 < p.N) ? (out_s[c0 * 16u + tok] * u0) : -FLT_MAX;
       const float v1 = (gcol1 < p.N) ? (out_s[c1 * 16u + tok] * u0) : -FLT_MAX;
+      const uint id0 = (gcol0 < p.N) ? oxil_map_row(gcol0, p) : 0xFFFFFFFFu;
+      const uint id1 = (gcol1 < p.N) ? oxil_map_row(gcol1, p) : 0xFFFFFFFFu;
       float v = (v1 > v0) ? v1 : v0;
-      uint id = (v1 > v0) ? gcol1 : ((gcol0 < p.N) ? gcol0 : 0xFFFFFFFFu);
+      uint id = (v1 > v0) ? id1 : id0;
       for (ushort d = 16; d >= 1; d >>= 1) {
         float ov = simd_shuffle_down(v, d);
         uint oi = simd_shuffle_down(id, d);

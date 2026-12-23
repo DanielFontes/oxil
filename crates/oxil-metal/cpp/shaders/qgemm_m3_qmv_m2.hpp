@@ -196,7 +196,7 @@ kernel void oxil_lm_head_argmax_m2_stage1(
   const uint row_in_tg = sg * 4u + q_id;
   const uint r = n_tg + row_in_tg;
   const bool ok = (r < p.N);
-  const size_t sr = ok ? size_t(r) : 0u;
+  const size_t sr = ok ? size_t(oxil_map_row(r, p)) : 0u;
   const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
   const size_t n_groups = size_t(p.K / uint(OXIL_GS));
   constexpr size_t B32 = size_t(OXIL_BITS) * 4u;
@@ -246,7 +246,7 @@ kernel void oxil_lm_head_argmax_m2_stage1(
     const uint col = n_tg + col_l;
     const bool valid = (col < p.N);
     float v = valid ? out_s[sub * 16u + col_l] : -FLT_MAX;
-    uint id = valid ? col : 0xFFFFFFFFu;
+    uint id = valid ? oxil_map_row(col, p) : 0xFFFFFFFFu;
     for (ushort d = 8; d >= 1; d >>= 1) {
       const float ov = simd_shuffle_down(v, d);
       const uint oi = simd_shuffle_down(id, d);

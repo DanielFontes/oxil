@@ -5,13 +5,19 @@
 //! weights on CPU.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
 
 use crate::ModelError;
 use crate::mmap_file::SafetensorsMmap;
+use crate::safetensors_catalog::{SafetensorsCatalog, ShardLayout};
+
+const LAYOUT: ShardLayout = ShardLayout {
+    index_names: &[
+        "consolidated.safetensors.index.json",
+        "model.safetensors.index.json",
+    ],
+    prefer_single: false,
+};
 
 /// Tensor storage dtype inside a Mistral 5 safetensors shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +51,6 @@ pub struct M5TensorLoc {
     pub shape: Vec<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ShardIndexJson {
-    weight_map: HashMap<String, String>,
-}
-
 /// Memory-mapped collection of all safetensors shards for a Mistral 5 checkpoint.
 pub struct Mistral5ShardSet {
     /// Paths to each shard in deterministic sorted order.
@@ -63,40 +64,23 @@ pub struct Mistral5ShardSet {
 impl Mistral5ShardSet {
     /// Opens all safetensors shards in `model_dir` and indexes all tensor offsets.
     pub fn open(model_dir: &Path) -> Result<Self, ModelError> {
-        let (shard_paths, weight_map) = discover_shards(model_dir)?;
-        let mut shards = Vec::with_capacity(shard_paths.len());
+        let catalog = SafetensorsCatalog::open(model_dir, LAYOUT)?;
         let mut tensors = HashMap::with_capacity(64_000);
-
-        for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let sf = SafetensorsMmap::open(path)?;
-            for name in sf.keys() {
-                if let Some(ref wmap) = weight_map
-                    && wmap.get(name).map(String::as_str) != Some(fname)
-                {
-                    continue;
-                }
-                if let Some(meta) = sf.meta(name) {
-                    let dtype = parse_m5_dtype(&meta.dtype_name)?;
-                    let byte_len = meta.file_end.saturating_sub(meta.file_start);
-                    tensors.insert(
-                        name.to_owned(),
-                        M5TensorLoc {
-                            shard_idx,
-                            file_offset: meta.file_start,
-                            byte_len,
-                            dtype,
-                            shape: meta.shape.clone(),
-                        },
-                    );
-                }
-            }
-            shards.push(sf);
+        for (name, shard_idx, meta) in catalog.tensors() {
+            tensors.insert(
+                name.to_owned(),
+                M5TensorLoc {
+                    shard_idx,
+                    file_offset: meta.file_start,
+                    byte_len: meta.file_end - meta.file_start,
+                    dtype: parse_m5_dtype(&meta.dtype_name)?,
+                    shape: meta.shape.clone(),
+                },
+            );
         }
-
         Ok(Self {
-            shard_paths,
-            shards,
+            shard_paths: catalog.shard_paths,
+            shards: catalog.shards,
             tensors,
         })
     }
@@ -119,55 +103,6 @@ impl Mistral5ShardSet {
         let loc = self.require(name)?;
         self.shards[loc.shard_idx].tensor_bytes(name)
     }
-}
-
-type DiscoveredShards = (Vec<PathBuf>, Option<HashMap<String, String>>);
-
-fn discover_shards(model_dir: &Path) -> Result<DiscoveredShards, ModelError> {
-    for idx_name in [
-        "consolidated.safetensors.index.json",
-        "model.safetensors.index.json",
-    ] {
-        let idx_path = model_dir.join(idx_name);
-        if idx_path.is_file() {
-            let raw = fs::read_to_string(&idx_path).map_err(|source| ModelError::ConfigIo {
-                path: idx_path,
-                source,
-            })?;
-            let parsed: ShardIndexJson = serde_json::from_str(&raw)?;
-            let mut names: Vec<String> = parsed
-                .weight_map
-                .values()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            names.sort();
-            return Ok((
-                names.into_iter().map(|n| model_dir.join(n)).collect(),
-                Some(parsed.weight_map),
-            ));
-        }
-    }
-    let mut found = Vec::new();
-    let entries = fs::read_dir(model_dir).map_err(|source| ModelError::ConfigIo {
-        path: model_dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
-            found.push(p);
-        }
-    }
-    found.sort();
-    if found.is_empty() {
-        return Err(ModelError::MissingWeight(format!(
-            "no .safetensors shards found in {}",
-            model_dir.display()
-        )));
-    }
-    Ok((found, None))
 }
 
 fn parse_m5_dtype(dt: &str) -> Result<M5DType, ModelError> {

@@ -154,17 +154,18 @@ impl UnivSessionManager {
     pub fn est_slot_kv_bytes(&self, cap: usize) -> u64 {
         let cfg = &self.model.config;
         let bf16_row_b = (cfg.head_dim * cfg.num_kv_heads * 4) as u64;
-        let full_row_b = if self.model.kv_mode_label() == "tq4" {
-            ((cfg.head_dim / 2 + (cfg.head_dim / 32) * 4) * cfg.num_kv_heads * 2) as u64
-        } else {
-            bf16_row_b
+        let head_b = match self.model.engine().kv_mode_name() {
+            "bf16" => cfg.head_dim * 2,
+            "tq4" => cfg.head_dim / 2 + (cfg.head_dim / 32) * 2,
+            _ => ((cfg.head_dim / 2 + (cfg.head_dim / 32) * 4) + 15) & !15,
         };
+        let full_row_b = (head_b * cfg.num_kv_heads * 2) as u64;
         let swa_bf16 = oxil_metal::probe_caps().recommended_working_set_bytes >= (26u64 << 30);
         cfg.layer_schedule
             .iter()
             .map(|s| {
                 if s.is_sliding && s.sliding_window > 0 {
-                    // Sliding-window layers stay in lossless BF16 on >=36 GB Macs, compact TQ4 on <=32 GB Macs,
+                    // Sliding-window layers stay in lossless BF16 on >=36 GB Macs, compact 4-bit KV on <=32 GB Macs,
                     // matching Metal's upfront `next_pow2(sliding_window + 1024)` ring allocation.
                     let row_b = if swa_bf16 { bf16_row_b } else { full_row_b };
                     let ring_cap = (s.sliding_window as usize)

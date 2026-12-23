@@ -43,7 +43,7 @@ mod ple;
 mod ple_backing;
 mod ple_config;
 mod ple_ram;
-mod prompt_lookup;
+pub(crate) mod prompt_lookup;
 mod qsa_indexer;
 mod serving;
 mod serving_chunked;

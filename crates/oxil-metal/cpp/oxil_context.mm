@@ -1,4 +1,5 @@
 #import "oxil_context.hpp"
+#import "oxil_nax_reg.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
@@ -145,7 +146,7 @@ std::uint64_t OxilContext::free_ram_headroom_bytes() noexcept {
   const std::uint64_t unavail =
       (std::uint64_t(vm.wire_count) + std::uint64_t(vm.compressor_page_count) + non_purge_anon) *
       std::uint64_t(page_sz);
-  return (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+  return (total_ram > unavail) ? (total_ram - unavail) : 1ULL;
 }
 
 std::uint64_t OxilContext::avail_ram_bytes() noexcept {
@@ -155,6 +156,7 @@ std::uint64_t OxilContext::avail_ram_bytes() noexcept {
     return 0ULL;
   }
   std::uint64_t avail = free_ram_headroom_bytes();
+  if (avail == 0ULL) return 0ULL;
   // Add back this process's own anonymous footprint so already-loaded MLX/owned weights are
   // never double-subtracted when `OxilContext::instance()` initializes after model load!
   rusage_info_v4 ru{};
@@ -226,6 +228,7 @@ OxilContext::OxilContext() {
     }
 
     init_residency();
+    std::atexit([]() { OxilContext::instance().flush_binary_archive(true); });
   }
 }
 
@@ -239,7 +242,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v024r4_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v024r5_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -442,9 +445,14 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
   return it->second;
 }
 
-void OxilContext::flush_binary_archive() {
+void OxilContext::flush_binary_archive(bool force) {
   std::lock_guard<std::mutex> lk(archive_mu_);
   if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && last_archive_flush_.time_since_epoch().count() != 0 &&
+      std::chrono::duration_cast<std::chrono::seconds>(now - last_archive_flush_).count() < 60) {
+    return;
+  }
   @autoreleasepool {
     std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());
     NSURL* tmp_url = file_url(tmp);
@@ -458,6 +466,7 @@ void OxilContext::flush_binary_archive() {
       std::filesystem::remove(tmp, ec);
     }
     archive_dirty_ = false;
+    last_archive_flush_ = now;
   }
 }
 
@@ -632,6 +641,9 @@ void OxilContext::touch_weight_residency_detached() {
 #if OXIL_HAS_METAL4_SDK
 void OxilContext::attach_weight_residency_cb_m4(id<MTL4CommandBuffer> cb) {
   if (!cb || !caps_.has_residency_set) return;
+  if (caps_.has_metal4_nax && oxil_nax_splitk_available()) {
+    nax_reg_ensure_split_buf_pinned(device_);
+  }
   touch_weight_residency_detached();
   id<MTLResidencySet> sets[16];
   NSUInteger n = 0;

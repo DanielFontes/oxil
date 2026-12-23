@@ -21,6 +21,8 @@ mod loader;
 #[cfg(test)]
 mod mlx_test_fixtures;
 #[cfg(test)]
+mod mlx_test_quant;
+#[cfg(test)]
 mod mlx_tests;
 mod sampling;
 mod session_decode;

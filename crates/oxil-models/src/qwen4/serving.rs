@@ -58,7 +58,7 @@ pub struct ServingPrefillOutput {
     pub report: HypicPrefillReport,
     /// Number of chunks hydrated from the tiered `NVMe` SSD store (when enabled).
     pub ssd_hydrated_chunks: usize,
-    /// Number of newly recorded chunks persisted to `HypicStore` / `NVMe` SSD during this prefill.
+    /// Number of chunk writes queued to the `NVMe` SSD tier during this prefill.
     pub ssd_recorded_chunks: usize,
     /// Wall time spent hydrating chunks from `NVMe` SSD in milliseconds.
     pub ssd_hydrate_ms: f64,
@@ -116,10 +116,13 @@ impl Qwen4MoeModel {
         }
         let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
         let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+        store.begin_request(chunks.iter().map(|c| c.len()).sum());
+        let writes_before = store.ssd_chunk_writes();
+        // Under `eviction`, keep the larger pure-RAM cap so entries are not spilled early.
         let hypic_ram_budget = if tight_ws {
             64 * 1024 * 1024
         } else {
-            256 * 1024 * 1024
+            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
         };
         let mut plan = store.plan(model_id, chunks);
         if let Some(last) = plan.last_mut()
@@ -191,7 +194,6 @@ impl Qwen4MoeModel {
         let cfg = store.planner_config();
         let mut prof = RecordProfiler::from_env();
         let mut running_tokens = reused_tokens;
-        let mut recorded_chunks = 0usize;
         let mut last_hidden: Option<Tensor> = None;
         let mut mid_checkpoints: Vec<ServingMidCheckpoint> = Vec::new();
 
@@ -201,13 +203,13 @@ impl Qwen4MoeModel {
             let is_last = idx + 1 == chunks.len();
             // Decide BEFORE running `record_chunk_streamed` whether this chunk will be persisted
             // so tight 24 GB Macs running `--no-ssd-cache` beyond 4K skip QSA/GDN capture entirely.
-            let allow_ram_only = store.has_ssd_tier()
+            let allow_ram_only = store.records_to_ssd()
                 || !tight_ws
                 || running_tokens.saturating_add(chunk_tokens.len()) <= 4_096;
             // In pure-RAM `--no-ssd-cache` mode, skip spending ~33 MiB of GDN state per tiny
             // unique mid-turn chunk (< 128 tok); `HotSessionPool` already preserves exact turn
             // state in O(1), while `idx == 0` system prompts and >= 128-tok chunks still cache.
-            let worth_hypic_ram = store.has_ssd_tier() || idx == 0 || chunk_tokens.len() >= 128;
+            let worth_hypic_ram = store.records_to_ssd() || idx == 0 || chunk_tokens.len() >= 128;
             let should_cache = allow_ram_only
                 && worth_hypic_ram
                 && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
@@ -261,7 +263,6 @@ impl Qwen4MoeModel {
                     content_hash,
                 );
                 store.insert_chunk_checked(entry, Some(boundary))?;
-                recorded_chunks += 1;
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 } else {
@@ -321,7 +322,7 @@ impl Qwen4MoeModel {
             mid_checkpoints,
             report,
             hydrated,
-            recorded_chunks,
+            usize::try_from(store.ssd_chunk_writes() - writes_before).unwrap_or(0),
             hydrate_ms,
         )
     }
@@ -354,9 +355,9 @@ impl Qwen4MoeModel {
     {
         let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
         let total_tokens: usize = chunks.iter().map(|c| c.len()).sum();
+        let writes_before = store.ssd_chunk_writes();
         let t_hyd = Instant::now();
         let mut hydrated = 0usize;
-        let mut recorded_chunks = 0usize;
         let mut pre_recorded_tokens = 0usize;
 
         // 1. Persist any recomputed leading prefix chunks (incl. Chunk 0 when `prefix_count == 0`)
@@ -368,7 +369,7 @@ impl Qwen4MoeModel {
                 .unwrap_or(0);
         let lead_total: usize = chunks[..first_stitched].iter().map(|c| c.len()).sum();
         let allow_record_lead = first_stitched > prefix_count
-            && (store.has_ssd_tier() || !tight_ws || lead_total <= 4_096);
+            && (store.records_to_ssd() || !tight_ws || lead_total <= 4_096);
         if allow_record_lead {
             let mut lead_cache = self.new_cache_reserved(backend, kv_mode, lead_total)?;
             let mut running = 0usize;
@@ -433,7 +434,6 @@ impl Qwen4MoeModel {
                         content_hash,
                     );
                     store.insert_chunk_checked(entry, Some(boundary))?;
-                    recorded_chunks += 1;
                     pre_recorded_tokens += n;
                 }
             }
@@ -548,7 +548,7 @@ impl Qwen4MoeModel {
             mid_checkpoints,
             report,
             hydrated,
-            recorded_chunks,
+            usize::try_from(store.ssd_chunk_writes() - writes_before).unwrap_or(0),
             hydrate_ms,
         )
     }

@@ -141,6 +141,55 @@ pub(crate) mod raw_univ {
         dflash: UnivDFlashDesc,
     }
 
+    /// Full `S x K x K` (`S <= 15`, `K in {1, 16}`) bilinear `DFlash2` candidate lattice.
+    #[derive(Debug, Clone, Default)]
+    struct UnivDraftLatticeOut {
+        cand_ids: Vec<u32>,
+        cand_probs: Vec<f32>,
+        pair_scores: Vec<f32>,
+        n_slots: u32,
+        k_cand: u32,
+    }
+
+    /// GPU greedy tree acceptance + asynchronous 3-stage `draft_ahead` launch metadata.
+    #[derive(Debug, Clone, Default)]
+    struct UnivTreeKickOut {
+        keep: u32,
+        accepted: u32,
+        next_anchor_id: u32,
+        hit_eos: u32,
+        commit_idx: Vec<u32>,
+        kicked_ahead: bool,
+    }
+
+    /// Per-row GPU exact sampling descriptor for zero-readback `decode_step_sampled`.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivSampleRowDesc {
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        top_k: u32,
+        repetition_penalty: f32,
+        frequency_penalty: f32,
+        presence_penalty: f32,
+        u_draw: f32,
+        u_accept: f32,
+        draft_child_id: u32,
+        row_flags: u32,
+        lane_id: u32,
+        lane_row_first: u32,
+        ancestors_mask: u32,
+        mask_row_idx: u32,
+        exclude_eos: [u32; 4],
+    }
+
+    /// Zero-readback GPU-sampled output tokens and Leviathan acceptance flags.
+    #[derive(Debug, Clone, Default)]
+    struct UnivSampleOut {
+        tokens: Vec<u32>,
+        accepted: Vec<u32>,
+    }
+
     unsafe extern "C++" {
         include!("oxil_univ.hpp");
 
@@ -150,6 +199,8 @@ pub(crate) mod raw_univ {
         fn oxil_metal_univ_truncate(handle: u64, keep_pos: u32) -> Result<()>;
         fn oxil_metal_univ_kv_pos(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_kv_bytes(handle: u64) -> Result<u64>;
+        fn oxil_metal_univ_kv_mode(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_vocab_observe(handle: u64, token_ids: &[u32]) -> Result<()>;
         fn oxil_metal_univ_prefill(
             handle: u64,
             token_ids: &[u32],
@@ -169,6 +220,31 @@ pub(crate) mod raw_univ {
             return_logits: bool,
             out_logits: &mut [f32],
         ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_decode_tree_step(
+            handle: u64,
+            token_ids: &[u32],
+            parents: &[i8],
+            return_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_decode_tree_step_and_kick_ahead(
+            handle: u64,
+            token_ids: &[u32],
+            parents: &[i8],
+            remaining_budget: u32,
+            eos_ids: &[u32],
+            draft_block_size: u32,
+        ) -> Result<UnivTreeKickOut>;
+        fn oxil_metal_univ_decode_step_sampled(
+            handle: u64,
+            token_ids: &[u32],
+            parents: &[i8],
+            rows: &[UnivSampleRowDesc],
+            penalty_words: &[u32],
+            penalty_stride: u32,
+            constraint_mask: &[u32],
+            mask_words_per_row: u32,
+        ) -> Result<UnivSampleOut>;
         fn oxil_metal_univ_dflash_draft(
             handle: u64,
             anchor_id: u32,
@@ -180,6 +256,23 @@ pub(crate) mod raw_univ {
             anchor_id: u32,
             block_size: u32,
         ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_dflash_draft_lattice(
+            handle: u64,
+            anchor_id: u32,
+            block_size: u32,
+        ) -> Result<UnivDraftLatticeOut>;
+        fn oxil_metal_univ_dflash_finish_ahead_lattice(
+            handle: u64,
+            anchor_id: u32,
+            block_size: u32,
+        ) -> Result<UnivDraftLatticeOut>;
+        fn oxil_metal_univ_dflash_commit_tree_and_draft_lattice(
+            handle: u64,
+            commit_idx: &[u32],
+            anchor_id: u32,
+            block_size: u32,
+        ) -> Result<UnivDraftLatticeOut>;
+        fn oxil_metal_univ_dflash_cancel_ahead(handle: u64) -> Result<()>;
         fn oxil_metal_univ_optimal_dflash_block(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_dflash_commit(handle: u64, n_accepted: u32) -> Result<()>;
         fn oxil_metal_univ_slot_create(

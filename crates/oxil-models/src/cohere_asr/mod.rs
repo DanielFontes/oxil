@@ -8,8 +8,7 @@ pub mod mel;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxil_metal::cohere_asr::{
@@ -18,6 +17,7 @@ use oxil_metal::cohere_asr::{
 use serde_json::Value;
 
 use crate::ModelError;
+use crate::mmap_file::SafetensorsMmap;
 
 /// Discovers an installed `Cohere Transcribe 2.0 Nano` checkpoint directory on disk.
 ///
@@ -106,66 +106,14 @@ pub fn transcribe_wav_lazy(
     Ok(parts.join(" "))
 }
 
-struct SafetensorsEntry {
-    abs_offset: u64,
-    byte_len: usize,
-}
-
-fn read_safetensors_index(path: &Path) -> Result<HashMap<String, SafetensorsEntry>, ModelError> {
-    let mut f = File::open(path)
-        .map_err(|e| ModelError::InvalidShape(format!("open {}: {e}", path.display())))?;
-    let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf)
-        .map_err(|e| ModelError::InvalidShape(format!("read header len: {e}")))?;
-    let hlen = usize::try_from(u64::from_le_bytes(len_buf))
-        .map_err(|_| ModelError::InvalidShape("safetensors header too large".into()))?;
-    let mut hdr_bytes = vec![0u8; hlen];
-    f.read_exact(&mut hdr_bytes)
-        .map_err(|e| ModelError::InvalidShape(format!("read safetensors header: {e}")))?;
-    let root: Value = serde_json::from_slice(&hdr_bytes)
-        .map_err(|e| ModelError::InvalidShape(format!("parse safetensors header: {e}")))?;
-    let data_base = 8u64 + hlen as u64;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| ModelError::InvalidShape("safetensors header is not an object".into()))?;
-    let mut map = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        if k == "__metadata__" {
-            continue;
-        }
-        let Some(offs) = v.get("data_offsets").and_then(Value::as_array) else {
-            continue;
-        };
-        if offs.len() != 2 {
-            continue;
-        }
-        let start = offs[0].as_u64().unwrap_or(0);
-        let end = offs[1].as_u64().unwrap_or(start);
-        map.insert(
-            k.clone(),
-            SafetensorsEntry {
-                abs_offset: data_base + start,
-                byte_len: usize::try_from(end.saturating_sub(start)).unwrap_or(0),
-            },
-        );
-    }
-    Ok(map)
-}
-
-fn read_bf16_tensor_f32(path: &Path, entry: &SafetensorsEntry) -> Result<Vec<f32>, ModelError> {
-    let mut f = File::open(path)
-        .map_err(|e| ModelError::InvalidShape(format!("open {}: {e}", path.display())))?;
-    f.seek(SeekFrom::Start(entry.abs_offset))
-        .map_err(|e| ModelError::InvalidShape(format!("seek tensor: {e}")))?;
-    let mut raw = vec![0u8; entry.byte_len];
-    f.read_exact(&mut raw)
-        .map_err(|e| ModelError::InvalidShape(format!("read tensor: {e}")))?;
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for &[b0, b1] in raw.as_chunks::<2>().0 {
-        let bits = u32::from(u16::from_le_bytes([b0, b1])) << 16;
-        out.push(f32::from_bits(bits));
-    }
-    Ok(out)
+fn read_bf16_tensor_f32(st: &SafetensorsMmap, name: &str) -> Result<Vec<f32>, ModelError> {
+    let raw = st.tensor_bytes(name)?;
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[b0, b1]| f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16))
+        .collect())
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -221,17 +169,14 @@ fn parse_cohere_checkpoint(
         .and_then(Value::as_u64)
         .map_or(dec_dim / dec_heads.max(1), |v| v as u32);
 
-    let idx = read_safetensors_index(st_path)?;
+    let st = SafetensorsMmap::open(st_path)?;
     let req = |name: &str| -> Result<u64, ModelError> {
-        idx.get(name)
-            .map(|e| e.abs_offset)
+        st.meta(name)
+            .map(|m| m.file_start as u64)
             .ok_or_else(|| ModelError::InvalidShape(format!("missing tensor `{name}`")))
     };
 
-    let fb_entry = idx
-        .get("preprocessor.featurizer.fb")
-        .ok_or_else(|| ModelError::InvalidShape("missing preprocessor.featurizer.fb".into()))?;
-    let fb_f32 = read_bf16_tensor_f32(st_path, fb_entry)?;
+    let fb_f32 = read_bf16_tensor_f32(&st, "preprocessor.featurizer.fb")?;
     if fb_f32.len() != mel::N_MELS * mel::N_BINS {
         return Err(ModelError::InvalidShape(format!(
             "unexpected mel filterbank length {} (expected {})",
@@ -239,9 +184,10 @@ fn parse_cohere_checkpoint(
             mel::N_MELS * mel::N_BINS
         )));
     }
-    let win_f32 = match idx.get("preprocessor.featurizer.window") {
-        Some(w) => read_bf16_tensor_f32(st_path, w)?,
-        None => mel::symmetric_hann_window(),
+    let win_f32 = if st.contains("preprocessor.featurizer.window") {
+        read_bf16_tensor_f32(&st, "preprocessor.featurizer.window")?
+    } else {
+        mel::symmetric_hann_window()
     };
 
     let mut enc_layers = Vec::with_capacity(enc_layers_n);

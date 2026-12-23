@@ -5,7 +5,7 @@
 namespace oxil::metal {
 
 // 4-Query Shared-KV Ring Attention (`BQ=32` = 4 queries x 8 GQA heads, `BK=32`, TG=256 = 8 SGs):
-// 4x less ring KV DRAM traffic, 8x fewer barriers, native `fast::exp2` (19.8 KB SRAM)!
+// 4x less ring KV DRAM traffic, 8x fewer barriers, zero FP16 subnormals, Track C1 Lazy-Ref FP16 `exp2`!
 // Grid: {1, n_kv, ceil(blk_len / 4) * splits}, TG: {256, 1, 1}.
 inline std::string build_dflash_1cb_ring_q4_source() {
   return R"(
@@ -26,6 +26,12 @@ kernel void oxil_dflash_ring_attn_q4_p1(
   constexpr uint D = 128u;
   constexpr uint BK = 32u;
   constexpr uint KV_STRIDE = 136u;
+#if OXIL_USE_BF16_HW
+  constexpr float kRingLazyH = 6.0f;
+#else
+  constexpr float kRingLazyH = 8.0f;
+#endif
+  constexpr float kRingLazyGuard = 14.5f;
   const uint kv_h = tgp.y;
   const uint q_sp = tgp.z;
   const uint q_tile = q_sp / uint(p.splits);
@@ -142,23 +148,36 @@ kernel void oxil_dflash_ring_attn_q4_p1(
       const bool valid = (qi < uint(p.blk_len)) && (int(lane) < n_val_q);
       const uint off = r * BK + lane;
       const float sc = valid ? (s_sg[(ql * 2u) * 256u + off] + s_sg[(ql * 2u + 1u) * 256u + off]) : -1e30f;
-      const float tmax = simd_max(sc);
-      const float old_m = row_m[row32];
-      const float new_m = metal::max(old_m, tmax);
-      const bool had_prev = (old_m > -1e29f);
-      const float alpha = had_prev ? metal::fast::exp2(old_m - new_m) : 0.0f;
-      const float pv = valid ? metal::fast::exp2(sc - new_m) : 0.0f;
-#if OXIL_USE_BF16_HW
-      const OxilAttnMmaT ph = OxilAttnMmaT(pv);
-#else
-      const OxilAttnMmaT ph = OxilAttnMmaT(pv * 1024.0f);
-#endif
-      const float tsum = simd_sum(float(ph));
-      p_s[row32 * BK + lane] = ph;
+
+      // Zero-re-run Lazy-Ref FP16 exp2 (zero FP16 subnormals, skips simd_max + MMA rescale on >95% of tiles!).
+      float m_ref = row_m[row32];
+      float alpha = 1.0f;
+      bool rescaled = false;
+      const bool uninit = (m_ref <= -1e29f);
+      float diff = valid ? (sc - m_ref) : -1e30f;
+      if (uninit || simd_any(valid && (diff > kRingLazyGuard))) {
+        const float tmax = simd_max(sc);
+        if (tmax > -1e29f) {
+          const float new_ref = tmax - kRingLazyH;
+          if (uninit) {
+            alpha = 0.0f;
+          } else {
+            const float dm = m_ref - new_ref;
+            alpha = (dm < -126.0f) ? 0.0f : metal::fast::exp2(dm);
+            rescaled = (row_l[row32] > 0.0f);
+          }
+          m_ref = new_ref;
+          diff = valid ? (sc - m_ref) : -1e30f;
+        }
+      }
+      const half pv_h = (valid && (m_ref > -1e29f) && (diff >= -14.0f))
+          ? metal::fast::exp2(half(diff)) : half(0.0h);
+      const float tsum = simd_sum(float(pv_h));
+      p_s[row32 * BK + lane] = OxilAttnMmaT(pv_h);
       if (lane == 0u) {
-        if (had_prev && new_m > old_m) atomic_store_explicit(&need_rescale[ql], 1u, memory_order_relaxed);
+        if (rescaled) atomic_store_explicit(&need_rescale[ql], 1u, memory_order_relaxed);
         diag_m[ql * 64u + r * 8u + r] = alpha;
-        row_m[row32] = new_m;
+        row_m[row32] = m_ref;
         row_l[row32] = row_l[row32] * alpha + tsum;
       }
     }

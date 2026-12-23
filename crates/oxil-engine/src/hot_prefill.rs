@@ -195,6 +195,8 @@ pub(crate) fn run_adaptive_prefill(
             }
         };
 
+    // Ephemeral side calls never reach the SSD.
+    store.set_ssd_record_allowed(!preserve_existing_hot);
     let prefill = model
         .prefill_for_serving_checked(
             backend,
@@ -248,19 +250,20 @@ pub(crate) fn run_adaptive_prefill(
                 }
                 Ok(())
             },
-        )
-        .map_err(|err| match err {
-            oxil_models::ModelError::MemoryPressure(_) => {
-                let gpu = backend.memory_stats().active;
-                let phys = current_phys_footprint();
-                EngineError::MemoryPressure {
-                    observed: ByteBudget(gpu.as_bytes().max(phys.as_bytes())),
-                    ceiling: memory_guard.ceiling(),
-                    retry_after_secs: memory_guard.retry_after_secs(),
-                }
+        );
+    store.set_ssd_record_allowed(true);
+    let prefill = prefill.map_err(|err| match err {
+        oxil_models::ModelError::MemoryPressure(_) => {
+            let gpu = backend.memory_stats().active;
+            let phys = current_phys_footprint();
+            EngineError::MemoryPressure {
+                observed: ByteBudget(gpu.as_bytes().max(phys.as_bytes())),
+                ceiling: memory_guard.ceiling(),
+                retry_after_secs: memory_guard.retry_after_secs(),
             }
-            other => EngineError::Model(other),
-        })?;
+        }
+        other => EngineError::Model(other),
+    })?;
     if !store.has_ssd_tier() {
         let pure_cap = pure_ram_hypic_cap_bytes(backend.recommended_working_set_bytes().as_bytes());
         if store.total_bytes() > pure_cap {

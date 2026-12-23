@@ -8,6 +8,7 @@ use oxil_backend::{MlxBackend, Tensor, TokenId};
 use crate::KvError;
 use crate::drift_guard::{DriftGuard, DriftGuardConfig};
 use crate::gdn_transition::GdnFileTransition;
+use crate::hypic_tier::SsdGate;
 use crate::matcher::{ChunkMatcher, PlannerConfig};
 use crate::nvme_store::NvmeTier;
 use crate::pre_rope_store::PreRopeChunk;
@@ -88,13 +89,14 @@ impl PrefixBoundarySnapshot {
 
 /// Tiered RAM + optional `NVMe` SSD `HYPIC-Qwen4` context cache store.
 pub struct HypicStore {
-    matcher: ChunkMatcher,
+    pub(crate) matcher: ChunkMatcher,
     drift_guard: DriftGuard,
-    chunks: HashMap<ChunkHash, CachedChunkEntry>,
-    prefix_snapshots: HashMap<ChunkHash, PrefixBoundarySnapshot>,
+    pub(crate) chunks: HashMap<ChunkHash, CachedChunkEntry>,
+    pub(crate) prefix_snapshots: HashMap<ChunkHash, PrefixBoundarySnapshot>,
     lru_clock: u64,
-    lru_stamp: HashMap<ChunkHash, u64>,
-    nvme: Option<NvmeTier>,
+    pub(crate) lru_stamp: HashMap<ChunkHash, u64>,
+    pub(crate) nvme: Option<NvmeTier>,
+    pub(crate) gate: SsdGate,
 }
 
 impl HypicStore {
@@ -109,6 +111,7 @@ impl HypicStore {
             lru_clock: 0,
             lru_stamp: HashMap::new(),
             nvme: None,
+            gate: SsdGate::from_env(),
         }
     }
 
@@ -183,11 +186,10 @@ impl HypicStore {
         let entry_bytes = entry.nbytes().saturating_add(4096);
         let already_exists =
             self.chunks.contains_key(&content_hash) || self.matcher.contains_chunk(content_hash);
+        let write = self.admits(token_len);
 
         if !already_exists || boundary.is_none() {
-            if let Some(tier) = self.nvme.as_mut() {
-                tier.persist_chunk(&entry)?;
-            }
+            self.record_chunk_write(&entry, write)?;
             self.touch_lru(content_hash);
             if boundary.is_none() {
                 self.chunks.insert(content_hash, entry);
@@ -210,9 +212,7 @@ impl HypicStore {
             if !already_exists {
                 self.chunks.insert(content_hash, entry);
             }
-            if let Some(tier) = self.nvme.as_mut() {
-                tier.persist_boundary(&snap)?;
-            }
+            self.record_boundary_write(&snap, write)?;
             self.prefix_snapshots.insert(chain_hash, snap);
             self.matcher
                 .register_chunk_and_chain(content_hash, Some((chain_hash, token_len, true)));
@@ -233,8 +233,10 @@ impl HypicStore {
         for h in &evicted.chunks {
             self.chunks.remove(h);
             self.lru_stamp.remove(h);
+            self.gate.dirty_chunks.remove(h);
         }
         for c in &evicted.boundaries {
+            self.gate.dirty_chains.remove(c);
             self.prefix_snapshots.remove(c);
         }
         self.matcher
@@ -290,102 +292,6 @@ impl HypicStore {
             }
         }
         Ok(loaded)
-    }
-
-    /// Drops all in-memory GPU tensors while keeping the `NVMe` SSD tier and matcher index intact.
-    pub fn evict_all_ram(&mut self) {
-        self.drain_completed_ssd_writes();
-        self.chunks.clear();
-        self.prefix_snapshots.clear();
-        self.lru_stamp.clear();
-    }
-
-    /// Reclaims all in-RAM `HYPIC` tensors and completed async SSD write handles under pressure.
-    ///
-    /// Preserves the matcher index when an `NVMe` SSD tier is attached; clears the matcher when
-    /// running pure in-memory so evicted chunks never produce phantom plan hits.
-    pub fn evict_ram_for_pressure(&mut self) -> usize {
-        let drained = self.drain_completed_ssd_writes();
-        let dropped = self.chunks.len() + self.prefix_snapshots.len();
-        self.chunks.clear();
-        self.prefix_snapshots.clear();
-        self.lru_stamp.clear();
-        if self.nvme.is_none() {
-            self.matcher.clear();
-        }
-        drained + dropped
-    }
-
-    /// Releases completed background `NVMe` write tensor handles without blocking I/O.
-    /// Returns the number of completed shard handles drained.
-    pub fn drain_completed_ssd_writes(&self) -> usize {
-        self.nvme
-            .as_ref()
-            .and_then(|tier| tier.drain_completed_writes().ok())
-            .unwrap_or(0)
-    }
-
-    /// Evicts least-recently-used RAM chunks (and associated prefix overrides) until in-memory
-    /// footprint `<= max_ram_bytes`. All evicted entries remain indexed on the `NVMe` SSD tier.
-    pub fn evict_ram_to_budget(&mut self, max_ram_bytes: u64) -> usize {
-        if self.nvme.is_none() {
-            return 0;
-        }
-        // Release completed background NVMe shard tensors immediately so in-flight writer buffers
-        // never hide hundreds of MiB outside `self.total_bytes()`.
-        let _ = self.drain_completed_ssd_writes();
-        let mut evicted = 0usize;
-        while self.total_bytes() > max_ram_bytes {
-            let Some((&oldest_hash, _)) = self.lru_stamp.iter().min_by_key(|&(_, &ts)| ts) else {
-                // Only prefix boundary overrides remain; clear them (reloadable from SSD in < 2 ms).
-                if self.prefix_snapshots.is_empty() {
-                    break;
-                }
-                self.prefix_snapshots.clear();
-                break;
-            };
-            self.chunks.remove(&oldest_hash);
-            self.lru_stamp.remove(&oldest_hash);
-            self.prefix_snapshots
-                .retain(|_, snap| snap.terminal_chunk_hash != oldest_hash);
-            evicted += 1;
-        }
-        evicted
-    }
-
-    /// Evicts least-recently-used RAM chunks (and unregisters them from the matcher) when running
-    /// pure in-memory (`--no-ssd-cache`), keeping pure-RAM `HYPIC` footprint `<= max_ram_bytes`
-    /// during 256K–500K+ chunked prefill so macOS never balloons swap.
-    pub fn evict_pure_ram_to_budget(&mut self, max_ram_bytes: u64) -> usize {
-        if self.nvme.is_some() {
-            return self.evict_ram_to_budget(max_ram_bytes);
-        }
-        let mut evicted_chunks = Vec::new();
-        let mut evicted_bounds = Vec::new();
-        while self.total_bytes() > max_ram_bytes {
-            let Some((&oldest_hash, _)) = self.lru_stamp.iter().min_by_key(|&(_, &ts)| ts) else {
-                for &ch in self.prefix_snapshots.keys() {
-                    evicted_bounds.push(ch);
-                }
-                self.prefix_snapshots.clear();
-                break;
-            };
-            self.chunks.remove(&oldest_hash);
-            self.lru_stamp.remove(&oldest_hash);
-            evicted_chunks.push(oldest_hash);
-            self.prefix_snapshots.retain(|&ch, snap| {
-                let keep = snap.terminal_chunk_hash != oldest_hash;
-                if !keep {
-                    evicted_bounds.push(ch);
-                }
-                keep
-            });
-        }
-        if !evicted_chunks.is_empty() || !evicted_bounds.is_empty() {
-            self.matcher
-                .unregister_chunks(&evicted_chunks, &evicted_bounds);
-        }
-        evicted_chunks.len()
     }
 
     /// Returns `true` if `hash` is already indexed in RAM or on the `NVMe` SSD tier.
@@ -458,7 +364,7 @@ impl HypicStore {
         self.chunks.len()
     }
 
-    fn touch_lru(&mut self, hash: ChunkHash) {
+    pub(crate) fn touch_lru(&mut self, hash: ChunkHash) {
         self.lru_clock = self.lru_clock.wrapping_add(1);
         self.lru_stamp.insert(hash, self.lru_clock);
     }

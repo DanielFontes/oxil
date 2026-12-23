@@ -67,13 +67,14 @@ impl QuestPageIndex {
             self.page_max.extend_from_slice(key);
         } else {
             let base = page_idx * d;
-            for j in 0..d {
-                let v = key[j];
-                if v < self.page_min[base + j] {
-                    self.page_min[base + j] = v;
+            let mins = &mut self.page_min[base..base + d];
+            let maxs = &mut self.page_max[base..base + d];
+            for ((&v, lo), hi) in key.iter().zip(mins).zip(maxs) {
+                if v < *lo {
+                    *lo = v;
                 }
-                if v > self.page_max[base + j] {
-                    self.page_max[base + j] = v;
+                if v > *hi {
+                    *hi = v;
                 }
             }
         }
@@ -101,11 +102,10 @@ impl QuestPageIndex {
         }
         let base = page_idx * d;
         let mut acc = 0.0_f32;
-        for j in 0..d {
-            let qv = query[j];
-            let p_min = qv * self.page_min[base + j];
-            let p_max = qv * self.page_max[base + j];
-            acc += p_min.max(p_max);
+        let mins = &self.page_min[base..base + d];
+        let maxs = &self.page_max[base..base + d];
+        for ((&qv, &lo), &hi) in query.iter().zip(mins).zip(maxs) {
+            acc += (qv * lo).max(qv * hi);
         }
         acc
     }

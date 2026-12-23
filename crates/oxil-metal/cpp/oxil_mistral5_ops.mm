@@ -1,7 +1,10 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_attn_nax.hpp"
+#include "oxil_nax_reg.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace oxil::metal {
@@ -488,34 +491,36 @@ void m5_encode_dsa_core(
     }
   }
 
-  if (split_k == 1u) {
-    // High-throughput ALL-16-Head MQA-Shared prefill kernel (16x fewer KV loads/dequants + skips reduce!).
+  const bool use_dsa_nax = s.using_metal4() && e.head_dim == 256u && e.n_heads == 16u &&
+      ((split_k == 1u) ? oxil_attn_nax_prefill_ok() : oxil_attn_nax_decode_ok());
+  if (use_dsa_nax) {
+    M5DsaNaxParams ndp{}; std::memcpy(&ndp, &dp, sizeof(ndp));
+    encode_m5_dsa_attn_nax(s, mk_buf(sc, L.ws0), mk_buf(cache.kv_buf), mk_buf(sc, L.ws9), mk_buf(sc, L.ws1),
+                           mk_buf(sc, L.ws10), mk_buf(sc, L.ws11), mk_buf(sc, L.ws12), ndp);
+    s.barrier();
+    if (split_k > 1u) {
+      s.set_pipeline(psos.dsa_attn_reduce);
+      s.set_buffer(mk_buf(sc, L.ws10), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
+      s.set_buffer(mk_buf(sc, L.ws12), 2u); s.set_buffer(mk_buf(sc, L.ws1), 3u); s.set_bytes(&dp, sizeof(dp), 4u);
+      s.dispatch(MTLSizeMake(e.n_heads, T, 1u), MTLSizeMake(256u, 1u, 1u));
+      s.barrier();
+    }
+  } else if (split_k == 1u) {
     s.set_pipeline(psos.dsa_attn_mqa_prefill);
-    s.set_buffer(mk_buf(sc, L.ws0), 0u);
-    s.set_buffer(mk_buf(cache.kv_buf), 1u);
-    s.set_buffer(mk_buf(sc, L.ws9), 2u);
-    s.set_buffer(mk_buf(sc, L.ws1), 3u);
-    s.set_bytes(&dp, sizeof(dp), 4u);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(cache.kv_buf), 1u);
+    s.set_buffer(mk_buf(sc, L.ws9), 2u); s.set_buffer(mk_buf(sc, L.ws1), 3u); s.set_bytes(&dp, sizeof(dp), 4u);
     s.dispatch(MTLSizeMake((e.n_heads + 15u) / 16u, T, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
   } else {
     s.set_pipeline(psos.dsa_attn_splitk);
-    s.set_buffer(mk_buf(sc, L.ws0), 0u);
-    s.set_buffer(mk_buf(cache.kv_buf), 1u);
-    s.set_buffer(mk_buf(sc, L.ws9), 2u);
-    s.set_buffer(mk_buf(sc, L.ws10), 3u);
-    s.set_buffer(mk_buf(sc, L.ws11), 4u);
-    s.set_buffer(mk_buf(sc, L.ws12), 5u);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(cache.kv_buf), 1u); s.set_buffer(mk_buf(sc, L.ws9), 2u);
+    s.set_buffer(mk_buf(sc, L.ws10), 3u); s.set_buffer(mk_buf(sc, L.ws11), 4u); s.set_buffer(mk_buf(sc, L.ws12), 5u);
     s.set_bytes(&dp, sizeof(dp), 6u);
     s.dispatch(MTLSizeMake(split_k, (e.n_heads + 7u) / 8u, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
     s.set_pipeline(psos.dsa_attn_reduce);
-    s.set_buffer(mk_buf(sc, L.ws10), 0u);
-    s.set_buffer(mk_buf(sc, L.ws11), 1u);
-    s.set_buffer(mk_buf(sc, L.ws12), 2u);
-    s.set_buffer(mk_buf(sc, L.ws1), 3u);
-    s.set_bytes(&dp, sizeof(dp), 4u);
+    s.set_buffer(mk_buf(sc, L.ws10), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
+    s.set_buffer(mk_buf(sc, L.ws12), 2u); s.set_buffer(mk_buf(sc, L.ws1), 3u); s.set_bytes(&dp, sizeof(dp), 4u);
     s.dispatch(MTLSizeMake(e.n_heads, T, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
   }
@@ -567,106 +572,69 @@ void m5_encode_moe_routed_tail(
         routed_out_buf, routed_out_off, L, T);
     return;
   }
+  const M5MoePsos mps = m5_moe_psos(psos, expert_format);
   const bool experts_is_q3 = (expert_format == 1u);
   id<MTLBuffer> sc = e.scratch_buf;
   const M5MoeParamsHost mp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
-  if (T >= 16u) {
-    // Flat Indirect M-Tile grouped MoE prefill: Apple10/M5 Metal 4.0 NAX (`TM=64, TN=64, TK=64`)
-    // or Metal 3/4 `simdgroup_matrix` MMA (`BM=32, BN=64, BK=64`) — ZERO wave-tail stalls!
+  if (s.using_metal4() && oxil_nax_reg_available() && T >= 3u && T <= 256u &&
+      (expert_format == 0u || expert_format == 1u) && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u) {
+    M5MoeChainedArgs ca{T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim, e.moe_num_experts,
+        e.relu2_clamp, experts_is_q3, true, mk_buf(sc, L.ws0), mk_buf(sc, L.ws9), mk_buf(sc, L.ws10),
+        mk_buf(expert_ptrs_buf), mk_buf(sc, L.ws1), mk_buf(sc, L.ws11), mk_buf(sc, L.dedup_slots),
+        mk_buf(sc, L.dedup_ind), mk_buf(sc, L.ws12), mk_buf(sc, L.ws2)};
+    encode_m5_moe_chained_nax(s, nullptr, ca);
+    s.barrier();
+  } else if (T >= 16u) {
     const bool use_moe_nax =
         s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
-        (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
+        expert_format != kM5ExpertAffine && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
         psos.moe_w1_mxfp4_grp_nax != nil;
-    M5MoeParamsHost mp_grp = mp;
-    mp_grp.pad1 = use_moe_nax ? 64u : 32u;
+    M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : 32u;
     s.set_pipeline(psos.moe_bucket_slots);
-    s.set_buffer(mk_buf(sc, L.ws9), 0u);
-    s.set_buffer(mk_buf(sc, L.ws11), 1u);
-    s.set_buffer(mk_buf(sc, L.ws12), 2u);
-    s.set_buffer(mk_buf(sc, L.dedup_ind), 3u);
-    s.set_bytes(&mp_grp, sizeof(mp_grp), 4u);
+    s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
+    s.set_buffer(mk_buf(sc, L.ws12), 2u); s.set_buffer(mk_buf(sc, L.dedup_ind), 3u); s.set_bytes(&mp_grp, sizeof(mp_grp), 4u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(
-        use_moe_nax
-            ? (experts_is_q3 ? psos.moe_w1_q3_grp_nax : psos.moe_w1_mxfp4_grp_nax)
-            : (experts_is_q3 ? psos.moe_w1_q3_grp : psos.moe_w1_mxfp4_grp));
-    s.set_buffer(mk_buf(sc, L.ws0), 0u);
-    s.set_buffer(mk_buf(sc, L.ws11), 1u);
-    s.set_buffer(mk_buf(sc, L.ws12), 2u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
-    s.set_buffer(mk_buf(sc, L.ws2), 4u);
-    s.set_bytes(&mp_grp, sizeof(mp_grp), 5u);
+    s.set_pipeline(use_moe_nax ? (experts_is_q3 ? psos.moe_w1_q3_grp_nax : psos.moe_w1_mxfp4_grp_nax) : mps.w1_grp);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u); s.set_buffer(mk_buf(sc, L.ws12), 2u);
+    s.set_buffer(mk_buf(expert_ptrs_buf), 3u); s.set_buffer(mk_buf(sc, L.ws2), 4u); s.set_bytes(&mp_grp, sizeof(mp_grp), 5u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(
-        use_moe_nax
-            ? (experts_is_q3 ? psos.moe_w2_q3_grp_nax : psos.moe_w2_mxfp4_grp_nax)
-            : (experts_is_q3 ? psos.moe_w2_q3_grp : psos.moe_w2_mxfp4_grp));
-    s.set_buffer(mk_buf(sc, L.ws2), 0u);
-    s.set_buffer(mk_buf(sc, L.ws10), 1u);
-    s.set_buffer(mk_buf(sc, L.ws11), 2u);
-    s.set_buffer(mk_buf(sc, L.ws12), 3u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 4u);
-    s.set_buffer(mk_buf(sc, L.ws1), 5u);
+    s.set_pipeline(use_moe_nax ? (experts_is_q3 ? psos.moe_w2_q3_grp_nax : psos.moe_w2_mxfp4_grp_nax) : mps.w2_grp);
+    s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws10), 1u); s.set_buffer(mk_buf(sc, L.ws11), 2u);
+    s.set_buffer(mk_buf(sc, L.ws12), 3u); s.set_buffer(mk_buf(expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.ws1), 5u);
     s.set_bytes(&mp_grp, sizeof(mp_grp), 6u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   } else if (T >= 2u) {
-    // GPU-deduplicated indirect-dispatch MoE for MTP verify (`T = 2..4`) & small batching (`2..15`)!
     s.set_pipeline(psos.moe_bucket_compact);
-    s.set_buffer(mk_buf(sc, L.ws9), 0u);
-    s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
-    s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
-    s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
-    s.set_buffer(mk_buf(sc, L.dedup_ind), 4u);
-    s.set_bytes(&mp, sizeof(mp), 5u);
+    s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u); s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
+    s.set_buffer(mk_buf(sc, L.dedup_slots), 3u); s.set_buffer(mk_buf(sc, L.dedup_ind), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3_dedup : psos.moe_w1_mxfp4_dedup);
-    s.set_buffer(mk_buf(sc, L.ws0), 0u);
-    s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
-    s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
-    s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 4u);
-    s.set_buffer(mk_buf(sc, L.ws2), 5u);
+    s.set_pipeline(mps.w1_dedup);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u); s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
+    s.set_buffer(mk_buf(sc, L.dedup_slots), 3u); s.set_buffer(mk_buf(expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.ws2), 5u);
     s.set_bytes(&mp, sizeof(mp), 6u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
-    s.set_buffer(mk_buf(sc, L.ws2), 0u);
-    s.set_buffer(mk_buf(sc, L.ws10), 1u);
-    s.set_buffer(mk_buf(sc, L.dedup_eids), 2u);
-    s.set_buffer(mk_buf(sc, L.dedup_offs), 3u);
-    s.set_buffer(mk_buf(sc, L.dedup_slots), 4u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 5u);
-    s.set_buffer(mk_buf(sc, L.ws1), 6u);
-    s.set_bytes(&mp, sizeof(mp), 7u);
+    s.set_pipeline(mps.w2_dedup);
+    s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws10), 1u); s.set_buffer(mk_buf(sc, L.dedup_eids), 2u);
+    s.set_buffer(mk_buf(sc, L.dedup_offs), 3u); s.set_buffer(mk_buf(sc, L.dedup_slots), 4u); s.set_buffer(mk_buf(expert_ptrs_buf), 5u);
+    s.set_buffer(mk_buf(sc, L.ws1), 6u); s.set_bytes(&mp, sizeof(mp), 7u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   } else {
-    s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3 : psos.moe_w1_mxfp4);
-    s.set_buffer(mk_buf(sc, L.ws0), 0u);
-    s.set_buffer(mk_buf(sc, L.ws9), 1u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 2u);
-    s.set_buffer(mk_buf(sc, L.ws2), 3u);
-    s.set_bytes(&mp, sizeof(mp), 4u);
+    s.set_pipeline(mps.w1);
+    s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u);
+    s.set_buffer(mk_buf(expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.ws2), 3u); s.set_bytes(&mp, sizeof(mp), 4u);
     s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
-    s.set_buffer(mk_buf(sc, L.ws2), 0u);
-    s.set_buffer(mk_buf(sc, L.ws9), 1u);
-    s.set_buffer(mk_buf(sc, L.ws10), 2u);
-    s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
-    s.set_buffer(mk_buf(sc, L.ws1), 4u);
-    s.set_bytes(&mp, sizeof(mp), 5u);
+    s.set_pipeline(mps.w2_par);
+    s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u); s.set_buffer(mk_buf(sc, L.ws10), 2u);
+    s.set_buffer(mk_buf(expert_ptrs_buf), 3u); s.set_buffer(mk_buf(sc, L.ws1), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
     s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   }

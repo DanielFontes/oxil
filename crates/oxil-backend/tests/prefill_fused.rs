@@ -217,6 +217,45 @@ fn gdn_prefill_prep_matches_unfused_reference() -> Result<(), BackendError> {
     Ok(())
 }
 
+/// CPU `f64` zero-`v` recurrence `M_t = g_t M_{t-1} (I - beta_t k_t k_t^T)` (`Hk=16, Hv=32, D=128`).
+///
+/// `libmlx 0.33.0`'s Apple10 NAX `gated_delta_update` is itself `1.36e-4` rel-L2 from this
+/// recurrence, so it cannot serve as the oracle.
+fn cpu_zero_v_oracle(k: &[f32], g: &[f32], beta: &[f32], heads: &[i32]) -> Vec<f64> {
+    const D: usize = 128;
+    let mut out = Vec::with_capacity(heads.len() * D * D);
+    for head in heads.iter().map(|&h| usize::try_from(h).unwrap_or(0)) {
+        let mut m = vec![0.0_f64; D * D];
+        m.iter_mut().step_by(D + 1).for_each(|x| *x = 1.0);
+        for t in 0..g.len() / 32 {
+            let key = &k[(t * 16 + head / 2) * D..][..D];
+            let (gt, bt) = (f64::from(g[t * 32 + head]), f64::from(beta[t * 32 + head]));
+            for row in m.chunks_mut(D) {
+                for x in row.iter_mut() {
+                    *x *= gt;
+                }
+                let dot: f64 = row.iter().zip(key).map(|(x, k)| x * f64::from(*k)).sum();
+                for (x, k) in row.iter_mut().zip(key) {
+                    *x -= bt * dot * f64::from(*k);
+                }
+            }
+        }
+        out.extend(m);
+    }
+    out
+}
+
+fn rel_l2_f64(approx: &[f32], exact: &[f64]) -> f64 {
+    assert_eq!(approx.len(), exact.len());
+    let num: f64 = approx
+        .iter()
+        .zip(exact)
+        .map(|(a, e)| (f64::from(*a) - e).powi(2))
+        .sum();
+    let den: f64 = exact.iter().map(|e| e * e).sum();
+    (num / den).sqrt()
+}
+
 #[test]
 #[allow(clippy::cast_precision_loss)]
 fn gdn_zero_v_transition_matches_gated_delta_and_composes() -> Result<(), BackendError> {
@@ -247,40 +286,33 @@ fn gdn_zero_v_transition_matches_gated_delta_and_composes() -> Result<(), Backen
     let g2 = backend.slice(&g_all, &[0, 69, 0], &[1, 133, 32])?;
     let b2 = backend.slice(&b_all, &[0, 69, 0], &[1, 133, 32])?;
 
-    let s_dummy = backend.zeros_f32(&[1, 32, 128, 128])?;
     let heads1 = vec![0, 1, 7, 15, 16, 31];
     let heads2 = vec![1, 15, 31];
     let prev_pos = vec![1, 3, 5];
 
-    // Oracle from MLX's native gated_delta_update across full sequence [0..l1] and [0..l_tot].
-    let ref1 = backend.gdn_extract_affine_for_heads(
-        &k1,
-        &g1,
-        &b1,
-        &s_dummy,
-        &s_dummy,
-        heads1.clone(),
-        false,
-    )?;
-    let ref_all = backend.gdn_extract_affine_for_heads(
-        &k_all,
-        &g_all,
-        &b_all,
-        &s_dummy,
-        &s_dummy,
-        heads2.clone(),
-        false,
-    )?;
+    // Oracle: exact CPU recurrence across the full sequences [0..l1] and [0..l_tot].
+    let ref1 = cpu_zero_v_oracle(
+        &k1.to_vec_f32()?,
+        &g1.to_vec_f32()?,
+        &b1.to_vec_f32()?,
+        &heads1,
+    );
+    let ref_all = cpu_zero_v_oracle(
+        &k_all.to_vec_f32()?,
+        &g_all.to_vec_f32()?,
+        &b_all.to_vec_f32()?,
+        &heads2,
+    );
 
     let fast1 = backend.gdn_zero_v_transition(&k1, &g1, &b1, &heads1, None, &[])?;
-    let diff1 = backend.rel_l2_diff(&fast1, &ref1.m_active)?;
-    assert!(diff1 < 1e-4, "gdn_zero_v_transition init diff {diff1}");
+    let diff1 = rel_l2_f64(&fast1.to_vec_f32()?, &ref1);
+    assert!(diff1 < 1e-5, "gdn_zero_v_transition init diff {diff1}");
 
     let fast_all =
         backend.gdn_zero_v_transition(&k2, &g2, &b2, &heads2, Some(&fast1), &prev_pos)?;
-    let diff_all = backend.rel_l2_diff(&fast_all, &ref_all.m_active)?;
+    let diff_all = rel_l2_f64(&fast_all.to_vec_f32()?, &ref_all);
     assert!(
-        diff_all < 1e-4,
+        diff_all < 1e-5,
         "gdn_zero_v_transition chained step diff {diff_all}"
     );
     Ok(())

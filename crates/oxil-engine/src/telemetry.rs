@@ -1,10 +1,11 @@
-//! Exhaustive structured per-request telemetry emitted to `tracing` logs and append-only JSONL
+//! Exhaustive structured per-request telemetry emitted to `tracing` logs and buffered JSONL
 //! (`<ssd_cache_dir>/telemetry.jsonl`) with zero private prompt/output content exposure.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxil_models::{MtpDecodeStats, ReasoningEffort};
 use serde::Serialize;
@@ -161,18 +162,90 @@ pub(crate) struct RequestTelemetry {
     pub(crate) cancelled: bool,
 }
 
-/// Optional append-only JSONL telemetry writer co-located with the `NVMe` SSD cache directory.
+/// Records buffered before one append to disk.
+const FLUSH_ENTRIES: usize = 32;
+/// Maximum age of a buffered record at the next append.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// Size at which `telemetry.jsonl` rotates to a single `.old` file.
+const MAX_JSONL_BYTES: u64 = 10 * 1024 * 1024;
+
+/// In-memory JSONL batch, flushed on count, age, or drop to spare the SSD per-request writes.
+struct JsonlBuffer {
+    path: PathBuf,
+    pending: String,
+    entries: usize,
+    since: Instant,
+    max_bytes: u64,
+}
+
+impl JsonlBuffer {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            path,
+            pending: String::new(),
+            entries: 0,
+            since: Instant::now(),
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, line: &str, now: Instant) {
+        if self.entries == 0 {
+            self.since = now;
+        }
+        self.pending.push_str(line);
+        self.pending.push('\n');
+        self.entries += 1;
+        if self.entries >= FLUSH_ENTRIES
+            || now.saturating_duration_since(self.since) >= FLUSH_INTERVAL
+        {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let on_disk = fs::metadata(&self.path).map_or(0, |m| m.len());
+        let incoming = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        if on_disk > 0 && on_disk.saturating_add(incoming) > self.max_bytes {
+            let mut old = self.path.clone().into_os_string();
+            old.push(".old");
+            let _ = fs::rename(&self.path, old);
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = file.write_all(self.pending.as_bytes());
+        }
+        // Telemetry is best effort: a failed write drops the batch rather than growing forever.
+        self.pending.clear();
+        self.entries = 0;
+    }
+}
+
+impl Drop for JsonlBuffer {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Optional buffered JSONL telemetry writer co-located with the `NVMe` SSD cache directory.
 pub(crate) struct TelemetrySink {
-    jsonl_path: Option<PathBuf>,
+    jsonl: Option<Mutex<JsonlBuffer>>,
 }
 
 impl TelemetrySink {
     pub(crate) fn new(ssd_cache_dir: Option<&Path>) -> Self {
-        let jsonl_path = ssd_cache_dir.map(|dir| {
+        let jsonl = ssd_cache_dir.map(|dir| {
             let _ = fs::create_dir_all(dir);
-            dir.join("telemetry.jsonl")
+            let path = dir.join("telemetry.jsonl");
+            Mutex::new(JsonlBuffer::new(path, MAX_JSONL_BYTES))
         });
-        Self { jsonl_path }
+        Self { jsonl }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -396,11 +469,13 @@ impl TelemetrySink {
             finish = %rec.finish_reason,
             "request telemetry"
         );
-        if let Some(path) = self.jsonl_path.as_ref()
+        if let Some(jsonl) = self.jsonl.as_ref()
             && let Ok(line) = serde_json::to_string(rec)
-            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
         {
-            let _ = writeln!(file, "{line}");
+            jsonl
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(&line, Instant::now());
         }
     }
 }
@@ -424,4 +499,39 @@ fn now_unix_ms() -> u64 {
 #[allow(clippy::cast_precision_loss)]
 fn bytes_to_unit(bytes: u64, unit: f64) -> f64 {
     (bytes as f64) / unit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonl_buffers_by_count_and_age_then_rotates_at_cap() {
+        let dir = std::env::temp_dir().join(format!("oxil_telemetry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let path = dir.join("telemetry.jsonl");
+        let len = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+        let line = "x".repeat(99);
+        let t0 = Instant::now();
+        let mut buf = JsonlBuffer::new(path.clone(), 4_000);
+        for _ in 0..FLUSH_ENTRIES - 1 {
+            buf.push(&line, t0);
+        }
+        assert_eq!(len(&path), 0, "nothing written below the batch size");
+        buf.push(&line, t0);
+        assert_eq!(len(&path), 3_200);
+        buf.push(&line, t0);
+        buf.push(&line, t0 + FLUSH_INTERVAL);
+        assert_eq!(len(&path), 3_400, "age triggers a flush");
+        for _ in 0..FLUSH_ENTRIES {
+            buf.push(&line, t0);
+        }
+        assert_eq!(len(&dir.join("telemetry.jsonl.old")), 3_400);
+        assert_eq!(len(&path), 3_200);
+        buf.push(&line, t0);
+        drop(buf);
+        assert_eq!(len(&path), 3_300, "drop flushes the tail");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

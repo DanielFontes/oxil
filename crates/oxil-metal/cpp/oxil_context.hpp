@@ -3,6 +3,7 @@
 #include "oxil_types.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -96,7 +97,8 @@ class OxilContext {
 #endif
 
   // Flushes any newly compiled pipelines into the atomic on-disk MTLBinaryArchive.
-  void flush_binary_archive();
+  // Debounced to >= 60 s unless `force == true` (atexit hook flushes once on process exit).
+  void flush_binary_archive(bool force = false);
 
  private:
   OxilContext();
@@ -112,6 +114,7 @@ class OxilContext {
   id<MTLBinaryArchive> archive_ = nil;
   std::string archive_path_;
   bool archive_dirty_ = false;
+  std::chrono::steady_clock::time_point last_archive_flush_{};
 
   GpuCaps caps_;
 

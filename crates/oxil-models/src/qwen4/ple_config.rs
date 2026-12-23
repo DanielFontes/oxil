@@ -27,8 +27,8 @@ const PLE_LAYER_PRIME: u64 = 10_007;
 /// or streams on demand from NVMe via zero-copy `mmap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PleOffloadMode {
-    /// Keep PLE in GPU RAM on Macs with `> 52 GiB` unified memory (4-bit) and `> 80 GiB` (6/8-bit);
-    /// stream via `mmap` below those thresholds (`KL = 0`, `-10.8..21 GiB` RAM).
+    /// Keep PLE in GPU RAM with `> 52 GiB` available (4-bit) and `> 80 GiB` installed (6/8-bit);
+    /// stream via read-only `mmap` below those thresholds (`KL = 0`, `-10.8..21 GiB` RAM, no writes).
     #[default]
     Auto,
     /// Keep all PLE n-gram shards resident in unified GPU memory (recommended on 64 GB+ Macs for 4-bit, or 96 GB+ for 6/8-bit).
@@ -70,26 +70,39 @@ impl Default for Qwen4LoadOptions {
 impl PleOffloadMode {
     /// Resolves `Auto` against total physical unified memory (`0` = unknown, defaults to `Ram`).
     #[must_use]
-    pub const fn resolve(self, total_ram_bytes: u64) -> ResolvedPleBacking {
+    pub fn resolve(self, total_ram_bytes: u64) -> ResolvedPleBacking {
         self.resolve_for_model(total_ram_bytes, None)
     }
 
-    /// Resolves `Auto` against both host unified RAM and optional model quantization bit-width.
+    /// Resolves `Auto` against installed unified RAM, the RAM actually available right now, and
+    /// the optional model quantization bit-width.
     ///
-    /// - `<= 52 GiB` Macs (24 / 32 / 36 / 48 GB): always `Mmap`.
+    /// - `<= 52 GiB` installed or available (e.g. a 64 GB Mac hosting a 16 GB VM): `Mmap`.
     /// - `<= 80 GiB` Macs (64 GB) loading 6-bit or 8-bit checkpoints: `Mmap` (avoids 45-58 GB swap).
-    /// - `> 52 GiB` (4-bit) or `> 80 GiB` (any precision): `Ram`.
+    /// - Otherwise: `Ram`.
     #[must_use]
-    pub const fn resolve_for_model(
+    pub fn resolve_for_model(
         self,
         total_ram_bytes: u64,
+        default_bits: Option<u8>,
+    ) -> ResolvedPleBacking {
+        self.resolve_live(total_ram_bytes, live_avail_ram_bytes(), default_bits)
+    }
+
+    /// [`Self::resolve_for_model`] with an explicit available-RAM reading (`0` = unknown).
+    #[must_use]
+    pub const fn resolve_live(
+        self,
+        total_ram_bytes: u64,
+        avail_ram_bytes: u64,
         default_bits: Option<u8>,
     ) -> ResolvedPleBacking {
         match self {
             Self::Ram => ResolvedPleBacking::Ram,
             Self::Mmap => ResolvedPleBacking::Mmap,
             Self::Auto => {
-                let low_ram = total_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES;
+                let low_ram = total_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES
+                    || (avail_ram_bytes > 0 && avail_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES);
                 let high_prec_tight = total_ram_bytes <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES
                     && matches!(default_bits, Some(b) if b >= 6);
                 if total_ram_bytes > 0 && (low_ram || high_prec_tight) {
@@ -121,6 +134,39 @@ impl PleOffloadMode {
             Self::Mmap => "mmap",
         }
     }
+}
+
+/// Free RAM headroom plus this process's own footprint (`0` if unavailable).
+#[cfg(not(test))]
+#[allow(unsafe_code)]
+fn live_avail_ram_bytes() -> u64 {
+    let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+    if headroom == 0 {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: `proc_pid_rusage` initializes `info` for `RUSAGE_INFO_V4` when returning 0.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            // SAFETY: returned 0, so the struct is fully initialized.
+            return headroom.saturating_add(unsafe { info.assume_init() }.ri_phys_footprint);
+        }
+    }
+    headroom
+}
+
+/// Unit tests resolve against installed RAM only, independent of host load.
+#[cfg(test)]
+const fn live_avail_ram_bytes() -> u64 {
+    0
 }
 
 impl fmt::Display for PleOffloadMode {
@@ -291,6 +337,15 @@ mod tests {
             ResolvedPleBacking::Ram
         );
         assert_eq!(PleOffloadMode::Auto.resolve(0), ResolvedPleBacking::Ram);
+        // A 64 GB Mac hosting a 16 GB VM has ~48 GiB available.
+        assert_eq!(
+            PleOffloadMode::Auto.resolve_live(64 * gib, 48 * gib, Some(4)),
+            ResolvedPleBacking::Mmap
+        );
+        assert_eq!(
+            PleOffloadMode::Ram.resolve_live(64 * gib, 48 * gib, Some(4)),
+            ResolvedPleBacking::Ram
+        );
         assert_eq!(
             PleOffloadMode::Mmap.resolve(128 * gib),
             ResolvedPleBacking::Mmap

@@ -60,6 +60,7 @@ pub(crate) mod raw_m5 {
     unsafe extern "C++" {
         include!("oxil_mistral5_state.hpp");
         include!("oxil_mistral5_vision.hpp");
+        include!("oxil_mistral5_affine.hpp");
 
         fn oxil_metal_m5_slot_create(handle: u64, initial_kv_cap: u32) -> Result<u32>;
         fn oxil_metal_m5_slot_destroy(handle: u64, slot_id: u32) -> Result<()>;
@@ -156,6 +157,7 @@ pub(crate) mod raw_m5 {
             out_logits: &mut [f32],
         ) -> Result<Vec<u32>>;
         fn oxil_metal_m5_verify_batch_kernels() -> f32;
+        fn oxil_metal_m5_verify_affine() -> f32;
 
         fn oxil_metal_m5_vision_create(desc: &M5VisionInitDesc) -> Result<u64>;
         fn oxil_metal_m5_vision_destroy(handle: u64);

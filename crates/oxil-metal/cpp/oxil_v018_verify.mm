@@ -1,6 +1,7 @@
 #import "oxil_qwen4.hpp"
 #import "oxil_context.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #import "shaders/qgemm_m3.hpp"
 #import "shaders/qgemm_m3_skinny.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
@@ -788,6 +789,9 @@ void oxil_metal_verify_v018_kernels() {
     verify_moe_route_pack_256(dev);
     verify_multibit_moe_small_and_hc_l12(dev);
     verify_qsa_select_topk_all_paths(dev);
+    if (!oxil_metal_verify_a9_reg_kernels()) {
+      throw std::runtime_error("v0.2.4 Track D Apple9 Table16 verification failed");
+    }
   }
 }
 

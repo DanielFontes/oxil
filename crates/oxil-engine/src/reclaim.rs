@@ -5,7 +5,10 @@ use std::sync::atomic::Ordering;
 use oxil_backend::{ByteBudget, ComputeBackend};
 use oxil_models::{ResolvedVisionMode, VISION_TOWER_EST_BYTES};
 
-use crate::memory::{MemoryPressureLevel, current_phys_footprint};
+use crate::memory::{
+    MemoryPressureLevel, current_phys_footprint, live_headroom_bytes, macos_vm_pressure_level,
+    projected_headroom_bytes,
+};
 use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
 
@@ -112,30 +115,45 @@ pub(crate) fn evaluate_reclaim_pressure(
     if projected > eff_soft {
         return MemoryPressureLevel::Soft;
     }
-    // Preserve macOS kernel VM warning escalation (`level >= 2`) without false-triggering Soft
-    // inside the clamped `[guard_soft .. base_floor]` cache headroom band on 34+ GiB models.
-    if base == MemoryPressureLevel::Soft && crate::memory::macos_vm_pressure_level() >= 2 {
+    // Preserve macOS kernel VM warning escalation (`level >= 2`) and live peer-VM RAM headroom
+    // exhaustion without false-triggering Soft inside the clamped `[guard_soft .. base_floor]`
+    // cache headroom band on 34+ GiB models.
+    let live_headroom = rt.memory_guard.headroom_pressure(projected_headroom_bytes(
+        live_headroom_bytes(),
+        headroom_bytes,
+    ));
+    if base == MemoryPressureLevel::Soft
+        && (macos_vm_pressure_level() >= 2 || live_headroom != MemoryPressureLevel::Ok)
+    {
         return MemoryPressureLevel::Soft;
     }
     MemoryPressureLevel::Ok
 }
 
+/// Guard evaluation as if `headroom_bytes` were already allocated, both from OXIL's footprint
+/// and from live free RAM, so reclamation runs before macOS has to swap.
 fn eval_with_headroom(
     rt: &WorkerRuntime,
     gpu: ByteBudget,
     phys: ByteBudget,
     headroom_bytes: u64,
 ) -> MemoryPressureLevel {
-    if headroom_bytes == 0 {
-        rt.memory_guard.evaluate(gpu, phys)
+    let (gpu, phys) = if headroom_bytes == 0 {
+        (gpu, phys)
     } else {
         let projected = ByteBudget(
             gpu.as_bytes()
                 .max(phys.as_bytes())
                 .saturating_add(headroom_bytes),
         );
-        rt.memory_guard.evaluate(projected, projected)
-    }
+        (projected, projected)
+    };
+    rt.memory_guard.evaluate_with_headroom(
+        gpu,
+        phys,
+        macos_vm_pressure_level(),
+        projected_headroom_bytes(live_headroom_bytes(), headroom_bytes),
+    )
 }
 
 fn finish_reclaim(rt: &WorkerRuntime, hard: bool, mut stats: ReclaimStats) -> ReclaimStats {
@@ -199,6 +217,10 @@ pub(crate) fn reclaim_memory(
             .evaluate_footprint_only(ByteBudget(projected), ByteBudget(projected))
             != MemoryPressureLevel::Hard
             && projected <= eff_soft
+            && rt.memory_guard.headroom_pressure(projected_headroom_bytes(
+                live_headroom_bytes(),
+                headroom_bytes,
+            )) == MemoryPressureLevel::Ok
     };
 
     // Step 0: drain completed SSD handles, release transient Metal 4 residency sets so evicted or

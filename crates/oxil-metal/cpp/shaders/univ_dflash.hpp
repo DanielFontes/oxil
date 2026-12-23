@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dflash_1cb_ops.hpp"
+#include "univ_dflash_async.hpp"
 #include "univ_ops.hpp"
 
 #include <string>
@@ -27,21 +28,21 @@ struct UnivDfCtxScatterParams {
   uint norms_is_f16;
 };
 
-// Scatters `n_tok` context hidden states' K (with K-RMSNorm + split-half RoPE) and V into the
-// DFlash-2 circular ring buffer `[n_kv, max_ctx, 128]`.
-// Grid: {1, 2 * n_kv, n_tok}, TG: {32, 1, 1}.
-kernel void univ_df_ctx_kv_scatter(
-    const device OxilBfT* k_in [[buffer(0)]],
-    const device OxilBfT* v_in [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]],
-    device OxilBfT* ring_k [[buffer(3)]],
-    device OxilBfT* ring_v [[buffer(4)]],
-    constant UnivDfCtxScatterParams& p [[buffer(5)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+// Shared impl for direct & indirect DFlash-2 context KV ring scatter.
+inline void univ_df_ctx_kv_scatter_impl(
+    const device OxilBfT* k_in,
+    const device OxilBfT* v_in,
+    const device ushort* k_norm,
+    device OxilBfT* ring_k,
+    device OxilBfT* ring_v,
+    constant UnivDfCtxScatterParams& p,
+    uint write_head,
+    int start_pos,
+    uint3 tgp,
+    uint lane) {
   const uint tg = tgp.y;
   const uint tok = tgp.z;
-  const uint slot = (p.write_head + tok) % p.max_ctx;
+  const uint slot = (write_head + tok) % p.max_ctx;
   const bool nf16 = (p.norms_is_f16 != 0u);
 
   if (tg < p.n_kv) {
@@ -58,7 +59,7 @@ kernel void univ_df_ctx_kv_scatter(
     v2 = bf_ld(bf_st(v2 * inv * bf_or_f16_ld(k_norm[lane + 64u], nf16)));
     v3 = bf_ld(bf_st(v3 * inv * bf_or_f16_ld(k_norm[lane + 96u], nf16)));
 
-    const float pos = float(p.start_pos + int(tok));
+    const float pos = float(start_pos + int(tok));
     const float a0 = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
     const float c0 = metal::precise::cos(a0), s0 = metal::precise::sin(a0);
     const float a1 = pos * metal::precise::exp2(float(lane + 32u) * p.neg_log2_step);
@@ -80,6 +81,15 @@ kernel void univ_df_ctx_kv_scatter(
   }
 }
 
+// Grid: {1, 2 * n_kv, n_tok}, TG: {32, 1, 1}.
+kernel void univ_df_ctx_kv_scatter(
+    const device OxilBfT* k_in [[buffer(0)]], const device OxilBfT* v_in [[buffer(1)]],
+    const device ushort* k_norm [[buffer(2)]], device OxilBfT* ring_k [[buffer(3)]],
+    device OxilBfT* ring_v [[buffer(4)]], constant UnivDfCtxScatterParams& p [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  univ_df_ctx_kv_scatter_impl(k_in, v_in, k_norm, ring_k, ring_v, p, p.write_head, p.start_pos, tgp, lane);
+}
+
 struct UnivDfQkvPrepParams {
   uint n_q;
   uint n_kv;
@@ -91,20 +101,15 @@ struct UnivDfQkvPrepParams {
   uint pad0;
 };
 
-// In-place Q-norm + K-norm + split-half RoPE on DFlash-2 draft block `[blk_len, n_q/n_kv, 128]`.
-// Grid: {1, n_q + n_kv, blk_len}, TG: {32, 1, 1}.
-kernel void univ_df_qk_prep(
-    device OxilBfT* q_buf [[buffer(0)]],
-    device OxilBfT* k_buf [[buffer(1)]],
-    const device ushort* q_norm [[buffer(2)]],
-    const device ushort* k_norm [[buffer(3)]],
-    constant UnivDfQkvPrepParams& p [[buffer(4)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+// Shared impl for direct & indirect DFlash-2 Q/K RMSNorm + split-half RoPE.
+inline void univ_df_qk_prep_impl(
+    device OxilBfT* q_buf, device OxilBfT* k_buf,
+    const device ushort* q_norm, const device ushort* k_norm,
+    constant UnivDfQkvPrepParams& p, int offset, uint3 tgp, uint lane) {
   const uint tg = tgp.y;
   const uint tok = tgp.z;
   const bool nf16 = (p.norms_is_f16 != 0u);
-  const float pos = float(p.offset + int(tok));
+  const float pos = float(offset + int(tok));
   const float a0 = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
   const float c0 = metal::precise::cos(a0), s0 = metal::precise::sin(a0);
   const float a1 = pos * metal::precise::exp2(float(lane + 32u) * p.neg_log2_step);
@@ -132,6 +137,15 @@ kernel void univ_df_qk_prep(
   ptr[lane + 32u] = bf_st(v1 * c1 - v3 * s1);
   ptr[lane + 64u] = bf_st(v0 * s0 + v2 * c0);
   ptr[lane + 96u] = bf_st(v1 * s1 + v3 * c1);
+}
+
+// Grid: {1, n_q + n_kv, blk_len}, TG: {32, 1, 1}.
+kernel void univ_df_qk_prep(
+    device OxilBfT* q_buf [[buffer(0)]], device OxilBfT* k_buf [[buffer(1)]],
+    const device ushort* q_norm [[buffer(2)]], const device ushort* k_norm [[buffer(3)]],
+    constant UnivDfQkvPrepParams& p [[buffer(4)]],
+    uint3 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  univ_df_qk_prep_impl(q_buf, k_buf, q_norm, k_norm, p, p.offset, tgp, lane);
 }
 
 struct UnivDfAttnParams {
@@ -241,18 +255,24 @@ kernel void univ_df_ring_attn(
 
 // 2x2 zero-spill MMA Non-causal DFlash-2 Ring + Block Attention (`BQ=16, BKV=32, D=128`):
 // Groups 16 `(tok, qh)` queries sharing 1 KV head -> 16x less ring K/V DRAM traffic per layer!
-// Grid: {1, (blk_len * gqa + 15) / 16, n_kv}, TG: {128, 1, 1}.
-kernel void univ_df_ring_attn_mma(
-    const device OxilBfT* q_buf [[buffer(0)]],
-    const device OxilBfT* ring_k [[buffer(1)]],
-    const device OxilBfT* ring_v [[buffer(2)]],
-    const device OxilBfT* blk_k [[buffer(3)]],
-    const device OxilBfT* blk_v [[buffer(4)]],
-    device OxilBfT* out [[buffer(5)]],
-    constant UnivDfAttnParams& p [[buffer(6)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+inline void univ_df_ring_attn_mma_impl(
+    const device OxilBfT* q_buf,
+    const device OxilBfT* ring_k,
+    const device OxilBfT* ring_v,
+    const device OxilBfT* blk_k,
+    const device OxilBfT* blk_v,
+    device OxilBfT* out,
+    constant UnivDfAttnParams& p,
+    uint ctx_len,
+    uint write_head,
+    uint3 tgp,
+    uint sg,
+    uint lane,
+    threadgroup OxilAttnMmaT* KV_s,
+    threadgroup float* S_s,
+    threadgroup OxilAttnMmaT* P_s,
+    threadgroup float* diag_m,
+    threadgroup atomic_uint* need_rescale_s) {
   constexpr uint KV_STRIDE = 136u;
   constexpr uint S_STRIDE = 8u;
   constexpr uint S_SG = 256u;
@@ -263,12 +283,6 @@ kernel void univ_df_ring_attn_mma(
   const uint total_q = p.blk_len * gqa;
   const uint q_tile_base = q_tile * 16u;
   if (q_tile_base >= total_q) return;
-
-  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * KV_STRIDE];
-  alignas(16) threadgroup float S_s[4 * S_SG];
-  alignas(16) threadgroup OxilAttnMmaT P_s[16 * 32];
-  alignas(16) threadgroup float diag_m[2 * 64];
-  threadgroup atomic_uint need_rescale_s[2];
 
   const uint tid = sg * 32u + lane;
   const uint sg_q = sg >> 1u;
@@ -323,10 +337,10 @@ kernel void univ_df_ring_attn_mma(
 
   const device OxilBfT* rk_h = ring_k + size_t(kvh) * size_t(p.max_ctx) * 128u;
   const device OxilBfT* rv_h = ring_v + size_t(kvh) * size_t(p.max_ctx) * 128u;
-  const uint start_ring = (p.write_head + p.max_ctx - p.ctx_len) % p.max_ctx;
+  const uint start_ring = (write_head + p.max_ctx - ctx_len) % p.max_ctx;
   const bool pow2_ring = ((p.max_ctx & (p.max_ctx - 1u)) == 0u);
   const uint ring_mask = p.max_ctx - 1u;
-  const uint total_k = p.ctx_len + p.blk_len;
+  const uint total_k = ctx_len + p.blk_len;
   const uint kr0 = tid >> 3u;
   const uint kc8 = (tid & 7u) * 8u;
   const uint sg_q_r = sg >> 1u;
@@ -342,9 +356,9 @@ kernel void univ_df_ring_attn_mma(
       threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(KV_s + kr * KV_STRIDE + dh * 64u + kc8); \
       if (kr < k_cnt) { \
         const uint kidx = kb + kr; \
-        const device OxilBfT* src = (kidx < p.ctx_len) \
+        const device OxilBfT* src = (kidx < ctx_len) \
             ? ((RING_BUF) + size_t(pow2_ring ? ((start_ring + kidx) & ring_mask) : ((start_ring + kidx) % p.max_ctx)) * 128u) \
-            : ((BLK_BUF) + (size_t(kidx - p.ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
+            : ((BLK_BUF) + (size_t(kidx - ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
         const device bfloat4* sp = reinterpret_cast<const device bfloat4*>(src) + ((dh * 64u + kc8) >> 2u); \
         dst[0] = sp[0]; dst[1] = sp[1]; \
       } else { \
@@ -360,9 +374,9 @@ kernel void univ_df_ring_attn_mma(
       threadgroup half* dst = KV_s + kr * KV_STRIDE + dh * 64u + kc8; \
       if (kr < k_cnt) { \
         const uint kidx = kb + kr; \
-        const device OxilBfT* src = (kidx < p.ctx_len) \
+        const device OxilBfT* src = (kidx < ctx_len) \
             ? ((RING_BUF) + size_t(pow2_ring ? ((start_ring + kidx) & ring_mask) : ((start_ring + kidx) % p.max_ctx)) * 128u) \
-            : ((BLK_BUF) + (size_t(kidx - p.ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
+            : ((BLK_BUF) + (size_t(kidx - ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
         const device ushort4* sp = reinterpret_cast<const device ushort4*>(src) + ((dh * 64u + kc8) >> 2u); \
         const ushort4 u0 = sp[0], u1 = sp[1]; \
         reinterpret_cast<threadgroup half4*>(dst)[0] = half4(metal::clamp(float4( \
@@ -492,6 +506,29 @@ kernel void univ_df_ring_attn_mma(
   }
 }
 
+// Grid: {1, (blk_len * gqa + 15) / 16, n_kv}, TG: {128, 1, 1}.
+kernel void univ_df_ring_attn_mma(
+    const device OxilBfT* q_buf [[buffer(0)]],
+    const device OxilBfT* ring_k [[buffer(1)]],
+    const device OxilBfT* ring_v [[buffer(2)]],
+    const device OxilBfT* blk_k [[buffer(3)]],
+    const device OxilBfT* blk_v [[buffer(4)]],
+    device OxilBfT* out [[buffer(5)]],
+    constant UnivDfAttnParams& p [[buffer(6)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * 136];
+  alignas(16) threadgroup float S_s[4 * 256];
+  alignas(16) threadgroup OxilAttnMmaT P_s[16 * 32];
+  alignas(16) threadgroup float diag_m[2 * 64];
+  threadgroup atomic_uint need_rescale_s[2];
+  univ_df_ring_attn_mma_impl(
+      q_buf, ring_k, ring_v, blk_k, blk_v, out, p,
+      p.ctx_len, p.write_head, tgp, sg, lane,
+      KV_s, S_s, P_s, diag_m, need_rescale_s);
+}
+
 struct UnivDfSelectParams {
   uint S;
   uint V;
@@ -501,6 +538,10 @@ struct UnivDfSelectParams {
   float softcap;
   uint cb_is_f16;
   uint pad0;
+  uint vocab_prefix;
+  uint vocab_tail_start;
+  uint pad1;
+  uint pad2;
 };
 
 // Stage 1 GPU Top-16 across V <= 262,144 split into 64 tiles/row.
@@ -646,7 +687,10 @@ kernel void univ_df_topk16_s2(
       } else {
         float scaled = win_v_tg * p.out_mult;
         if (p.softcap > 0.0f) scaled = metal::precise::tanh(scaled / p.softcap) * p.softcap;
-        out_ids[dst] = win_id;
+        const uint global_id = (p.vocab_prefix > 0u && win_id >= p.vocab_prefix)
+            ? (p.vocab_tail_start + (win_id - p.vocab_prefix))
+            : win_id;
+        out_ids[dst] = global_id;
         out_vals[dst] = scaled;
       }
     }
@@ -688,6 +732,7 @@ kernel void univ_df_pair_scores(
   if (lane == 0u) out[idx] = acc;
 }
 )";
+  src += build_univ_dflash_async_source();
   return src;
 }
 

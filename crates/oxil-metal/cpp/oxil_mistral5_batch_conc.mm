@@ -98,7 +98,7 @@ void m5_encode_gdp_and_moe_batch_concurrent(
   const std::uint32_t T = B * L;
   const bool use_batch_ptrs = (L == 1u && !save_snaps);
   const bool is_fitq = (b.expert_format == 2u);
-  const bool is_q3 = (b.expert_format == 1u);
+  const M5MoePsos mps = m5_moe_psos(psos, b.expert_format);
   const std::uint32_t H = e.gdp_heads;
   const std::uint32_t HH = e.gdp_hh;
   const std::uint32_t prep_tgs = H + H * HH + (H * HH) / 2u + 1u;
@@ -246,7 +246,7 @@ void m5_encode_gdp_and_moe_batch_concurrent(
                         sc, L_sc.dedup_slots, b.expert_ptrs_buf, sc, L_sc.mws_mid, ep1, sc, L_sc.dedup_ind + 32u);
     }
   } else {
-    s.set_pipeline(is_q3 ? psos.moe_w1_q3_dedup : psos.moe_w1_mxfp4_dedup);
+    s.set_pipeline(mps.w1_dedup);
     s.set_buffer(mk_buf(sc, L_sc.mws_lat), 0u); s.set_buffer(mk_buf(sc, L_sc.dedup_eids), 1u);
     s.set_buffer(mk_buf(sc, L_sc.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L_sc.dedup_slots), 3u);
     s.set_buffer(mk_buf(b.expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L_sc.mws_mid), 5u);
@@ -297,7 +297,7 @@ void m5_encode_gdp_and_moe_batch_concurrent(
                         sc, L_sc.mws_slot_out, ep2, sc, L_sc.dedup_ind + 48u);
     }
   } else {
-    s.set_pipeline(is_q3 ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
+    s.set_pipeline(mps.w2_dedup);
     s.set_buffer(mk_buf(sc, L_sc.mws_mid), 0u); s.set_buffer(mk_buf(sc, L_sc.mws_w), 1u);
     s.set_buffer(mk_buf(sc, L_sc.dedup_eids), 2u); s.set_buffer(mk_buf(sc, L_sc.dedup_offs), 3u);
     s.set_buffer(mk_buf(sc, L_sc.dedup_slots), 4u); s.set_buffer(mk_buf(b.expert_ptrs_buf), 5u);

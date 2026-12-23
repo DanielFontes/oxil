@@ -36,6 +36,10 @@ inline ushort nax_st16(float v, bool is_f16) {
   return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
 }
 
+inline uint nax_map_row(uint r, constant QgemmParams& p) {
+  return (p.prefix_rows == 0u || r < p.prefix_rows) ? r : (p.tail_start + (r - p.prefix_rows));
+}
+
 template <typename XT>
 inline void nax_unpack8_q4(uint32_t u, float sc, float bi, threadgroup vec<XT, 4>* dst) {
   if constexpr (is_same_v<XT, half>) {
@@ -266,9 +270,7 @@ inline void qgemm_q468_nax_impl(
   const uint c_idx = tid & 1u;    // 0..1 (16 weights/thread for TM<=16 -> 3 TGs/core; 32 for TM>=32)
   const uint out_r = col0 + r_loc;
   const bool ok = (out_r < p.N);
-  const uint src_r = ok
-      ? ((p.prefix_rows == 0u || out_r < p.prefix_rows) ? out_r : (p.tail_start + (out_r - p.prefix_rows)))
-      : 0u;
+  const uint src_r = ok ? nax_map_row(out_r, p) : 0u;
   const uint gs_shift = ctz(p.group_size);
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
   const ulong n_groups = ulong(p.K) >> gs_shift;
@@ -473,12 +475,13 @@ inline void qgemm_lm_head_argmax_nax_impl(
   const uint c16 = tid & 1u;
   const uint out_r = col0 + r_loc;
   const bool ok = (out_r < p.N);
+  const uint src_r = ok ? nax_map_row(out_r, p) : 0u;
   const uint gs_shift = ctz(p.group_size);
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
   const ulong n_groups = ulong(p.K) >> gs_shift;
-  const device uint8_t* w_row = w + ulong(ok ? out_r : 0u) * w_row_bytes;
-  const device ushort* s_row = scales + ulong(ok ? out_r : 0u) * n_groups;
-  const device ushort* b_row = biases + ulong(ok ? out_r : 0u) * n_groups;
+  const device uint8_t* w_row = w + ulong(src_r) * w_row_bytes;
+  const device ushort* s_row = scales + ulong(src_r) * n_groups;
+  const device ushort* b_row = biases + ulong(src_r) * n_groups;
   threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c16 * 16u);
   threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c16 * 16u);
 
@@ -562,10 +565,10 @@ inline void qgemm_lm_head_argmax_nax_impl(
     const bool ok0 = (c0 < uint(n_rem));
     const bool ok1 = (c1 < uint(n_rem));
     float v = ok0 ? red[r * 64u + c0] : -FLT_MAX;
-    uint id = ok0 ? (col0 + c0) : 0xFFFFFFFFu;
+    uint id = ok0 ? nax_map_row(col0 + c0, p) : 0xFFFFFFFFu;
     if (ok1) {
       const float v1 = red[r * 64u + c1];
-      const uint id1 = col0 + c1;
+      const uint id1 = nax_map_row(col0 + c1, p);
       if (v1 > v || (v1 == v && id1 < id)) { v = v1; id = id1; }
     }
     for (ushort d = 16; d >= 1; d >>= 1) {

@@ -15,6 +15,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::mlx_test_quant::{self as quant, MlxQuant};
+
 pub(super) const DIM: usize = 256;
 pub(super) const HIDDEN_DIM: usize = 512;
 pub(super) const N_HEADS: usize = 4;
@@ -128,12 +130,34 @@ fn det_mxfp4(seed: u64, rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
 
 pub(super) struct StWriter {
     entries: BTreeMap<String, (String, Vec<usize>, Vec<u8>)>,
+    /// `None` keeps the Q8 `gs=64` + MXFP4 layout.
+    quant: Option<MlxQuant>,
+    layouts_used: usize,
 }
 
 impl StWriter {
     pub(super) fn new() -> Self {
+        Self::with_quant(None)
+    }
+
+    pub(super) fn with_quant(quant: Option<MlxQuant>) -> Self {
         Self {
             entries: BTreeMap::new(),
+            quant,
+            layouts_used: 0,
+        }
+    }
+
+    pub(super) fn next_layout(&mut self) -> usize {
+        self.layouts_used += 1;
+        self.layouts_used - 1
+    }
+
+    /// Trunk weights as both checkpoints must hold them under this writer's quantization.
+    pub(super) fn snap(&self, vals: Vec<f32>, cols: usize) -> Vec<f32> {
+        match self.quant {
+            Some(_) => quant::snap_trunk(&vals, cols),
+            None => vals,
         }
     }
 
@@ -294,6 +318,10 @@ pub(super) fn write_tokenizers(nat_dir: &Path, mlx_dir: &Path) {
 }
 
 pub(super) fn add_q8_mlx(mlx: &mut StWriter, prefix: &str, vals: &[f32], rows: usize, cols: usize) {
+    if let Some(q) = mlx.quant {
+        quant::add_trunk(mlx, q, prefix, vals, rows, cols);
+        return;
+    }
     let (qw, qs, qb) = quantize_affine_q8(vals, rows, cols);
     mlx.insert(format!("{prefix}.weight"), "U32", vec![rows, cols / 4], qw);
     mlx.insert(
@@ -319,11 +347,16 @@ pub(super) fn add_linear_pair(
     rows: usize,
     cols: usize,
 ) {
-    nat.bf16(format!("{nat_p}.weight"), vec![rows, cols], vals);
-    add_q8_mlx(mlx, mlx_p, vals, rows, cols);
+    let vals = mlx.snap(vals.to_vec(), cols);
+    nat.bf16(format!("{nat_p}.weight"), vec![rows, cols], &vals);
+    add_q8_mlx(mlx, mlx_p, &vals, rows, cols);
 }
 
 fn add_experts_pair(nat: &mut StWriter, mlx: &mut StWriter, nat_p: &str, mlx_p: &str, seed: u64) {
+    if let Some(q) = mlx.quant {
+        quant::add_experts(nat, mlx, q, nat_p, mlx_p, seed);
+        return;
+    }
     let (mut all_w1, mut all_s1, mut all_w2, mut all_s2) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for e in 0..NUM_EXPERTS {
@@ -393,10 +426,10 @@ pub(super) fn add_gdp_pair(
 ) {
     let (q_dim, k_dim) = (GDP_HEADS * GDP_QK_DIM, GDP_HEADS * GDP_HH * GDP_QK_DIM);
     let (v_dim, g_dim) = (GDP_HEADS * GDP_HH * GDP_V_DIM, GDP_HEADS * GDP_V_DIM);
-    let wq = det_vec(seed + 1, q_dim * DIM, 0.08);
-    let wk = det_vec(seed + 2, k_dim * DIM, 0.08);
-    let wv = det_vec(seed + 3, v_dim * DIM, 0.08);
-    let wg = det_vec(seed + 4, g_dim * DIM, 0.08);
+    let wq = mlx.snap(det_vec(seed + 1, q_dim * DIM, 0.08), DIM);
+    let wk = mlx.snap(det_vec(seed + 2, k_dim * DIM, 0.08), DIM);
+    let wv = mlx.snap(det_vec(seed + 3, v_dim * DIM, 0.08), DIM);
+    let wg = mlx.snap(det_vec(seed + 4, g_dim * DIM, 0.08), DIM);
     nat.bf16(
         format!("{nat_l}.attention.wq.weight"),
         vec![q_dim, DIM],
@@ -426,8 +459,8 @@ pub(super) fn add_gdp_pair(
         DIM,
     );
 
-    let wd = det_vec(seed + 5, GDP_HEADS * DIM, 0.05);
-    let wb = det_vec(seed + 6, GDP_HEADS * GDP_HH * DIM, 0.05);
+    let wd = mlx.snap(det_vec(seed + 5, GDP_HEADS * DIM, 0.05), DIM);
+    let wb = mlx.snap(det_vec(seed + 6, GDP_HEADS * GDP_HH * DIM, 0.05), DIM);
     nat.bf16(
         format!("{nat_l}.attention.w_decay.weight"),
         vec![GDP_HEADS, DIM],
@@ -523,9 +556,9 @@ pub(super) fn add_dsa_pair(
     seed: u64,
 ) {
     let (q_dim, kv_dim) = (N_HEADS * HEAD_DIM, N_KV_HEADS * HEAD_DIM);
-    let wq = det_vec(seed + 1, q_dim * DIM, 0.08);
-    let wk = det_vec(seed + 2, kv_dim * DIM, 0.08);
-    let wv = det_vec(seed + 3, kv_dim * DIM, 0.08);
+    let wq = mlx.snap(det_vec(seed + 1, q_dim * DIM, 0.08), DIM);
+    let wk = mlx.snap(det_vec(seed + 2, kv_dim * DIM, 0.08), DIM);
+    let wv = mlx.snap(det_vec(seed + 3, kv_dim * DIM, 0.08), DIM);
     nat.bf16(
         format!("{nat_l}.attention.wq.weight"),
         vec![q_dim, DIM],

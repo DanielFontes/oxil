@@ -10,12 +10,10 @@ use std::ptr;
 use std::sync::Arc;
 
 use oxil_backend::RawDType;
-use serde::Deserialize;
 
 use crate::ModelError;
-
-/// Upper bound on `.safetensors` JSON header size (100 MiB, matching the format spec).
-const MAX_SAFETENSORS_HEADER_BYTES: usize = 100 * 1024 * 1024;
+pub use crate::safetensors_catalog::TensorMeta;
+use crate::safetensors_catalog::parse_header;
 
 /// Read-only POSIX `mmap` handle (with retained `File` fd for lock-free concurrent `pread`).
 pub struct MmapFile {
@@ -117,25 +115,7 @@ impl MmapFile {
     /// Reads `dst.len()` bytes at `offset` via lock-free POSIX `pread` (`FileExt::read_exact_at`),
     /// avoiding macOS `vm_map` page-fault lock serialization under concurrent random reads.
     pub fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ModelError> {
-        let end = offset
-            .checked_add(dst.len())
-            .filter(|&e| e <= self.len)
-            .ok_or_else(|| {
-                ModelError::InvalidShape(format!(
-                    "pread range [{offset}..+{len}] out of bounds for {file_len}-byte file",
-                    len = dst.len(),
-                    file_len = self.len
-                ))
-            })?;
-        let _ = end;
-        let off_u64 = u64::try_from(offset)
-            .map_err(|_| ModelError::InvalidShape("pread offset overflows u64".into()))?;
-        self.file
-            .read_exact_at(dst, off_u64)
-            .map_err(|source| ModelError::ConfigIo {
-                path: self.path.clone(),
-                source,
-            })
+        pread_checked(&self.file, &self.path, self.len, offset, dst)
     }
 
     /// Clones a `pread`-only file descriptor handle with zero virtual memory mapping so long-lived
@@ -178,25 +158,30 @@ impl PreadFile {
 
     /// Reads `dst.len()` bytes at `offset` via lock-free POSIX `pread` (`FileExt::read_exact_at`).
     pub fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ModelError> {
-        let _end = offset
-            .checked_add(dst.len())
-            .filter(|&e| e <= self.len)
-            .ok_or_else(|| {
-                ModelError::InvalidShape(format!(
-                    "pread range [{offset}..+{len}] out of bounds for {file_len}-byte file",
-                    len = dst.len(),
-                    file_len = self.len
-                ))
-            })?;
-        let off_u64 = u64::try_from(offset)
-            .map_err(|_| ModelError::InvalidShape("pread offset overflows u64".into()))?;
-        self.file
-            .read_exact_at(dst, off_u64)
-            .map_err(|source| ModelError::ConfigIo {
-                path: self.path.clone(),
-                source,
-            })
+        pread_checked(&self.file, &self.path, self.len, offset, dst)
     }
+}
+
+fn pread_checked(
+    file: &File,
+    path: &Path,
+    file_len: usize,
+    offset: usize,
+    dst: &mut [u8],
+) -> Result<(), ModelError> {
+    if offset.checked_add(dst.len()).is_none_or(|e| e > file_len) {
+        return Err(ModelError::InvalidShape(format!(
+            "pread range [{offset}..+{len}] out of bounds for {file_len}-byte file",
+            len = dst.len()
+        )));
+    }
+    let off_u64 = u64::try_from(offset)
+        .map_err(|_| ModelError::InvalidShape("pread offset overflows u64".into()))?;
+    file.read_exact_at(dst, off_u64)
+        .map_err(|source| ModelError::ConfigIo {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 impl Drop for MmapFile {
@@ -205,28 +190,6 @@ impl Drop for MmapFile {
         // SAFETY: `self.ptr` and `self.len` came directly from a successful `libc::mmap`.
         let _ = unsafe { libc::munmap(self.ptr.cast_mut().cast(), self.len) };
     }
-}
-
-/// Validated metadata for one tensor entry inside a `.safetensors` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TensorMeta {
-    /// Raw dtype string from the safetensors header (e.g. `"U32"`, `"BF16"`, `"F16"`).
-    pub dtype_name: String,
-    /// Parsed [`RawDType`] when supported for direct GPU byte construction.
-    pub dtype: Option<RawDType>,
-    /// Logical tensor dimensions.
-    pub shape: Vec<usize>,
-    /// Absolute starting byte offset in the `.safetensors` file.
-    pub file_start: usize,
-    /// Absolute exclusive ending byte offset in the `.safetensors` file.
-    pub file_end: usize,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawTensorHeader {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
 }
 
 /// Parsed, memory-mapped `.safetensors` shard offering zero-copy byte and 2D row slices.
@@ -239,43 +202,7 @@ impl SafetensorsMmap {
     /// Maps a `.safetensors` file and validates its header and byte bounds.
     pub fn open(path: &Path) -> Result<Self, ModelError> {
         let file = Arc::new(MmapFile::open_random_access(path)?);
-        let bytes = file.as_bytes();
-        if bytes.len() < 8 {
-            return Err(ModelError::InvalidShape(format!(
-                "safetensors file too short (< 8 bytes): {}",
-                path.display()
-            )));
-        }
-        let header_len_u64 = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let header_len = usize::try_from(header_len_u64).map_err(|_| {
-            ModelError::InvalidShape("safetensors header length overflows usize".into())
-        })?;
-        if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
-            return Err(ModelError::InvalidShape(format!(
-                "invalid safetensors header length: {header_len}"
-            )));
-        }
-        let data_base = 8usize
-            .checked_add(header_len)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| {
-                ModelError::InvalidShape("safetensors header extends past end of file".into())
-            })?;
-
-        let raw_map: HashMap<String, serde_json::Value> =
-            serde_json::from_slice(&bytes[8..data_base])?;
-        let mut tensors = HashMap::with_capacity(raw_map.len());
-        for (name, val) in raw_map {
-            if name == "__metadata__" {
-                continue;
-            }
-            let entry: RawTensorHeader = serde_json::from_value(val)?;
-            let meta = validate_tensor_meta(&name, entry, data_base, bytes.len())?;
-            tensors.insert(name, meta);
-        }
-
+        let tensors = parse_header(file.as_bytes(), path)?;
         Ok(Self { file, tensors })
     }
 
@@ -298,19 +225,18 @@ impl SafetensorsMmap {
 
     /// Returns the raw zero-copy byte slice backing `key`.
     pub fn tensor_bytes(&self, key: &str) -> Result<&[u8], ModelError> {
-        let meta = self
-            .tensors
-            .get(key)
-            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        let meta = self.require(key)?;
         Ok(&self.file.as_bytes()[meta.file_start..meta.file_end])
+    }
+
+    fn require(&self, key: &str) -> Result<&TensorMeta, ModelError> {
+        self.meta(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))
     }
 
     /// Builds a direct O(1) 2D row view for `key`.
     pub fn view_2d(&self, key: &str) -> Result<MmapTensor2D, ModelError> {
-        let meta = self
-            .tensors
-            .get(key)
-            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        let meta = self.require(key)?;
         let [num_rows, cols] = meta.shape.as_slice() else {
             return Err(ModelError::InvalidShape(format!(
                 "expected 2D tensor for '{key}', got shape {:?}",
@@ -335,59 +261,6 @@ impl SafetensorsMmap {
             dtype,
         })
     }
-}
-
-fn validate_tensor_meta(
-    name: &str,
-    entry: RawTensorHeader,
-    data_base: usize,
-    file_len: usize,
-) -> Result<TensorMeta, ModelError> {
-    let [rel_start, rel_end] = entry.data_offsets;
-    if rel_start > rel_end {
-        return Err(ModelError::InvalidShape(format!(
-            "tensor '{name}' has inverted offsets [{rel_start}, {rel_end}]"
-        )));
-    }
-    let file_start = data_base
-        .checked_add(rel_start)
-        .filter(|&off| off <= file_len)
-        .ok_or_else(|| {
-            ModelError::InvalidShape(format!("tensor '{name}' start offset out of bounds"))
-        })?;
-    let file_end = data_base
-        .checked_add(rel_end)
-        .filter(|&off| off <= file_len)
-        .ok_or_else(|| {
-            ModelError::InvalidShape(format!("tensor '{name}' end offset out of bounds"))
-        })?;
-
-    let dtype = RawDType::from_safetensors_name(&entry.dtype);
-    if let Some(dt) = dtype {
-        let expected = entry
-            .shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .and_then(|n| n.checked_mul(dt.byte_size()))
-            .ok_or_else(|| {
-                ModelError::InvalidShape(format!("tensor '{name}' byte length overflow"))
-            })?;
-        if file_end - file_start != expected {
-            return Err(ModelError::InvalidShape(format!(
-                "tensor '{name}' byte size mismatch: header has {} bytes, shape {:?} ({}) requires {expected}",
-                file_end - file_start,
-                entry.shape,
-                entry.dtype
-            )));
-        }
-    }
-    Ok(TensorMeta {
-        dtype_name: entry.dtype,
-        dtype,
-        shape: entry.shape,
-        file_start,
-        file_end,
-    })
 }
 
 /// Zero-copy 2D row-major tensor view over an [`MmapFile`].

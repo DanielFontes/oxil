@@ -16,6 +16,7 @@ mod pretokenize;
 pub mod quantize;
 mod qwen4;
 mod row_cache;
+mod safetensors_catalog;
 mod token_cache;
 mod tokenizer;
 mod tokenizer_hf;

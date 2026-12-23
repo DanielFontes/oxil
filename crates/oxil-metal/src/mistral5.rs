@@ -27,6 +27,13 @@ pub fn verify_batch_kernels() -> f32 {
     raw_m5::oxil_metal_m5_verify_batch_kernels()
 }
 
+/// GPU-vs-FP32-CPU parity of the MLX affine (2/3/4/5/6/8-bit, `gs` 32/64/128) trunk linears,
+/// `lm_head` argmax and stacked `switch_mlp` `MoE` pipelines. Returns the worst relative L2 error.
+#[must_use]
+pub fn verify_affine() -> f32 {
+    raw_m5::oxil_metal_m5_verify_affine()
+}
+
 /// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
 /// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]

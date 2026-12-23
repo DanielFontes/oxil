@@ -1,6 +1,8 @@
 #include "oxil_arena.hpp"
+#include "oxil_attn_nax.hpp"
 #include "oxil_mistral5.hpp"
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_nax_reg.hpp"
 #include "oxil_qgemm.hpp"
 
 #include "shaders/mistral5_affine_linear.hpp"
@@ -724,6 +726,10 @@ void oxil_metal_verify_v021_kernels() {
     verify_q4_moe_nax_compile(dev);
     verify_qmv_m2_parity(dev);
     verify_v024_qgemm_parity(dev);
+    verify_v024_nax_reg_suite(dev);
+    if (!oxil_metal_verify_track_c_attn()) {
+      throw std::runtime_error("v0.2.4 Track C NAX/M1-M4 attention verification failed");
+    }
   }
 }
 

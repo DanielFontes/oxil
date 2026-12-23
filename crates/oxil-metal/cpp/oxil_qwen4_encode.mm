@@ -1,5 +1,7 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_nax_reg.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <cmath>
@@ -125,12 +127,14 @@ void encode_q4_linear(
   const BufRef w{lin.w_buf, lin.w_off, 0};
   const bool need_pre = qgemm_needs_prescale(
       stream.using_metal4(), m, n, k, lin.bits, lin.group_size, 0u, flags, lin.w_off);
+  const bool use_t16_reuse = reuse_prescaled && !need_pre && lin.bits > 0u &&
+      qgemm_a9_reg_eligible(m, k, lin.bits, lin.group_size, lin.w_off);
   if (need_pre && !reuse_prescaled) {
     encode_prescale_x(stream, x, sc.x_mma, sc.x_unscale, m, k, x_is_f16);
     stream.barrier();
   }
-  const BufRef* px = need_pre ? &sc.x_mma : nullptr;
-  const BufRef* pu = need_pre ? &sc.x_unscale : nullptr;
+  const BufRef* px = (need_pre || use_t16_reuse) ? &sc.x_mma : nullptr;
+  const BufRef* pu = (need_pre || use_t16_reuse) ? &sc.x_unscale : nullptr;
   if (lin.bits == 0u) {
     encode_dense_bf16_auto(stream, arena, x, w, y, m, n, k, px, pu, flags, y_stride, y_col_off);
   } else {
@@ -172,15 +176,20 @@ void encode_q4_linear_parts(
     }
     total_n += p.out_features;
   }
+  const bool do_a9_t16 = !any_pre && !any_fitq && parts.size() > 1u &&
+      qgemm_wants_a9_table16(m) && (parts[0].in_features % 64u) == 0u;
   if (any_pre) {
     encode_prescale_x(stream, x, sc.x_mma, sc.x_unscale, m, parts[0].in_features, x_is_f16);
+    stream.barrier();
+  } else if (do_a9_t16) {
+    encode_table16_x(stream, x, sc.x_mma, sc.x_unscale, m, parts[0].in_features, x_is_f16);
     stream.barrier();
   }
   // Zero-copy strided direct write whenever all parts are affine/dense (eliminates `concat_tmp` + copy + barrier!).
   if (!any_fitq) {
     std::uint32_t col_off = 0u;
     for (const auto& p : parts) {
-      encode_q4_linear(stream, arena, p, x, y, m, sc, x_is_f16, y_is_f16, any_pre, total_n, col_off);
+      encode_q4_linear(stream, arena, p, x, y, m, sc, x_is_f16, y_is_f16, any_pre || do_a9_t16, total_n, col_off);
       col_off += p.out_features;
     }
     return;
@@ -510,7 +519,15 @@ void encode_q4_moe_block(
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
   }
-  const bool split_packed_sg = m.has_packed_sg && r_non_fitq && L >= 3u
+  const auto nax_bits_ok = [](std::uint32_t b) noexcept {
+    return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
+  };
+  const bool use_chained_nax = stream.using_metal4() && oxil_nax_reg_available() &&
+      !separate_shared && L >= 3u && L <= 32u && H <= 4096u && m.num_experts <= 256u &&
+      (H % 64u) == 0u && (m.intermediate_size % 64u) == 0u &&
+      nax_bits_ok(m.rt_gate_up.bits) && nax_bits_ok(m.sh_gate_up.bits) &&
+      nax_bits_ok(m.rt_down.bits) && nax_bits_ok(m.sh_down.bits);
+  const bool split_packed_sg = !use_chained_nax && m.has_packed_sg && r_non_fitq && L >= 3u
       && (m.num_experts == 256u) && (m.router.out_features == 257u)
       && ((m.router.bits == 0u) || (m.router.group_size > 0u && (H % m.router.group_size) == 0u));
   if (split_packed_sg) {
@@ -548,17 +565,35 @@ void encode_q4_moe_block(
   const BufRef sh_gu_w = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0};
   const BufRef sh_gu_s = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0};
   const BufRef sh_gu_b = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0};
+  if (use_chained_nax) {
+    const BufRef rt_dn_w{m.rt_down.w_buf, m.rt_down.w_off, 0};
+    const BufRef rt_dn_s = (dbr > 0u) ? BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0} : rt_dn_w;
+    const BufRef rt_dn_b = (dbr > 0u) ? BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0} : rt_dn_w;
+    const BufRef sh_dn_w{m.sh_down.w_buf, m.sh_down.w_off, 0};
+    const BufRef sh_dn_s{m.sh_down.s_buf, m.sh_down.s_off, 0}, sh_dn_b{m.sh_down.b_buf, m.sh_down.b_off, 0};
+    Q4MoeChainedArgs ch{
+        L, H, m.intermediate_size, m.num_experts, m.top_k, packed_sg_mode,
+        br, gr, bs, gs, dbr, dgr, dbs, dgs, f16, m.rt_gate_up.is_f16, m.sh_gate_up.is_f16,
+        m.rt_down.is_f16, m.sh_down.is_f16, m.norm_topk_prob, false,
+        sc.mixed_in, sc.moe_rlogits, sc.moe_sh_in, rt_gu_w, rt_gu_s, rt_gu_b, sh_gu_w, sh_gu_s, sh_gu_b,
+        rt_dn_w, rt_dn_s, rt_dn_b, sh_dn_w, sh_dn_s, sh_dn_b, sc.moe_slot_info, sc.moe_slot_w, sc.moe_sh_out,
+        sc.moe_slots, sc.moe_meta_s, sc.moe_indirect, sc.moe_meta_b, sc.moe_act};
+    encode_q4_moe_chained_nax(stream, &arena, ch);
+    stream.barrier();
+    mp.rt_f16 = m.rt_down.is_f16 ? 1u : 0u; mp.sh_f16 = m.sh_down.is_f16 ? 1u : 0u;
+    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_combine", f16, dbr, dgr, dbs, dgs));
+    stream.set_buffer(sc.moe_slots, 0); stream.set_buffer(sc.moe_slot_info, 1); stream.set_buffer(sc.moe_slot_w, 2);
+    stream.set_buffer(sc.moe_sh_out, 3); stream.set_buffer(sc.mlp_out, 4); stream.set_bytes(&mp, sizeof(mp), 5);
+    stream.dispatch(MTLSizeMake((H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+    oxil_stage_prof_mark(stream, kProfMoeComb);
+    return;
+  }
   const char* route_fn = (m.num_experts <= 256u) ? "oxil_q4_moe_route_pack_256" : "oxil_q4_moe_route_pack";
   stream.set_pipeline(get_q4_moe_pso(route_fn, f16, br, gr, bs, gs));
-  stream.set_buffer(sc.moe_rlogits, 0);
-  stream.set_buffer(sc.moe_sh_in, 1);
-  stream.set_buffer(sc.moe_slot_info, 2);
-  stream.set_buffer(sc.moe_slot_w, 3);
-  stream.set_buffer(sc.moe_meta_s, 4);
-  stream.set_buffer(sc.moe_meta_b, 5);
-  stream.set_buffer(sc.moe_sh_out, 6);
-  stream.set_buffer(sc.moe_indirect, 7);
-  stream.set_bytes(&mp, sizeof(mp), 8);
+  stream.set_buffer(sc.moe_rlogits, 0); stream.set_buffer(sc.moe_sh_in, 1); stream.set_buffer(sc.moe_slot_info, 2);
+  stream.set_buffer(sc.moe_slot_w, 3); stream.set_buffer(sc.moe_meta_s, 4); stream.set_buffer(sc.moe_meta_b, 5);
+  stream.set_buffer(sc.moe_sh_out, 6); stream.set_buffer(sc.moe_indirect, 7); stream.set_bytes(&mp, sizeof(mp), 8);
   stream.set_buffer(sc.moe_meta_b16, 9);
   stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
   if (split_packed_sg) {
@@ -584,16 +619,9 @@ void encode_q4_moe_block(
   oxil_stage_prof_mark(stream, kProfMoeRoute);
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_small", f16, br, gr, bs, gs));
-  stream.set_buffer(sc.mixed_in, 0);
-  stream.set_buffer(rt_gu_w, 1);
-  stream.set_buffer(rt_gu_s, 2);
-  stream.set_buffer(rt_gu_b, 3);
-  stream.set_buffer(sh_gu_w, 4);
-  stream.set_buffer(sh_gu_s, 5);
-  stream.set_buffer(sh_gu_b, 6);
-  stream.set_buffer(sc.moe_slot_info, 7);
-  stream.set_buffer(sc.moe_meta_s, 8);
-  stream.set_buffer(sc.moe_act, 9);
+  stream.set_buffer(sc.mixed_in, 0); stream.set_buffer(rt_gu_w, 1); stream.set_buffer(rt_gu_s, 2); stream.set_buffer(rt_gu_b, 3);
+  stream.set_buffer(sh_gu_w, 4); stream.set_buffer(sh_gu_s, 5); stream.set_buffer(sh_gu_b, 6);
+  stream.set_buffer(sc.moe_slot_info, 7); stream.set_buffer(sc.moe_meta_s, 8); stream.set_buffer(sc.moe_act, 9);
   stream.set_bytes(&mp, sizeof(mp), 10);
   if (L == 1u) {
     const std::uint32_t gu_ny = (gu_q4 != 0u) ? ((m.intermediate_size + 7u) / 8u) : ((m.intermediate_size + 3u) / 4u);
@@ -685,16 +713,9 @@ void encode_q4_moe_block(
   }
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_small", f16, dbr, dgr, dbs, dgs));
-  stream.set_buffer(sc.moe_act, 0);
-  stream.set_buffer(rt_dn_w, 1);
-  stream.set_buffer(rt_dn_s, 2);
-  stream.set_buffer(rt_dn_b, 3);
-  stream.set_buffer(sh_dn_w, 4);
-  stream.set_buffer(sh_dn_s, 5);
-  stream.set_buffer(sh_dn_b, 6);
-  stream.set_buffer(sc.moe_meta_s, 7);
-  stream.set_buffer(sc.moe_slots, 8);
-  stream.set_bytes(&mp, sizeof(mp), 9);
+  stream.set_buffer(sc.moe_act, 0); stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);
+  stream.set_buffer(sh_dn_w, 4); stream.set_buffer(sh_dn_s, 5); stream.set_buffer(sh_dn_b, 6);
+  stream.set_buffer(sc.moe_meta_s, 7); stream.set_buffer(sc.moe_slots, 8); stream.set_bytes(&mp, sizeof(mp), 9);
   stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 24ULL, 12}, MTLSizeMake(64, 1, 1));
   oxil_stage_prof_mark(stream, kProfMoeDnS, 2);
 

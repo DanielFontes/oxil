@@ -324,14 +324,14 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     sc.moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(B) * 16ULL * 2ULL);
     sc.moe_slot_info = arena.alloc_scratch(1024ULL * 4ULL);
     sc.moe_slot_w = arena.alloc_scratch(256ULL * 4ULL);
-    sc.moe_meta_s = arena.alloc_scratch(258ULL * 3ULL * 4ULL);
-    sc.moe_meta_b = arena.alloc_scratch(96ULL * 3ULL * 4ULL);
+    sc.moe_meta_s = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
+    sc.moe_meta_b = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
     sc.moe_meta_b16 = arena.alloc_scratch(36ULL * 3ULL * 4ULL);
     sc.moe_indirect = arena.alloc_scratch(18ULL * 4ULL);
     sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
     sc.x_mma = arena.alloc_scratch(32ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
-    sc.x_unscale = arena.alloc_scratch(1024ULL);
+    sc.x_unscale = arena.alloc_scratch(4ULL * std::max<std::uint64_t>(max_k, HC * H));
     sc.concat_tmp = arena.alloc_scratch(static_cast<std::uint64_t>(B) * std::max<std::uint64_t>(max_gdn_fs, max_k) * 2ULL + 4096ULL);
     sc.taps_out = argmax_shared;
     sc.oracle_ref = argmax_shared;

@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::TokenId;
+use oxil_metal::ffi_sampling::{GpuSampleRowDescFfi, ROW_FLAG_HAS_PENALTY};
 use oxil_metal::univ::DirectUnivEngine;
 
-use crate::univ::sample::{
-    argmax_penalized, build_filtered_probs, leviathan_spec_accept, sample_from_probs, sample_logits,
-};
+use crate::univ::hot_pool::metal_err;
+use crate::univ::sample::sample_logits;
 use crate::univ::{
     UnivFamily, UnivStreamEvent, UniversalConfig, UniversalGenOutcome, UniversalGenParams,
     parse_universal_completion,
@@ -66,45 +66,58 @@ impl GlimmerStreamRouter {
         }
         loop {
             if self.state == GlimmerRouteState::Header {
-                if let Some(pos) = self.pending.find("<|message|>") {
-                    let hdr = self.pending[..pos].trim();
-                    self.state = if hdr.contains("to=self") {
-                        GlimmerRouteState::Reasoning
-                    } else if !hdr.contains("to=user")
-                        && !hdr.contains("to=commentary")
-                        && hdr.contains("to=")
-                    {
-                        GlimmerRouteState::Tool
-                    } else {
-                        GlimmerRouteState::Content
-                    };
-                    self.pending.drain(..pos + 11);
-                    continue;
-                }
+                let Some(pos) = self.pending.find("<|message|>") else {
+                    break;
+                };
+                let h = self.pending[..pos].trim();
+                self.state = if h.contains("to=self") {
+                    GlimmerRouteState::Reasoning
+                } else if !h.contains("to=user")
+                    && !h.contains("to=commentary")
+                    && h.contains("to=")
+                {
+                    GlimmerRouteState::Tool
+                } else {
+                    GlimmerRouteState::Content
+                };
+                self.pending.drain(..pos + 11);
+            } else if let Some(pos) = self.pending.find("<|eom|>") {
+                self.drain_tag(pos, 7, GlimmerRouteState::Header, on_event);
+            } else if let Some(pos) = self.pending.find("<atem:function_calls>") {
+                self.drain_tag(pos, 21, GlimmerRouteState::Tool, on_event);
+            } else {
+                self.flush_or_buffer(24, on_event);
                 break;
             }
-            if let Some(pos) = self.pending.find("<|eom|>") {
-                let before = self.pending[..pos].to_owned();
-                self.emit_body(&before, on_event);
-                self.pending.drain(..pos + 7);
-                self.state = GlimmerRouteState::Header;
-                continue;
+        }
+    }
+
+    fn drain_tag<F: FnMut(UnivStreamEvent)>(
+        &mut self,
+        pos: usize,
+        len: usize,
+        next: GlimmerRouteState,
+        f: &mut F,
+    ) {
+        let before = self.pending[..pos].to_owned();
+        self.emit_body(&before, f);
+        self.pending.drain(..pos + len);
+        self.state = next;
+    }
+
+    fn flush_or_buffer<F: FnMut(UnivStreamEvent)>(&mut self, keep: usize, f: &mut F) {
+        if !self.pending.contains('<') {
+            let chunk = std::mem::take(&mut self.pending);
+            self.emit_body(&chunk, f);
+        } else if let Some(mut cut) = self.pending.len().checked_sub(keep) {
+            while cut > 0 && !self.pending.is_char_boundary(cut) {
+                cut -= 1;
             }
-            if let Some(pos) = self.pending.find("<atem:function_calls>") {
-                let before = self.pending[..pos].to_owned();
-                self.emit_body(&before, on_event);
-                self.pending.drain(..pos + 21);
-                self.state = GlimmerRouteState::Tool;
-                continue;
+            if cut > 0 {
+                let chunk = self.pending[..cut].to_owned();
+                self.pending.drain(..cut);
+                self.emit_body(&chunk, f);
             }
-            if !self.pending.contains('<') {
-                let chunk = std::mem::take(&mut self.pending);
-                self.emit_body(&chunk, on_event);
-                break;
-            }
-            // Keep up to 24 bytes buffered while a `<` prefix might complete `<|eom|>` / `<atem:function_calls>`.
-            self.emit_safe_prefix(24, on_event);
-            break;
         }
     }
 
@@ -115,41 +128,14 @@ impl GlimmerStreamRouter {
             ("<tool_call>", GlimmerRouteState::Tool),
             ("</tool_call>", GlimmerRouteState::Content),
         ];
-        loop {
-            let earliest = TAGS
-                .iter()
-                .filter_map(|&(tag, next)| self.pending.find(tag).map(|p| (p, tag.len(), next)))
-                .min_by_key(|&(p, _, _)| p);
-            if let Some((pos, len, next_state)) = earliest {
-                let before = self.pending[..pos].to_owned();
-                self.emit_body(&before, on_event);
-                self.pending.drain(..pos + len);
-                self.state = next_state;
-                continue;
-            }
-            if !self.pending.contains('<') {
-                let chunk = std::mem::take(&mut self.pending);
-                self.emit_body(&chunk, on_event);
-                break;
-            }
-            // Keep up to 12 bytes buffered while a `<` prefix might complete a tag.
-            self.emit_safe_prefix(12, on_event);
-            break;
+        while let Some((pos, len, next)) = TAGS
+            .iter()
+            .filter_map(|&(t, s)| self.pending.find(t).map(|p| (p, t.len(), s)))
+            .min_by_key(|&(p, _, _)| p)
+        {
+            self.drain_tag(pos, len, next, on_event);
         }
-    }
-
-    fn emit_safe_prefix<F: FnMut(UnivStreamEvent)>(&mut self, keep: usize, on_event: &mut F) {
-        if self.pending.len() > keep {
-            let mut cut = self.pending.len() - keep;
-            while cut > 0 && !self.pending.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            if cut > 0 {
-                let chunk = self.pending[..cut].to_owned();
-                self.pending.drain(..cut);
-                self.emit_body(&chunk, on_event);
-            }
-        }
+        self.flush_or_buffer(12, on_event);
     }
 
     /// Flushes any trailing buffered characters at end-of-stream.
@@ -268,8 +254,7 @@ impl UnivDecodeState {
             seen.insert(first_tok);
         }
         if hit_stop {
-            st.finish_reason = "stop";
-            st.stopped = true;
+            (st.finish_reason, st.stopped) = ("stop", true);
         }
         st
     }
@@ -293,10 +278,8 @@ impl UnivDecodeState {
             self.raw_text.push_str(&piece);
             self.stream_router.push(&piece, on_event);
         }
-        !stop.is_empty()
-            && stop
-                .iter()
-                .any(|s| !s.is_empty() && self.raw_text.ends_with(s))
+        stop.iter()
+            .any(|s| !s.is_empty() && self.raw_text.ends_with(s))
     }
 
     /// Flushes trailing UTF-8 + router buffers, parses tool calls, and builds [`UniversalGenOutcome`].
@@ -313,11 +296,10 @@ impl UnivDecodeState {
             self.stream_router.push(&tail, on_event);
         }
         self.stream_router.flush(on_event);
-
-        let decode_secs = self.decode_start.elapsed().as_secs_f64();
-        let gen_after_first = self.comp_ids.len().saturating_sub(1);
-        let decode_tok_s = if decode_secs > 1e-4 && gen_after_first > 0 {
-            gen_after_first as f64 / decode_secs
+        let secs = self.decode_start.elapsed().as_secs_f64();
+        let n_gen = self.comp_ids.len().saturating_sub(1);
+        let decode_tok_s = if secs > 1e-4 && n_gen > 0 {
+            n_gen as f64 / secs
         } else {
             0.0
         };
@@ -352,7 +334,7 @@ impl UnivDecodeState {
 
 /// Runs the yieldable solo (`B = 1`) decode loop (`DFlash2` speculative when loaded, else `M = 1`)
 /// on the currently bound slot of `engine`.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn run_solo_decode_loop<F, C, Y>(
     engine: &DirectUnivEngine,
     config: &UniversalConfig,
@@ -369,249 +351,97 @@ where
     Y: Fn() -> bool,
 {
     if st.stopped || st.comp_ids.len() >= params.max_tokens || is_cancelled() {
+        if engine.has_dflash() {
+            let _ = engine.dflash_cancel_ahead();
+        }
         return Ok(SoloLoopStop::Finished);
     }
-
-    let has_penalty = params.presence_penalty.is_finite() && params.presence_penalty != 0.0;
-    let fast_greedy = params.temperature <= 1e-5 && !has_penalty;
-    let greedy_penalized = params.temperature <= 1e-5 && has_penalty;
-    let vocab = config.vocab_size;
-
     if engine.has_dflash() {
-        let block_size = engine.optimal_dflash_block().clamp(2, 16);
-        st.effective_block = block_size;
-        let mut block_logits = if fast_greedy {
-            Vec::new()
-        } else {
-            vec![0.0_f32; block_size * vocab]
-        };
-        if should_yield() {
-            return Ok(SoloLoopStop::Yielded);
+        let res = super::solo_dflash::run_solo_dflash_loop(
+            engine,
+            config,
+            tokenizer,
+            params,
+            st,
+            on_event,
+            is_cancelled,
+            should_yield,
+        );
+        if !matches!(res, Ok(SoloLoopStop::Finished)) {
+            let _ = engine.dflash_cancel_ahead();
         }
-        let rem0 = params.max_tokens - st.comp_ids.len();
-        let init_b = block_size.min(rem0 + 1).max(2);
-        let td0 = Instant::now();
-        let mut draft = engine
-            .dflash_draft(st.next_tok, u32::try_from(init_b).unwrap_or(2))
-            .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-        st.draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
-
-        while st.comp_ids.len() < params.max_tokens {
-            if is_cancelled() {
-                return Ok(SoloLoopStop::Finished);
-            }
-            let cur_len = draft.len();
-            let tv = Instant::now();
-            let target_argmax = engine
-                .decode_step(
-                    &draft,
-                    (!fast_greedy).then(|| &mut block_logits[..cur_len * vocab]),
-                )
-                .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-            st.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-            st.verify_steps += 1;
-
-            let mut emitted = [0u32; 16];
-            let n_commit = verify_dflash_block(
-                &draft,
-                &target_argmax,
-                &block_logits,
-                vocab,
-                fast_greedy,
-                greedy_penalized,
-                params,
-                st.seen_tokens.as_ref(),
-                &mut st.rng,
-                &mut emitted,
-            );
-            let mut hit_stop = false;
-            let mut consumed = 0usize;
-            for &tok in &emitted[..n_commit] {
-                if st.comp_ids.len() >= params.max_tokens {
-                    break;
-                }
-                consumed += 1;
-                if st.push_token(tok, config, tokenizer, &params.stop, on_event) {
-                    st.finish_reason = "stop";
-                    st.stopped = true;
-                    hit_stop = true;
-                    break;
-                }
-            }
-            let commit_n = consumed.clamp(1, n_commit);
-            st.accepted_total += commit_n;
-            st.slot_tokens.extend_from_slice(&draft[..commit_n]);
-            if let Some(seen) = st.seen_tokens.as_mut() {
-                seen.extend(&emitted[..commit_n]);
-            }
-            st.next_tok = emitted[commit_n - 1];
-            let n_commit_u32 = u32::try_from(commit_n).unwrap_or(1);
-            if hit_stop || st.comp_ids.len() >= params.max_tokens || is_cancelled() {
-                engine
-                    .dflash_commit(n_commit_u32)
-                    .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-                return Ok(SoloLoopStop::Finished);
-            }
-            if should_yield() {
-                // Commit accepted taps cleanly before handing the exact slot into B>=2 batching!
-                engine
-                    .dflash_commit(n_commit_u32)
-                    .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-                return Ok(SoloLoopStop::Yielded);
-            }
-            let rem = params.max_tokens - st.comp_ids.len();
-            let next_b = block_size.min(rem + 1).max(2);
-            let td = Instant::now();
-            draft = engine
-                .dflash_commit_and_draft(
-                    n_commit_u32,
-                    st.next_tok,
-                    u32::try_from(next_b).unwrap_or(2),
-                )
-                .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-            st.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-        }
-        return Ok(SoloLoopStop::Finished);
+        return res;
     }
 
-    // Standard M = 1 Direct Metal 4 decode loop (yieldable at every token boundary).
-    let mut step_logits = if fast_greedy {
-        Vec::new()
+    // Standard M = 1 Direct Metal 4 decode loop (zero-readback GPU exact sampling).
+    let has_pen = params.presence_penalty.is_finite() && params.presence_penalty != 0.0;
+    let (fast_greedy, vocab) = (params.temperature <= 1e-5 && !has_pen, config.vocab_size);
+    let mut pw = if has_pen {
+        vec![0u32; vocab]
     } else {
-        vec![0.0_f32; vocab]
+        Vec::new()
+    };
+    for &id in st.seen_tokens.iter().flatten() {
+        if let Some(s) = pw.get_mut(id as usize) {
+            *s = 1;
+        }
+    }
+    let pstride = if has_pen {
+        u32::try_from(vocab).unwrap_or(0)
+    } else {
+        0
     };
     while st.comp_ids.len() < params.max_tokens {
-        if is_cancelled() {
-            return Ok(SoloLoopStop::Finished);
-        }
-        if should_yield() {
-            return Ok(SoloLoopStop::Yielded);
+        if is_cancelled() || should_yield() {
+            return Ok(if is_cancelled() {
+                SoloLoopStop::Finished
+            } else {
+                SoloLoopStop::Yielded
+            });
         }
         let tv = Instant::now();
-        let argmax = engine
-            .decode_step(
-                &[st.next_tok],
-                (!fast_greedy).then_some(step_logits.as_mut_slice()),
-            )
-            .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        let sampled = if fast_greedy {
+            let v = engine
+                .decode_step(&[st.next_tok], None)
+                .map_err(metal_err)?;
+            v.first().copied().unwrap_or(0)
+        } else {
+            let r = build_gpu_sample_row(params, has_pen, st.rng.next_f32());
+            let o = engine
+                .decode_step_sampled(&[st.next_tok], &[], &[r], &pw, pstride, &[], 0)
+                .map_err(metal_err)?;
+            o.tokens.first().copied().unwrap_or(0)
+        };
         st.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
         st.slot_tokens.push(st.next_tok);
-        st.verify_steps += 1;
-        st.accepted_total += 1;
-        let sampled = if fast_greedy {
-            argmax[0]
-        } else {
-            sample_logits(
-                &step_logits,
-                params.temperature,
-                params.top_p,
-                params.top_k,
-                params.min_p,
-                params.presence_penalty,
-                st.seen_tokens.as_ref(),
-                &[],
-                &mut st.rng,
-            )
-        };
-        st.next_tok = sampled;
+        (st.verify_steps, st.accepted_total, st.next_tok) =
+            (st.verify_steps + 1, st.accepted_total + 1, sampled);
         if let Some(seen) = st.seen_tokens.as_mut() {
             seen.insert(sampled);
         }
+        if let Some(slot) = pw.get_mut(sampled as usize) {
+            *slot = 1;
+        }
         if st.push_token(sampled, config, tokenizer, &params.stop, on_event) {
-            st.finish_reason = "stop";
-            st.stopped = true;
+            (st.finish_reason, st.stopped) = ("stop", true);
             return Ok(SoloLoopStop::Finished);
         }
     }
     Ok(SoloLoopStop::Finished)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_dflash_block(
-    draft: &[u32],
-    target_argmax: &[u32],
-    block_logits: &[f32],
-    vocab: usize,
-    fast_greedy: bool,
-    greedy_penalized: bool,
-    params: &UniversalGenParams,
-    seen_tokens: Option<&HashSet<u32>>,
-    rng: &mut SplitMix64,
-    emitted: &mut [u32; 16],
-) -> usize {
-    let cur_len = draft.len();
-    if fast_greedy {
-        let mut n_match = 0usize;
-        while n_match + 1 < cur_len && target_argmax[n_match] == draft[n_match + 1] {
-            n_match += 1;
-        }
-        let n_commit = n_match + 1;
-        emitted[..n_commit].copy_from_slice(&target_argmax[..n_commit]);
-        return n_commit;
+fn build_gpu_sample_row(p: &UniversalGenParams, has_pen: bool, u_draw: f32) -> GpuSampleRowDescFfi {
+    let mut r = GpuSampleRowDescFfi::neutral();
+    let pick = |c, v, d| if c { v } else { d };
+    r.temperature = pick(p.temperature > 1e-5, p.temperature, 0.0);
+    r.top_p = pick(p.top_p > 0.0 && p.top_p < 1.0, p.top_p, 1.0);
+    r.min_p = pick(p.min_p > 0.0 && p.min_p.is_finite(), p.min_p, 0.0);
+    (r.top_k, r.u_draw) = (u32::try_from(p.top_k).unwrap_or(0), u_draw);
+    r.presence_penalty = pick(has_pen, p.presence_penalty, 0.0);
+    if has_pen {
+        (r.row_flags, r.lane_id) = (ROW_FLAG_HAS_PENALTY, 0);
     }
-    if greedy_penalized {
-        let mut nc = 0usize;
-        let mut rejected = false;
-        for k in 0..(cur_len - 1) {
-            let row = &block_logits[k * vocab..(k + 1) * vocab];
-            let tok = argmax_penalized(row, params.presence_penalty, seen_tokens, &emitted[..nc]);
-            emitted[nc] = tok;
-            nc += 1;
-            if tok != draft[k + 1] {
-                rejected = true;
-                break;
-            }
-        }
-        if !rejected {
-            let last_row = &block_logits[(cur_len - 1) * vocab..cur_len * vocab];
-            emitted[nc] = argmax_penalized(
-                last_row,
-                params.presence_penalty,
-                seen_tokens,
-                &emitted[..nc],
-            );
-            nc += 1;
-        }
-        return nc;
-    }
-    let mut nc = 0usize;
-    let mut rejected = false;
-    for k in 0..(cur_len - 1) {
-        let row = &block_logits[k * vocab..(k + 1) * vocab];
-        let probs = build_filtered_probs(
-            row,
-            params.temperature,
-            params.top_p,
-            params.top_k,
-            params.min_p,
-            params.presence_penalty,
-            seen_tokens,
-            &emitted[..nc],
-        );
-        let (accepted, tok) = leviathan_spec_accept(&probs, draft[k + 1], rng);
-        emitted[nc] = tok;
-        nc += 1;
-        if !accepted {
-            rejected = true;
-            break;
-        }
-    }
-    if !rejected {
-        let last_row = &block_logits[(cur_len - 1) * vocab..cur_len * vocab];
-        let probs = build_filtered_probs(
-            last_row,
-            params.temperature,
-            params.top_p,
-            params.top_k,
-            params.min_p,
-            params.presence_penalty,
-            seen_tokens,
-            &emitted[..nc],
-        );
-        emitted[nc] = sample_from_probs(&probs, rng);
-        nc += 1;
-    }
-    nc
+    r
 }
 
 /// Samples one token for a batch row using heterogeneous per-row sampling + exact presence penalty.
@@ -620,26 +450,14 @@ fn verify_dflash_block(
 pub fn sample_univ_batch_row(
     argmax_tok: u32,
     logits_row: Option<&[f32]>,
-    params: &UniversalGenParams,
-    seen_tokens: Option<&HashSet<u32>>,
+    p: &UniversalGenParams,
+    seen: Option<&HashSet<u32>>,
     rng: &mut SplitMix64,
 ) -> u32 {
-    let has_penalty = params.presence_penalty.is_finite() && params.presence_penalty != 0.0;
-    if params.temperature <= 1e-5 && !has_penalty {
-        return argmax_tok;
-    }
-    let Some(row) = logits_row else {
+    let has_pen = p.presence_penalty.is_finite() && p.presence_penalty != 0.0;
+    let Some(row) = logits_row.filter(|_| p.temperature > 1e-5 || has_pen) else {
         return argmax_tok;
     };
-    sample_logits(
-        row,
-        params.temperature,
-        params.top_p,
-        params.top_k,
-        params.min_p,
-        params.presence_penalty,
-        seen_tokens,
-        &[],
-        rng,
-    )
+    let (t, tp, tk, mp, pp) = (p.temperature, p.top_p, p.top_k, p.min_p, p.presence_penalty);
+    sample_logits(row, t, tp, tk, mp, pp, seen, &[], rng)
 }

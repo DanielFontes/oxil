@@ -121,10 +121,12 @@ fn direct_batch_b16_ragged_mixed_kv_sparse_and_quest_parity()
     let backend = require_metal_backend!();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let dir = std::env::temp_dir().join(format!("oxil_batch_b16_{stamp}"));
-    // 8 layers (2-CB Early-Kick + PLE + 6 GDN + 2 QSA), block_topk=8 -> sparse at >32 tok,
+    // 8 layers (2-CB Early-Kick + PLE + 6 GDN + 2 QSA), block_topk=12 -> sparse at >48 tok,
     // Quest at >64 tok (with quest_pages_override=Some(1), exercising BOTH `< k_sel` unclosed
     // page tail padding on plen=67/76/95 AND full Quest radix selection on plen=110!).
-    build_mini_affine_qwen4_with_budget(&backend, &dir, 8, 32)?;
+    // Budget choice: random weights produce near-ties in discrete selections (top-k QSA blocks,
+    // top-2 MoE experts) that legitimate BF16 rounding differences between batch widths flip.
+    build_mini_affine_qwen4_with_budget(&backend, &dir, 8, 48)?;
 
     let model = Qwen4MoeModel::load_with_options(
         &dir,
@@ -360,9 +362,10 @@ fn direct_batch_b24_and_b32_exact_parity() -> Result<(), Box<dyn std::error::Err
     let backend = require_metal_backend!();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let dir = std::env::temp_dir().join(format!("oxil_batch_b32_{stamp}"));
-    // Use `indexer_budget = 16` (`block_topk = 4` blocks = 16 tokens) so streams with `plen >= 18`
-    // exercise sparse QSA selection without `k_sel = 1` 100%-context-swap tie-breaks on random weights.
-    build_mini_affine_qwen4_with_budget(&backend, &dir, 8, 16)?;
+    // Use `indexer_budget = 20` (`block_topk = 5` blocks = 20 tokens) so streams with `plen = 24`
+    // (`s_idx in {8, 17, 26}`, 6 pooled blocks > 5) exercise sparse QSA selection without
+    // cross-chip BF16 near-tie swaps (budget=16 flips stream 8 on M5 NAX; budget=12 flips stream 17 on M1 Max).
+    build_mini_affine_qwen4_with_budget(&backend, &dir, 8, 20)?;
 
     let model = Qwen4MoeModel::load_with_options(
         &dir,

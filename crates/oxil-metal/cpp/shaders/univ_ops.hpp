@@ -1,5 +1,8 @@
 #pragma once
 
+#include "oxil_table16_common.hpp"
+#include "univ_kv_q4.hpp"
+
 #include <string>
 
 namespace oxil::metal {
@@ -45,7 +48,23 @@ inline float bf_or_f16_ld(ushort bits, bool is_f16) {
 }
 
 inline std::string build_univ_ops_source(bool use_bf16_hw) {
-  std::string src = build_univ_common_header(use_bf16_hw);
+  std::string src = build_univ_common_header(use_bf16_hw) + build_univ_kv_q4_common();
+  if (use_bf16_hw) {
+    src += kOxilTable16CommonMsl;
+    src += R"(
+inline void oxil_emit_t16_row(const device bfloat* yr, device bfloat* tbl, device float* s32,
+                              uint K, uint row, uint sg, uint lane) {
+  const uint nb = K >> 5u;
+  const size_t sb = size_t(row >> 3u) * size_t(nb) * 8u + size_t(row & 7u);
+  for (uint kb = sg; kb < nb; kb += 8u) {
+    const bfloat v = yr[kb * 32u + lane];
+    oxil_t16_write(tbl, K, row, kb * 32u + lane, v);
+    const float sm = simd_sum(float(v));
+    if (lane == 0u) s32[sb + size_t(kb) * 8u] = sm;
+  }
+}
+)";
+  }
   src += R"(
 inline uint unpack_q_elem(const device uint8_t* row, uint k, uint bits) {
   const uint bit_pos = k * bits;
@@ -152,6 +171,12 @@ kernel void univ_rmsnorm_or_res(
   const uint row = tgp.y;
   const size_t base = size_t(row) * size_t(p.H);
   if (row >= p.M) {
+#if OXIL_USE_BF16_HW
+    if (p.emit_prescale == 2u) {
+      oxil_t16_zero_row(reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.H, row, tid, 256u);
+      return;
+    }
+#endif
     if (p.emit_prescale != 0u) {
       if (tid == 0u) x_unscale[row] = 0.0f;
       device half* mp = x_mma + base;
@@ -204,6 +229,13 @@ kernel void univ_rmsnorm_or_res(
     }
   }
   if (p.emit_prescale != 0u) {
+#if OXIL_USE_BF16_HW
+    if (p.emit_prescale == 2u) {
+      threadgroup_barrier(mem_flags::mem_device);
+      oxil_emit_t16_row(yr, reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.H, row, sg, lane);
+      return;
+    }
+#endif
     mx = simd_max(mx);
     if (lane == 0u) sm[sg] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -251,6 +283,12 @@ kernel void univ_post_res_and_prenorm(
   const uint row = tgp.y;
   const size_t base = size_t(row) * size_t(p.H);
   if (row >= p.M) {
+#if OXIL_USE_BF16_HW
+    if (p.emit_prescale == 2u) {
+      oxil_t16_zero_row(reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.H, row, tid, 256u);
+      return;
+    }
+#endif
     if (p.emit_prescale != 0u) {
       if (tid == 0u) x_unscale[row] = 0.0f;
       device half* mp = x_mma + base;
@@ -345,6 +383,13 @@ kernel void univ_post_res_and_prenorm(
       }
     }
     if (p.emit_prescale != 0u) {
+#if OXIL_USE_BF16_HW
+      if (p.emit_prescale == 2u) {
+        threadgroup_barrier(mem_flags::mem_device);
+        oxil_emit_t16_row(next_out + base, reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.H, row, sg, lane);
+        return;
+      }
+#endif
       mx = simd_max(mx);
       if (lane == 0u) sm[sg] = mx;
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -401,6 +446,13 @@ kernel void univ_post_res_and_prenorm(
   }
 
   if (p.emit_prescale != 0u) {
+#if OXIL_USE_BF16_HW
+    if (p.emit_prescale == 2u) {
+      threadgroup_barrier(mem_flags::mem_device);
+      oxil_emit_t16_row(no, reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.H, row, sg, lane);
+      return;
+    }
+#endif
     mx = simd_max(mx);
     if (lane == 0u) sm[sg] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -430,37 +482,16 @@ struct UnivQkPrepParams {
   float qk_scale_factor; // 3.87 for Muse Glimmer, 1.0 otherwise
   uint qk_norm_mode;    // 0 = none, 1 = weightless, 2 = weighted w, 3 = weighted (1+w)
   uint qk_norm_is_f16;
-  uint kv_mode;         // 0 = BF16, 1 = TQ4 (4-bit symmetric per-32-dim block)
+  uint kv_mode;         // 0 = BF16, 1 = TQ4 sym, 2 = q4_gs32_zpf16 asym
   uint pad0;
   uint pad1;
+  // Wave 2A trailing fields (16B aligned, total struct size = 80 B):
+  uint q_kvh_major;     // 0 = [M, n_q, D] in-place, 1 = [n_kv, M, gqa, D] into buffer(8)
+  uint tree_active;     // 0 = linear RoPE pos_base+tok, 1 = tree RoPE pos_base+depth[tok]
+  uint depth_packed[2]; // 16 x 4-bit tree depths for tok 0..15
 };
 
-inline void quantize_tq4_head(
-    const thread float* vals,
-    device uint8_t* dst,
-    uint head_dim,
-    uint lane) {
-  // Each block of 32 dims -> 16 packed bytes (2 nibbles/byte) + 2-byte half scale = 18 bytes.
-  // Layout per head: [head_dim/2 packed bytes][head_dim/32 half scales].
-  const uint n_blks = head_dim >> 5u;
-  device uint8_t* q_out = dst;
-  device half* sc_out = reinterpret_cast<device half*>(dst + (head_dim >> 1u));
-  for (uint b = 0u; b < n_blks; ++b) {
-    const float v = vals[b];
-    const float amax = simd_max(metal::abs(v));
-    const float sc = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
-    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (lane == 0u) sc_out[b] = half(sc);
-    const int qi = int(metal::clamp(metal::rint(v * inv_sc), -7.0f, 7.0f)) + 8;
-    const uint lo = uint(qi) & 0xFu;
-    const uint hi = simd_shuffle_down(lo, 1u);
-    if ((lane & 1u) == 0u) {
-      q_out[b * 16u + (lane >> 1u)] = uint8_t(lo | (hi << 4u));
-    }
-  }
-}
-
-// Fused Q/K RMSNorm + qk_scale_factor + split-half RoPE + BF16/TQ4 KV cache write.
+// Fused Q/K RMSNorm + qk_scale_factor + split-half RoPE + BF16/TQ4/q4_gs32_zpf16 KV cache write.
 // Grid: {1, n_q + 2*n_kv, M}, TG: {32, 1, 1}. Supports head_dim in {64, 128, 256}.
 kernel void univ_qk_prep_and_kv_write(
     device OxilBfT* q_buf [[buffer(0)]],
@@ -471,6 +502,7 @@ kernel void univ_qk_prep_and_kv_write(
     device uint8_t* k_cache [[buffer(5)]],
     device uint8_t* v_cache [[buffer(6)]],
     constant UnivQkPrepParams& p [[buffer(7)]],
+    device OxilBfT* q_kvh_out [[buffer(8)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint tg = tgp.y;
@@ -478,9 +510,12 @@ kernel void univ_qk_prep_and_kv_write(
   const uint D = p.head_dim;
   const uint n_blks = D >> 5u; // 2, 4, or 8
   const uint half_blks = n_blks >> 1u;
-  const uint pos = p.pos_base + tok;
-  const uint slot = (p.is_sliding != 0u) ? (pos % p.kv_cap) : pos;
-  const size_t kv_head_bytes = (p.kv_mode == 0u) ? size_t(D * 2u) : size_t((D >> 1u) + n_blks * 2u);
+  const uint kv_pos = p.pos_base + tok;
+  const uint tok_depth = (p.tree_active != 0u && tok < 16u)
+      ? ((p.depth_packed[tok >> 3u] >> ((tok & 7u) * 4u)) & 0xFu) : tok;
+  const uint rope_pos = p.pos_base + tok_depth;
+  const uint slot = (p.is_sliding != 0u) ? (kv_pos % p.kv_cap) : kv_pos;
+  const size_t kv_head_bytes = size_t(univ_kv_head_bytes(D, p.kv_mode));
   const bool nf16 = (p.qk_norm_is_f16 != 0u);
 
   if (tg < p.n_q) {
@@ -508,7 +543,7 @@ kernel void univ_qk_prep_and_kv_write(
     if (p.has_rope != 0u) {
       for (uint b = 0u; b < half_blks; ++b) {
         const uint idx = b * 32u + lane;
-        const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
+        const float ang = float(rope_pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
         float ca = 1.0f;
         const float sa = metal::precise::sincos(ang, ca);
         const float x0 = vals[b];
@@ -517,8 +552,15 @@ kernel void univ_qk_prep_and_kv_write(
         vals[b + half_blks] = x1 * ca + x0 * sa;
       }
     }
+    device OxilBfT* qdst = qh;
+    if (p.q_kvh_major != 0u) {
+      const uint gqa = p.n_q / p.n_kv;
+      const uint kvh = h / gqa;
+      const uint gh = h - kvh * gqa;
+      qdst = q_kvh_out + ((size_t(kvh) * size_t(p.M) + size_t(tok)) * size_t(gqa) + size_t(gh)) * size_t(D);
+    }
     for (uint b = 0u; b < n_blks; ++b) {
-      qh[b * 32u + lane] = bf_st(vals[b]);
+      qdst[b * 32u + lane] = bf_st(vals[b]);
     }
   } else if (tg < p.n_q + p.n_kv) {
     const uint h = tg - p.n_q;
@@ -543,7 +585,7 @@ kernel void univ_qk_prep_and_kv_write(
     if (p.has_rope != 0u) {
       for (uint b = 0u; b < half_blks; ++b) {
         const uint idx = b * 32u + lane;
-        const float ang = float(pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
+        const float ang = float(rope_pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
         float ca = 1.0f;
         const float sa = metal::precise::sincos(ang, ca);
         const float x0 = vals[b];
@@ -556,8 +598,10 @@ kernel void univ_qk_prep_and_kv_write(
     if (p.kv_mode == 0u) {
       device OxilBfT* dst_bf = reinterpret_cast<device OxilBfT*>(dst);
       for (uint b = 0u; b < n_blks; ++b) dst_bf[b * 32u + lane] = bf_st(vals[b]);
-    } else {
+    } else if (p.kv_mode == 1u) {
       quantize_tq4_head(vals, dst, D, lane);
+    } else {
+      quantize_q4_asym_head(vals, dst, D, lane);
     }
   } else {
     const uint h = tg - p.n_q - p.n_kv;
@@ -568,8 +612,10 @@ kernel void univ_qk_prep_and_kv_write(
     if (p.kv_mode == 0u) {
       device OxilBfT* dst_bf = reinterpret_cast<device OxilBfT*>(dst);
       for (uint b = 0u; b < n_blks; ++b) dst_bf[b * 32u + lane] = bf_st(vals[b]);
-    } else {
+    } else if (p.kv_mode == 1u) {
       quantize_tq4_head(vals, dst, D, lane);
+    } else {
+      quantize_q4_asym_head(vals, dst, D, lane);
     }
   }
 }
@@ -611,6 +657,12 @@ kernel void univ_gated_elem(
   }
 
   if (row >= p.rows) {
+#if OXIL_USE_BF16_HW
+    if (p.emit_prescale == 2u) {
+      oxil_t16_zero_row(reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.cols, row, tid, 256u);
+      return;
+    }
+#endif
     if (tid == 0u) x_unscale[row] = 0.0f;
     device half* mp = x_mma + base;
     for (uint c = tid; c < p.cols; c += 256u) mp[c] = half(0.0h);
@@ -637,6 +689,13 @@ kernel void univ_gated_elem(
       const float4 am = metal::abs(float4(bf_ld(y0), bf_ld(y1), bf_ld(y2), bf_ld(y3)));
       mx = metal::max(mx, metal::max(metal::max(am.x, am.y), metal::max(am.z, am.w)));
     }
+    if (p.emit_prescale == 2u) {
+#if OXIL_USE_BF16_HW
+      threadgroup_barrier(mem_flags::mem_device);
+      oxil_emit_t16_row(out + base, reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.cols, row, sg, lane);
+#endif
+      return;
+    }
     mx = simd_max(mx);
     threadgroup float sm[8];
     if (lane == 0u) sm[sg] = mx;
@@ -661,6 +720,13 @@ kernel void univ_gated_elem(
     const OxilBfT ob = bf_st(univ_gated_val(bf_ld(a[base + c]), bf_ld(b[base + c]), p.mode));
     out[base + c] = ob;
     mx = metal::max(mx, metal::abs(bf_ld(ob)));
+  }
+  if (p.emit_prescale == 2u) {
+#if OXIL_USE_BF16_HW
+    threadgroup_barrier(mem_flags::mem_device);
+    oxil_emit_t16_row(out + base, reinterpret_cast<device bfloat*>(x_mma), x_unscale, p.cols, row, sg, lane);
+#endif
+    return;
   }
   mx = simd_max(mx);
   threadgroup float sm[8];
@@ -717,6 +783,7 @@ kernel void univ_logits_to_f32(
   dst[gid] = v;
 }
 )";
+  src += build_univ_kv_commit_kernels();
   return src;
 }
 
