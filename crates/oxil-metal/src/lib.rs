@@ -5,6 +5,8 @@ pub mod cohere_asr;
 mod ffi;
 mod ffi_asr;
 mod ffi_m5;
+/// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
+pub mod ffi_sampling;
 mod ffi_univ;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;

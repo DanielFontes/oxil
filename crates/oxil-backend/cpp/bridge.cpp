@@ -91,6 +91,9 @@ bool gpu_is_available() {
     if (std::getenv("MLX_METAL_FAST_SYNCH") == nullptr) {
       mx::config::update("MLX_METAL_FAST_SYNCH", 1);
     }
+    if (std::getenv("MLX_ENABLE_TF32") == nullptr) {
+      mx::config::update("MLX_ENABLE_TF32", 0);
+    }
   });
   bool ok = mx::is_available(mx::Device::gpu);
   if (ok) {

@@ -12,6 +12,7 @@
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import "oxil_residency_heartbeat.hpp"
 #endif
 
 namespace oxil::metal {
@@ -86,10 +87,13 @@ class OxilContext {
   std::uint64_t weight_residency_epoch() const;
   bool weight_residency_capped() const;
 
-  // Ensures sharded static weight residency sets are committed and lazily attached ONLY to
-  // the queue actually in use (lock-free fast path once steady-state).
-  void ensure_weight_residency_m3();
-  void ensure_weight_residency_m4();
+  // Commits dirty weight shards, computes Issue #44-safe pin policy, and arms/touches
+  // the detached heartbeat (zero queue attachment on Metal 3 & Metal 4).
+  void touch_weight_residency_detached();
+#if OXIL_HAS_METAL4_SDK
+  // Attaches <= 16 non-empty static weight residency sets directly to an open Metal 4 CB.
+  void attach_weight_residency_cb_m4(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0));
+#endif
 
   // Flushes any newly compiled pipelines into the atomic on-disk MTLBinaryArchive.
   void flush_binary_archive();
@@ -98,6 +102,7 @@ class OxilContext {
   OxilContext();
   void init_binary_archive();
   void init_residency();
+  bool compute_allow_weight_pin_locked() const noexcept;
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_m3_ = nil;
@@ -124,9 +129,6 @@ class OxilContext {
     id set = nil;  // id<MTLResidencySet> on macOS 15+
     std::uint64_t bytes = 0;
     bool dirty = false;
-    bool attached_m3 = false;
-    bool attached_m4 = false;
-    bool requested = false;
   };
   mutable std::mutex res_mu_;
   std::vector<WeightResShard> weight_shards_;
@@ -137,8 +139,8 @@ class OxilContext {
   std::uint64_t res_epoch_ = 1;
   bool weight_res_dirty_ = false;
   bool weight_residency_capped_ = false;
-  std::atomic<bool> weight_m3_ready_{false};
-  std::atomic<bool> weight_m4_ready_{false};
+  std::atomic<bool> weight_detached_ready_{false};
+  OxilResidencyHeartbeat heartbeat_;
 };
 
 #endif

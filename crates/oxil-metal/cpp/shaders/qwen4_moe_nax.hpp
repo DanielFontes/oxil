@@ -90,21 +90,20 @@ inline void q4n_dequant16_wb(
       dst[3] = vec<Q4NaxT, 4>(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
     } else if constexpr (BITS == 4) {
       const uint2 wv = *reinterpret_cast<const device uint2*>(p);
-      const float sc24 = sc * 16777216.0f;
       const uint32_t u0 = wv.x;
-      const half2 a04 = as_type<half2>(u0 & 0x000F000Fu);
-      const half2 a15 = as_type<half2>((u0 >> 4u) & 0x000F000Fu);
-      const half2 a26 = as_type<half2>((u0 >> 8u) & 0x000F000Fu);
-      const half2 a37 = as_type<half2>((u0 >> 12u) & 0x000F000Fu);
-      dst[0] = vec<Q4NaxT, 4>(fma(float4(a04.x, a15.x, a26.x, a37.x), sc24, bi));
-      dst[1] = vec<Q4NaxT, 4>(fma(float4(a04.y, a15.y, a26.y, a37.y), sc24, bi));
+      const bfloat2 a04 = as_type<bfloat2>((u0 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 a15 = as_type<bfloat2>(((u0 >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 a26 = as_type<bfloat2>(((u0 >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 a37 = as_type<bfloat2>(((u0 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      dst[0] = vec<Q4NaxT, 4>(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi));
+      dst[1] = vec<Q4NaxT, 4>(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi));
       const uint32_t u1 = wv.y;
-      const half2 b04 = as_type<half2>(u1 & 0x000F000Fu);
-      const half2 b15 = as_type<half2>((u1 >> 4u) & 0x000F000Fu);
-      const half2 b26 = as_type<half2>((u1 >> 8u) & 0x000F000Fu);
-      const half2 b37 = as_type<half2>((u1 >> 12u) & 0x000F000Fu);
-      dst[2] = vec<Q4NaxT, 4>(fma(float4(b04.x, b15.x, b26.x, b37.x), sc24, bi));
-      dst[3] = vec<Q4NaxT, 4>(fma(float4(b04.y, b15.y, b26.y, b37.y), sc24, bi));
+      const bfloat2 b04 = as_type<bfloat2>((u1 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 b15 = as_type<bfloat2>(((u1 >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 b26 = as_type<bfloat2>(((u1 >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      const bfloat2 b37 = as_type<bfloat2>(((u1 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+      dst[2] = vec<Q4NaxT, 4>(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi));
+      dst[3] = vec<Q4NaxT, 4>(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi));
     } else if constexpr (BITS == 6) {
       const device uint32_t* up = reinterpret_cast<const device uint32_t*>(p);
       const uint32_t a0w = up[0], a1w = up[1], a2w = up[2];

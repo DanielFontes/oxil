@@ -152,24 +152,23 @@ inline void oxil_dequant16_q4_u2(
     dst[3] = half4(w04.y, w15.y, w26.y, w37.y);
   }
 #else
-  const float sc24 = sf_raw * 16777216.0f;
   {
     const uint32_t u = wv.x;
-    const half2 q04 = as_type<half2>(u & 0x000F000Fu);
-    const half2 q15 = as_type<half2>((u >> 4u)  & 0x000F000Fu);
-    const half2 q26 = as_type<half2>((u >> 8u)  & 0x000F000Fu);
-    const half2 q37 = as_type<half2>((u >> 12u) & 0x000F000Fu);
-    dst[0] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sc24, bf_raw));
-    dst[1] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sc24, bf_raw));
+    const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    dst[0] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sf_raw, bf_raw));
+    dst[1] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sf_raw, bf_raw));
   }
   {
     const uint32_t u = wv.y;
-    const half2 q04 = as_type<half2>(u & 0x000F000Fu);
-    const half2 q15 = as_type<half2>((u >> 4u)  & 0x000F000Fu);
-    const half2 q26 = as_type<half2>((u >> 8u)  & 0x000F000Fu);
-    const half2 q37 = as_type<half2>((u >> 12u) & 0x000F000Fu);
-    dst[2] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sc24, bf_raw));
-    dst[3] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sc24, bf_raw));
+    const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    dst[2] = bfloat4(fma(float4(q04.x, q15.x, q26.x, q37.x), sf_raw, bf_raw));
+    dst[3] = bfloat4(fma(float4(q04.y, q15.y, q26.y, q37.y), sf_raw, bf_raw));
   }
 #endif
 }

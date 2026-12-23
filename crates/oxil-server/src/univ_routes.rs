@@ -102,7 +102,14 @@ pub async fn serve_universal(
     pool_cfg: UnivHotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
-    let model = Arc::new(UniversalModel::load(model_dir, dflash_dir, kv_tq4)?);
+    let model_dir_owned = model_dir.to_path_buf();
+    let dflash_dir_owned = dflash_dir.map(Path::to_path_buf);
+    let model = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            UniversalModel::load(&model_dir_owned, dflash_dir_owned.as_deref(), kv_tq4)
+        })
+        .await??,
+    );
     let model_id = model.config.model_id.clone();
     let architecture = model.config.family.as_str().to_owned();
     let max_context_tokens = model.config.max_position_embeddings;

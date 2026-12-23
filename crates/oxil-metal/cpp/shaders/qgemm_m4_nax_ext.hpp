@@ -59,13 +59,12 @@ inline void nax_unpack8_q4_e(uint32_t u, float sc, float bi, threadgroup vec<XT,
     dst[0] = half4(w04.x, w15.x, w26.x, w37.x);
     dst[1] = half4(w04.y, w15.y, w26.y, w37.y);
   } else {
-    const float sc24 = sc * 16777216.0f;
-    const half2 q04 = as_type<half2>(u & 0x000F000Fu);
-    const half2 q15 = as_type<half2>((u >> 4u)  & 0x000F000Fu);
-    const half2 q26 = as_type<half2>((u >> 8u)  & 0x000F000Fu);
-    const half2 q37 = as_type<half2>((u >> 12u) & 0x000F000Fu);
-    dst[0] = vec<XT, 4>(fma(float4(q04.x, q15.x, q26.x, q37.x), sc24, bi));
-    dst[1] = vec<XT, 4>(fma(float4(q04.y, q15.y, q26.y, q37.y), sc24, bi));
+    const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+    dst[0] = vec<XT, 4>(fma(float4(q04.x, q15.x, q26.x, q37.x), sc, bi));
+    dst[1] = vec<XT, 4>(fma(float4(q04.y, q15.y, q26.y, q37.y), sc, bi));
   }
 }
 

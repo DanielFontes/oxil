@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace oxil::metal {
 
@@ -44,11 +45,17 @@ inline std::size_t shard_win_bytes(id<MTLDevice> dev) {
   return std::max<std::size_t>(std::min(kMaxWinBytes, dev_max), 128ULL << 20);
 }
 
+struct UnivShardMeta {
+  std::size_t file_len = 0u;
+  bool skip_nocopy = false;
+};
+
 struct UnivAlignedSlabAlloc {
   id<MTLBuffer> cur = nil;
   std::size_t cursor = 0u;
   std::size_t cap = 0u;
   std::size_t min_nocopy_align = 16u;
+  std::vector<UnivShardMeta> meta;
 
   BufRef copy(id<MTLDevice> dev, const void* src, std::size_t nbytes,
               std::vector<id<MTLBuffer>>& owner) {
@@ -59,9 +66,7 @@ struct UnivAlignedSlabAlloc {
       if (!nb) throw std::runtime_error("oxil-metal univ: aligned weight slab allocation failed");
       OxilContext::instance().pin_weight_buffer(nb);
       owner.push_back(nb);
-      cur = nb;
-      cursor = 0u;
-      cap = alloc_sz;
+      cur = nb; cursor = 0u; cap = alloc_sz;
     }
     const std::size_t off = cursor;
     std::memcpy(static_cast<char*>(cur.contents) + off, src, nbytes);
@@ -70,7 +75,60 @@ struct UnivAlignedSlabAlloc {
   }
 };
 
-UnivShardMap map_shard(const std::string& path, id<MTLDevice> dev, bool advise_willneed) {
+std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
+  const std::size_t n = desc.shard_paths.size();
+  std::vector<std::uint64_t> ref(n, 0ULL);
+  std::unordered_set<std::uint64_t> seen;
+  seen.reserve(desc.layers.size() * 32u + 64u);
+  auto add_sl = [&](std::uint32_t sh, std::uint64_t off, std::uint64_t nb) {
+    if (sh >= n || nb == 0ULL) return;
+    const std::uint64_t key = (std::uint64_t(sh) << 48u) | (off & 0xFFFFFFFFFFFFULL);
+    if (seen.insert(key).second) ref[sh] += nb;
+  };
+  auto add_b = [&](const UnivBufDesc& d, std::uint64_t nb) { if (d.present) add_sl(d.shard, d.off, nb); };
+  auto add_l = [&](const UnivLinearDesc& d) {
+    if (!d.present) return;
+    if (d.bits == 0u) {
+      add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(d.cols) * 2ULL);
+    } else {
+      const std::uint32_t gs = (d.gs > 0u) ? d.gs : 64u;
+      const std::uint64_t sb = std::uint64_t(d.rows) * std::uint64_t(d.cols / gs) * 2ULL;
+      add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * (std::uint64_t(d.cols) * d.bits / 8ULL));
+      add_sl(d.s_shard, d.s_off, sb); add_sl(d.b_shard, d.b_off, sb);
+    }
+  };
+  const std::uint64_t hb = std::uint64_t(desc.hidden_size) * 2ULL;
+  const std::uint64_t db = std::uint64_t(desc.head_dim) * 2ULL;
+  add_l(desc.embed_tokens); add_b(desc.final_norm, hb); add_l(desc.lm_head);
+  for (const auto& ld : desc.layers) {
+    add_b(ld.input_norm, hb); add_b(ld.post_attn_norm, hb); add_b(ld.pre_ffn_norm, hb);
+    add_b(ld.post_ffn_norm, hb); add_b(ld.q_norm, db); add_b(ld.k_norm, db);
+    add_l(ld.q_proj); add_l(ld.k_proj); add_l(ld.v_proj); add_l(ld.o_proj);
+    add_l(ld.attn_gate_proj); add_l(ld.gate_proj); add_l(ld.up_proj); add_l(ld.down_proj);
+  }
+  if (desc.dflash.enabled) {
+    const auto& d = desc.dflash;
+    const std::uint64_t dhb = std::uint64_t(d.hidden_size) * 2ULL, ddb = std::uint64_t(d.head_dim) * 2ULL;
+    add_l(d.fc); add_b(d.hidden_norm, dhb); add_b(d.final_norm, dhb);
+    if (d.selector_hidden_proj.present && d.selector_pred_cb.present &&
+        d.selector_succ_cb.present && d.selector_rank > 0u && d.selector_top_k == 16u) {
+      const std::uint64_t cb_b = std::uint64_t(desc.vocab_size) * std::uint64_t(d.selector_rank) * 2ULL;
+      add_l(d.selector_hidden_proj); add_b(d.selector_pred_cb, cb_b); add_b(d.selector_succ_cb, cb_b);
+    }
+    const std::uint64_t cv_b = 2ULL * std::uint64_t(d.conv_taps) * dhb;
+    for (const auto& l : d.layers) {
+      add_b(l.input_norm, dhb); add_b(l.post_attn_norm, dhb); add_b(l.q_norm, ddb); add_b(l.k_norm, ddb);
+      add_l(l.q_proj); add_l(l.k_proj); add_l(l.v_proj); add_l(l.o_proj);
+      add_l(l.gate_proj); add_l(l.up_proj); add_l(l.down_proj);
+      if (l.attn_conv_base.present && l.attn_conv_proj.present) { add_b(l.attn_conv_base, cv_b); add_l(l.attn_conv_proj); }
+      if (l.mlp_conv_base.present && l.mlp_conv_proj.present) { add_b(l.mlp_conv_base, cv_b); add_l(l.mlp_conv_proj); }
+    }
+  }
+  return ref;
+}
+
+UnivShardMap map_shard(const std::string& path, id<MTLDevice> dev, bool advise_willneed,
+                       std::size_t& out_file_len) {
   UnivShardMap sm;
   int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) throw std::runtime_error("oxil-metal univ: cannot open shard " + path);
@@ -79,37 +137,34 @@ UnivShardMap map_shard(const std::string& path, id<MTLDevice> dev, bool advise_w
     ::close(fd);
     throw std::runtime_error("oxil-metal univ: invalid shard size " + path);
   }
-  sm.mmap_len = align_page(static_cast<std::size_t>(st.st_size));
+  out_file_len = static_cast<std::size_t>(st.st_size);
+  sm.mmap_len = align_page(out_file_len);
   void* ptr = ::mmap(nullptr, sm.mmap_len, PROT_READ, MAP_PRIVATE, fd, 0);
   ::close(fd);
   if (ptr == MAP_FAILED) throw std::runtime_error("oxil-metal univ: mmap failed " + path);
   if (advise_willneed) ::madvise(ptr, sm.mmap_len, MADV_WILLNEED);
   sm.mmap_ptr = ptr;
-  // Lazily create & pin ONLY windows actually referenced by zero-copy tensors (eliminates 2x
-  // residency amplification when a shard header is misaligned mod 16 or holds unused vision weights!).
+  // Lazily create & pin ONLY windows actually referenced by zero-copy tensors.
   const std::size_t wb = shard_win_bytes(dev);
-  const std::size_t n_wins = (sm.mmap_len + wb - 1u) / wb;
-  sm.windows.assign(n_wins, nil);
+  sm.windows.assign((sm.mmap_len + wb - 1u) / wb, nil);
   return sm;
 }
 
 BufRef slice_shard(
-    std::vector<UnivShardMap>& shards,
-    UnivAlignedSlabAlloc& slab,
-    id<MTLDevice> dev,
-    std::uint32_t shard_idx,
-    std::uint64_t off,
-    std::uint64_t nbytes) {
+    std::vector<UnivShardMap>& shards, UnivAlignedSlabAlloc& slab, id<MTLDevice> dev,
+    std::uint32_t shard_idx, std::uint64_t off, std::uint64_t nbytes) {
   if (nbytes == 0u || shard_idx >= shards.size()) return BufRef{};
   UnivShardMap& sm = shards[shard_idx];
-  if (off + nbytes > sm.mmap_len) {
+  const std::size_t file_len = (shard_idx < slab.meta.size()) ? slab.meta[shard_idx].file_len : sm.mmap_len;
+  const bool skip_nocopy = (shard_idx < slab.meta.size()) && slab.meta[shard_idx].skip_nocopy;
+  if (!sm.mmap_ptr || off > file_len || nbytes > file_len - off) {
     throw std::runtime_error("oxil-metal univ: tensor slice exceeds shard length");
   }
   const std::size_t wb = shard_win_bytes(dev);
   const std::size_t win_idx = static_cast<std::size_t>(off / wb);
   const std::size_t win_off = static_cast<std::size_t>(off % wb);
   const std::size_t raw_win_len = std::min(wb, sm.mmap_len - win_idx * wb);
-  if (nbytes <= (raw_win_len - win_off) && (win_off % slab.min_nocopy_align) == 0u) {
+  if (!skip_nocopy && nbytes <= (raw_win_len - win_off) && (win_off % slab.min_nocopy_align) == 0u) {
     if (!sm.windows[win_idx]) {
       const std::size_t base = win_idx * wb;
       const std::size_t len = align_page(raw_win_len);
@@ -128,8 +183,8 @@ BufRef slice_shard(
     }
     return OxilArena::wrap(sm.windows[win_idx], win_off, nbytes);
   }
-  // Tensor straddles a 1 GiB window or header is misaligned mod 16: pack into 64B-aligned slab
-  // (NEVER pins the unused underlying mmap window -> exact 1.0x residency!).
+  // Straddling, misaligned, or sparse vision shard (<60% text): copy into clean aligned slab
+  // so multi-GB unused vision weights are never mapped/pinned into GPU residency!
   return slab.copy(dev, static_cast<const char*>(sm.mmap_ptr) + off,
                    static_cast<std::size_t>(nbytes), sm.straddle_bufs);
 }
@@ -175,43 +230,27 @@ UnivGpuNorm map_norm(
 }
 
 void unpack_conv_base_to_f32(
-    const std::vector<UnivShardMap>& shards,
-    id<MTLDevice> dev,
-    const UnivBufDesc& d,
-    std::uint32_t taps,
-    std::uint32_t H,
-    __strong id<MTLBuffer>& out_s0,
-    __strong id<MTLBuffer>& out_s1) {
+    const std::vector<UnivShardMap>& shards, const UnivAlignedSlabAlloc& slab,
+    id<MTLDevice> dev, const UnivBufDesc& d, std::uint32_t taps, std::uint32_t H,
+    __strong id<MTLBuffer>& out_s0, __strong id<MTLBuffer>& out_s1) {
   const std::size_t side_elems = std::size_t(taps) * std::size_t(H);
   const std::size_t total_bytes = 2u * side_elems * 2u;
+  if (d.shard >= shards.size()) throw std::runtime_error("oxil-metal univ: invalid conv shard");
   const UnivShardMap& sm = shards[d.shard];
-  if (d.off + total_bytes > sm.mmap_len) {
+  const std::size_t file_len = (d.shard < slab.meta.size()) ? slab.meta[d.shard].file_len : sm.mmap_len;
+  if (!sm.mmap_ptr || d.off > file_len || total_bytes > file_len - d.off) {
     throw std::runtime_error("oxil-metal univ: conv base_kernel slice out of bounds");
   }
-  const auto* raw = reinterpret_cast<const std::uint16_t*>(
-      static_cast<const char*>(sm.mmap_ptr) + d.off);
-  std::vector<float> s0(side_elems);
-  std::vector<float> s1(side_elems);
+  const auto* raw = reinterpret_cast<const std::uint16_t*>(static_cast<const char*>(sm.mmap_ptr) + d.off);
+  std::vector<float> s0(side_elems), s1(side_elems);
   auto cvt = [f16 = d.is_f16](std::uint16_t u) -> float {
-    if (!f16) {
-      std::uint32_t bits = std::uint32_t(u) << 16u;
-      float f = 0.0f;
-      std::memcpy(&f, &bits, 4);
-      return f;
-    }
+    if (!f16) { std::uint32_t bits = std::uint32_t(u) << 16u; float f = 0.0f; std::memcpy(&f, &bits, 4); return f; }
     const __fp16 h = *reinterpret_cast<const __fp16*>(&u);
     return static_cast<float>(h);
   };
-  for (std::size_t i = 0u; i < side_elems; ++i) {
-    s0[i] = cvt(raw[i]);
-    s1[i] = cvt(raw[side_elems + i]);
-  }
-  out_s0 = [dev newBufferWithBytes:s0.data()
-                            length:side_elems * sizeof(float)
-                           options:MTLResourceStorageModeShared];
-  out_s1 = [dev newBufferWithBytes:s1.data()
-                            length:side_elems * sizeof(float)
-                           options:MTLResourceStorageModeShared];
+  for (std::size_t i = 0u; i < side_elems; ++i) { s0[i] = cvt(raw[i]); s1[i] = cvt(raw[side_elems + i]); }
+  out_s0 = [dev newBufferWithBytes:s0.data() length:side_elems * sizeof(float) options:MTLResourceStorageModeShared];
+  out_s1 = [dev newBufferWithBytes:s1.data() length:side_elems * sizeof(float) options:MTLResourceStorageModeShared];
   OxilContext::instance().pin_weight_buffer(out_s0);
   OxilContext::instance().pin_weight_buffer(out_s1);
 }
@@ -361,32 +400,31 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     id<MTLDevice> dev = ctx.device();
     auto eng = std::make_unique<UnivEngineImpl>();
 
-    eng->hidden_size = desc.hidden_size;
-    eng->intermediate_size = desc.intermediate_size;
-    eng->vocab_size = desc.vocab_size;
-    eng->num_layers = desc.num_layers;
-    eng->num_heads = desc.num_heads;
-    eng->num_kv_heads = desc.num_kv_heads;
-    eng->head_dim = desc.head_dim;
-    eng->rms_norm_eps = desc.rms_norm_eps;
-    eng->post_norm_eps = desc.post_norm_eps;
-    eng->attn_scale = desc.attn_scale;
-    eng->qk_scale_factor = desc.qk_scale_factor;
-    eng->embed_scale = desc.embed_scale;
-    eng->output_multiplier = desc.output_multiplier;
-    eng->final_logit_softcap = desc.final_logit_softcap;
+    eng->hidden_size = desc.hidden_size; eng->intermediate_size = desc.intermediate_size;
+    eng->vocab_size = desc.vocab_size; eng->num_layers = desc.num_layers;
+    eng->num_heads = desc.num_heads; eng->num_kv_heads = desc.num_kv_heads;
+    eng->head_dim = desc.head_dim; eng->rms_norm_eps = desc.rms_norm_eps;
+    eng->post_norm_eps = desc.post_norm_eps; eng->attn_scale = desc.attn_scale;
+    eng->qk_scale_factor = desc.qk_scale_factor; eng->embed_scale = desc.embed_scale;
+    eng->output_multiplier = desc.output_multiplier; eng->final_logit_softcap = desc.final_logit_softcap;
     eng->norm_embed_weightless = desc.norm_embed_weightless;
     eng->layer_norms_zero_centered = desc.layer_norms_zero_centered;
     eng->final_norm_zero_centered = desc.final_norm_zero_centered;
-    eng->qk_norm_mode = desc.qk_norm_mode;
-    eng->use_gelu_tanh = desc.use_gelu_tanh;
+    eng->qk_norm_mode = desc.qk_norm_mode; eng->use_gelu_tanh = desc.use_gelu_tanh;
     eng->kv_mode = desc.kv_mode;
 
+    const std::vector<std::uint64_t> ref_bytes = compute_shard_ref_bytes(desc);
+    const std::size_t n_shards = desc.shard_paths.size();
+    UnivAlignedSlabAlloc slab;
+    slab.meta.resize(n_shards);
     std::uint64_t total_shard_bytes = 0u;
-    for (const auto& p : desc.shard_paths) {
+    for (std::size_t i = 0u; i < n_shards; ++i) {
+      const auto& p = desc.shard_paths[i];
       struct stat st{};
       if (::stat(std::string(p.data(), p.size()).c_str(), &st) == 0 && st.st_size > 0) {
-        total_shard_bytes += static_cast<std::uint64_t>(st.st_size);
+        slab.meta[i].file_len = static_cast<std::size_t>(st.st_size);
+        slab.meta[i].skip_nocopy = (ref_bytes[i] * 100ULL < std::uint64_t(slab.meta[i].file_len) * 60ULL);
+        total_shard_bytes += slab.meta[i].skip_nocopy ? ref_bytes[i] : std::uint64_t(slab.meta[i].file_len);
       }
     }
     const std::uint64_t avail_ram = OxilContext::avail_ram_bytes();
@@ -395,12 +433,18 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     const bool advise_willneed =
         (ram_cap > (2ULL << 30)) && (total_shard_bytes + (2ULL << 30) <= ram_cap);
 
-    eng->shards.reserve(desc.shard_paths.size());
-    for (const auto& p : desc.shard_paths) {
-      eng->shards.push_back(map_shard(std::string(p.data(), p.size()), dev, advise_willneed));
+    eng->shards.reserve(n_shards);
+    for (std::size_t i = 0u; i < n_shards; ++i) {
+      if (ref_bytes[i] == 0ULL) { eng->shards.push_back(UnivShardMap{}); continue; }
+      const auto& p = desc.shard_paths[i];
+      std::size_t file_len = 0u;
+      eng->shards.push_back(map_shard(
+          std::string(p.data(), p.size()), dev,
+          advise_willneed && !slab.meta[i].skip_nocopy, file_len));
+      slab.meta[i].file_len = file_len;
+      slab.meta[i].skip_nocopy = (file_len > 0u) && (ref_bytes[i] * 100ULL < std::uint64_t(file_len) * 60ULL);
     }
 
-    UnivAlignedSlabAlloc slab;
     // On tight-RAM Macs (e.g. 24 GB M4 Pro loading 17.4 GB Glimmer), keep 8B-aligned safetensors
     // shards zero-copy file-backed mmap instead of copying into dirty anonymous RAM slabs!
     if (!advise_willneed || total_shard_bytes * 5ULL > ram_cap * 4ULL) {
@@ -417,57 +461,38 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       gl.post_attn_norm = map_norm(eng->shards, slab, dev, ld.post_attn_norm, desc.hidden_size);
       gl.pre_ffn_norm = map_norm(eng->shards, slab, dev, ld.pre_ffn_norm, desc.hidden_size);
       gl.post_ffn_norm = map_norm(eng->shards, slab, dev, ld.post_ffn_norm, desc.hidden_size);
-      gl.q_proj = map_linear(eng->shards, slab, dev, ld.q_proj);
-      gl.k_proj = map_linear(eng->shards, slab, dev, ld.k_proj);
-      gl.v_proj = map_linear(eng->shards, slab, dev, ld.v_proj);
-      gl.o_proj = map_linear(eng->shards, slab, dev, ld.o_proj);
+      gl.q_proj = map_linear(eng->shards, slab, dev, ld.q_proj); gl.k_proj = map_linear(eng->shards, slab, dev, ld.k_proj);
+      gl.v_proj = map_linear(eng->shards, slab, dev, ld.v_proj); gl.o_proj = map_linear(eng->shards, slab, dev, ld.o_proj);
       gl.attn_gate_proj = map_linear(eng->shards, slab, dev, ld.attn_gate_proj);
       gl.q_norm = map_norm(eng->shards, slab, dev, ld.q_norm, desc.head_dim);
       gl.k_norm = map_norm(eng->shards, slab, dev, ld.k_norm, desc.head_dim);
       gl.gate_proj = map_linear(eng->shards, slab, dev, ld.gate_proj);
       gl.up_proj = map_linear(eng->shards, slab, dev, ld.up_proj);
       gl.down_proj = map_linear(eng->shards, slab, dev, ld.down_proj);
-      gl.rope_theta = ld.rope_theta;
-      gl.sliding_window = ld.sliding_window;
-      gl.is_sliding = ld.is_sliding;
-      gl.has_rope = ld.has_rope;
+      gl.rope_theta = ld.rope_theta; gl.sliding_window = ld.sliding_window;
+      gl.is_sliding = ld.is_sliding; gl.has_rope = ld.has_rope;
       if (gl.is_sliding) eng->has_sliding_layers = true;
       eng->layers.push_back(gl);
     }
 
     if (desc.dflash.enabled) {
-      auto& df = eng->dflash;
-      const auto& d = desc.dflash;
-      df.enabled = true;
-      df.num_layers = d.num_layers;
-      df.n_q = d.n_q;
-      df.n_kv = d.n_kv;
-      df.head_dim = d.head_dim;
-      df.hidden_size = d.hidden_size;
-      df.inter_size = d.inter_size;
-      df.block_size = d.block_size;
-      df.mask_token_id = d.mask_token_id;
-      df.max_ctx = d.max_ctx;
-      df.conv_taps = d.conv_taps;
-      df.conv_group_size = d.conv_group_size;
-      df.rope_theta = d.rope_theta;
-      df.rms_eps = d.rms_eps;
+      auto& df = eng->dflash; const auto& d = desc.dflash;
+      df.enabled = true; df.num_layers = d.num_layers; df.n_q = d.n_q; df.n_kv = d.n_kv;
+      df.head_dim = d.head_dim; df.hidden_size = d.hidden_size; df.inter_size = d.inter_size;
+      df.block_size = d.block_size; df.mask_token_id = d.mask_token_id; df.max_ctx = d.max_ctx;
+      df.conv_taps = d.conv_taps; df.conv_group_size = d.conv_group_size;
+      df.rope_theta = d.rope_theta; df.rms_eps = d.rms_eps;
       df.target_layer_ids.assign(d.target_layer_ids.begin(), d.target_layer_ids.end());
       df.fc = map_linear(eng->shards, slab, dev, d.fc);
       df.hidden_norm = map_norm(eng->shards, slab, dev, d.hidden_norm, d.hidden_size);
       df.final_norm = map_norm(eng->shards, slab, dev, d.final_norm, d.hidden_size);
       if (d.selector_hidden_proj.present && d.selector_pred_cb.present &&
           d.selector_succ_cb.present && d.selector_rank > 0u && d.selector_top_k == 16u) {
-        df.has_selector = true;
-        df.selector_rank = d.selector_rank;
-        df.selector_top_k = d.selector_top_k;
+        df.has_selector = true; df.selector_rank = d.selector_rank; df.selector_top_k = d.selector_top_k;
         df.selector_hidden_proj = map_linear(eng->shards, slab, dev, d.selector_hidden_proj);
-        const std::uint64_t cb_bytes =
-            std::uint64_t(eng->vocab_size) * std::uint64_t(d.selector_rank) * 2ULL;
-        df.selector_pred_cb =
-            slice_shard(eng->shards, slab, dev, d.selector_pred_cb.shard, d.selector_pred_cb.off, cb_bytes);
-        df.selector_succ_cb =
-            slice_shard(eng->shards, slab, dev, d.selector_succ_cb.shard, d.selector_succ_cb.off, cb_bytes);
+        const std::uint64_t cb_b = std::uint64_t(eng->vocab_size) * std::uint64_t(d.selector_rank) * 2ULL;
+        df.selector_pred_cb = slice_shard(eng->shards, slab, dev, d.selector_pred_cb.shard, d.selector_pred_cb.off, cb_b);
+        df.selector_succ_cb = slice_shard(eng->shards, slab, dev, d.selector_succ_cb.shard, d.selector_succ_cb.off, cb_b);
         df.selector_cb_is_f16 = d.selector_pred_cb.is_f16;
       }
       df.layers.reserve(d.layers.size());
@@ -475,10 +500,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
         UnivDfGpuLayer gl;
         gl.input_norm = map_norm(eng->shards, slab, dev, l.input_norm, d.hidden_size);
         gl.post_attn_norm = map_norm(eng->shards, slab, dev, l.post_attn_norm, d.hidden_size);
-        gl.q_proj = map_linear(eng->shards, slab, dev, l.q_proj);
-        gl.k_proj = map_linear(eng->shards, slab, dev, l.k_proj);
-        gl.v_proj = map_linear(eng->shards, slab, dev, l.v_proj);
-        gl.o_proj = map_linear(eng->shards, slab, dev, l.o_proj);
+        gl.q_proj = map_linear(eng->shards, slab, dev, l.q_proj); gl.k_proj = map_linear(eng->shards, slab, dev, l.k_proj);
+        gl.v_proj = map_linear(eng->shards, slab, dev, l.v_proj); gl.o_proj = map_linear(eng->shards, slab, dev, l.o_proj);
         gl.q_norm = map_norm(eng->shards, slab, dev, l.q_norm, d.head_dim);
         gl.k_norm = map_norm(eng->shards, slab, dev, l.k_norm, d.head_dim);
         gl.gate_proj = map_linear(eng->shards, slab, dev, l.gate_proj);
@@ -486,16 +509,12 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
         gl.down_proj = map_linear(eng->shards, slab, dev, l.down_proj);
         if (l.attn_conv_base.present && l.attn_conv_proj.present) {
           gl.has_attn_conv = true;
-          unpack_conv_base_to_f32(
-              eng->shards, dev, l.attn_conv_base, d.conv_taps, d.hidden_size,
-              gl.attn_conv_base_s0, gl.attn_conv_base_s1);
+          unpack_conv_base_to_f32(eng->shards, slab, dev, l.attn_conv_base, d.conv_taps, d.hidden_size, gl.attn_conv_base_s0, gl.attn_conv_base_s1);
           gl.attn_conv_proj = map_linear(eng->shards, slab, dev, l.attn_conv_proj);
         }
         if (l.mlp_conv_base.present && l.mlp_conv_proj.present) {
           gl.has_mlp_conv = true;
-          unpack_conv_base_to_f32(
-              eng->shards, dev, l.mlp_conv_base, d.conv_taps, d.hidden_size,
-              gl.mlp_conv_base_s0, gl.mlp_conv_base_s1);
+          unpack_conv_base_to_f32(eng->shards, slab, dev, l.mlp_conv_base, d.conv_taps, d.hidden_size, gl.mlp_conv_base_s0, gl.mlp_conv_base_s1);
           gl.mlp_conv_proj = map_linear(eng->shards, slab, dev, l.mlp_conv_proj);
         }
         df.layers.push_back(gl);
@@ -506,14 +525,11 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     // aligned slabs (zero active NoCopy windows -> drops duplicate clean page-cache pressure!).
     for (auto& sh : eng->shards) {
       bool any_win = false;
-      for (id<MTLBuffer> wb : sh.windows) {
-        if (wb != nil) { any_win = true; break; }
-      }
+      for (id<MTLBuffer> wb : sh.windows) { if (wb != nil) { any_win = true; break; } }
       if (!any_win && sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
+        ::madvise(sh.mmap_ptr, sh.mmap_len, MADV_DONTNEED);
         ::munmap(sh.mmap_ptr, sh.mmap_len);
-        sh.mmap_ptr = nullptr;
-        sh.mmap_len = 0u;
-        sh.windows.clear();
+        sh.mmap_ptr = nullptr; sh.mmap_len = 0u; sh.windows.clear();
       }
     }
 
@@ -566,26 +582,19 @@ void oxil_metal_univ_destroy(std::uint64_t handle) {
 }
 
 void oxil_metal_univ_reset(std::uint64_t handle) {
-  auto& eng = require_univ_engine(handle);
-  std::lock_guard<std::mutex> lk(eng.mu);
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
   eng.reset_slot_locked(eng.active_slot(), false);
 }
-
 void oxil_metal_univ_truncate(std::uint64_t handle, std::uint32_t keep_pos) {
-  auto& eng = require_univ_engine(handle);
-  std::lock_guard<std::mutex> lk(eng.mu);
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
   eng.truncate_slot_locked(eng.active_slot(), keep_pos);
 }
-
 std::uint32_t oxil_metal_univ_kv_pos(std::uint64_t handle) {
-  auto& eng = require_univ_engine(handle);
-  std::lock_guard<std::mutex> lk(eng.mu);
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
   return eng.active_slot().kv_pos;
 }
-
 std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle) {
-  auto& eng = require_univ_engine(handle);
-  std::lock_guard<std::mutex> lk(eng.mu);
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
   return eng.total_kv_bytes_locked();
 }
 
@@ -645,20 +654,16 @@ bool oxil_metal_univ_selftest() {
     struct { std::uint32_t M, H; float eps; std::uint32_t zc, wl, f16, hr, sn, ep, p0, p1, p2; } rp{
         1u, H, 1e-5f, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     stream.set_pipeline(pso_rms);
-    stream.set_buffer(OxilArena::wrap(bx, 0, H * 2u), 0);
-    stream.set_buffer(OxilArena::wrap(bw, 0, H * 2u), 1);
-    stream.set_buffer(OxilArena::wrap(bx, 0, H * 2u), 2);
-    stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 3);
-    stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 4);
-    stream.set_buffer(OxilArena::wrap(bf32, 0, H * 4u), 5);
+    stream.set_buffer(OxilArena::wrap(bx, 0, H * 2u), 0); stream.set_buffer(OxilArena::wrap(bw, 0, H * 2u), 1);
+    stream.set_buffer(OxilArena::wrap(bx, 0, H * 2u), 2); stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 3);
+    stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 4); stream.set_buffer(OxilArena::wrap(bf32, 0, H * 4u), 5);
     stream.set_bytes(&rp, sizeof(rp), 6);
     stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     stream.barrier();
 
     struct { std::uint32_t count; float mult, softcap; std::uint32_t pad0; } lp{H, 2.0f, 20.0f, 0u};
     stream.set_pipeline(pso_softcap);
-    stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 0);
-    stream.set_buffer(OxilArena::wrap(bf32, 0, H * 4u), 1);
+    stream.set_buffer(OxilArena::wrap(by, 0, H * 2u), 0); stream.set_buffer(OxilArena::wrap(bf32, 0, H * 4u), 1);
     stream.set_bytes(&lp, sizeof(lp), 2);
     stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     stream.commit_and_wait();
@@ -666,23 +671,16 @@ bool oxil_metal_univ_selftest() {
     const float* out = static_cast<const float*>(bf32.contents);
     const float expected = 20.0f * std::tanh(3.0f / 20.0f);
     for (std::uint32_t i = 0u; i < H; ++i) {
-      const float exp_i = (i % 2u == 0u) ? expected : -expected;
-      if (std::fabs(out[i] - exp_i) > 0.02f) return false;
+      if (std::fabs(out[i] - ((i % 2u == 0u) ? expected : -expected)) > 0.02f) return false;
     }
 
     // Verify GQA+M `univ_flash_attn_mma` matches `univ_flash_attn_split` on BF16 + TQ4 (causal + Split-K)!
-    id<MTLComputePipelineState> pso_as =
-        ctx.get_pipeline("univ_selftest_attns_v2", attn_src.c_str(), "univ_flash_attn_split", lv);
-    id<MTLComputePipelineState> pso_ag =
-        ctx.get_pipeline("univ_selftest_attngqa_v5", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
-    id<MTLComputePipelineState> pso_am =
-        ctx.get_pipeline("univ_selftest_attnmma_v3", attn_src.c_str(), "univ_flash_attn_mma", lv);
-    id<MTLComputePipelineState> pso_apf =
-        ctx.get_pipeline("univ_selftest_attnpf_v3", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
-    id<MTLComputePipelineState> pso_apf32 =
-        ctx.get_pipeline("univ_selftest_attnpf32_v1", attn_src.c_str(), "univ_flash_attn_prefill_bq32", lv);
-    id<MTLComputePipelineState> pso_ar =
-        ctx.get_pipeline("univ_selftest_attnr_v2", attn_src.c_str(), "univ_flash_attn_reduce", lv);
+    auto pso_as = ctx.get_pipeline("univ_selftest_attns_v2", attn_src.c_str(), "univ_flash_attn_split", lv);
+    auto pso_ag = ctx.get_pipeline("univ_selftest_attngqa_v5", attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
+    auto pso_am = ctx.get_pipeline("univ_selftest_attnmma_v3", attn_src.c_str(), "univ_flash_attn_mma", lv);
+    auto pso_apf = ctx.get_pipeline("univ_selftest_attnpf_v3", attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
+    auto pso_apf32 = ctx.get_pipeline("univ_selftest_attnpf32_v1", attn_src.c_str(), "univ_flash_attn_prefill_bq32", lv);
+    auto pso_ar = ctx.get_pipeline("univ_selftest_attnr_v2", attn_src.c_str(), "univ_flash_attn_reduce", lv);
     constexpr std::uint32_t aM = 8u, aNQ = 16u, aNKV = 2u, aD = 128u, aCap = 144u, aPos = 128u, aSp = 2u;
     std::vector<std::uint16_t> q_h(aM * aNQ * aD);
     std::vector<std::uint16_t> k_h(aNKV * aCap * aD), v_h(aNKV * aCap * aD);
@@ -741,27 +739,17 @@ bool oxil_metal_univ_selftest() {
         id<MTLBuffer> use_k = (mode == 0u) ? bk : bk_tq;
         id<MTLBuffer> use_v = (mode == 0u) ? bv : bv_tq;
         auto run_attn = [&](id<MTLComputePipelineState> pso, MTLSize grid, id<MTLBuffer> dst, std::uint32_t tgsz = 128u) {
-          OxilCommandStream st(false, false);
-          st.begin();
-          st.set_pipeline(pso);
-          st.set_buffer(OxilArena::wrap(bq, 0, bq.length), 0);
-          st.set_buffer(OxilArena::wrap(use_k, 0, use_k.length), 1);
-          st.set_buffer(OxilArena::wrap(use_v, 0, use_v.length), 2);
-          st.set_buffer(OxilArena::wrap(dst, 0, dst.length), 3);
-          st.set_buffer(OxilArena::wrap(bpo, 0, bpo.length), 4);
-          st.set_buffer(OxilArena::wrap(bpm, 0, bpm.length), 5);
-          st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 6);
-          st.set_bytes(&ap, sizeof(ap), 7);
+          OxilCommandStream st(false, false); st.begin(); st.set_pipeline(pso);
+          st.set_buffer(OxilArena::wrap(bq, 0, bq.length), 0); st.set_buffer(OxilArena::wrap(use_k, 0, use_k.length), 1);
+          st.set_buffer(OxilArena::wrap(use_v, 0, use_v.length), 2); st.set_buffer(OxilArena::wrap(dst, 0, dst.length), 3);
+          st.set_buffer(OxilArena::wrap(bpo, 0, bpo.length), 4); st.set_buffer(OxilArena::wrap(bpm, 0, bpm.length), 5);
+          st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 6); st.set_bytes(&ap, sizeof(ap), 7);
           st.dispatch(grid, MTLSizeMake(tgsz, 1, 1));
           if (sp > 1u) {
-            st.barrier();
-            st.set_pipeline(pso_ar);
-            st.set_buffer(OxilArena::wrap(bpo, 0, bpo.length), 0);
-            st.set_buffer(OxilArena::wrap(bpm, 0, bpm.length), 1);
-            st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 2);
-            st.set_buffer(OxilArena::wrap(dst, 0, dst.length), 3);
-            st.set_bytes(&ap, sizeof(ap), 4);
-            st.dispatch(MTLSizeMake(1, aNQ, aM), MTLSizeMake(128, 1, 1));
+            st.barrier(); st.set_pipeline(pso_ar);
+            st.set_buffer(OxilArena::wrap(bpo, 0, bpo.length), 0); st.set_buffer(OxilArena::wrap(bpm, 0, bpm.length), 1);
+            st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 2); st.set_buffer(OxilArena::wrap(dst, 0, dst.length), 3);
+            st.set_bytes(&ap, sizeof(ap), 4); st.dispatch(MTLSizeMake(1, aNQ, aM), MTLSizeMake(128, 1, 1));
           }
           st.commit_and_wait();
         };

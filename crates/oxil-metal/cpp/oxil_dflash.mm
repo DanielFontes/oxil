@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace oxil::metal {
 
@@ -174,25 +175,28 @@ void encode_linear_reused(
   }
 }
 
-void pin_raw_buf(std::uint64_t raw) {
-  if (raw != 0) OxilContext::instance().pin_weight_buffer((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
+void collect_raw_buf(
+    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, std::uint64_t raw) {
+  if (raw != 0ULL && seen.insert(raw).second) dst.push_back(raw);
 }
-
-void pin_linear(const DFlashLinearDesc& lin) {
-  pin_raw_buf(lin.w_buf);
-  if (lin.kind == 1u && lin.bits > 0u) { pin_raw_buf(lin.s_buf); pin_raw_buf(lin.b_buf); }
+void collect_linear(
+    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, const DFlashLinearDesc& lin) {
+  collect_raw_buf(dst, seen, lin.w_buf);
+  if (lin.kind == 1u && lin.bits > 0u) { collect_raw_buf(dst, seen, lin.s_buf); collect_raw_buf(dst, seen, lin.b_buf); }
   else if (lin.kind >= 2u) {
-    pin_raw_buf(lin.rscale_buf); pin_raw_buf(lin.isign_buf); pin_raw_buf(lin.osign_buf);
-    pin_raw_buf(lin.expert_codes_buf); pin_raw_buf(lin.word_offsets_buf);
+    collect_raw_buf(dst, seen, lin.rscale_buf); collect_raw_buf(dst, seen, lin.isign_buf);
+    collect_raw_buf(dst, seen, lin.osign_buf); collect_raw_buf(dst, seen, lin.expert_codes_buf);
+    collect_raw_buf(dst, seen, lin.word_offsets_buf);
   }
 }
-
-void pin_conv(const DFlashConvDesc& conv) {
+void collect_conv(
+    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, const DFlashConvDesc& conv) {
   if (!conv.present) return;
-  pin_raw_buf(conv.base_s0_buf); pin_raw_buf(conv.base_s1_buf); pin_linear(conv.kernel_proj);
+  collect_raw_buf(dst, seen, conv.base_s0_buf); collect_raw_buf(dst, seen, conv.base_s1_buf);
+  collect_linear(dst, seen, conv.kernel_proj);
 }
 
-// Persistent reusable arena + Metal 3/4 streams + transient residency set (zero per-step alloc!).
+// Persistent reusable arena + Metal 3/4 streams + self-contained transient residency set (zero per-step alloc!).
 struct DFlashRuntime {
   std::mutex mu;
   std::unique_ptr<OxilArena> arena;
@@ -203,6 +207,7 @@ struct DFlashRuntime {
   std::uint64_t pinned_norm = 0;
   std::uint64_t pinned_epoch = 0;
   std::uint64_t pinned_ctx_buf = 0;
+  std::vector<std::uint64_t> dflash_weight_bufs;
   OxilTransientResidency transient_res;
 
   OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need) {
@@ -225,8 +230,8 @@ struct DFlashRuntime {
 
   OxilCommandStream& ensure_stream(bool prefer_metal4) {
     auto& ctx = OxilContext::instance();
-    if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
-      if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true);
+    if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
+      if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true, false);
       return *stream_m4;
     }
     if (!stream_m3) stream_m3 = std::make_unique<OxilCommandStream>(false);
@@ -235,21 +240,30 @@ struct DFlashRuntime {
 
   void ensure_plan_pinned(const DFlashPlanDesc& plan) {
     const std::uint64_t cur_epoch = OxilContext::instance().weight_residency_epoch();
-    if (pinned_epoch == cur_epoch && pinned_embed == plan.embed_tokens.w_buf &&
+    if (pinned_epoch == cur_epoch && !dflash_weight_bufs.empty() &&
+        pinned_embed == plan.embed_tokens.w_buf &&
         pinned_lm == plan.lm_head.w_buf && pinned_norm == plan.norm_buf) {
       return;
     }
-    pin_linear(plan.embed_tokens); pin_linear(plan.lm_head); pin_linear(plan.fc);
-    pin_raw_buf(plan.hidden_norm_buf); pin_raw_buf(plan.norm_buf);
-    pin_linear(plan.sel_hidden_proj); pin_raw_buf(plan.sel_pred_cb_buf); pin_raw_buf(plan.sel_succ_cb_buf);
+    dflash_weight_bufs.clear();
+    std::unordered_set<std::uint64_t> seen;
+    seen.reserve(plan.layers.size() * 24u + 32u);
+    collect_linear(dflash_weight_bufs, seen, plan.embed_tokens);
+    collect_linear(dflash_weight_bufs, seen, plan.lm_head);
+    collect_linear(dflash_weight_bufs, seen, plan.fc);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.hidden_norm_buf);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.norm_buf);
+    collect_linear(dflash_weight_bufs, seen, plan.sel_hidden_proj);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_pred_cb_buf);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_succ_cb_buf);
     for (const auto& layer : plan.layers) {
-      pin_raw_buf(layer.input_ln_buf); pin_raw_buf(layer.post_attn_ln_buf);
-      pin_raw_buf(layer.q_norm_buf); pin_raw_buf(layer.k_norm_buf);
-      pin_conv(layer.attn_conv); pin_conv(layer.mlp_conv);
-      pin_linear(layer.qkv_proj); pin_linear(layer.kv_proj); pin_linear(layer.o_proj);
-      pin_linear(layer.gate_up_proj); pin_linear(layer.down_proj);
+      collect_raw_buf(dflash_weight_bufs, seen, layer.input_ln_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.post_attn_ln_buf);
+      collect_raw_buf(dflash_weight_bufs, seen, layer.q_norm_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.k_norm_buf);
+      collect_conv(dflash_weight_bufs, seen, layer.attn_conv); collect_conv(dflash_weight_bufs, seen, layer.mlp_conv);
+      collect_linear(dflash_weight_bufs, seen, layer.qkv_proj); collect_linear(dflash_weight_bufs, seen, layer.kv_proj);
+      collect_linear(dflash_weight_bufs, seen, layer.o_proj); collect_linear(dflash_weight_bufs, seen, layer.gate_up_proj);
+      collect_linear(dflash_weight_bufs, seen, layer.down_proj);
     }
-    OxilContext::instance().commit_weight_residency();
     pinned_embed = plan.embed_tokens.w_buf;
     pinned_lm = plan.lm_head.w_buf;
     pinned_norm = plan.norm_buf;
@@ -264,7 +278,7 @@ struct DFlashRuntime {
     if (!stream.using_metal4()) return;
     std::vector<id<MTLBuffer>> stable;
     std::vector<id<MTLBuffer>> step;
-    stable.reserve(ring_k_bufs.size() + ring_v_bufs.size() + 4u);
+    stable.reserve(dflash_weight_bufs.size() + ring_k_bufs.size() + ring_v_bufs.size() + 6u);
     auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
       if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
     };
@@ -273,6 +287,7 @@ struct DFlashRuntime {
       if (arena->shared_buf()) stable.push_back(arena->shared_buf());
     }
     stream.collect_internal_buffers(stable);
+    for (std::uint64_t raw : dflash_weight_bufs) push_raw(stable, raw);
     for (std::uint64_t raw : ring_k_bufs) push_raw(stable, raw);
     for (std::uint64_t raw : ring_v_bufs) push_raw(stable, raw);
     push_raw(stable, pinned_ctx_buf);
@@ -751,7 +766,10 @@ void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_e
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.pinned_ctx_buf = 0ULL;
     rt.transient_res.clear();
-    if (reset_pinned_epoch) rt.pinned_epoch = 0;
+    if (reset_pinned_epoch) {
+      rt.pinned_epoch = 0;
+      rt.dflash_weight_bufs.clear();
+    }
     if (fn) fn();
   }
 }

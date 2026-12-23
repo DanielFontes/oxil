@@ -21,6 +21,10 @@ use crate::types::EngineError;
 pub(crate) const HOT_SESSION_HEADROOM: usize = 2_048;
 /// Cap on per-turn output pre-reservation (`max_tokens` can be 131K in `OpenCode`; buffers auto-grow).
 pub(crate) const PRE_RESERVE_OUTPUT_CAP: usize = 4_096;
+/// Minimum reply token delta required to capture a separate post-reply checkpoint under a tight
+/// pool budget (prevents short replies from pushing earlier prompt recovery checkpoints out of
+/// `max_checkpoints` and retaining an extra ~72 MiB unshared snapshot on the next turn).
+const MIN_REPLY_CHECKPOINT_DELTA: usize = 512;
 
 pub(crate) struct HotCheckpoint {
     pub(crate) token_len: usize,
@@ -389,7 +393,12 @@ pub(crate) fn save_hot_session(
         dflash_snap,
         max_checkpoints,
     );
-    if !rewind_to_prefill && final_tokens.len() > prefill_len {
+    if should_capture_reply_checkpoint(
+        rewind_to_prefill,
+        final_tokens.len(),
+        prefill_len,
+        hot_pool.is_tight_budget(),
+    ) {
         let end_snap = cache.snapshot_hot();
         let end_mtp = mtp_state.as_ref().map(HotMtpState::snapshot);
         let end_dflash = dflash_ring.as_ref().map(DFlashKvRing::snapshot);
@@ -410,6 +419,18 @@ pub(crate) fn save_hot_session(
         checkpoints,
     });
     Ok(())
+}
+
+const fn should_capture_reply_checkpoint(
+    rewind_to_prefill: bool,
+    final_len: usize,
+    prefill_len: usize,
+    tight_pool: bool,
+) -> bool {
+    if rewind_to_prefill || final_len <= prefill_len {
+        return false;
+    }
+    !tight_pool || final_len.saturating_sub(prefill_len) >= MIN_REPLY_CHECKPOINT_DELTA
 }
 
 fn planned_ssd_prefix_tokens(store: &HypicStore, model_id: &str, chunks: &[&[TokenId]]) -> usize {
@@ -475,4 +496,36 @@ pub(crate) fn finish_hot_delta(
         diverged_at,
         prior_checkpoints: hot.checkpoints,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_REPLY_CHECKPOINT_DELTA, should_capture_reply_checkpoint};
+
+    #[test]
+    fn reply_capture_guard_skips_short_reply_under_tight_budget() {
+        assert!(!should_capture_reply_checkpoint(
+            true, 25_000, 24_747, false
+        ));
+        assert!(!should_capture_reply_checkpoint(
+            false, 24_747, 24_747, false
+        ));
+        // Short reply (< 512 tokens) under tight pool budget is skipped to protect earlier recovery checkpoints.
+        assert!(!should_capture_reply_checkpoint(
+            false,
+            24_747 + MIN_REPLY_CHECKPOINT_DELTA - 1,
+            24_747,
+            true
+        ));
+        // Long reply (>= 512 tokens) or generous pool budget still captures post-reply checkpoint.
+        assert!(should_capture_reply_checkpoint(
+            false,
+            24_747 + MIN_REPLY_CHECKPOINT_DELTA,
+            24_747,
+            true
+        ));
+        assert!(should_capture_reply_checkpoint(
+            false, 24_800, 24_747, false
+        ));
+    }
 }

@@ -258,7 +258,7 @@ kernel void oxil_qgemm_q4_yt_m16_n64(
       simdgroup_multiply_accumulate(acc10, wm1, xm0, acc10);
       simdgroup_multiply_accumulate(acc11, wm1, xm1, acc11);
     }
-    if (k_base + 64u < p.K) simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 

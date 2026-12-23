@@ -6,7 +6,9 @@ fn main() {
         "src/ffi_m5.rs",
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
+        "src/ffi_sampling.rs",
         "cpp/oxil_types.hpp",
+        "cpp/oxil_residency_heartbeat.hpp",
         "cpp/oxil_context.hpp",
         "cpp/oxil_context.mm",
         "cpp/oxil_encoder.hpp",
@@ -112,6 +114,9 @@ fn main() {
         "cpp/oxil_cohere_asr.hpp",
         "cpp/oxil_cohere_asr.mm",
         "cpp/shaders/cohere_asr.hpp",
+        "cpp/oxil_gpu_sampling.hpp",
+        "cpp/oxil_gpu_sampling.mm",
+        "cpp/shaders/gpu_sampling.hpp",
     ];
     for file in watched {
         println!("cargo:rerun-if-changed={file}");
@@ -122,6 +127,7 @@ fn main() {
         "src/ffi_m5.rs",
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
+        "src/ffi_sampling.rs",
     ])
     .file("cpp/oxil_context.mm")
     .file("cpp/oxil_encoder.mm")
@@ -163,6 +169,7 @@ fn main() {
     .file("cpp/oxil_univ_slots.mm")
     .file("cpp/oxil_univ_batch.mm")
     .file("cpp/oxil_cohere_asr.mm")
+    .file("cpp/oxil_gpu_sampling.mm")
     .include("cpp")
     .flag("-fobjc-arc")
     .flag_if_supported("-std=c++20")

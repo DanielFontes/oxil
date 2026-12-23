@@ -53,23 +53,42 @@ const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// 34+ GB 6-bit model never thrashes HYPIC/checkpoints on every turn when weights exceed `85% ws`.
 const RESIDENCY_MIN_CACHE_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Pure effective Soft ceiling calculation clamping BOTH `guard_soft` and `residency_soft` to at
+/// least `base_floor = min(base_gpu_bytes + 2 GiB, hard_ceiling)` so `--memory-ceiling-gib 40` on
+/// a `34+ GiB` model preserves >= 2 GiB cache headroom instead of reclaiming on every turn.
+#[must_use]
+fn compute_effective_soft_ceiling_bytes(
+    ceiling_bytes: u64,
+    guard_soft: u64,
+    base_gpu_bytes: u64,
+    ws_bytes: u64,
+) -> u64 {
+    if ceiling_bytes == 0 {
+        return u64::MAX;
+    }
+    let hard_ceiling =
+        u64::try_from((u128::from(ceiling_bytes) * 95) / 100).unwrap_or(ceiling_bytes);
+    let base_floor = base_gpu_bytes
+        .saturating_add(RESIDENCY_MIN_CACHE_HEADROOM_BYTES)
+        .min(hard_ceiling);
+    let eff_guard_soft = guard_soft.max(base_floor);
+    if ws_bytes >= RESIDENCY_SOFT_MIN_WS_BYTES {
+        let residency_soft = (ws_bytes / 100).saturating_mul(85);
+        eff_guard_soft.min(residency_soft.max(base_floor))
+    } else {
+        eff_guard_soft
+    }
+}
+
 /// Returns the effective Soft memory ceiling in bytes (`u64::MAX` when memory guard is disabled).
 #[must_use]
 pub(crate) fn effective_soft_ceiling_bytes(rt: &WorkerRuntime) -> u64 {
-    if rt.memory_guard.ceiling().as_bytes() == 0 {
-        return u64::MAX;
-    }
-    let guard_soft = rt.memory_guard.soft_ceiling_bytes();
-    let ws = rt.backend.recommended_working_set_bytes().as_bytes();
-    if ws >= RESIDENCY_SOFT_MIN_WS_BYTES {
-        let residency_soft = (ws / 100).saturating_mul(85);
-        let base_floor = rt
-            .base_gpu_bytes
-            .saturating_add(RESIDENCY_MIN_CACHE_HEADROOM_BYTES);
-        guard_soft.min(residency_soft.max(base_floor))
-    } else {
-        guard_soft
-    }
+    compute_effective_soft_ceiling_bytes(
+        rt.memory_guard.ceiling().as_bytes(),
+        rt.memory_guard.soft_ceiling_bytes(),
+        rt.base_gpu_bytes,
+        rt.backend.recommended_working_set_bytes().as_bytes(),
+    )
 }
 
 pub(crate) fn evaluate_reclaim_pressure(
@@ -82,11 +101,20 @@ pub(crate) fn evaluate_reclaim_pressure(
         return MemoryPressureLevel::Ok;
     }
     let base = eval_with_headroom(rt, gpu, phys, headroom_bytes);
-    if base != MemoryPressureLevel::Ok {
-        return base;
+    if base == MemoryPressureLevel::Hard {
+        return MemoryPressureLevel::Hard;
     }
     let eff_soft = effective_soft_ceiling_bytes(rt);
-    if gpu.as_bytes().saturating_add(headroom_bytes) > eff_soft {
+    let projected = gpu
+        .as_bytes()
+        .max(phys.as_bytes())
+        .saturating_add(headroom_bytes);
+    if projected > eff_soft {
+        return MemoryPressureLevel::Soft;
+    }
+    // Preserve macOS kernel VM warning escalation (`level >= 2`) without false-triggering Soft
+    // inside the clamped `[guard_soft .. base_floor]` cache headroom band on 34+ GiB models.
+    if base == MemoryPressureLevel::Soft && crate::memory::macos_vm_pressure_level() >= 2 {
         return MemoryPressureLevel::Soft;
     }
     MemoryPressureLevel::Ok
@@ -139,9 +167,12 @@ fn finish_reclaim(rt: &WorkerRuntime, hard: bool, mut stats: ReclaimStats) -> Re
 /// 1. Evict RAM-resident `HYPIC` chunks (`preserve SSD matcher` when tiered).
 /// 2. Clear cached `ViT` visual spans (`MediaCache`) when `!preserve_vision`.
 /// 3. Evict lazily loaded `Qwen4VisionTower` (`~893 MB`) when `!preserve_vision` and not `Eager`.
-/// 4. Trim unshared rewind checkpoints (`~72 MiB` each) while keeping `HotLive` intact.
-/// 5. Evict older LRU `HotSession` slots while preserving the MRU active conversation.
-/// 6. (`hard` only) Last-resort eviction of the final MRU slot if projected usage is still `Hard`.
+/// 4. Evict idle LRU `HotSession` slots (and older intermediate checkpoints) BEFORE trimming
+///    MRU checkpoints while protecting the active MRU conversation.
+/// 5. Trim excess checkpoints while preserving the active MRU slot's latest rewind checkpoint
+///    (`c.token_len < live_len`) under `Soft` pressure.
+/// 6. (`hard` only) Drop MRU's protected rewind checkpoint first, then last-resort eviction of
+///    the final MRU slot if projected usage is still `Hard`.
 pub(crate) fn reclaim_memory(
     rt: &mut WorkerRuntime,
     hard: bool,
@@ -155,20 +186,19 @@ pub(crate) fn reclaim_memory(
     };
 
     // Steps 0 & 1 always run non-destructively under kernel Warn/Critical; for destructive
-    // Steps 2..5 (VisionTower / HotRewind / HotSession), stop as soon as OXIL's own footprint
-    // drops below its soft watermark so macOS Yellow hysteresis never wipes caches twice per turn.
+    // Steps 2..5 (VisionTower / HotSession / HotRewind), stop as soon as OXIL's own footprint
+    // drops below its effective soft watermark so macOS Yellow hysteresis never wipes caches twice.
     let is_footprint_ok = |rt: &WorkerRuntime| {
         let (gpu, phys) = measure_and_publish(rt);
-        let projected = ByteBudget(
-            gpu.as_bytes()
-                .max(phys.as_bytes())
-                .saturating_add(headroom_bytes),
-        );
+        let projected = gpu
+            .as_bytes()
+            .max(phys.as_bytes())
+            .saturating_add(headroom_bytes);
         let eff_soft = effective_soft_ceiling_bytes(rt);
         rt.memory_guard
-            .evaluate_footprint_only(projected, projected)
-            == MemoryPressureLevel::Ok
-            && gpu.as_bytes().saturating_add(headroom_bytes) <= eff_soft
+            .evaluate_footprint_only(ByteBudget(projected), ByteBudget(projected))
+            != MemoryPressureLevel::Hard
+            && projected <= eff_soft
     };
 
     // Step 0: drain completed SSD handles, release transient Metal 4 residency sets so evicted or
@@ -217,25 +247,33 @@ pub(crate) fn reclaim_memory(
         }
     }
 
-    // Step 4: drop older unshared rewind checkpoints while keeping every HotLive slot alive.
-    stats.checkpoints_trimmed = rt.hot_pool.trim_checkpoints_all();
-    if stats.checkpoints_trimmed > 0 {
+    // Step 4: evict idle LRU hot sessions BEFORE trimming MRU rewind checkpoints.
+    while rt.hot_pool.slot_count_live() > 1 {
+        let (evicted, trimmed) = rt.hot_pool.evict_cheaper_idle_or_trim(false);
+        if evicted == 0 && trimmed == 0 {
+            break;
+        }
+        stats.lru_slots_evicted += evicted;
+        stats.checkpoints_trimmed += trimmed;
         rt.backend.clear_cache();
         if is_footprint_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
 
-    // Step 5: evict idle LRU hot sessions while protecting the active MRU conversation.
-    stats.lru_slots_evicted = rt.hot_pool.evict_lru_keeping_mru();
-    if stats.lru_slots_evicted > 0 {
+    // Step 5: trim excess checkpoints while preserving the active MRU slot's latest rewind
+    // checkpoint (`c.token_len < live_len`) unless at `Hard` / `Critical` pressure.
+    let soft_trimmed = rt.hot_pool.trim_checkpoints(false);
+    stats.checkpoints_trimmed += soft_trimmed;
+    if soft_trimmed > 0 {
         rt.backend.clear_cache();
         if is_footprint_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
 
-    // Step 6: Hard-only last resort — drop the final hot slot if projected usage is still >= Hard.
+    // Step 6: Hard-only last resort — drop MRU's protected rewind checkpoint first, then evict
+    // the final hot slot if projected usage is still >= Hard.
     let (gpu, phys) = measure_and_publish(rt);
     if hard && eval_with_headroom(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Hard {
         if !preserve_vision
@@ -245,6 +283,15 @@ pub(crate) fn reclaim_memory(
             rt.vision_resident.store(false, Ordering::Release);
             rt.text_turns_since_vision = 0;
             stats.vision_evicted = true;
+            let (gpu2, phys2) = measure_and_publish(rt);
+            if eval_with_headroom(rt, gpu2, phys2, headroom_bytes) != MemoryPressureLevel::Hard {
+                return finish_reclaim(rt, hard, stats);
+            }
+        }
+        let hard_trimmed = rt.hot_pool.trim_checkpoints(true);
+        if hard_trimmed > 0 {
+            stats.checkpoints_trimmed += hard_trimmed;
+            rt.backend.clear_cache();
             let (gpu2, phys2) = measure_and_publish(rt);
             if eval_with_headroom(rt, gpu2, phys2, headroom_bytes) != MemoryPressureLevel::Hard {
                 return finish_reclaim(rt, hard, stats);
@@ -375,7 +422,31 @@ mod tests {
 
     use oxil_models::{MediaExpansion, MediaKind};
 
+    use super::compute_effective_soft_ceiling_bytes;
     use crate::media_cache::MediaCache;
+
+    #[test]
+    fn guard_soft_clamps_to_base_floor_capped_at_hard_ceiling() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        // `--memory-ceiling-gib 40` on a 48 GB Mac (ws=36 GiB) running a 34.5 GiB model:
+        // guard_soft = 34.0 GiB, hard_ceiling = 38.0 GiB, base_floor = 36.5 GiB -> eff_soft = 36.5 GiB.
+        let eff = compute_effective_soft_ceiling_bytes(
+            40 * GIB,
+            34 * GIB,
+            34 * GIB + 512 * MIB,
+            36 * GIB,
+        );
+        assert_eq!(eff, 36 * GIB + 512 * MIB);
+
+        // When base_gpu_bytes + 2 GiB exceeds hard_ceiling (38 GiB), clamp at hard_ceiling.
+        let capped = compute_effective_soft_ceiling_bytes(40 * GIB, 34 * GIB, 37 * GIB, 36 * GIB);
+        assert_eq!(capped, 38 * GIB);
+
+        // When weights are small (20 GiB), residency_soft (30.6 GiB) still governs.
+        let small = compute_effective_soft_ceiling_bytes(40 * GIB, 34 * GIB, 20 * GIB, 36 * GIB);
+        assert_eq!(small, (36 * GIB / 100) * 85);
+    }
 
     #[test]
     fn media_cache_clear_releases_entries_and_shared_predecode_keys() {

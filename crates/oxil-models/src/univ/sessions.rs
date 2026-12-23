@@ -7,16 +7,19 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::token_cache::PromptTokenCache;
 use crate::univ::hot_pool::{
     EPHEMERAL_SIDE_MAX_TOKENS, FORK_MIN_SHARED_PREFIX, PROTECTED_HOT_MIN_TOKENS,
-    UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode, UnivHotPoolConfig, UnivPoolStats,
-    UnivPreparedBatchSlot, UnivRoutePlan, UnivYieldOutcome, decide_univ_route,
-    is_sliding_rewind_safe, longest_common_prefix, metal_err,
+    UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode, UnivEvictChoice, UnivHotPoolConfig,
+    UnivPoolStats, UnivPreparedBatchSlot, UnivRoutePlan, UnivYieldOutcome, decide_univ_route,
+    is_sliding_rewind_safe, longest_common_prefix, metal_err, select_cost_aware_hot_victim,
+    select_univ_eviction_victim,
 };
 use crate::univ::sample::sample_logits;
 use crate::univ::solo::{SoloLoopStop, UnivDecodeState, run_solo_decode_loop};
 use crate::univ::{
-    UnivStreamEvent, UniversalConfig, UniversalGenOutcome, UniversalGenParams, UniversalModel,
+    UnivFamily, UnivStreamEvent, UniversalConfig, UniversalGenOutcome, UniversalGenParams,
+    UniversalModel, render_universal_prompt,
 };
 use crate::{ChatMessage, ModelError, Qwen4Tokenizer, ReasoningEffort, SplitMix64};
 
@@ -44,6 +47,7 @@ pub struct UnivSessionManager {
     cfg: UnivHotPoolConfig,
     sliding_rewind_limit: Option<(usize, usize)>,
     pool: Mutex<UnivPoolState>,
+    prompt_tok_cache: Mutex<PromptTokenCache>,
     hot_slot_count: AtomicUsize,
     parked_active: AtomicBool,
     cached_kv_bytes: AtomicU64,
@@ -82,6 +86,7 @@ impl UnivSessionManager {
                 parked_side_slot: None,
                 tick: 0,
             }),
+            prompt_tok_cache: Mutex::new(PromptTokenCache::new()),
             hot_slot_count: AtomicUsize::new(0),
             parked_active: AtomicBool::new(false),
             cached_kv_bytes: AtomicU64::new(init_kv),
@@ -106,7 +111,8 @@ impl UnivSessionManager {
         &self.model.tokenizer
     }
 
-    /// Lock-free chat prompt tokenization using the model's exact family chat template.
+    /// Chat prompt tokenization using the model's exact family chat template, accelerated by
+    /// safe-boundary [`PromptTokenCache`] prefix reuse across multi-turn 64K+ sessions.
     #[must_use]
     pub fn encode_chat(
         &self,
@@ -115,8 +121,21 @@ impl UnivSessionManager {
         effort: ReasoningEffort,
         enable_thinking: bool,
     ) -> (Vec<u32>, bool) {
-        self.model
-            .encode_chat(messages, tools, effort, enable_thinking)
+        let has_tools = tools.is_some_and(|t| !t.is_empty());
+        let prefilled_user =
+            self.model.config.family == UnivFamily::MuseGlimmer && !enable_thinking && !has_tools;
+        let prompt = render_universal_prompt(
+            self.model.config.family,
+            messages,
+            tools,
+            effort,
+            enable_thinking,
+        );
+        let toks = match self.prompt_tok_cache.lock() {
+            Ok(mut cache) => cache.encode_segment(&self.model.tokenizer, &prompt, true),
+            Err(_) => self.model.tokenizer.encode_segment(&prompt, true),
+        };
+        (toks.into_iter().map(|t| t.0).collect(), prefilled_user)
     }
 
     /// Lock-free live `HotSessionPool` snapshot for `/health`.
@@ -159,23 +178,24 @@ impl UnivSessionManager {
             .sum()
     }
 
-    /// Evicts idle pooled slots to free RAM before admitting a large concurrent batch stream.
+    /// Evicts idle pooled slots to free RAM, dropping `parked_side_slot` FIRST and cheaper idle slots before large sessions.
     pub fn evict_idle_for_headroom(&self, need_bytes: u64) {
         let Ok(mut st) = self.pool.lock() else {
             return;
         };
-        let eng = self.model.engine();
-        let mut freed = 0u64;
-        while freed < need_bytes && !st.hot_slots.is_empty() {
-            let victim = st
-                .hot_slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .map_or(0, |(i, _)| i);
-            let evicted = st.hot_slots.remove(victim);
-            freed = freed.saturating_add(eng.slot_mem_bytes(evicted.slot_id).unwrap_or(0));
-            let _ = eng.slot_destroy(evicted.slot_id);
+        let (eng, mut freed) = (self.model.engine(), 0u64);
+        while freed < need_bytes {
+            let meta = slot_meta(&st.hot_slots);
+            let id = match select_univ_eviction_victim(st.parked_side_slot.is_some(), &meta, None) {
+                Some(UnivEvictChoice::ParkedSide) => st.parked_side_slot.take(),
+                Some(UnivEvictChoice::HotSlot(idx)) => Some(st.hot_slots.remove(idx).slot_id),
+                None => None,
+            };
+            let Some(sid) = id else {
+                break;
+            };
+            freed = freed.saturating_add(eng.slot_mem_bytes(sid).unwrap_or(0));
+            let _ = eng.slot_destroy(sid);
         }
         self.refresh_stats(&st);
     }
@@ -193,23 +213,25 @@ impl UnivSessionManager {
         let eng = self.model.engine();
         loop {
             let over_count = st.hot_slots.len() > self.cfg.max_slots;
-            let total_bytes: u64 = st
+            let parked_bytes = st
+                .parked_side_slot
+                .map_or(0, |id| eng.slot_mem_bytes(id).unwrap_or(0));
+            let hot_bytes: u64 = st
                 .hot_slots
                 .iter()
                 .map(|s| eng.slot_mem_bytes(s.slot_id).unwrap_or(0))
                 .sum();
-            let over_bytes = st.hot_slots.len() > 1 && total_bytes > self.cfg.max_pool_bytes;
+            let over_bytes = st.hot_slots.len() > 1
+                && hot_bytes.saturating_add(parked_bytes) > self.cfg.max_pool_bytes;
             if !over_count && !over_bytes {
                 break;
             }
-            let victim = st
-                .hot_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| Some(s.slot_id) != protected_slot_id)
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .map(|(i, _)| i);
-            let Some(v_idx) = victim else {
+            if over_bytes && let Some(id) = st.parked_side_slot.take() {
+                let _ = eng.slot_destroy(id);
+                continue;
+            }
+            let meta = slot_meta(&st.hot_slots);
+            let Some(v_idx) = select_cost_aware_hot_victim(&meta, protected_slot_id) else {
                 break;
             };
             let evicted = st.hot_slots.remove(v_idx);
@@ -377,12 +399,8 @@ impl UnivSessionManager {
                     .unwrap_or(1_048_576)
                     .clamp(512, 1_048_576);
                 let sid = if st.hot_slots.len() >= self.cfg.max_slots {
-                    let victim = st
-                        .hot_slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used_tick)
-                        .map_or(0, |(i, _)| i);
+                    let meta = slot_meta(&st.hot_slots);
+                    let victim = select_cost_aware_hot_victim(&meta, None).unwrap_or(0);
                     let recycled = st.hot_slots.remove(victim).slot_id;
                     eng.slot_reset(recycled).map_err(metal_err)?;
                     recycled
@@ -752,6 +770,13 @@ impl Drop for UnivSessionManager {
             }
         }
     }
+}
+
+fn slot_meta(slots: &[UnivHotSlot]) -> Vec<(u32, usize, u64)> {
+    slots
+        .iter()
+        .map(|s| (s.slot_id, s.tokens.len(), s.last_used_tick))
+        .collect()
 }
 
 fn lock_err() -> ModelError {
