@@ -12,6 +12,7 @@ use crate::discover::{
     expand_tilde, find_server_bin, home_dir, is_mistral5_dir, lsof_listener_pid, pid_alive,
     read_log_tail, resolve_model_dir, send_signal,
 };
+use crate::mlx::inject_mlx_library_path;
 use crate::update;
 use crate::user_config;
 
@@ -262,6 +263,7 @@ pub fn cmd_start(cfg: &ServerConfig, extra_args: &[String], to_stderr: bool) -> 
     }
 
     let mut cmd = Command::new(&bin);
+    inject_mlx_library_path(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -410,7 +412,9 @@ pub fn cmd_logs(cfg: &ServerConfig) -> Result<(), String> {
 pub fn cmd_serve(cfg: &ServerConfig, extra_args: &[String]) -> Result<(), String> {
     let bin = find_server_bin()?;
     let args = build_server_args(cfg, extra_args)?;
-    let err = Command::new(&bin).args(&args).exec();
+    let mut cmd = Command::new(&bin);
+    inject_mlx_library_path(&mut cmd);
+    let err = cmd.args(&args).exec();
     Err(format!("failed to exec {}: {err}", bin.display()))
 }
 

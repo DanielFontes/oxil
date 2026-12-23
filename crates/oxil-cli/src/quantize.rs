@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::discover::{expand_tilde, find_server_bin};
+use crate::mlx::inject_mlx_library_path;
 
 /// Quantization preset exposed by `oxil quantize --preset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +191,9 @@ pub fn cmd_quantize(opts: &QuantizeOpts) -> Result<(), String> {
         },
         output.display()
     );
-    let status = Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    inject_mlx_library_path(&mut cmd);
+    let status = cmd
         .args(&args)
         .status()
         .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;

@@ -11,6 +11,7 @@ use crate::discover::{
     list_mistral5_checkpoints, list_qwen4_checkpoints, list_universal_checkpoints, macos_version,
     normalize_checkpoint_path, same_path, sysctl_string, system_cmd, unified_ram_bytes,
 };
+use crate::mlx::{find_libmlx_dylib, inject_mlx_library_path};
 use crate::profiles::{
     HardwareTier, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB,
     render_memory_advisor, render_trellis_opt_in_hint,
@@ -261,7 +262,9 @@ pub(crate) enum MlxProbeResult {
 
 /// Probes `oxil-server --check-mlx` to detect `libmlx` C++ ABI mismatches before startup.
 pub(crate) fn probe_server_mlx_abi(server_bin: &Path) -> MlxProbeResult {
-    let Ok(out) = Command::new(server_bin).arg("--check-mlx").output() else {
+    let mut cmd = Command::new(server_bin);
+    inject_mlx_library_path(&mut cmd);
+    let Ok(out) = cmd.arg("--check-mlx").output() else {
         return MlxProbeResult::Unsupported;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -469,27 +472,6 @@ fn check_libmlx() -> CheckRow {
         "libmlx.dylib not found",
         "install with `brew install mlx`",
     )
-}
-
-fn find_libmlx_dylib() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(dir) = std::env::var("MLX_DIR")
-        && !dir.is_empty()
-    {
-        let d = PathBuf::from(dir);
-        candidates.push(d.join("lib").join("libmlx.dylib"));
-        candidates.push(d.join("libmlx.dylib"));
-    }
-    for prefix in [
-        "/opt/homebrew/opt/mlx/lib/libmlx.dylib",
-        "/usr/local/opt/mlx/lib/libmlx.dylib",
-        "/opt/homebrew/lib/libmlx.dylib",
-        "/opt/homebrew/opt/omlx/libexec/lib/python3.11/site-packages/mlx/lib/libmlx.dylib",
-        "/opt/homebrew/opt/omlx/libexec/lib/python3.12/site-packages/mlx/lib/libmlx.dylib",
-    ] {
-        candidates.push(PathBuf::from(prefix));
-    }
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
