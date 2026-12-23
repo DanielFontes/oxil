@@ -10,19 +10,24 @@
 //!   sampling, exact `presence_penalty`, live `GlimmerStreamRouter` deltas, instant cancellation,
 //!   and seamless demotion back to `DFlash2` when concurrency drains to `1`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
 
 use oxil_models::{
-    ModelError, Qwen4Tokenizer, SplitMix64, UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard,
-    UnivDecodeState, UnivSessionManager, UnivStreamEvent, UnivYieldOutcome, UniversalConfig,
-    UniversalGenOutcome, UniversalGenParams, sample_univ_batch_row,
+    ModelError, UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivDecodeState, UnivSessionManager,
+    UnivStreamEvent, UnivYieldOutcome, UniversalConfig, UniversalGenOutcome, UniversalGenParams,
 };
+#[cfg(test)]
+use oxil_models::{Qwen4Tokenizer, SplitMix64, sample_univ_batch_row};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::univ_batch_spec::{
+    InflightUnivPrefill, UnivSpecLaneMeta, UnivWaitingPrefixQueue, prune_inflight_and_waiting,
+    step_univ_batch_sampled, step_univ_batch_speculative, tick_univ_prefill_and_coalesce,
+};
 
 const SHORT_SIDE_CALL_MAX_TOKENS: usize = 1_024;
 const SHORT_QUEUED_MAX_TOKENS: usize = 2_048;
@@ -58,16 +63,16 @@ pub(crate) struct UnivBatchJob {
     pub(crate) event_tx: mpsc::UnboundedSender<UnivBatchEvent>,
 }
 
-struct ActiveUnivStream<S = UnivBatchSlotGuard> {
-    slot: S,
-    job: UnivBatchJob,
-    state: UnivDecodeState,
-    is_parked_side: bool,
+pub(crate) struct ActiveUnivStream<S = UnivBatchSlotGuard> {
+    pub(crate) slot: S,
+    pub(crate) job: UnivBatchJob,
+    pub(crate) state: UnivDecodeState,
+    pub(crate) is_parked_side: bool,
 }
 
-struct QueueCounters {
-    total: AtomicUsize,
-    short: AtomicUsize,
+pub(crate) struct QueueCounters {
+    pub(crate) total: AtomicUsize,
+    pub(crate) short: AtomicUsize,
 }
 
 impl QueueCounters {
@@ -78,14 +83,14 @@ impl QueueCounters {
         }
     }
 
-    fn inc(&self, prompt_len: usize) {
+    pub(crate) fn inc(&self, prompt_len: usize) {
         self.total.fetch_add(1, Ordering::AcqRel);
         if prompt_len <= SHORT_QUEUED_MAX_TOKENS {
             self.short.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    fn dec(&self, job: &UnivBatchJob) {
+    pub(crate) fn dec(&self, job: &UnivBatchJob) {
         self.total.fetch_sub(1, Ordering::AcqRel);
         if job.prompt_ids.len() <= SHORT_QUEUED_MAX_TOKENS {
             self.short.fetch_sub(1, Ordering::AcqRel);
@@ -172,7 +177,7 @@ impl UnivBatchWorker {
 }
 
 #[inline]
-fn needs_logits(p: &UniversalGenParams) -> bool {
+pub(crate) fn needs_logits(p: &UniversalGenParams) -> bool {
     p.temperature > 1e-5 || (p.presence_penalty.is_finite() && p.presence_penalty != 0.0)
 }
 
@@ -229,7 +234,7 @@ fn pop_solo_fast_lane(
     short_idx.and_then(|idx| pending.remove(idx))
 }
 
-fn finish_active_stream<S, F>(
+pub(crate) fn finish_active_stream<S, F>(
     finished: ActiveUnivStream<S>,
     config: &UniversalConfig,
     kv_bytes: u64,
@@ -265,6 +270,7 @@ fn prune_cancelled_active<S, F>(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_batch_step_outputs<S, F>(
     active: &mut Vec<ActiveUnivStream<S>>,
@@ -358,9 +364,11 @@ fn run_worker_loop(
 ) {
     let mut pending: VecDeque<UnivBatchJob> = VecDeque::new();
     let mut active: Vec<ActiveUnivStream> = Vec::new();
+    let mut spec_meta: HashMap<u32, UnivSpecLaneMeta> = HashMap::new();
+    let mut inflight: Option<InflightUnivPrefill> = None;
+    let mut waiting_prefix: UnivWaitingPrefixQueue<UnivBatchJob> = UnivWaitingPrefixQueue::new();
     let mut logits_buf: Vec<f32> = Vec::new();
     let config = sessions.config();
-    let tokenizer = sessions.tokenizer();
     let has_dflash = sessions.model().dflash_loaded();
 
     let mut commit_finished = |slot: UnivBatchSlotGuard, tokens: Vec<u32>, is_parked: bool| {
@@ -368,7 +376,11 @@ fn run_worker_loop(
     };
 
     loop {
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty()
+            && inflight.is_none()
+            && pending.is_empty()
+            && waiting_prefix.is_empty()
+        {
             let Some(first) = rx.blocking_recv() else {
                 break;
             };
@@ -379,10 +391,13 @@ fn run_worker_loop(
             }
         }
         drain_and_prune_queue(&mut rx, &mut pending, queued);
+        prune_inflight_and_waiting(&mut inflight, &mut waiting_prefix, &mut pending, queued);
 
         // 1. Solo `B = 1` fast path (`HotSessionPool` + `DFlash2` + `HotEscRewind` + `HotFork`
         // + `ParkedSide`), yielding cleanly at the next committed boundary when a peer arrives!
         if active.is_empty()
+            && inflight.is_none()
+            && waiting_prefix.is_empty()
             && let Some(job) = pop_solo_fast_lane(&mut pending, max_batch_size)
         {
             queued.dec(&job);
@@ -427,6 +442,7 @@ fn run_worker_loop(
                     state,
                     is_parked_side,
                 }) => {
+                    spec_meta.insert(batch_slot.slot_id(), UnivSpecLaneMeta::new(has_dflash));
                     active.push(ActiveUnivStream {
                         slot: batch_slot,
                         job,
@@ -442,132 +458,44 @@ fn run_worker_loop(
             continue;
         }
 
-        // 2. Prune cancelled streams before prefilling newly arriving sub-agents.
+        // 2. Prune cancelled active streams before interleaved chunked prefill.
         let kv_now = sessions.pool_stats().total_kv_bytes;
         prune_cancelled_active(&mut active, config, kv_now, &mut commit_finished);
+        spec_meta.retain(|sid, _| active.iter().any(|st| st.slot.slot_id() == *sid));
 
-        // 3. Admit queued streams up to `max_batch_size` with live RAM headroom gating (prevents
-        //    multi-stream 256K-500K Jetsam kills on 24-48 GB Macs!).
-        while active.len() < max_batch_size {
-            drain_and_prune_queue(&mut rx, &mut pending, queued);
-            if !active.is_empty()
-                && let Some(front) = pending.front()
-            {
-                let est_cap = front
-                    .prompt_ids
-                    .len()
-                    .saturating_add(front.params.max_tokens.min(4_096))
-                    .saturating_add(256);
-                let est_kv = sessions.est_slot_kv_bytes(est_cap);
-                let min_reserve = 2u64 << 30;
-                let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
-                if headroom > 0 && est_kv.saturating_add(min_reserve) > headroom {
-                    sessions.evict_idle_for_headroom(est_kv);
-                    let headroom2 = oxil_backend::oxil_metal::free_ram_headroom_bytes();
-                    if headroom2 > 0 && est_kv.saturating_add(min_reserve) > headroom2 {
-                        break;
-                    }
-                }
-            }
-            let Some(job) = pending.pop_front() else {
-                break;
-            };
-            queued.dec(&job);
-            if job.cancel.is_cancelled() || job.event_tx.is_closed() {
-                continue;
-            }
-            active_ctr.store(active.len() + 1, Ordering::Release);
-            let row_logits = needs_logits(&job.params);
-            let cancel_ref = &job.cancel;
-            let tx_ref = &job.event_tx;
-            let active_prefixes: Vec<(u32, &[u32])> = active
-                .iter()
-                .map(|st| (st.slot.slot_id(), st.state.slot_tokens.as_slice()))
-                .collect();
-            let prep_res =
-                sessions.prepare_batch_slot(&job.prompt_ids, &active_prefixes, row_logits, || {
-                    cancel_ref.is_cancelled() || tx_ref.is_closed()
-                });
-            match prep_res {
-                Ok(Some(prep)) => {
-                    let mut rng = SplitMix64::new(job.params.seed.unwrap_or_else(seed_from_clock));
-                    let first_tok = sample_univ_batch_row(
-                        prep.first_argmax,
-                        row_logits.then_some(prep.first_logits.as_slice()),
-                        &job.params,
-                        None,
-                        &mut rng,
-                    );
-                    let mut emit = |ev: UnivStreamEvent| {
-                        let _ = job.event_tx.send(UnivBatchEvent::Delta(ev));
-                    };
-                    let state = UnivDecodeState::new_after_prefill(
-                        config,
-                        tokenizer,
-                        &job.prompt_ids,
-                        prep.reused_tokens,
-                        job.prefilled_user,
-                        first_tok,
-                        rng,
-                        &job.params,
-                        prep.prefill_ms,
-                        &mut emit,
-                    );
-                    let done = state.stopped
-                        || state.comp_ids.len() >= job.params.max_tokens
-                        || job.cancel.is_cancelled()
-                        || job.event_tx.is_closed();
-                    let stream_obj = ActiveUnivStream {
-                        slot: prep.slot,
-                        job,
-                        state,
-                        is_parked_side: prep.is_parked_side,
-                    };
-                    if done {
-                        let kv_b = sessions.pool_stats().total_kv_bytes;
-                        finish_active_stream(stream_obj, config, kv_b, &mut commit_finished);
-                    } else {
-                        active.push(stream_obj);
-                    }
-                }
-                Ok(None) => {
-                    let empty = UniversalGenOutcome {
-                        parsed: oxil_models::UnivParsedCompletion::default(),
-                        completion_token_ids: Vec::new(),
-                        prompt_tokens: job.prompt_ids.len(),
-                        cached_tokens: 0,
-                        completion_tokens: 0,
-                        ttft_ms: 0.0,
-                        decode_tok_s: 0.0,
-                        mean_accept_len: 1.0,
-                        draft_ms: 0.0,
-                        verify_ms: 0.0,
-                        verify_steps: 0,
-                        block_size: 1,
-                        finish_reason: "stop",
-                        kv_cache_bytes: sessions.pool_stats().total_kv_bytes,
-                    };
-                    let _ = job.event_tx.send(UnivBatchEvent::Done(empty));
-                }
-                Err(err) => {
-                    let _ = job.event_tx.send(UnivBatchEvent::Error(err));
-                }
-            }
-            drain_and_prune_queue(&mut rx, &mut pending, queued);
-        }
+        // 3. Step ONE interleaved chunk (`<= 1024` tokens) with `WaitingPrefix` coalescing and
+        //    zero-HoL short-job bypass so active decode streams never stall behind cold prefills!
+        tick_univ_prefill_and_coalesce(
+            sessions,
+            &mut pending,
+            &mut waiting_prefix,
+            &mut inflight,
+            &mut active,
+            &mut spec_meta,
+            &mut logits_buf,
+            queued,
+            max_batch_size,
+            &mut commit_finished,
+        );
 
         // 4. Prune cancelled active streams before GPU dispatch.
         let kv_now = sessions.pool_stats().total_kv_bytes;
         prune_cancelled_active(&mut active, config, kv_now, &mut commit_finished);
-        active_ctr.store(active.len(), Ordering::Release);
+        spec_meta.retain(|sid, _| active.iter().any(|st| st.slot.slot_id() == *sid));
+        active_ctr.store(
+            active.len() + usize::from(inflight.is_some()),
+            Ordering::Release,
+        );
         if active.is_empty() {
             continue;
         }
 
-        // 5. Seamless demotion `B >= 2 -> B = 1` back into `DFlash2` speculative decoding!
+        // 5. Seamless demotion `B >= 2 -> B = 1` back into solo `DFlash2` speculative decoding!
         if has_dflash
             && active.len() == 1
+            && inflight.is_none()
             && pending.is_empty()
+            && waiting_prefix.is_empty()
             && queued.total.load(Ordering::Acquire) == 0
             && active[0]
                 .job
@@ -577,6 +505,7 @@ fn run_worker_loop(
                 >= DEMOTE_MIN_REMAINING_TOKENS
         {
             let st = active.remove(0);
+            spec_meta.remove(&st.slot.slot_id());
             let cancel_ref = &st.job.cancel;
             let tx_ref = &st.job.event_tx;
             let yield_ok = max_batch_size > 1;
@@ -601,6 +530,7 @@ fn run_worker_loop(
                     state,
                     is_parked_side,
                 }) => {
+                    spec_meta.insert(batch_slot.slot_id(), UnivSpecLaneMeta::new(has_dflash));
                     active.push(ActiveUnivStream {
                         slot: batch_slot,
                         job: st.job,
@@ -616,48 +546,32 @@ fn run_worker_loop(
             continue;
         }
 
-        // 6. Execute ONE lockstep Direct Metal 4 batched decode step across all `B` active streams!
-        let slot_ids: Vec<u32> = active.iter().map(|st| st.slot.slot_id()).collect();
-        let in_toks: Vec<u32> = active.iter().map(|st| st.state.next_tok).collect();
-        let any_logits = active.iter().any(|st| needs_logits(&st.job.params));
-
-        let t_step = Instant::now();
-        let step_res =
-            sessions.forward_batch_step(&slot_ids, &in_toks, any_logits, &mut logits_buf);
-        let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-
-        match step_res {
-            Ok(argmax_toks) => {
-                let kv_after = sessions.pool_stats().total_kv_bytes;
-                apply_batch_step_outputs(
-                    &mut active,
-                    &argmax_toks,
-                    &logits_buf,
-                    any_logits,
-                    config,
-                    tokenizer,
-                    step_ms,
-                    kv_after,
-                    &mut commit_finished,
-                );
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                for st in active.drain(..) {
-                    let _ =
-                        st.job
-                            .event_tx
-                            .send(UnivBatchEvent::Error(ModelError::UnsupportedFormat(
-                                msg.clone(),
-                            )));
-                }
+        // 6. Execute ONE batched multi-lane speculative or zero-readback GPU-sampled decode step!
+        let step_res = if has_dflash && active.len() >= 2 {
+            step_univ_batch_speculative(sessions, &mut active, &mut spec_meta, &mut commit_finished)
+        } else {
+            step_univ_batch_sampled(sessions, &mut active, &mut spec_meta, &mut commit_finished)
+        };
+        if let Err(err) = step_res {
+            let msg = err.to_string();
+            spec_meta.clear();
+            for st in active.drain(..) {
+                let _ = st
+                    .job
+                    .event_tx
+                    .send(UnivBatchEvent::Error(ModelError::UnsupportedFormat(
+                        msg.clone(),
+                    )));
             }
         }
-        active_ctr.store(active.len(), Ordering::Release);
+        active_ctr.store(
+            active.len() + usize::from(inflight.is_some()),
+            Ordering::Release,
+        );
     }
 }
 
-fn seed_from_clock() -> u64 {
+pub(crate) fn seed_from_clock() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(42, |d| d.as_secs() ^ u64::from(d.subsec_nanos()))

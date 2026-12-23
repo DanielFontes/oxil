@@ -5,25 +5,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, SafetensorsShard, Tensor, TensorShape};
-use serde::Deserialize;
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
 use crate::fitq::loader::dir_has_fitq_file;
 use crate::fitq::weights::hash_sign_bytes_blake3;
 use crate::fitq::{
-    FitqNames, FitqWeightSource, MmapFitqTable, OqhConfig, Plain8Linear, TrellisLinear,
-    TrellisSwitchLinear, TrellisWarmupSig, deduce_oqh_v2_spec, validate_no_oqh_v1_keys,
+    FitqNames, FitqWeightSource, MmapFitqTable, OqhConfig, OqhTensorSpec, Plain8Linear,
+    TrellisLinear, TrellisSwitchLinear, TrellisWarmupSig, deduce_oqh_v2_spec,
+    validate_no_oqh_v1_keys,
 };
 use crate::mmap_file::{MmapTensor2D, SafetensorsMmap};
 use crate::mmap_vq::MmapVqTable;
 use crate::mmap_weights::MmapQuantizedTable;
+use crate::safetensors_catalog::read_weight_map;
 pub use crate::weights_embed::EmbeddingWeights;
 pub use crate::weights_fuse::SwitchLinearWeights;
 
-#[derive(Debug, Deserialize)]
-struct SafetensorsIndex {
-    weight_map: HashMap<String, String>,
+struct OqhV2Parts {
+    words: Tensor,
+    rscale: Tensor,
+    isign: Tensor,
+    osign: Tensor,
+    isign_digest: [u8; 32],
+    spec: OqhTensorSpec,
 }
 
 /// Lazy sharded `.safetensors` or single-file `.fitq` repository moving tensors into model layers.
@@ -66,38 +71,16 @@ impl WeightStore {
         }
 
         let oqh = load_optional_oqh_config(model_dir)?;
-        if index_path.is_file() {
-            let raw = fs::read_to_string(&index_path).map_err(|source| ModelError::ConfigIo {
-                path: index_path.clone(),
-                source,
-            })?;
-            let index: SafetensorsIndex = serde_json::from_str(&raw)?;
-            validate_no_oqh_v1_keys(index.weight_map.keys().map(String::as_str))?;
-            let norms_are_pre_folded = detect_pre_folded_norms(&index.weight_map);
-            let mut store = Self {
-                model_dir: model_dir.to_path_buf(),
-                weight_map: index.weight_map,
-                shards: HashMap::new(),
-                mmap_shards: HashMap::new(),
-                fitq: None,
-                backend,
-                norms_are_pre_folded,
-                native_f16: false,
-                oqh,
-            };
-            store.native_f16 = store.detect_native_f16();
-            return Ok(store);
-        }
-
-        let shard = SafetensorsShard::load(&single_path)?;
-        let mut weight_map = HashMap::new();
-        for key in shard.keys() {
-            weight_map.insert(key, single_name.clone());
-        }
+        let (weight_map, shards) = if index_path.is_file() {
+            (read_weight_map(&index_path)?, HashMap::new())
+        } else {
+            let shard = SafetensorsShard::load(&single_path)?;
+            let keys = shard.keys().into_iter();
+            let weight_map = keys.map(|key| (key, single_name.clone())).collect();
+            (weight_map, HashMap::from([(single_name, shard)]))
+        };
         validate_no_oqh_v1_keys(weight_map.keys().map(String::as_str))?;
         let norms_are_pre_folded = detect_pre_folded_norms(&weight_map);
-        let mut shards = HashMap::new();
-        shards.insert(single_name, shard);
         let mut store = Self {
             model_dir: model_dir.to_path_buf(),
             weight_map,
@@ -320,7 +303,7 @@ impl WeightStore {
         })
     }
 
-    fn take_oqh_v2_linear(&mut self, prefix: &str) -> Result<LinearWeights, ModelError> {
+    fn take_oqh_v2_parts(&mut self, prefix: &str) -> Result<OqhV2Parts, ModelError> {
         let words_key = format!("{prefix}.tq_words");
         let rscale_key = format!("{prefix}.tq_rscale");
         let isign_key = format!("{prefix}.tq_isign");
@@ -343,6 +326,25 @@ impl WeightStore {
             &osign.shape(),
             declared,
         )?;
+        Ok(OqhV2Parts {
+            words,
+            rscale,
+            isign,
+            osign,
+            isign_digest,
+            spec,
+        })
+    }
+
+    fn take_oqh_v2_linear(&mut self, prefix: &str) -> Result<LinearWeights, ModelError> {
+        let OqhV2Parts {
+            words,
+            rscale,
+            isign,
+            osign,
+            isign_digest,
+            spec,
+        } = self.take_oqh_v2_parts(prefix)?;
         if spec.num_experts.is_some() {
             return Err(ModelError::InvalidShape(format!(
                 "{prefix}: expected 2D dense oQh v2 tensor, got 3D MoE tensor"
@@ -417,28 +419,14 @@ impl WeightStore {
         &mut self,
         prefix: &str,
     ) -> Result<SwitchLinearWeights, ModelError> {
-        let words_key = format!("{prefix}.tq_words");
-        let rscale_key = format!("{prefix}.tq_rscale");
-        let isign_key = format!("{prefix}.tq_isign");
-        let osign_key = format!("{prefix}.tq_osign");
-        self.require_safetensors_dtype(&words_key, "U32")?;
-        self.require_safetensors_dtype(&rscale_key, "F32")?;
-        self.require_safetensors_dtype(&isign_key, "U32")?;
-        self.require_safetensors_dtype(&osign_key, "U32")?;
-        let isign_digest = self.hash_safetensors_bytes(&isign_key)?;
-        let words = self.take_tensor(&words_key)?;
-        let rscale = self.take_tensor(&rscale_key)?;
-        let isign = self.take_tensor(&isign_key)?;
-        let osign = self.take_tensor(&osign_key)?;
-        let declared = self.oqh.as_ref().and_then(|c| c.resolve(prefix));
-        let spec = deduce_oqh_v2_spec(
-            prefix,
-            &words.shape(),
-            &rscale.shape(),
-            &isign.shape(),
-            &osign.shape(),
-            declared,
-        )?;
+        let OqhV2Parts {
+            words,
+            rscale,
+            isign,
+            osign,
+            isign_digest,
+            spec,
+        } = self.take_oqh_v2_parts(prefix)?;
         let num_experts = spec.num_experts.ok_or_else(|| {
             ModelError::InvalidShape(format!(
                 "{prefix}: expected 3D MoE oQh v2 tensor, got 2D dense tensor"

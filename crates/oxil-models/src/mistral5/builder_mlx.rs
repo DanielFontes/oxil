@@ -1,5 +1,6 @@
 //! Zero-copy `M5EngineInitDesc` builder for MLX-converted Mistral 5 (`mistral_large5`) checkpoints
-//! (e.g. `*-mxfp4-a8-mtp` with Affine Q8/Q4 `gs=64` trunk + stacked `U32` MXFP4 `switch_mlp` experts).
+//! (e.g. `*-mxfp4-a8-mtp` or mixed-bit `oQ3e`): affine 2..8-bit trunk projections plus stacked
+//! `U32` MXFP4 or affine `switch_mlp` experts.
 
 use oxil_metal::mistral5::{
     M5BlockDesc, M5EngineInitDesc, M5ExpertDesc, M5LinearDesc, M5MtpDesc, M5TensorRef,
@@ -49,9 +50,57 @@ pub fn is_mlx_shard_layout(shards: &Mistral5ShardSet) -> bool {
         || shards.get("model.embed_tokens.weight").is_some()
 }
 
+/// `M5LinearDesc.format` flag for affine layouts other than the dedicated Q8/Q4 `gs=64` kernels.
+const AFFINE_FLAG: u32 = 0x100;
+/// `expert_format` of MLX affine `switch_mlp` experts.
+const EXPERT_AFFINE: u8 = 3;
+
+/// Bytes per packed MLX quantized weight row, from its dtype and last dimension.
+fn packed_row_bytes(w: &M5TensorLoc, cols: usize, key: &str) -> Result<usize, ModelError> {
+    match w.dtype {
+        M5DType::U32 => Ok(cols * 4),
+        M5DType::U8 => Ok(cols),
+        other => Err(ModelError::UnsupportedFormat(format!(
+            "unsupported MLX quantized weight dtype {other:?} for {key}"
+        ))),
+    }
+}
+
+/// Infers `(bits, group_size)` of an MLX affine matrix purely from its tensor shapes.
+fn affine_layout(
+    in_dim: usize,
+    row_bytes: usize,
+    n_groups: usize,
+    key: &str,
+) -> Result<(u32, u32), ModelError> {
+    let bits = (row_bytes * 8).checked_div(in_dim).unwrap_or(0);
+    let gs = in_dim.checked_div(n_groups).unwrap_or(0);
+    if !matches!(bits, 2..=6 | 8)
+        || !matches!(gs, 32 | 64 | 128)
+        || bits * in_dim != row_bytes * 8
+        || gs * n_groups != in_dim
+        || !in_dim.is_multiple_of(64)
+    {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "MLX affine {key} unsupported layout (in_dim={in_dim}, row_bytes={row_bytes}, n_groups={n_groups})"
+        )));
+    }
+    Ok((to_u32(bits, "bits")?, to_u32(gs, "group_size")?))
+}
+
+fn scales_are_f16(sc: &M5TensorLoc, key: &str) -> Result<bool, ModelError> {
+    match sc.dtype {
+        M5DType::Bf16 => Ok(false),
+        M5DType::F16 => Ok(true),
+        other => Err(ModelError::UnsupportedFormat(format!(
+            "MLX affine scales dtype {other:?} unsupported for {key}"
+        ))),
+    }
+}
+
 /// Resolves an MLX linear projection (or zero-copy contiguous row slice `[row_start..row_start+row_count)`).
-/// Automatically detects Affine Q8/Q4 (`gs=64` via `.scales` + `.biases`), FP8, or BF16 without
-/// requiring `quantization` entries in `config.json`.
+/// Automatically detects Affine 2/3/4/5/6/8-bit (`gs` 32/64/128 via `.scales` + `.biases`), FP8,
+/// or BF16 without requiring `quantization` entries in `config.json`.
 fn mlx_linear_slice(
     shards: &Mistral5ShardSet,
     prefix: &str,
@@ -90,42 +139,20 @@ fn mlx_linear_slice(
                 sc.shape, bi.shape
             )));
         }
-        let w_row_bytes = match w.dtype {
-            M5DType::U32 => w_cols * 4,
-            M5DType::U8 => w_cols,
-            other => {
-                return Err(ModelError::UnsupportedFormat(format!(
-                    "unsupported MLX quantized weight dtype {other:?} for {w_key}"
-                )));
-            }
+        let w_row_bytes = packed_row_bytes(w, w_cols, &w_key)?;
+        let (bits, gs) = affine_layout(expected_in_dim, w_row_bytes, n_groups, prefix)?;
+        let format = match (bits, gs) {
+            (8, 64) => 3u32,
+            (4, 64) => 4u32,
+            _ => AFFINE_FLAG | bits | (gs.trailing_zeros() << 4),
         };
-        if expected_in_dim == 0
-            || !expected_in_dim.is_multiple_of(n_groups)
-            || expected_in_dim / n_groups != 64
-        {
+        let sb_is_f16 = scales_are_f16(sc, &scales_key)?;
+        if bi.dtype != sc.dtype {
             return Err(ModelError::UnsupportedFormat(format!(
-                "MLX affine linear {prefix} requires group_size=64 (in_dim={expected_in_dim}, n_groups={n_groups})"
+                "MLX affine biases dtype {:?} != scales dtype {:?} for {prefix}",
+                bi.dtype, sc.dtype
             )));
         }
-        let bits = (w_row_bytes * 8) / expected_in_dim;
-        let format = match bits {
-            8 if w_row_bytes == expected_in_dim => 3u32,
-            4 if w_row_bytes * 2 == expected_in_dim => 4u32,
-            _ => {
-                return Err(ModelError::UnsupportedFormat(format!(
-                    "MLX affine linear {prefix} unsupported bits={bits} (row_bytes={w_row_bytes}, in_dim={expected_in_dim})"
-                )));
-            }
-        };
-        let sb_is_f16 = match sc.dtype {
-            M5DType::Bf16 => false,
-            M5DType::F16 => true,
-            other => {
-                return Err(ModelError::UnsupportedFormat(format!(
-                    "MLX affine scales dtype {other:?} unsupported for {scales_key}"
-                )));
-            }
-        };
         let sb_row_bytes = n_groups * 2;
         return Ok(M5LinearDesc {
             w_shard: to_u32(w.shard_idx, "w_shard")?,
@@ -182,13 +209,135 @@ fn mlx_linear_slice(
     })
 }
 
+/// One stacked `[E, out_dim, ..]` affine expert matrix.
+struct AffineStack<'a> {
+    w: &'a M5TensorLoc,
+    s: &'a M5TensorLoc,
+    b: &'a M5TensorLoc,
+    w_bytes: usize,
+    sb_bytes: usize,
+    meta: u32,
+}
+
+impl<'a> AffineStack<'a> {
+    fn load(
+        shards: &'a Mistral5ShardSet,
+        prefix: &str,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, ModelError> {
+        let w = shards.require(&format!("{prefix}.weight"))?;
+        let s = shards.require(&format!("{prefix}.scales"))?;
+        let b = shards.require(&format!("{prefix}.biases"))?;
+        let (&[we, wo, cols], &[se, so, n_groups]) = (w.shape.as_slice(), s.shape.as_slice())
+        else {
+            return Err(ModelError::InvalidShape(format!(
+                "expected stacked 3D MLX weight/scales at {prefix}, got {:?} / {:?}",
+                w.shape, s.shape
+            )));
+        };
+        if (we, wo) != (num_experts, out_dim)
+            || (se, so) != (num_experts, out_dim)
+            || b.shape != s.shape
+            || b.dtype != s.dtype
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "MLX stacked affine shape mismatch at {prefix}: {:?} / {:?} / {:?}",
+                w.shape, s.shape, b.shape
+            )));
+        }
+        let row_bytes = packed_row_bytes(w, cols, prefix)?;
+        let (bits, gs) = affine_layout(in_dim, row_bytes, n_groups, prefix)?;
+        let f16 = scales_are_f16(s, prefix)?;
+        let w_bytes = out_dim * row_bytes;
+        let sb_bytes = out_dim * n_groups * 2;
+        if w.byte_len < num_experts * w_bytes
+            || s.byte_len < num_experts * sb_bytes
+            || b.byte_len < num_experts * sb_bytes
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "MLX switch_mlp byte_len too small at {prefix}"
+            )));
+        }
+        let meta = bits | (gs.trailing_zeros() << 4) | (u32::from(f16) << 8);
+        Ok(Self {
+            w,
+            s,
+            b,
+            w_bytes,
+            sb_bytes,
+            meta,
+        })
+    }
+
+    /// `(shard, offset)` of expert `e`'s weight, scales and biases.
+    fn expert(&self, e: usize) -> Result<[(u32, u64); 3], ModelError> {
+        let at = |t: &M5TensorLoc, stride: usize| {
+            Ok::<_, ModelError>((
+                to_u32(t.shard_idx, "expert_shard")?,
+                (t.file_offset + e * stride) as u64,
+            ))
+        };
+        Ok([
+            at(self.w, self.w_bytes)?,
+            at(self.s, self.sb_bytes)?,
+            at(self.b, self.sb_bytes)?,
+        ])
+    }
+}
+
+/// `(expert_format, expert_meta, descriptors)` for one `switch_mlp`.
+type MlxExperts = (u8, u32, Vec<M5ExpertDesc>);
+
+/// MLX affine experts when `.biases` exist, otherwise stacked MXFP4.
 fn collect_mlx_switch_experts(
     shards: &Mistral5ShardSet,
     mlp_prefix: &str,
     num_experts: usize,
     latent_dim: usize,
     inter_dim: usize,
-) -> Result<Vec<M5ExpertDesc>, ModelError> {
+) -> Result<MlxExperts, ModelError> {
+    let has_biases = ["w1", "w2"].iter().any(|m| {
+        shards
+            .get(&format!("{mlp_prefix}.switch_mlp.{m}.biases"))
+            .is_some()
+    });
+    if has_biases {
+        let stack = |m: &str, out_dim, in_dim| {
+            AffineStack::load(
+                shards,
+                &format!("{mlp_prefix}.switch_mlp.{m}"),
+                num_experts,
+                out_dim,
+                in_dim,
+            )
+        };
+        let w1 = stack("w1", inter_dim, latent_dim)?;
+        let w2 = stack("w2", latent_dim, inter_dim)?;
+        let experts = (0..num_experts)
+            .map(|e| {
+                let [(w1_shard, w1_off), (s1_shard, s1_off), (b1_shard, b1_off)] = w1.expert(e)?;
+                let [(w2_shard, w2_off), (s2_shard, s2_off), (b2_shard, b2_off)] = w2.expert(e)?;
+                Ok(M5ExpertDesc {
+                    w1_shard,
+                    w1_off,
+                    s1_shard,
+                    s1_off,
+                    b1_shard,
+                    b1_off,
+                    w2_shard,
+                    w2_off,
+                    s2_shard,
+                    s2_off,
+                    b2_shard,
+                    b2_off,
+                })
+            })
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        return Ok((EXPERT_AFFINE, w1.meta | (w2.meta << 16), experts));
+    }
+
     let w1 = shards.require(&format!("{mlp_prefix}.switch_mlp.w1.weight"))?;
     let s1 = shards.require(&format!("{mlp_prefix}.switch_mlp.w1.scales"))?;
     let w2 = shards.require(&format!("{mlp_prefix}.switch_mlp.w2.weight"))?;
@@ -230,7 +379,7 @@ fn collect_mlx_switch_experts(
             b2_off: 0,
         });
     }
-    Ok(out)
+    Ok((0, 0, out))
 }
 
 /// Builds a complete zero-copy [`M5EngineInitDesc`] directly from an MLX `mistral_large5` checkpoint.
@@ -271,23 +420,15 @@ pub fn build_mlx_engine_init_desc(
             shards.get(&format!("{emb_prefix}.biases")),
         ) {
             let n_groups = sc.shape.get(1).copied().unwrap_or(0);
-            let gs = if n_groups > 0 && cfg.dim.is_multiple_of(n_groups) {
-                cfg.dim / n_groups
-            } else {
-                64
-            };
-            let w_row_bytes = match emb_w.dtype {
-                M5DType::U32 => emb_w.shape.get(1).copied().unwrap_or(0) * 4,
-                M5DType::U8 => emb_w.shape.get(1).copied().unwrap_or(0),
-                _ => cfg.dim,
-            };
-            let bits = (w_row_bytes * 8) / cfg.dim.max(1);
+            let cols = emb_w.shape.get(1).copied().unwrap_or(0);
+            let row_bytes = packed_row_bytes(emb_w, cols, &emb_prefix)?;
+            let (bits, gs) = affine_layout(cfg.dim, row_bytes, n_groups, &emb_prefix)?;
             (
                 loc_to_ref(sc, 0)?,
                 loc_to_ref(bi, 0)?,
-                to_u32(bits, "tok_emb_bits")?,
-                to_u32(gs, "tok_emb_gs")?,
-                sc.dtype == M5DType::F16,
+                bits,
+                gs,
+                scales_are_f16(sc, &emb_prefix)?,
             )
         } else {
             let bits = if emb_w.dtype == M5DType::F16 { 16 } else { 0 };
@@ -472,8 +613,7 @@ pub fn build_mlx_engine_init_desc(
                     0,
                     None,
                 )?;
-                bd.expert_format = 0u8;
-                bd.experts = collect_mlx_switch_experts(
+                (bd.expert_format, bd.expert_meta, bd.experts) = collect_mlx_switch_experts(
                     shards,
                     &format!("{lp}.mlp"),
                     cfg.moe_num_experts,
@@ -502,7 +642,7 @@ pub fn build_mlx_engine_init_desc(
                 mlx_linear_slice(shards, &format!("{mp}.self_attn.wv"), cfg.dim, 0, None)?,
             )
         };
-        let experts = collect_mlx_switch_experts(
+        let (expert_format, expert_meta, experts) = collect_mlx_switch_experts(
             shards,
             &format!("{mp}.mlp"),
             cfg.moe_num_experts,
@@ -588,7 +728,8 @@ pub fn build_mlx_engine_init_desc(
                 0,
                 None,
             )?,
-            expert_format: 0u8,
+            expert_format,
+            expert_meta,
             experts,
             fitq_experts: Vec::new(),
         }

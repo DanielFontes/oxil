@@ -5,6 +5,7 @@
 //! FP8 & TQ4 DSA KV caches (up to 1M tokens), and lossless `MTP depth=3` (`L=4`) decode.
 
 pub mod batch;
+mod batch_mtp;
 mod builder;
 mod builder_mlx;
 mod chat_template;
@@ -19,6 +20,8 @@ pub mod hypic;
 mod loader;
 #[cfg(test)]
 mod mlx_test_fixtures;
+#[cfg(test)]
+mod mlx_test_quant;
 #[cfg(test)]
 mod mlx_tests;
 mod sampling;
@@ -62,7 +65,10 @@ pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
 pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
 pub use tekken::TekkenTokenizer;
-pub use vision::{M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower};
+pub use vision::{
+    M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower,
+    discover_mistral5_vision_dir, is_mistral5_vision_dir,
+};
 
 /// KV cache precision for Mistral 5's 8 DSA layers (and MTP DSA layer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

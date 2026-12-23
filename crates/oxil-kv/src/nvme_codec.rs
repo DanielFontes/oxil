@@ -1,16 +1,18 @@
 //! Atomic `.safetensors` + Blake3-verified JSON codec for `NVMe` SSD `HYPIC-Qwen4` persistence.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use oxil_backend::{GdnAffineInt8, MlxBackend, QuantizedInt8, SafetensorsShard, Tensor, Tq4Tensor};
+use oxil_backend::{
+    GdnAffineInt8, MlxBackend, PreparedSafetensorsShard, QuantizedInt8, SafetensorsShard, Tensor,
+    Tq4Tensor,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::KvError;
+use crate::disk::{io_err, verify_file_digest, write_atomic};
 use crate::gdn_transition::{GdnFileTransition, GdnLayerTransition};
 use crate::hypic_store::CachedChunkEntry;
-use crate::nvme_store::{io_err, verify_file_digest};
-use crate::nvme_writer::{ManifestDraft, WriteJob};
 use crate::pre_rope_store::{
     CompressedQsaPayload, PreRopeChunk, QsaCompressed, QsaLayerChunk, RopeSplitTq4Payload,
 };
@@ -56,6 +58,51 @@ pub(crate) struct BoundaryDiskManifest {
     pub has_override_ple_conv: bool,
     pub override_ple_history: Option<Vec<i64>>,
     pub safetensors_blake3: Option<String>,
+}
+
+pub(crate) enum ManifestDraft {
+    Chunk(ChunkDiskManifest),
+    Boundary(BoundaryDiskManifest),
+}
+
+pub(crate) struct WriteJob {
+    pub shard: Option<PreparedSafetensorsShard>,
+    pub st_tmp: PathBuf,
+    pub st_path: PathBuf,
+    pub json_tmp: PathBuf,
+    pub json_path: PathBuf,
+    pub manifest: ManifestDraft,
+}
+
+/// Writes the shard (hashing in the same pass) then its manifest, returning bytes written and
+/// the shard so its GPU handles are dropped on the caller's thread.
+pub(crate) fn run_write_job(
+    job: WriteJob,
+) -> Result<(u64, Option<PreparedSafetensorsShard>), KvError> {
+    let mut manifest = job.manifest;
+    let mut total = 0u64;
+    if let Some(prepared) = job.shard.as_ref() {
+        let mut hasher = blake3::Hasher::new();
+        total += write_atomic(&job.st_tmp, &job.st_path, |tmp| {
+            Ok(prepared.write_and_hash(tmp, |chunk| {
+                hasher.update(chunk);
+            })?)
+        })?;
+        let digest = hasher.finalize().to_hex().to_string();
+        match &mut manifest {
+            ManifestDraft::Chunk(m) => m.safetensors_blake3 = digest,
+            ManifestDraft::Boundary(m) => m.safetensors_blake3 = Some(digest),
+        }
+    }
+    let json = match &manifest {
+        ManifestDraft::Chunk(m) => serde_json::to_vec(m),
+        ManifestDraft::Boundary(m) => serde_json::to_vec(m),
+    }
+    .map_err(|e| KvError::Io(e.to_string()))?;
+    write_atomic(&job.json_tmp, &job.json_path, |tmp| {
+        fs::write(tmp, &json).map_err(io_err)
+    })?;
+    Ok((total + u64::try_from(json.len()).unwrap_or(0), job.shard))
 }
 
 pub(crate) fn prepare_chunk_write_job(
@@ -105,12 +152,9 @@ pub(crate) fn prepare_chunk_write_job(
             has_seam_ref,
         });
     }
-    let has_ple_conv = if let Some(ple) = entry.gdn.ple_conv_state_end.as_ref() {
+    if let Some(ple) = entry.gdn.ple_conv_state_end.as_ref() {
         shard.insert("ple.conv", ple);
-        true
-    } else {
-        false
-    };
+    }
 
     let prepared = shard.prepare_streaming_export()?;
     let manifest = ChunkDiskManifest {
@@ -120,7 +164,7 @@ pub(crate) fn prepare_chunk_write_job(
         safetensors_blake3: String::new(),
         qsa_layers,
         gdn_layers,
-        has_ple_conv,
+        has_ple_conv: entry.gdn.ple_conv_state_end.is_some(),
         ple_token_history_end: entry.gdn.ple_token_history_end.clone(),
     };
     Ok(WriteJob {

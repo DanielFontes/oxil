@@ -119,7 +119,7 @@ kernel void oxil_q4_moe_gu_big16(
       simdgroup_multiply_accumulate(acc0, xm0, wm, acc0);
       simdgroup_multiply_accumulate(acc1, xm1, wm, acc1);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -262,14 +262,14 @@ kernel void oxil_q4_moe_down_big16(
       simdgroup_multiply_accumulate(acc0, xm0, wm, acc0);
       simdgroup_multiply_accumulate(acc1, xm1, wm, acc1);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
   threadgroup float* my_o = reinterpret_cast<threadgroup float*>(my_ws);
   simdgroup_store(acc0, my_o, 8u);
   simdgroup_store(acc1, my_o + 64u, 8u);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint m0 = e >> 3u;
     const uint m1 = m0 + 8u;

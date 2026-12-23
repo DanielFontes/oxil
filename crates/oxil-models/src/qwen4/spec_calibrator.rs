@@ -329,8 +329,8 @@ fn solve_spd_5x5(mat: &[[f64; 5]; 5], rhs: &[f64; 5]) -> Option<[f64; 5]> {
     for row in 0..5 {
         for col in 0..=row {
             let mut sum = mat[row][col];
-            for k in 0..col {
-                sum -= chol[row][k] * chol[col][k];
+            for (&a, &b) in chol[row][..col].iter().zip(&chol[col]) {
+                sum -= a * b;
             }
             if row == col {
                 if sum <= 1e-12 || !sum.is_finite() {

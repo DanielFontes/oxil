@@ -243,7 +243,8 @@ impl PleBacking {
     }
 
     /// Fast zero-MLX CPU gather + dequantization into a flat `Vec<u16>` (`BF16`/`F16`) for
-    /// small Direct Metal steps (`1 <= seq_len <= 32`). Returns `Ok(None)` to fall back to `lookup`.
+    /// Direct Metal steps (`1..=512` for `Ram`, `1..=32` for `Mmap`/`MmapVq`). Returns `Ok(None)`
+    /// to fall back to `lookup`.
     pub(super) fn lookup_inline_u16(
         &self,
         backend: &MlxBackend,
@@ -251,7 +252,12 @@ impl PleBacking {
         seq_len: usize,
         ple_embed_dim: usize,
     ) -> Result<Option<(Vec<u16>, bool)>, ModelError> {
-        if !(1..=32).contains(&seq_len) || flat_ids.is_empty() {
+        let max_inline = match self {
+            Self::Ram { .. } => 512,
+            Self::Mmap { .. } | Self::MmapVq { .. } => 32,
+            Self::MmapFitq { .. } => 0,
+        };
+        if seq_len == 0 || seq_len > max_inline || flat_ids.is_empty() {
             return Ok(None);
         }
         let expected_elems = seq_len.saturating_mul(ple_embed_dim);

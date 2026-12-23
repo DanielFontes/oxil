@@ -98,20 +98,11 @@ void compact_univ_tree(UnivEngineImpl& eng, unsigned count) {
   if (leaf == depth) return; // already contiguous
   const auto path = tree.paths[leaf];
   auto& stream = *eng.stream;
-  static auto kv_pso = OxilContext::instance().get_pipeline(
-      "univ_tree_compact", kUnivTreeSource, "univ_tree_compact", 31u);
   static auto tap_pso = OxilContext::instance().get_pipeline(
       "univ_tree_taps", kUnivTreeSource, "univ_tree_taps", 31u);
-  const unsigned words = eng.kv_mode ? 18u : 64u; // D=128: 72 bytes TQ4 or 256 BF16
-  stream.set_pipeline(kv_pso);
-  stream.set_bytes(&path, sizeof(path), 3);
-  for (const auto& kv : eng.active_slot().kv_caches) {
-    const unsigned p[] = {words, kv.cap, tree.position, count};
-    stream.set_buffer(OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length), 0);
-    stream.set_buffer(OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length), 1);
-    stream.set_bytes(p, sizeof(p), 2);
-    stream.dispatch(MTLSizeMake(1, eng.num_kv_heads, 1), MTLSizeMake(64, 1, 1));
-  }
+  unsigned indices[16]{};
+  for (unsigned d = 0; d < count; ++d) indices[d] = (path >> (4 * d)) & 15u;
+  encode_kv_path_commit(stream, eng, eng.active_slot(), tree.position, indices, count);
   const auto taps = eng.dflash.tap_buf;
   const unsigned p[] = {unsigned(eng.dflash.target_layer_ids.size() * eng.hidden_size / 2), count};
   stream.set_pipeline(tap_pso);

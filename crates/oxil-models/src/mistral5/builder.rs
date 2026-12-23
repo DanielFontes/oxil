@@ -565,6 +565,7 @@ pub fn build_engine_init_desc(
             shared_w1: mtp_sh_w1,
             shared_w2: mtp_sh_w2,
             expert_format,
+            expert_meta: 0,
             experts,
             fitq_experts,
         }

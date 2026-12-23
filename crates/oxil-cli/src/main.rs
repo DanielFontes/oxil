@@ -317,12 +317,12 @@ enum ModelsAction {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a clean preset (`swift-qwen4`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
+    /// Download a clean preset (`swift-qwen4`, `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `glimmer-1.5`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (swift-qwen4, mistral5-q2.5/q3/native, glimmer-1.5, qwen4-oq3e/oq2.5e) or org/repo"
+        about = "Download a preset (mistral5-lite/q2.5/q3/native, swift-qwen4, glimmer-1.5) or org/repo"
     )]
     Pull {
-        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
+        /// Preset (`mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `glimmer-1.5`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]
@@ -336,6 +336,12 @@ enum ModelsAction {
         /// Skip auto-bundling the companion `DFlash2` drafter (`~790 MB`) alongside `Qwen4` models.
         #[arg(long)]
         no_dflash: bool,
+        /// Skip auto-bundling `Mistral5-Vision-FP8` (`1.61 GB` lazy, `0 MiB` idle) alongside Mistral 5 packs.
+        #[arg(long)]
+        no_vision: bool,
+        /// Skip auto-bundling `Cohere Transcribe 2.0 Nano` (`870 MB` lazy, `0 MiB` idle) alongside Mistral 5 packs.
+        #[arg(long)]
+        no_audio: bool,
     },
 }
 
@@ -479,12 +485,18 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 dry_run,
                 no_use,
                 no_dflash,
+                no_vision,
+                no_audio,
             } => models::cmd_pull(
                 &target,
-                dir.as_deref(),
-                dry_run,
-                no_use,
-                no_dflash || cfg.no_dflash,
+                models::PullOpts {
+                    dir: dir.as_deref(),
+                    dry_run,
+                    no_use,
+                    no_dflash: no_dflash || cfg.no_dflash,
+                    no_vision,
+                    no_audio,
+                },
             ),
         },
         Commands::Cache { action } => match action.unwrap_or(CacheAction::Status) {

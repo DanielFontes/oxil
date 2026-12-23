@@ -99,6 +99,19 @@ impl HotSessionPool {
         self.max_checkpoints
     }
 
+    /// Returns `true` when operating under a tight checkpoint or RAM budget (e.g. `<= 48 GiB`
+    /// Macs or pool `>= 60%` utilized) so short replies avoid evicting earlier prompt checkpoints.
+    pub(crate) fn is_tight_budget(&self) -> bool {
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        self.max_checkpoints <= 3
+            || self.max_pool_bytes <= FOUR_GIB
+            || self.total_bytes().saturating_mul(5) >= self.max_pool_bytes.saturating_mul(3)
+    }
+
+    pub(crate) fn slot_count_live(&self) -> usize {
+        self.slots.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
@@ -166,9 +179,8 @@ impl HotSessionPool {
         evicted
     }
 
-    /// Protects the active MRU hot session during a `parked_side` request while still shedding
-    /// older LRU slots (or unshared rewind checkpoints) if the pool + ephemeral side request
-    /// would exceed `max_pool_bytes`.
+    /// Protects the active MRU hot session during a `parked_side` request while shedding
+    /// older intermediate checkpoints and cheaper idle LRU slots before touching MRU's recovery point.
     pub(crate) fn evict_lru_for_parked_side(
         &mut self,
         incoming_tokens: usize,
@@ -177,15 +189,11 @@ impl HotSessionPool {
         let incoming_est = (incoming_tokens as u64).saturating_mul(est_kv_bytes_per_token(kv_mode))
             + GDN_STATE_EST_BYTES;
         let mut freed = false;
-        while self.slots.len() > 1
-            && self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes
-        {
-            self.slots.remove(0);
-            freed = true;
-        }
-        if self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes
-            && self.trim_checkpoints_all() > 0
-        {
+        while self.total_bytes().saturating_add(incoming_est) > self.max_pool_bytes {
+            let (evicted, trimmed) = self.evict_cheaper_idle_or_trim(false);
+            if evicted == 0 && trimmed == 0 {
+                break;
+            }
             freed = true;
         }
         freed
@@ -202,17 +210,108 @@ impl HotSessionPool {
         }
     }
 
-    /// Drops all unshared rewind checkpoints across every slot, keeping only the zero-copy
-    /// trailing checkpoint whose `token_len == live_tokens.len()`.
-    ///
-    /// Preserves `HotLive` continuity on every slot while immediately releasing `~72 MiB` per
-    /// dropped GDN checkpoint under `Soft` / `Hard` memory pressure.
-    pub(crate) fn trim_checkpoints_all(&mut self) -> usize {
-        let mut dropped = 0usize;
-        for slot in &mut self.slots {
+    /// Finds the cheapest idle LRU slot (`idx < mru`) strictly smaller than `mru_cp_tokens`
+    /// (`live_tokens.len() < mru_cp_tokens`, ties broken by oldest LRU index).
+    pub(crate) fn cheaper_idle_victim(&self, mru_cp_tokens: usize) -> Option<usize> {
+        let idle_count = self.slots.len().saturating_sub(1);
+        self.slots[..idle_count]
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.live_tokens.len() < mru_cp_tokens)
+            .min_by_key(|(idx, s)| (s.live_tokens.len(), *idx))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Cost-aware single-step reclamation (`cheaperIdlePoint` guard) returning `(slots_evicted,
+    /// checkpoints_trimmed)`:
+    /// 1. Trim intermediate non-recovery checkpoints on older LRU slots first.
+    /// 2. Before touching the MRU slot's primary recovery checkpoint (`mru_cp_tokens`), evict any
+    ///    strictly cheaper idle LRU slot (`live_tokens.len() < mru_cp_tokens`).
+    /// 3. Trim remaining unshared checkpoints on older LRU slots.
+    /// 4. Evict the oldest remaining idle LRU slot before trimming MRU's checkpoints.
+    /// 5. Trim intermediate non-recovery checkpoints on MRU while preserving its latest rewind
+    ///    checkpoint (`mru_cp_tokens`).
+    /// 6. Only if `force_drop_mru_rewind == true`, drop MRU's latest rewind checkpoint.
+    pub(crate) fn evict_cheaper_idle_or_trim(
+        &mut self,
+        force_drop_mru_rewind: bool,
+    ) -> (usize, usize) {
+        let n = self.slots.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let idle_count = n - 1;
+
+        // 1. Trim intermediate non-recovery checkpoints on older LRU slots first.
+        let mut trimmed = 0usize;
+        for slot in &mut self.slots[..idle_count] {
+            trimmed += trim_intermediate_checkpoints(slot);
+        }
+        if trimmed > 0 {
+            return (0, trimmed);
+        }
+
+        // 2. Before touching MRU's primary recovery checkpoint, evict any strictly cheaper idle slot.
+        let mru_cp_tokens = latest_rewind_len(&self.slots[n - 1]);
+        if let Some(cp_toks) = mru_cp_tokens
+            && let Some(victim) = self.cheaper_idle_victim(cp_toks)
+        {
+            self.slots.remove(victim);
+            return (1, 0);
+        }
+
+        // 3. Trim remaining unshared checkpoints on older LRU slots.
+        for slot in &mut self.slots[..idle_count] {
             let live_len = slot.live_tokens.len();
             let before = slot.checkpoints.len();
             slot.checkpoints.retain(|c| c.token_len == live_len);
+            trimmed += before.saturating_sub(slot.checkpoints.len());
+        }
+        if trimmed > 0 {
+            return (0, trimmed);
+        }
+
+        // 4. Evict the oldest remaining idle LRU slot before trimming MRU's checkpoints.
+        if idle_count > 0 {
+            self.slots.remove(0);
+            return (1, 0);
+        }
+
+        // 5. Trim intermediate non-recovery checkpoints on MRU (keeping latest rewind intact).
+        let mru = &mut self.slots[0];
+        let mru_inter = trim_intermediate_checkpoints(mru);
+        if mru_inter > 0 {
+            self.last_active_checkpoints = mru.checkpoints.len();
+            return (0, mru_inter);
+        }
+
+        // 6. Hard-only: drop MRU's primary recovery checkpoint, keeping only zero-copy live alias.
+        if force_drop_mru_rewind {
+            let live_len = mru.live_tokens.len();
+            let before = mru.checkpoints.len();
+            mru.checkpoints.retain(|c| c.token_len == live_len);
+            let dropped = before.saturating_sub(mru.checkpoints.len());
+            self.last_active_checkpoints = mru.checkpoints.len();
+            return (0, dropped);
+        }
+        (0, 0)
+    }
+
+    /// Trims unshared checkpoints across all slots while preserving the MRU slot's latest rewind
+    /// checkpoint (`c.token_len < live_len`) unless `force_drop_mru_rewind == true`.
+    pub(crate) fn trim_checkpoints(&mut self, force_drop_mru_rewind: bool) -> usize {
+        let mut dropped = 0usize;
+        let last_idx = self.slots.len().saturating_sub(1);
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let live_len = slot.live_tokens.len();
+            let keep_rewind = if idx == last_idx && !force_drop_mru_rewind {
+                latest_rewind_len(slot)
+            } else {
+                None
+            };
+            let before = slot.checkpoints.len();
+            slot.checkpoints
+                .retain(|c| c.token_len == live_len || Some(c.token_len) == keep_rewind);
             dropped += before.saturating_sub(slot.checkpoints.len());
         }
         if let Some(mru) = self.slots.last() {
@@ -221,7 +320,15 @@ impl HotSessionPool {
         dropped
     }
 
+    /// Drops all unshared rewind checkpoints across every slot (equivalent to
+    /// `trim_checkpoints(true)` under `Hard` pressure), keeping only the zero-copy live alias.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn trim_checkpoints_all(&mut self) -> usize {
+        self.trim_checkpoints(true)
+    }
+
     /// Evicts all older LRU slots while keeping the single MRU active session warm.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evict_lru_keeping_mru(&mut self) -> usize {
         let mut dropped = 0usize;
         while self.slots.len() > 1 {
@@ -385,6 +492,24 @@ fn common_prefix_len(a: &[TokenId], b: &[TokenId]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+fn latest_rewind_len(slot: &HotSession) -> Option<usize> {
+    let live_len = slot.live_tokens.len();
+    slot.checkpoints
+        .iter()
+        .filter(|c| c.token_len < live_len)
+        .map(|c| c.token_len)
+        .max()
+}
+
+fn trim_intermediate_checkpoints(slot: &mut HotSession) -> usize {
+    let live_len = slot.live_tokens.len();
+    let keep_rewind = latest_rewind_len(slot);
+    let before = slot.checkpoints.len();
+    slot.checkpoints
+        .retain(|c| c.token_len == live_len || Some(c.token_len) == keep_rewind);
+    before.saturating_sub(slot.checkpoints.len())
+}
+
 fn select_rewind_checkpoint_idx(
     checkpoint_lens: &[usize],
     lcp: usize,
@@ -400,3 +525,81 @@ fn select_rewind_checkpoint_idx(
 #[cfg(test)]
 #[path = "hot_pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod recovery_tests {
+    use oxil_backend::TokenId;
+    use oxil_models::Qwen4Cache;
+
+    use super::HotSessionPool;
+    use crate::hot_prefill::{HotCheckpoint, HotSession};
+
+    fn make_slot(live_len: usize, cp_lens: &[usize]) -> HotSession {
+        let cache = Qwen4Cache { layers: Vec::new() };
+        let checkpoints = cp_lens
+            .iter()
+            .map(|&token_len| HotCheckpoint {
+                token_len,
+                snap: cache.snapshot_hot(),
+                mtp_snap: None,
+                dflash_snap: None,
+            })
+            .collect();
+        HotSession {
+            cache,
+            mtp_state: None,
+            dflash_ring: None,
+            live_tokens: (0..live_len)
+                .map(|i| TokenId(u32::try_from(i).unwrap_or(0)))
+                .collect(),
+            checkpoints,
+        }
+    }
+
+    #[test]
+    fn cheaper_idle_victim_evicts_2k_idle_before_trimming_40k_mru_recovery_checkpoint() {
+        let mut pool = HotSessionPool::with_limits(4 * 1024 * 1024 * 1024, 4, 4);
+        // Slot 0: 2K idle session with an intermediate checkpoint (500) + recovery (1_500) + live (2_000).
+        pool.push_mru(make_slot(2_000, &[500, 1_500, 2_000]));
+        // Slot 1 (MRU): 40K active session with primary recovery checkpoint (39_500) + live (40_000).
+        pool.push_mru(make_slot(40_000, &[39_500, 40_000]));
+
+        assert_eq!(pool.cheaper_idle_victim(39_500), Some(0));
+
+        // Step 1: intermediate non-recovery checkpoint (500) on older LRU slot trims first.
+        assert_eq!(pool.evict_cheaper_idle_or_trim(false), (0, 1));
+        assert_eq!(pool.slot_count(), 2);
+
+        // Step 2: 2K idle slot is strictly cheaper than 40K MRU's 39.5K recovery checkpoint ->
+        // evicts the 2K idle slot BEFORE touching MRU's recovery checkpoint!
+        assert_eq!(pool.evict_cheaper_idle_or_trim(false), (1, 0));
+        assert_eq!(pool.slot_count(), 1);
+        assert_eq!(pool.last_active_checkpoints(), 2);
+
+        // Step 3 (soft): MRU's primary recovery checkpoint (39_500) remains protected!
+        assert_eq!(pool.evict_cheaper_idle_or_trim(false), (0, 0));
+        assert_eq!(pool.last_active_checkpoints(), 2);
+
+        // Step 4 (hard): `force_drop_mru_rewind = true` drops 39_500, keeping live alias (40_000).
+        assert_eq!(pool.evict_cheaper_idle_or_trim(true), (0, 1));
+        assert_eq!(pool.last_active_checkpoints(), 1);
+    }
+
+    #[test]
+    fn soft_reclamation_keeps_mru_latest_rewind_checkpoint_intact() {
+        let mut pool = HotSessionPool::with_limits(4 * 1024 * 1024 * 1024, 4, 4);
+        pool.push_mru(make_slot(40_000, &[16_000, 24_742, 40_000]));
+
+        // Soft trim drops intermediate 16_000 but keeps latest rewind 24_742 + live 40_000.
+        assert_eq!(pool.trim_checkpoints(false), 1);
+        assert_eq!(pool.last_active_checkpoints(), 2);
+
+        // Repeating soft trim drops nothing further.
+        assert_eq!(pool.trim_checkpoints(false), 0);
+        assert_eq!(pool.last_active_checkpoints(), 2);
+
+        // Hard trim (`force_drop_mru_rewind = true`) drops 24_742, keeping live 40_000.
+        assert_eq!(pool.trim_checkpoints(true), 1);
+        assert_eq!(pool.last_active_checkpoints(), 1);
+    }
+}

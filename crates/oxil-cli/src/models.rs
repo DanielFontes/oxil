@@ -79,7 +79,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     println!("\n  Base models (Mistral 5 Direct Metal 4):");
     if m5_paths.is_empty() {
         println!(
-            "    (none found — 48 GB: `oxil models pull mistral5-q2.5` | 64 GB: `oxil models pull mistral5-q3` | 96+ GB: `oxil models pull mistral5-native`)"
+            "    (none found — 32 GB: `oxil models pull mistral5-lite` | 48 GB: `mistral5-q2.5` | 64 GB: `mistral5-q3` | 96+ GB: `mistral5-native`)"
         );
     } else {
         println!(
@@ -134,11 +134,33 @@ pub fn cmd_list(cfg: &ServerConfig) {
         }
     }
 
+    println!("\n  Multimodal add-ons (Direct Metal 4, 0 MiB idle):");
+    if let Some(vdir) = find_local_m5_vision(None) {
+        println!(
+            "    Vision (Mistral 5 FP8, 1.61 GB)  : installed ({})",
+            compact_home(&vdir)
+        );
+    } else {
+        println!(
+            "    Vision (Mistral 5 FP8, 1.61 GB)  : not installed — `oxil models pull mistral5-vision`"
+        );
+    }
+    if let Some(adir) = find_local_cohere_asr(None) {
+        println!(
+            "    Audio  (Transcribe Nano, 870 MB) : installed ({})",
+            compact_home(&adir)
+        );
+    } else {
+        println!(
+            "    Audio  (Transcribe Nano, 870 MB) : not installed — `oxil models pull transcribe-nano`"
+        );
+    }
+
     println!(
         "\nSwitch: `oxil models use <name>` | Qwen4: `swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
     println!(
-        "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB, Vision)"
+        "Mistral 5 (95B, Metal 4 + MTP-d3): `mistral5-lite` (26 GB, 32+ GB Macs, auto-bundles Vision + Audio) | `mistral5-q2.5` (48 GB) | `mistral5-q3` (64 GB) | `mistral5-native` (96+ GB)"
     );
     println!(
         "Universal Metal 4: `glimmer-1.5` (Meta Muse Glimmer 1.5 30B + DFlash2, 24+ GB) | `qwen3-4b` (2.8 GiB, 8+ GB) | `glimmer-dflash2`"
@@ -213,92 +235,57 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
-/// Companion `DFlash2` drafter specification auto-bundled for matching base models.
-pub(crate) fn companion_dflash_spec(
-    repo: &str,
-    folder: &str,
-) -> Option<(&'static str, &'static str, &'static str, u64, &'static str)> {
-    let rl = repo.to_ascii_lowercase();
-    let fl = folder.to_ascii_lowercase();
-    if rl.contains("dflash") || fl.contains("dflash") {
-        return None;
-    }
-    if rl.contains("qwen4-35b")
-        || rl.contains("qwen4_35b")
-        || fl.contains("qwen4-35b")
-        || fl.contains("qwen4_35b")
-    {
-        return Some((
-            "dflash2",
-            "RadixArk/Qwen4-35B-A3B-Dflash2",
-            "Qwen4-35B-A3B-Dflash2",
-            24,
-            "~790 MB",
-        ));
-    }
-    if rl.contains("muse-glimmer-1.5")
-        || rl.contains("muse_glimmer_1.5")
-        || fl.contains("muse-glimmer-1.5")
-    {
-        return Some((
-            "glimmer-dflash2",
-            "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
-            "Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
-            32,
-            "~1.6 GB",
-        ));
-    }
-    None
+#[path = "models_companions.rs"]
+mod companions;
+
+pub(crate) use companions::{
+    companion_dflash_spec, find_local_cohere_asr, find_local_m5_vision, should_bundle_dflash,
+    should_bundle_m5_audio, should_bundle_m5_vision,
+};
+
+/// Options controlling `oxil models pull` destination and companion auto-bundling.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PullOpts<'a> {
+    /// Optional explicit destination directory override.
+    pub dir: Option<&'a Path>,
+    /// Print resolved repos and commands without downloading.
+    pub dry_run: bool,
+    /// Download without activating the model in `~/.config/oxil/config.json`.
+    pub no_use: bool,
+    /// Skip auto-bundling companion `DFlash2` drafter (`Qwen4` / `Glimmer`).
+    pub no_dflash: bool,
+    /// Skip auto-bundling `Mistral5-Vision-FP8` (`1.61 GB` lazy, `0 MiB` idle).
+    pub no_vision: bool,
+    /// Skip auto-bundling `Cohere Transcribe 2.0 Nano` (`870 MB` lazy, `0 MiB` idle).
+    pub no_audio: bool,
 }
 
-/// Returns `true` when `oxil models pull` should auto-bundle a companion `DFlash2` drafter
-/// alongside a base model so users get full speculative decode out of the box.
-pub(crate) fn should_bundle_dflash(
-    repo: &str,
-    folder: &str,
-    no_dflash: bool,
-    ram_gib: Option<u64>,
-    has_local_dflash: bool,
-) -> bool {
-    if no_dflash || has_local_dflash {
-        return false;
-    }
-    let Some((_, _, _, min_ram, _)) = companion_dflash_spec(repo, folder) else {
-        return false;
-    };
-    !ram_gib.is_some_and(|g| g > 0 && g < min_ram)
-}
-
-/// Downloads a verified preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
-/// `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`,
-/// `qwen4-3bit`, `qwen4-oq2.5e`, `qwen4-oq4h`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq2h`,
-/// `qwen4-fitq-4bpw`, `dflash2`) or `HuggingFace` `org/repo` via `hf`.
-pub fn cmd_pull(
-    target: &str,
-    dir: Option<&Path>,
-    dry_run: bool,
-    no_use: bool,
-    no_dflash: bool,
-) -> Result<(), String> {
+/// Downloads a verified preset (`mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`,
+/// `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `glimmer-1.5`, `qwen4`, `dflash2`) or
+/// `HuggingFace` `org/repo` via `hf`, auto-bundling companion drafters/vision/audio add-ons.
+#[allow(clippy::too_many_lines)]
+pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
     let (repo, folder) = resolve_pull_spec(target)?;
-    let dest = dir.map_or_else(
+    let models_root = opts.dir.map_or_else(
+        || home_dir().join("models"),
+        |d| {
+            let expanded = expand_tilde(&d.display().to_string());
+            expanded
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        },
+    );
+    let dest = opts.dir.map_or_else(
         || home_dir().join("models").join(&folder),
         |d| expand_tilde(&d.display().to_string()),
     );
     let companion = companion_dflash_spec(&repo, &folder);
     let dflash_folder = companion.map_or("Qwen4-35B-A3B-Dflash2", |(_, _, f, _, _)| f);
-    let dflash_dest = dir
-        .map_or_else(
-            || home_dir().join("models"),
-            |d| {
-                let expanded = expand_tilde(&d.display().to_string());
-                expanded
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            },
-        )
-        .join(dflash_folder);
+    let dflash_dest = models_root.join(dflash_folder);
+    let m5_vision_dest = models_root.join("Mistral5-Vision-FP8");
+    let m5_audio_dest = models_root.join("cohere-transcribe-2.0-nano");
     let want_glimmer = dflash_folder.to_ascii_lowercase().contains("glimmer");
     let matches_family = |p: &Path| {
         let name = p.to_string_lossy().to_ascii_lowercase();
@@ -320,7 +307,12 @@ pub fn cmd_pull(
         || is_dflash_dir(&dflash_dest)
         || has_configured_dflash;
     let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
-    let bundle_dflash = should_bundle_dflash(&repo, &folder, no_dflash, ram_gib, has_local_dflash);
+    let bundle_dflash =
+        should_bundle_dflash(&repo, &folder, opts.no_dflash, ram_gib, has_local_dflash);
+    let has_local_vision = find_local_m5_vision(Some(&m5_vision_dest)).is_some();
+    let has_local_audio = find_local_cohere_asr(Some(&m5_audio_dest)).is_some();
+    let bundle_vision = should_bundle_m5_vision(&repo, &folder, opts.no_vision, has_local_vision);
+    let bundle_audio = should_bundle_m5_audio(&repo, &folder, opts.no_audio, has_local_audio);
     let (bin_label, bin_path, prefix_args) = match find_hf_cli() {
         Some((label, path, prefix)) => (label, Some(path), prefix),
         None => ("hf", None, &[][..]),
@@ -337,7 +329,7 @@ pub fn cmd_pull(
     }
 
     let disable_xet = should_disable_xet();
-    if dry_run {
+    if opts.dry_run {
         println!("Repo : {repo}");
         println!("Dest : {}", dest.display());
         println!("Cmd  : {bin_label} {}", args.join(" "));
@@ -345,6 +337,18 @@ pub fn cmd_pull(
             println!(
                 "Comp : {df_repo} -> {} (auto-bundled {df_sz} for ~2x decode; pass --no-dflash to skip)",
                 dflash_dest.display()
+            );
+        }
+        if bundle_vision {
+            println!(
+                "Comp : oxil-engine/Mistral5-Vision-FP8 -> {} (auto-bundled 1.61 GB lazy Vision, 0 MiB idle; pass --no-vision to skip)",
+                m5_vision_dest.display()
+            );
+        }
+        if bundle_audio {
+            println!(
+                "Comp : CohereLabs/cohere-transcribe-2.0-nano -> {} (auto-bundled 870 MB lazy Audio ASR, 0 MiB idle; pass --no-audio to skip)",
+                m5_audio_dest.display()
             );
         }
         if disable_xet {
@@ -392,7 +396,13 @@ pub fn cmd_pull(
         );
         return Ok(());
     }
-    if no_use {
+    if repo.to_ascii_lowercase().contains("mistral5-vision") {
+        println!(
+            "Installed standalone Direct Metal 4 FP8 Vision tower (auto-detected for Mistral 5, 0 MiB idle RAM)."
+        );
+        return Ok(());
+    }
+    if opts.no_use {
         println!("Activate it later with: `oxil models use {folder}`");
     } else {
         let resolved = fs::canonicalize(&dest).unwrap_or(dest);
@@ -416,9 +426,59 @@ pub fn cmd_pull(
         println!(
             "\nDownloading companion DFlash2 drafter ({df_sz}) for ~2x lossless decode (pass --no-dflash to skip)..."
         );
-        if let Err(err) = cmd_pull(df_preset, Some(&dflash_dest), false, no_use, true) {
+        if let Err(err) = cmd_pull(
+            df_preset,
+            PullOpts {
+                dir: Some(&dflash_dest),
+                dry_run: false,
+                no_use: opts.no_use,
+                no_dflash: true,
+                no_vision: true,
+                no_audio: true,
+            },
+        ) {
             eprintln!(
                 "Warning: base model downloaded, but companion DFlash2 pull failed ({err}). Retry with: `oxil models pull {df_preset}`"
+            );
+        }
+    }
+    if bundle_vision {
+        println!(
+            "\nDownloading companion Mistral5-Vision-FP8 tower (1.61 GB lazy, 0 MiB idle; pass --no-vision to skip)..."
+        );
+        if let Err(err) = cmd_pull(
+            "mistral5-vision",
+            PullOpts {
+                dir: Some(&m5_vision_dest),
+                dry_run: false,
+                no_use: true,
+                no_dflash: true,
+                no_vision: true,
+                no_audio: true,
+            },
+        ) {
+            eprintln!(
+                "Warning: base model downloaded, but companion Vision pull failed ({err}). Retry with: `oxil models pull mistral5-vision`"
+            );
+        }
+    }
+    if bundle_audio {
+        println!(
+            "\nDownloading companion Cohere Transcribe 2.0 Nano ASR (870 MB lazy, 0 MiB idle; pass --no-audio to skip)..."
+        );
+        if let Err(err) = cmd_pull(
+            "transcribe-nano",
+            PullOpts {
+                dir: Some(&m5_audio_dest),
+                dry_run: false,
+                no_use: true,
+                no_dflash: true,
+                no_vision: true,
+                no_audio: true,
+            },
+        ) {
+            eprintln!(
+                "Warning: base model downloaded, but companion Audio pull failed ({err}). Retry with: `oxil models pull transcribe-nano`"
             );
         }
     }
@@ -464,6 +524,9 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
             "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw"
         }
         // Mistral 5 Nano 95B-A7B (pure Direct Metal 4 + built-in MTP depth=3 + TQ4 1M context).
+        "mistral5-lite" | "mistral5-oxil-lite" | "m5-lite" | "mistral5-32gb" | "m5-32gb" => {
+            "oxil-engine/Mistral-5-OXIL-Lite"
+        }
         "mistral5-q2.5" | "mistral5-fitq" | "mistral5-48gb" | "m5-q2.5" | "m5-48gb" => {
             "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP"
         }
@@ -472,6 +535,9 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         }
         "mistral5-native" | "mistral5-mxfp4" | "nemochonk" | "m5-native" => {
             "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        }
+        "mistral5-vision" | "m5-vision" | "mistral5-vision-fp8" | "vision-m5" => {
+            "oxil-engine/Mistral5-Vision-FP8"
         }
         // Meta Muse Glimmer 1.5 (30B, Apache 2.0, Direct Metal 4 + DFlash2 L=16).
         "glimmer" | "glimmer-1.5" | "muse-glimmer" | "muse-glimmer-1.5" | "glimmer-4bit" => {
@@ -494,7 +560,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `transcribe-nano`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 

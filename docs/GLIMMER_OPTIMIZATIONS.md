@@ -8,6 +8,26 @@ launch to disable a path. Unset it to restore the default. A value of `1`
 allows a path but never bypasses hardware or shape checks. No checkpoint
 conversion is required. End-to-end performance and parity are unverified.
 
+## Integration with v0.2.5
+
+Solo greedy decoding without a presence penalty uses upstream's adaptive
+tree, suffix lookup and GPU draft-ahead pipeline. Sampling and presence
+penalties use the fork's verifier described below. Diagnostic replay,
+disabling tree, adaptive width or predrafting, and setting `OXIL_UNIV_TREE_MIN_CHAIN`
+also select this verifier for greedy Glimmer requests. Both paths use the
+upstream attention masks and KV commit kernels. Continuous batching uses
+the upstream scheduler and speculative batch implementation.
+
+`OXIL_UNIV_GLIMMER_OPTS=0` restores upstream decoding, including upstream's
+own Q4 grouping, SwiGLU, speculation and sampling. The individual switches
+below control fork additions. Upstream provides `OXIL_UNIV_NO_MULTI4=1`
+and `OXIL_UNIV_NO_DRAFT_AHEAD=1` for its own grouping and draft-ahead paths.
+
+Completed Universal OpenAI and Anthropic requests now contribute to
+`oxil stats` through the configured cache directory's `telemetry.jsonl`.
+Rows include timing, token counts, memory and speculation metrics. Prompt
+text, token IDs, generated text and tool arguments are excluded.
+
 ## Comparing against the baseline
 
 Build with `MACOSX_DEPLOYMENT_TARGET=15.0 make release`. Stop the previous
@@ -35,7 +55,7 @@ An already running server cannot inherit changes from your shell.
 | `OXIL_UNIV_DFLASH_TREE` | Build and verify a GPU tree with 4–16 rows including the anchor. Requires the 16-candidate selector, head dimension 128, 16 query heads per KV head and windows at least as large as the block. Includes GPU compaction of accepted paths. |
 | `OXIL_UNIV_DFLASH_PREDRAFT` | Overlap the next GPU draft with CPU token decoding, routing and stream delivery in solo generation. |
 | `OXIL_UNIV_DFLASH_JOIN_KV` | Project the committed context and next draft together per layer for aligned affine 4/6/8-bit K/V weights. Only committed rows enter the ring. |
-| `OXIL_UNIV_LONG_ATTN` | From 8,192 prefix tokens, use 32/64-query tiles for compatible verification blocks of at least four rows (GQA 16, head dimension 128). Size long attention splits by GPU core count and KV span. |
+| `OXIL_UNIV_LONG_ATTN` | From 8,192 prefix tokens, use 32/64-query tiles for compatible verification blocks of at least four rows (GQA 16, head dimension 128). Upstream chooses the split count. |
 | `OXIL_UNIV_DFLASH_SPARSE` | For sampled verification without presence penalty, collect candidate IDs on GPU. Restore vocabulary order before applying Rust's usual filters. Fall back to dense logits on empty or overflowing rows (capacity 1,023 per row). |
 | `OXIL_UNIV_GROUP` | Group target Q/K/V/attention gate, draft Q/K/V and draft context K/V in one dispatch per compatible group. |
 | `OXIL_UNIV_SWIGLU` | Pair gate and up inside one tile, round each projection to BF16, apply SiLU and multiply before writing the result. |
@@ -44,7 +64,7 @@ An already running server cannot inherit changes from your shell.
 
 ## Device selection
 
-The existing Metal capability probe determines the block ceiling (8 on
+For the fork verifier, the Metal capability probe determines the default block ceiling (8 on
 Apple7/8, up to 16 with native BF16, always capped by the drafter). Adaptive
 steps use 4, 8 and the device/model ceiling. The window belongs to the request
 and survives a pause for continuous batching. The reported width is the
@@ -97,7 +117,7 @@ passes bounded tree metadata, greedy IDs or sparse row offsets to the sampler.
 
 | Area | Source | What to verify |
 |---|---|---|
-| Solo decoding | `oxil-models/src/univ/{solo,predraft,verify_tests}.rs` | Synthetic cases cover window changes, linear and branched traversal, and sparse versus dense draws. Exercise cancellation and streaming separately. |
+| Solo decoding | `oxil-models/src/univ/{solo,solo_glimmer,predraft,verify_tests}.rs` | Synthetic cases cover window changes, linear and branched traversal, and sparse versus dense draws. Exercise cancellation and streaming separately. |
 | GPU tree and cache | `oxil-metal/cpp/oxil_univ_{tree,slots}.mm`, `shaders/univ_tree.hpp` | Compare continued generation after a noncontiguous path, partial commit, slot switch and ring wrap. |
 | Target verification | `oxil-metal/cpp/oxil_univ_{exec,verify}.mm`, `shaders/univ_{ops,attn_prefill}.hpp` | Compare all paths with replay. Check both sides of the 8,192-token threshold and candidate overflow. |
 | Projections | `oxil-metal/cpp/oxil_univ_{dflash,fusion,batch}.mm`, `shaders/{univ_fusion,qgemm_m3_fast_q4,qgemm_m4_nax}.hpp` | Compare joined and separate drafts, then grouped projections and SwiGLU individually. Record device and block width. |

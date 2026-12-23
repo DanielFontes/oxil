@@ -135,6 +135,17 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
     bool copy_logits,
     rust::Slice<float> out_logits);
 
+/// Executes one shared-weight speculative MTP verify step across `B` (`1..=4`) slots x `L` (`2..=4`)
+/// tokens per slot (`tokens.size() == B * L`), saving per-slot speculative GDP snapshots + hidden states
+/// without advancing `kv_pos` (caller commits exact accepted lengths via `slot_bind` + `commit_spec*`).
+rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    std::uint32_t verify_len,
+    bool copy_logits,
+    rust::Slice<float> out_logits);
+
 /// Standalone GPU parity self-test verifying skinny `BM=8` MMA and batched GDP pipelines.
 float oxil_metal_m5_verify_batch_kernels();
 

@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_qgemm.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
@@ -151,6 +152,17 @@ void encode_q4_embed_tokens(
   stream.set_bytes(&ep, sizeof(ep), 4);
   stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(256, 1, 1));
   stream.barrier();
+}
+
+void encode_q4_lm_head_for_gpu_sample(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L,
+    const BufRef& logits_dst) {
+  const bool f16 = plan.act_is_f16;
+  encode_q4_linear(stream, arena, plan.lm_head, sc.mixed_in, logits_dst, L, sc, f16, f16);
 }
 
 void encode_q4_lm_head_and_argmax(
@@ -511,14 +523,14 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 16ULL * 2ULL);
     sc.moe_slot_info = arena.alloc_scratch(1024ULL * 4ULL);
     sc.moe_slot_w = arena.alloc_scratch(256ULL * 4ULL);
-    sc.moe_meta_s = arena.alloc_scratch(258ULL * 3ULL * 4ULL);
-    sc.moe_meta_b = arena.alloc_scratch(96ULL * 3ULL * 4ULL);
+    sc.moe_meta_s = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
+    sc.moe_meta_b = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
     sc.moe_meta_b16 = arena.alloc_scratch(36ULL * 3ULL * 4ULL);
     sc.moe_indirect = arena.alloc_scratch(18ULL * 4ULL);
     sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
     sc.x_mma = arena.alloc_scratch(32ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);
-    sc.x_unscale = arena.alloc_scratch(1024ULL);
+    sc.x_unscale = arena.alloc_scratch(4ULL * std::max<std::uint64_t>(max_k, HC * H));
     sc.concat_tmp = arena.alloc_scratch(static_cast<std::uint64_t>(L) * std::max<std::uint64_t>(max_gdn_fs, max_k) * 2ULL + 4096ULL);
     sc.taps_out = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
     const BufRef taps_kept = arena.alloc_scratch(std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(L) * total_taps * H * 2ULL));
@@ -545,6 +557,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     }
 
     rt.snap.gen = 0ULL;
+    oxil_qwen4_batch_spec_invalidate();
     rt.snap.L = L;
     for (std::uint32_t i = 0; i < 16u; ++i) {
       rt.snap.parents[i] = (i < L) ? parents[i] : std::int8_t{-1};

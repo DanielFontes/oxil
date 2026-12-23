@@ -493,8 +493,8 @@ impl PleLayer {
 
             for ngram in 2..=self.ngram_size {
                 let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
-                for p in 1..ngram {
-                    mixed ^= shifted[p].wrapping_mul(self.layer_multipliers[p]);
+                for (p, &token) in shifted[..ngram].iter().enumerate().skip(1) {
+                    mixed ^= token.wrapping_mul(self.layer_multipliers[p]);
                 }
                 let head_start = (ngram - 2) * self.heads_per_ngram;
                 for h_idx in head_start..(head_start + self.heads_per_ngram) {
@@ -633,8 +633,8 @@ impl PleLayer {
             }
             for ngram in 2..=self.ngram_size {
                 let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
-                for p in 1..ngram {
-                    mixed ^= shifted[p].wrapping_mul(self.layer_multipliers[p]);
+                for (p, &token) in shifted[..ngram].iter().enumerate().skip(1) {
+                    mixed ^= token.wrapping_mul(self.layer_multipliers[p]);
                 }
                 let head_start = (ngram - 2) * self.heads_per_ngram;
                 for h_idx in head_start..(head_start + self.heads_per_ngram) {

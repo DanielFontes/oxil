@@ -7,16 +7,19 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::token_cache::PromptTokenCache;
 use crate::univ::hot_pool::{
     EPHEMERAL_SIDE_MAX_TOKENS, FORK_MIN_SHARED_PREFIX, PROTECTED_HOT_MIN_TOKENS,
-    UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode, UnivHotPoolConfig, UnivPoolStats,
-    UnivPreparedBatchSlot, UnivRoutePlan, UnivYieldOutcome, decide_univ_route,
-    is_sliding_rewind_safe, longest_common_prefix, metal_err,
+    UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode, UnivEvictChoice, UnivHotPoolConfig,
+    UnivPoolStats, UnivPreparedBatchSlot, UnivRoutePlan, UnivYieldOutcome, decide_univ_route,
+    is_sliding_rewind_safe, longest_common_prefix, metal_err, select_cost_aware_hot_victim,
+    select_univ_eviction_victim,
 };
 use crate::univ::sample::sample_logits;
 use crate::univ::solo::{SoloLoopStop, UnivDecodeState, run_solo_decode_loop};
 use crate::univ::{
-    UnivStreamEvent, UniversalConfig, UniversalGenOutcome, UniversalGenParams, UniversalModel,
+    UnivFamily, UnivStreamEvent, UniversalConfig, UniversalGenOutcome, UniversalGenParams,
+    UniversalModel, render_universal_prompt,
 };
 use crate::{ChatMessage, ModelError, Qwen4Tokenizer, ReasoningEffort, SplitMix64};
 
@@ -44,6 +47,7 @@ pub struct UnivSessionManager {
     cfg: UnivHotPoolConfig,
     sliding_rewind_limit: Option<(usize, usize)>,
     pool: Mutex<UnivPoolState>,
+    prompt_tok_cache: Mutex<PromptTokenCache>,
     hot_slot_count: AtomicUsize,
     parked_active: AtomicBool,
     cached_kv_bytes: AtomicU64,
@@ -82,6 +86,7 @@ impl UnivSessionManager {
                 parked_side_slot: None,
                 tick: 0,
             }),
+            prompt_tok_cache: Mutex::new(PromptTokenCache::new()),
             hot_slot_count: AtomicUsize::new(0),
             parked_active: AtomicBool::new(false),
             cached_kv_bytes: AtomicU64::new(init_kv),
@@ -106,7 +111,8 @@ impl UnivSessionManager {
         &self.model.tokenizer
     }
 
-    /// Lock-free chat prompt tokenization using the model's exact family chat template.
+    /// Chat prompt tokenization using the model's exact family chat template, accelerated by
+    /// safe-boundary [`PromptTokenCache`] prefix reuse across multi-turn 64K+ sessions.
     #[must_use]
     pub fn encode_chat(
         &self,
@@ -115,8 +121,21 @@ impl UnivSessionManager {
         effort: ReasoningEffort,
         enable_thinking: bool,
     ) -> (Vec<u32>, bool) {
-        self.model
-            .encode_chat(messages, tools, effort, enable_thinking)
+        let has_tools = tools.is_some_and(|t| !t.is_empty());
+        let prefilled_user =
+            self.model.config.family == UnivFamily::MuseGlimmer && !enable_thinking && !has_tools;
+        let prompt = render_universal_prompt(
+            self.model.config.family,
+            messages,
+            tools,
+            effort,
+            enable_thinking,
+        );
+        let toks = match self.prompt_tok_cache.lock() {
+            Ok(mut cache) => cache.encode_segment(&self.model.tokenizer, &prompt, true),
+            Err(_) => self.model.tokenizer.encode_segment(&prompt, true),
+        };
+        (toks.into_iter().map(|t| t.0).collect(), prefilled_user)
     }
 
     /// Lock-free live `HotSessionPool` snapshot for `/health`.
@@ -134,43 +153,50 @@ impl UnivSessionManager {
     #[must_use]
     pub fn est_slot_kv_bytes(&self, cap: usize) -> u64 {
         let cfg = &self.model.config;
-        let row_b = if self.model.kv_mode_label() == "tq4" {
-            // TQ4: 4-bit codes + FP16 scale/bias per 32-group (`head_dim/2 + head_dim/32*4`).
-            (cfg.head_dim / 2 + (cfg.head_dim / 32) * 4) * cfg.num_kv_heads * 2
-        } else {
-            cfg.head_dim * cfg.num_kv_heads * 4
-        } as u64;
-        let total_tok_layers: u64 = cfg
-            .layer_schedule
+        let bf16_row_b = (cfg.head_dim * cfg.num_kv_heads * 4) as u64;
+        let head_b = match self.model.engine().kv_mode_name() {
+            "bf16" => cfg.head_dim * 2,
+            "tq4" => cfg.head_dim / 2 + (cfg.head_dim / 32) * 2,
+            _ => ((cfg.head_dim / 2 + (cfg.head_dim / 32) * 4) + 15) & !15,
+        };
+        let full_row_b = (head_b * cfg.num_kv_heads * 2) as u64;
+        let swa_bf16 = oxil_metal::probe_caps().recommended_working_set_bytes >= (26u64 << 30);
+        cfg.layer_schedule
             .iter()
             .map(|s| {
                 if s.is_sliding && s.sliding_window > 0 {
-                    (s.sliding_window as usize).min(cap) as u64
+                    // Sliding-window layers stay in lossless BF16 on >=36 GB Macs, compact 4-bit KV on <=32 GB Macs,
+                    // matching Metal's upfront `next_pow2(sliding_window + 1024)` ring allocation.
+                    let row_b = if swa_bf16 { bf16_row_b } else { full_row_b };
+                    let ring_cap = (s.sliding_window as usize)
+                        .saturating_add(1024)
+                        .next_power_of_two() as u64;
+                    ring_cap.saturating_mul(row_b)
                 } else {
-                    cap as u64
+                    (cap as u64).saturating_mul(full_row_b)
                 }
             })
-            .sum();
-        total_tok_layers.saturating_mul(row_b)
+            .sum()
     }
 
-    /// Evicts idle pooled slots to free RAM before admitting a large concurrent batch stream.
+    /// Evicts idle pooled slots to free RAM, dropping `parked_side_slot` FIRST and cheaper idle slots before large sessions.
     pub fn evict_idle_for_headroom(&self, need_bytes: u64) {
         let Ok(mut st) = self.pool.lock() else {
             return;
         };
-        let eng = self.model.engine();
-        let mut freed = 0u64;
-        while freed < need_bytes && !st.hot_slots.is_empty() {
-            let victim = st
-                .hot_slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .map_or(0, |(i, _)| i);
-            let evicted = st.hot_slots.remove(victim);
-            freed = freed.saturating_add(eng.slot_mem_bytes(evicted.slot_id).unwrap_or(0));
-            let _ = eng.slot_destroy(evicted.slot_id);
+        let (eng, mut freed) = (self.model.engine(), 0u64);
+        while freed < need_bytes {
+            let meta = slot_meta(&st.hot_slots);
+            let id = match select_univ_eviction_victim(st.parked_side_slot.is_some(), &meta, None) {
+                Some(UnivEvictChoice::ParkedSide) => st.parked_side_slot.take(),
+                Some(UnivEvictChoice::HotSlot(idx)) => Some(st.hot_slots.remove(idx).slot_id),
+                None => None,
+            };
+            let Some(sid) = id else {
+                break;
+            };
+            freed = freed.saturating_add(eng.slot_mem_bytes(sid).unwrap_or(0));
+            let _ = eng.slot_destroy(sid);
         }
         self.refresh_stats(&st);
     }
@@ -188,23 +214,25 @@ impl UnivSessionManager {
         let eng = self.model.engine();
         loop {
             let over_count = st.hot_slots.len() > self.cfg.max_slots;
-            let total_bytes: u64 = st
+            let parked_bytes = st
+                .parked_side_slot
+                .map_or(0, |id| eng.slot_mem_bytes(id).unwrap_or(0));
+            let hot_bytes: u64 = st
                 .hot_slots
                 .iter()
                 .map(|s| eng.slot_mem_bytes(s.slot_id).unwrap_or(0))
                 .sum();
-            let over_bytes = st.hot_slots.len() > 1 && total_bytes > self.cfg.max_pool_bytes;
+            let over_bytes = st.hot_slots.len() > 1
+                && hot_bytes.saturating_add(parked_bytes) > self.cfg.max_pool_bytes;
             if !over_count && !over_bytes {
                 break;
             }
-            let victim = st
-                .hot_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| Some(s.slot_id) != protected_slot_id)
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .map(|(i, _)| i);
-            let Some(v_idx) = victim else {
+            if over_bytes && let Some(id) = st.parked_side_slot.take() {
+                let _ = eng.slot_destroy(id);
+                continue;
+            }
+            let meta = slot_meta(&st.hot_slots);
+            let Some(v_idx) = select_cost_aware_hot_victim(&meta, protected_slot_id) else {
                 break;
             };
             let evicted = st.hot_slots.remove(v_idx);
@@ -372,12 +400,8 @@ impl UnivSessionManager {
                     .unwrap_or(1_048_576)
                     .clamp(512, 1_048_576);
                 let sid = if st.hot_slots.len() >= self.cfg.max_slots {
-                    let victim = st
-                        .hot_slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used_tick)
-                        .map_or(0, |(i, _)| i);
+                    let meta = slot_meta(&st.hot_slots);
+                    let victim = select_cost_aware_hot_victim(&meta, None).unwrap_or(0);
                     let recycled = st.hot_slots.remove(victim).slot_id;
                     eng.slot_reset(recycled).map_err(metal_err)?;
                     recycled
@@ -587,43 +611,10 @@ impl UnivSessionManager {
         let init_cap = u32::try_from(prompt_ids.len() + 256)
             .unwrap_or(1_048_576)
             .clamp(512, 1_048_576);
-        let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, false)?;
-
-        // Search BOTH persistent hot_slots AND active batch slots for the longest safe prefix.
-        let (fork_candidate, is_parked_side) = {
-            let st = self.pool.lock().map_err(|_| lock_err())?;
-            let has_protected = st
-                .hot_slots
-                .iter()
-                .any(|s| s.tokens.len() >= PROTECTED_HOT_MIN_TOKENS)
-                || active_prefixes
-                    .iter()
-                    .any(|(_, t)| t.len() >= PROTECTED_HOT_MIN_TOKENS);
-            let parked = has_protected && prompt_ids.len() <= EPHEMERAL_SIDE_MAX_TOKENS;
-
-            let mut best: Option<(u32, usize)> = None;
-            for s in &st.hot_slots {
-                let lcp = longest_common_prefix(&s.tokens, prompt_ids)
-                    .min(prompt_ids.len().saturating_sub(1));
-                if lcp >= FORK_MIN_SHARED_PREFIX
-                    && is_sliding_rewind_safe(s.tokens.len(), lcp, self.sliding_rewind_limit)
-                    && best.is_none_or(|(_, b)| lcp > b)
-                {
-                    best = Some((s.slot_id, lcp));
-                }
-            }
-            for &(sid, toks) in active_prefixes {
-                let lcp =
-                    longest_common_prefix(toks, prompt_ids).min(prompt_ids.len().saturating_sub(1));
-                if lcp >= FORK_MIN_SHARED_PREFIX
-                    && is_sliding_rewind_safe(toks.len(), lcp, self.sliding_rewind_limit)
-                    && best.is_none_or(|(_, b)| lcp > b)
-                {
-                    best = Some((sid, lcp));
-                }
-            }
-            (best, parked)
-        };
+        let with_dflash = self.model.engine().has_dflash() && active_prefixes.len() < 16;
+        let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, with_dflash)?;
+        let (fork_candidate, is_parked_side) =
+            self.find_best_fork_prefix(prompt_ids, active_prefixes)?;
 
         let mut reused_tokens = 0usize;
         if let Some((src_slot_id, matched_len)) = fork_candidate {
@@ -645,7 +636,7 @@ impl UnivSessionManager {
             guard.slot_id(),
             prompt_ids,
             reused_tokens,
-            false,
+            with_dflash,
             need_logits,
             &is_cancelled,
         )?
@@ -664,6 +655,40 @@ impl UnivSessionManager {
             prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
             is_parked_side,
         }))
+    }
+
+    /// Searches persistent `HotSlot`s and `active_prefixes` for the longest safe `HotFork` prefix.
+    pub fn find_best_fork_prefix(
+        &self,
+        prompt_ids: &[u32],
+        active_prefixes: &[(u32, &[u32])],
+    ) -> Result<(Option<(u32, usize)>, bool), ModelError> {
+        let st = self.pool.lock().map_err(|_| lock_err())?;
+        let has_protected = st
+            .hot_slots
+            .iter()
+            .any(|s| s.tokens.len() >= PROTECTED_HOT_MIN_TOKENS)
+            || active_prefixes
+                .iter()
+                .any(|(_, t)| t.len() >= PROTECTED_HOT_MIN_TOKENS);
+        let parked = has_protected && prompt_ids.len() <= EPHEMERAL_SIDE_MAX_TOKENS;
+        let mut best: Option<(u32, usize)> = None;
+        for (sid, toks) in st
+            .hot_slots
+            .iter()
+            .map(|s| (s.slot_id, s.tokens.as_slice()))
+            .chain(active_prefixes.iter().copied())
+        {
+            let lcp =
+                longest_common_prefix(toks, prompt_ids).min(prompt_ids.len().saturating_sub(1));
+            if lcp >= FORK_MIN_SHARED_PREFIX
+                && is_sliding_rewind_safe(toks.len(), lcp, self.sliding_rewind_limit)
+                && best.is_none_or(|(_, b)| lcp > b)
+            {
+                best = Some((sid, lcp));
+            }
+        }
+        Ok((best, parked))
     }
 
     /// Commits a finished batch slot back into `HotSessionPool` if valuable (so Turn 2 of every
@@ -747,6 +772,13 @@ impl Drop for UnivSessionManager {
             }
         }
     }
+}
+
+fn slot_meta(slots: &[UnivHotSlot]) -> Vec<(u32, usize, u64)> {
+    slots
+        .iter()
+        .map(|s| (s.slot_id, s.tokens.len(), s.last_used_tick))
+        .collect()
 }
 
 fn lock_err() -> ModelError {

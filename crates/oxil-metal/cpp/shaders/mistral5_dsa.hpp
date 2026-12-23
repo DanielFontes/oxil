@@ -692,62 +692,64 @@ kernel void oxil_m5_dsa_attn_mqa_prefill(
     qb1 = float4(m5_bf16_ld(q1u1.x), m5_bf16_ld(q1u1.y), m5_bf16_ld(q1u1.z), m5_bf16_ld(q1u1.w)) * q_scale;
   }
 
-  threadgroup float4 K_s[4][2][32];
-  threadgroup float4 V_s[4][2][32];
-  threadgroup uint valid_s[4];
+  threadgroup float4 K_s[2][4][2][32];
+  threadgroup float4 V_s[2][4][2][32];
+  threadgroup uint valid_s[2][4];
 
   const uint load_row = sg & 3u;
   const uint load_is_v = sg >> 2u;
   float ma = -1e30f, la = 0.0f, mb = -1e30f, lb = 0.0f;
   float4 oa0 = float4(0.0f), oa1 = float4(0.0f), ob0 = float4(0.0f), ob1 = float4(0.0f);
 
-  for (uint base = 0u; base < n_keys; base += 4u) {
-    const uint idx = base + load_row;
-    uint is_v = 0u;
-    if (idx < n_keys) {
-      const int pos = sparse ? t_idx[idx] : int(idx);
-      if (pos >= 0 && uint(pos) < causal_len) {
-        float4 d0, d1;
-        m5_load_kv_half(kv_cache, p.kv_mode, uint(pos), lane, load_is_v, d0, d1);
-        if (load_is_v == 0u) {
-          K_s[load_row][0][lane] = d0; K_s[load_row][1][lane] = d1;
-        } else {
-          V_s[load_row][0][lane] = d0; V_s[load_row][1][lane] = d1;
-        }
-        is_v = 1u;
-      }
-    }
-    if (load_is_v == 0u && lane == 0u) valid_s[load_row] = is_v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+#define M5_DSA_LOAD_KV_TILE(BASE_K, BUF_I) { \
+    const uint idx = (BASE_K) + load_row; \
+    uint is_v = 0u; \
+    if (idx < n_keys) { \
+      const int pos = sparse ? t_idx[idx] : int(idx); \
+      if (pos >= 0 && uint(pos) < causal_len) { \
+        float4 d0, d1; \
+        m5_load_kv_half(kv_cache, p.kv_mode, uint(pos), lane, load_is_v, d0, d1); \
+        if (load_is_v == 0u) { K_s[BUF_I][load_row][0][lane] = d0; K_s[BUF_I][load_row][1][lane] = d1; } \
+        else { V_s[BUF_I][load_row][0][lane] = d0; V_s[BUF_I][load_row][1][lane] = d1; } \
+        is_v = 1u; \
+      } \
+    } \
+    if (load_is_v == 0u && lane == 0u) valid_s[BUF_I][load_row] = is_v; \
+  }
 
+  if (n_keys > 0u) M5_DSA_LOAD_KV_TILE(0u, 0u)
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint cur_b = 0u;
+  for (uint base = 0u; base < n_keys; base += 4u) {
+    const uint nxt = base + 4u;
+    if (nxt < n_keys) M5_DSA_LOAD_KV_TILE(nxt, cur_b ^ 1u)
 #pragma unroll
     for (uint b = 0u; b < 4u; ++b) {
-      if (valid_s[b] == 0u) continue;
-      const float4 k0 = K_s[b][0][lane], k1 = K_s[b][1][lane];
-      const float4 v0 = V_s[b][0][lane], v1 = V_s[b][1][lane];
+      if (valid_s[cur_b][b] == 0u) continue;
+      const float4 k0 = K_s[cur_b][b][0][lane], k1 = K_s[cur_b][b][1][lane];
+      const float4 v0 = V_s[cur_b][b][0][lane], v1 = V_s[cur_b][b][1][lane];
       if (ok0) {
         const float sc = simd_sum(metal::dot(qa0, k0) + metal::dot(qa1, k1));
         const float mn = metal::max(ma, sc);
         const float al = (la == 0.0f) ? 0.0f : metal::fast::exp2(ma - mn);
         const float pr = metal::fast::exp2(sc - mn);
-        oa0 = fma(v0, pr, oa0 * al);
-        oa1 = fma(v1, pr, oa1 * al);
-        la = fma(la, al, pr);
-        ma = mn;
+        oa0 = fma(v0, pr, oa0 * al); oa1 = fma(v1, pr, oa1 * al);
+        la = fma(la, al, pr); ma = mn;
       }
       if (ok1) {
         const float sc = simd_sum(metal::dot(qb0, k0) + metal::dot(qb1, k1));
         const float mn = metal::max(mb, sc);
         const float al = (lb == 0.0f) ? 0.0f : metal::fast::exp2(mb - mn);
         const float pr = metal::fast::exp2(sc - mn);
-        ob0 = fma(v0, pr, ob0 * al);
-        ob1 = fma(v1, pr, ob1 * al);
-        lb = fma(lb, al, pr);
-        mb = mn;
+        ob0 = fma(v0, pr, ob0 * al); ob1 = fma(v1, pr, ob1 * al);
+        lb = fma(lb, al, pr); mb = mn;
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    cur_b ^= 1u;
+    if (nxt < n_keys) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+#undef M5_DSA_LOAD_KV_TILE
 
   if (ok0) {
     const float inv_a = (la > 0.0f) ? (1.0f / la) : 0.0f;

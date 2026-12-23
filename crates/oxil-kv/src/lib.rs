@@ -1,19 +1,26 @@
 //! Hybrid non-prefix KV and recurrent-state cache engine (`HYPIC-Qwen4`) for `oxil`.
 
+mod disk;
 mod drift_guard;
 mod gdn_transition;
 mod hypic_store;
+mod hypic_tier;
+#[cfg(test)]
+mod hypic_tier_tests;
 mod m5_format;
+mod m5_index;
 mod m5_nvme_store;
+#[cfg(test)]
+mod m5_nvme_tests;
 mod matcher;
+mod nvme_boundary;
 mod nvme_codec;
-mod nvme_lru;
 mod nvme_store;
-mod nvme_writer;
 mod pre_rope_ops;
 mod pre_rope_store;
 mod quest;
 mod types;
+mod write_budget;
 
 use oxil_backend::BackendError;
 use thiserror::Error;
@@ -26,7 +33,8 @@ pub use m5_format::{
     M5SectionMask, encode_m5s1_to_writer, hash32_to_hex, parse_m5s1_header, read_m5s1_file,
     read_m5s1_header,
 };
-pub use m5_nvme_store::{M5NvmeStore, M5StoreStats};
+pub use m5_index::M5StoreStats;
+pub use m5_nvme_store::M5NvmeStore;
 pub use matcher::{ChunkMatcher, PlannerConfig};
 pub use nvme_store::NvmeTier;
 pub use pre_rope_store::{
@@ -37,6 +45,7 @@ pub use types::{
     ChunkHash, ChunkReuseMode, DEFAULT_DECAY_THRESHOLD, DEFAULT_PAGE_TOKENS, DEFAULT_SEAM_TOKENS,
     PageId, PlannedChunk,
 };
+pub use write_budget::{SsdWriteConfig, SsdWritePolicy, WriteBudgetGuard};
 
 /// Errors produced by KV cache storage, planning, and algebraic stitching operations.
 #[derive(Debug, Error)]

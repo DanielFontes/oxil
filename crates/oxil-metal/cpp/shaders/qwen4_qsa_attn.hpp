@@ -74,52 +74,43 @@ inline void qsa_mma_tq4_stage_kv_pos(
     const device half* scales_head,
     int tpos,
     threadgroup OxilQsaMmaT* kv_s,
-    uint tid) {
+    uint tid,
+    half my_c) {
+  constexpr uint KV_STRIDE = 264u;
   const uint tok = tid >> 3u;
   const uint sub = tid & 7u;
-  threadgroup OxilQsaMmaT* dst = kv_s + tok * 256u + sub * 32u;
-  if (tpos >= 0) {
-    const uint4 packed = *reinterpret_cast<const device uint4*>(
-        codes_head + size_t(tpos) * 128u + size_t(sub) * 16u);
-    const uint words[4] = {packed.x, packed.y, packed.z, packed.w};
+  threadgroup OxilQsaMmaT* dst = kv_s + tok * KV_STRIDE + sub * 32u;
+  // Keep ALL 32 lanes active during `simd_shuffle(my_c, ...)` so tail `tpos < 0` lanes stay live!
+  const uint4 packed = (tpos >= 0)
+      ? *reinterpret_cast<const device uint4*>(codes_head + size_t(tpos) * 128u + size_t(sub) * 16u)
+      : uint4(0u);
+  const half2 sc2 = (tpos >= 0)
+      ? half2(scales_head[size_t(tpos) * 4u + size_t(sub >> 1u)])
+      : half2(0.0h);
+  const uint words[4] = {packed.x, packed.y, packed.z, packed.w};
 #if !OXIL_QSA_MMA_BF16
-    const half2 sc2 = half2(scales_head[size_t(tpos) * 4u + size_t(sub >> 1u)]);
-    threadgroup half2* d2 = reinterpret_cast<threadgroup half2*>(dst);
+  threadgroup half2* d2 = reinterpret_cast<threadgroup half2*>(dst);
 #pragma unroll
-    for (uint w = 0u; w < 4u; ++w) {
-      const uint u = words[w];
-      const uint b0 = u & 0xFFu;
-      const uint b1 = (u >> 8u) & 0xFFu;
-      const uint b2 = (u >> 16u) & 0xFFu;
-      const uint b3 = u >> 24u;
-      d2[w * 4u + 0u] = half2(kQ4Tq4CentroidsH[b0 & 0x0Fu], kQ4Tq4CentroidsH[b0 >> 4u]) * sc2;
-      d2[w * 4u + 1u] = half2(kQ4Tq4CentroidsH[b1 & 0x0Fu], kQ4Tq4CentroidsH[b1 >> 4u]) * sc2;
-      d2[w * 4u + 2u] = half2(kQ4Tq4CentroidsH[b2 & 0x0Fu], kQ4Tq4CentroidsH[b2 >> 4u]) * sc2;
-      d2[w * 4u + 3u] = half2(kQ4Tq4CentroidsH[b3 & 0x0Fu], kQ4Tq4CentroidsH[b3 >> 4u]) * sc2;
-    }
-#else
-    // `scales_head` is already FP16 (`half`) and centroids are in `[-2.73, 2.73]`, so 2x-rate
-    // `half2` multiplication before `bfloat2` cast is exact and halves dequant ALU on Apple9/10!
-    const half2 sc2 = half2(scales_head[size_t(tpos) * 4u + size_t(sub >> 1u)]);
-    threadgroup bfloat2* d2 = reinterpret_cast<threadgroup bfloat2*>(dst);
-#pragma unroll
-    for (uint w = 0u; w < 4u; ++w) {
-      const uint u = words[w];
-      const uint b0 = u & 0xFFu;
-      const uint b1 = (u >> 8u) & 0xFFu;
-      const uint b2 = (u >> 16u) & 0xFFu;
-      const uint b3 = u >> 24u;
-      d2[w * 4u + 0u] = bfloat2(half2(kQ4Tq4CentroidsH[b0 & 0x0Fu], kQ4Tq4CentroidsH[b0 >> 4u]) * sc2);
-      d2[w * 4u + 1u] = bfloat2(half2(kQ4Tq4CentroidsH[b1 & 0x0Fu], kQ4Tq4CentroidsH[b1 >> 4u]) * sc2);
-      d2[w * 4u + 2u] = bfloat2(half2(kQ4Tq4CentroidsH[b2 & 0x0Fu], kQ4Tq4CentroidsH[b2 >> 4u]) * sc2);
-      d2[w * 4u + 3u] = bfloat2(half2(kQ4Tq4CentroidsH[b3 & 0x0Fu], kQ4Tq4CentroidsH[b3 >> 4u]) * sc2);
-    }
-#endif
-  } else {
-    threadgroup vec<OxilQsaMmaT, 4>* d4 = reinterpret_cast<threadgroup vec<OxilQsaMmaT, 4>*>(dst);
-#pragma unroll
-    for (uint i = 0u; i < 8u; ++i) d4[i] = vec<OxilQsaMmaT, 4>(OxilQsaMmaT(0.0f));
+  for (uint w = 0u; w < 4u; ++w) {
+    const uint u = words[w];
+    const uint b0 = u & 0xFFu, b1 = (u >> 8u) & 0xFFu, b2 = (u >> 16u) & 0xFFu, b3 = u >> 24u;
+    d2[w * 4u + 0u] = half2(simd_shuffle(my_c, b0 & 0x0Fu), simd_shuffle(my_c, b0 >> 4u)) * sc2;
+    d2[w * 4u + 1u] = half2(simd_shuffle(my_c, b1 & 0x0Fu), simd_shuffle(my_c, b1 >> 4u)) * sc2;
+    d2[w * 4u + 2u] = half2(simd_shuffle(my_c, b2 & 0x0Fu), simd_shuffle(my_c, b2 >> 4u)) * sc2;
+    d2[w * 4u + 3u] = half2(simd_shuffle(my_c, b3 & 0x0Fu), simd_shuffle(my_c, b3 >> 4u)) * sc2;
   }
+#else
+  threadgroup bfloat2* d2 = reinterpret_cast<threadgroup bfloat2*>(dst);
+#pragma unroll
+  for (uint w = 0u; w < 4u; ++w) {
+    const uint u = words[w];
+    const uint b0 = u & 0xFFu, b1 = (u >> 8u) & 0xFFu, b2 = (u >> 16u) & 0xFFu, b3 = u >> 24u;
+    d2[w * 4u + 0u] = bfloat2(half2(simd_shuffle(my_c, b0 & 0x0Fu), simd_shuffle(my_c, b0 >> 4u)) * sc2);
+    d2[w * 4u + 1u] = bfloat2(half2(simd_shuffle(my_c, b1 & 0x0Fu), simd_shuffle(my_c, b1 >> 4u)) * sc2);
+    d2[w * 4u + 2u] = bfloat2(half2(simd_shuffle(my_c, b2 & 0x0Fu), simd_shuffle(my_c, b2 >> 4u)) * sc2);
+    d2[w * 4u + 3u] = bfloat2(half2(simd_shuffle(my_c, b3 & 0x0Fu), simd_shuffle(my_c, b3 >> 4u)) * sc2);
+  }
+#endif
 }
 
 inline void qsa_mma_dense_stage_kv_pos(
@@ -127,9 +118,10 @@ inline void qsa_mma_dense_stage_kv_pos(
     int tpos,
     threadgroup OxilQsaMmaT* kv_s,
     uint tid) {
+  constexpr uint KV_STRIDE = 264u;
   const uint tok = tid >> 3u;
   const uint sub = tid & 7u;
-  threadgroup OxilQsaMmaT* dst = kv_s + tok * 256u + sub * 32u;
+  threadgroup OxilQsaMmaT* dst = kv_s + tok * KV_STRIDE + sub * 32u;
   if (tpos >= 0) {
     const device OxilActT* src = kv_head + size_t(tpos) * 256u + size_t(sub) * 32u;
 #if OXIL_QSA_ACT_MATCHES_MMA
@@ -160,15 +152,15 @@ inline void qsa_mma_qk_softmax(
     float scale,
     uint sg,
     uint tid) {
-  constexpr uint D = 256u;
+  constexpr uint KV_STRIDE = 264u;
   constexpr uint BK = 16u;
   simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
     OxilQsaSgm k0, k1;
-    simdgroup_load(k0, kv_s + sg * 64u + uint(c) * 8u, D, ulong2(0, 0), true);
-    simdgroup_load(k1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, D, ulong2(0, 0), true);
+    simdgroup_load(k0, kv_s + sg * 64u + uint(c) * 8u, KV_STRIDE, ulong2(0, 0), true);
+    simdgroup_load(k1, kv_s + 8u * KV_STRIDE + sg * 64u + uint(c) * 8u, KV_STRIDE, ulong2(0, 0), true);
     simdgroup_multiply_accumulate(s0, q_mat[c], k0, s0);
     simdgroup_multiply_accumulate(s1, q_mat[c], k1, s1);
   }
@@ -227,7 +219,7 @@ inline void qsa_mma_pv_accum(
     const threadgroup float* diag_m,
     const threadgroup atomic_uint* need_rescale,
     uint sg) {
-  constexpr uint D = 256u;
+  constexpr uint KV_STRIDE = 264u;
   constexpr uint BK = 16u;
   OxilQsaSgm p0, p1;
   simdgroup_load(p0, p_s, BK);
@@ -245,8 +237,8 @@ inline void qsa_mma_pv_accum(
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
     OxilQsaSgm v0, v1;
-    simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, D);
-    simdgroup_load(v1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, D);
+    simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, KV_STRIDE);
+    simdgroup_load(v1, kv_s + 8u * KV_STRIDE + sg * 64u + uint(c) * 8u, KV_STRIDE);
     simdgroup_multiply_accumulate(o_mat[c], p0, v0, o_mat[c]);
     simdgroup_multiply_accumulate(o_mat[c], p1, v1, o_mat[c]);
   }
@@ -282,16 +274,18 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   const uint tid = sg * 32u + lane;
   const bool has_fork = (p.is_tree != 0u);
 
-  alignas(16) threadgroup OxilQsaMmaT kv_s[16u * 256u];
+  constexpr uint KV_STRIDE = 264u;
+  alignas(16) threadgroup OxilQsaMmaT kv_s[2u][16u * KV_STRIDE];
   alignas(16) threadgroup float s_sg[4u * 8u * 16u];
-  alignas(16) threadgroup OxilQsaMmaT p_s[8u * 16u];
-  alignas(16) threadgroup float diag_m[64];
+  alignas(16) threadgroup OxilQsaMmaT p_s[2u][8u * 16u];
+  alignas(16) threadgroup float diag_m[2u][64];
   threadgroup float row_m[8];
   threadgroup float row_l[8];
-  threadgroup int tile_pos[16];
-  threadgroup atomic_uint need_rescale;
+  threadgroup int tile_pos[2u][16];
+  threadgroup atomic_uint need_rescale[2u];
 
-  if (tid < 64u) diag_m[tid] = 0.0f;
+  const half my_c = kQ4Tq4CentroidsH[lane & 15u];
+  if (tid < 64u) { diag_m[0][tid] = 0.0f; diag_m[1][tid] = 0.0f; }
   if (tid < 8u) { row_m[tid] = -1e30f; row_l[tid] = 0.0f; }
   for (uint r = 0u; r < 8u; ++r) {
     const uint q_h = kv_h * 8u + r;
@@ -300,8 +294,8 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
     float qa = act_ld(qp[g0]) * q4_tq4_sign(g0);
     float qb = act_ld(qp[g0 + 1u]) * q4_tq4_sign(g0 + 1u);
     q4_fwht64(qa, qb, lane);
-    kv_s[r * 256u + g0] = qsa_mma_st(qa);
-    kv_s[r * 256u + g0 + 1u] = qsa_mma_st(qb);
+    kv_s[0][r * KV_STRIDE + g0] = qsa_mma_st(qa);
+    kv_s[0][r * KV_STRIDE + g0 + 1u] = qsa_mma_st(qb);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -309,9 +303,10 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   simdgroup_float8x8 o_mat[8];
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
-    simdgroup_load(q_mat[c], kv_s + sg * 64u + uint(c) * 8u, 256u);
+    simdgroup_load(q_mat[c], kv_s[0] + sg * 64u + uint(c) * 8u, KV_STRIDE);
     o_mat[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const device uint8_t* kc_head = k_codes + size_t(kv_h) * size_t(p.kv_cap) * size_t(C_TOK);
   const device half* ks_head = k_scales + size_t(kv_h) * size_t(p.kv_cap) * size_t(NB);
@@ -327,8 +322,8 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
 
   const uint my_tok = tid >> 3u;
   const uint my_sub = tid & 7u;
+  uint slot_i = 0u;
   for (int bi0 = b_start; bi0 < b_end; bi0 += 4) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const int bi = bi0 + int(my_tok >> 2u);
     int my_tpos = -1;
     if (bi < b_end) {
@@ -338,36 +333,37 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
         if (!has_fork || qsa_tree_vis(p, q_idx, cand)) my_tpos = cand;
       }
     }
-    if (my_sub == 0u) tile_pos[my_tok] = my_tpos;
-    if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
-    qsa_mma_tq4_stage_kv_pos(kc_head, ks_head, my_tpos, kv_s, tid);
+    if (my_sub == 0u) tile_pos[slot_i][my_tok] = my_tpos;
+    if (tid == 0u) atomic_store_explicit(&need_rescale[slot_i], 0u, memory_order_relaxed);
+    qsa_mma_tq4_stage_kv_pos(kc_head, ks_head, my_tpos, kv_s[0], tid, my_c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qsa_mma_qk_softmax(q_mat, kv_s, tile_pos, s_sg, p_s, diag_m, row_m, row_l, &need_rescale, p.scale, sg, tid);
-    qsa_mma_tq4_stage_kv_pos(vc_head, vs_head, my_tpos, kv_s, tid);
+    qsa_mma_qk_softmax(q_mat, kv_s[0], tile_pos[slot_i], s_sg, p_s[slot_i], diag_m[slot_i], row_m, row_l, &need_rescale[slot_i], p.scale, sg, tid);
+    qsa_mma_tq4_stage_kv_pos(vc_head, vs_head, my_tpos, kv_s[1], tid, my_c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qsa_mma_pv_accum(o_mat, p_s, kv_s, diag_m, &need_rescale, sg);
+    qsa_mma_pv_accum(o_mat, p_s[slot_i], kv_s[1], diag_m[slot_i], &need_rescale[slot_i], sg);
+    slot_i ^= 1u;
   }
 
   if (int(sp) == p.splits - 1) {
     const int tail_start = complete_blks * COMPRESS;
     const int tail_len = q_end - tail_start;
     for (int t_off = 0; t_off < tail_len; t_off += 16) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
       const int cand = tail_start + t_off + int(my_tok);
       const int my_tpos = (cand < q_end && (!has_fork || qsa_tree_vis(p, q_idx, cand))) ? cand : -1;
-      if (my_sub == 0u) tile_pos[my_tok] = my_tpos;
-      if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
-      qsa_mma_tq4_stage_kv_pos(kc_head, ks_head, my_tpos, kv_s, tid);
+      if (my_sub == 0u) tile_pos[slot_i][my_tok] = my_tpos;
+      if (tid == 0u) atomic_store_explicit(&need_rescale[slot_i], 0u, memory_order_relaxed);
+      qsa_mma_tq4_stage_kv_pos(kc_head, ks_head, my_tpos, kv_s[0], tid, my_c);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_mma_qk_softmax(q_mat, kv_s, tile_pos, s_sg, p_s, diag_m, row_m, row_l, &need_rescale, p.scale, sg, tid);
-      qsa_mma_tq4_stage_kv_pos(vc_head, vs_head, my_tpos, kv_s, tid);
+      qsa_mma_qk_softmax(q_mat, kv_s[0], tile_pos[slot_i], s_sg, p_s[slot_i], diag_m[slot_i], row_m, row_l, &need_rescale[slot_i], p.scale, sg, tid);
+      qsa_mma_tq4_stage_kv_pos(vc_head, vs_head, my_tpos, kv_s[1], tid, my_c);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_mma_pv_accum(o_mat, p_s, kv_s, diag_m, &need_rescale, sg);
+      qsa_mma_pv_accum(o_mat, p_s[slot_i], kv_s[1], diag_m[slot_i], &need_rescale[slot_i], sg);
+      slot_i ^= 1u;
     }
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(kv_s);
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(kv_s[0]);
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
     simdgroup_store(o_mat[c], out_s + sg * 64u + uint(c) * 8u, 256u);
@@ -435,23 +431,24 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
   const uint tid = sg * 32u + lane;
   const bool has_fork = (p.is_tree != 0u);
 
-  alignas(16) threadgroup OxilQsaMmaT kv_s[16u * 256u];
+  constexpr uint KV_STRIDE = 264u;
+  alignas(16) threadgroup OxilQsaMmaT kv_s[2u][16u * KV_STRIDE];
   alignas(16) threadgroup float s_sg[4u * 8u * 16u];
-  alignas(16) threadgroup OxilQsaMmaT p_s[8u * 16u];
-  alignas(16) threadgroup float diag_m[64];
+  alignas(16) threadgroup OxilQsaMmaT p_s[2u][8u * 16u];
+  alignas(16) threadgroup float diag_m[2u][64];
   threadgroup float row_m[8];
   threadgroup float row_l[8];
-  threadgroup int tile_pos[16];
-  threadgroup atomic_uint need_rescale;
+  threadgroup int tile_pos[2u][16];
+  threadgroup atomic_uint need_rescale[2u];
 
-  if (tid < 64u) diag_m[tid] = 0.0f;
+  if (tid < 64u) { diag_m[0][tid] = 0.0f; diag_m[1][tid] = 0.0f; }
   if (tid < 8u) { row_m[tid] = -1e30f; row_l[tid] = 0.0f; }
   const uint g0 = sg * 64u + lane * 2u;
   for (uint r = 0u; r < 8u; ++r) {
     const uint q_h = kv_h * 8u + r;
     const device OxilActT* qp = q + (size_t(q_h) * size_t(p.L) + size_t(q_idx)) * size_t(D_FIX);
-    kv_s[r * 256u + g0] = qsa_mma_st(act_ld(qp[g0]));
-    kv_s[r * 256u + g0 + 1u] = qsa_mma_st(act_ld(qp[g0 + 1u]));
+    kv_s[0][r * KV_STRIDE + g0] = qsa_mma_st(act_ld(qp[g0]));
+    kv_s[0][r * KV_STRIDE + g0 + 1u] = qsa_mma_st(act_ld(qp[g0 + 1u]));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -459,9 +456,10 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
   simdgroup_float8x8 o_mat[8];
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
-    simdgroup_load(q_mat[c], kv_s + sg * 64u + uint(c) * 8u, 256u);
+    simdgroup_load(q_mat[c], kv_s[0] + sg * 64u + uint(c) * 8u, KV_STRIDE);
     o_mat[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const device OxilActT* kh = k_buf + size_t(kv_h) * size_t(p.kv_cap) * size_t(D_FIX);
   const device OxilActT* vh = v_buf + size_t(kv_h) * size_t(p.kv_cap) * size_t(D_FIX);
@@ -474,8 +472,8 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
 
   const uint my_tok = tid >> 3u;
   const uint my_sub = tid & 7u;
+  uint slot_i = 0u;
   for (int bi0 = b_start; bi0 < b_end; bi0 += 4) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const int bi = bi0 + int(my_tok >> 2u);
     int my_tpos = -1;
     if (bi < b_end) {
@@ -485,36 +483,37 @@ kernel void oxil_q4_qsa_attn_dense_gqa8_p1(
         if (!has_fork || qsa_tree_vis(p, q_idx, cand)) my_tpos = cand;
       }
     }
-    if (my_sub == 0u) tile_pos[my_tok] = my_tpos;
-    if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
-    qsa_mma_dense_stage_kv_pos(kh, my_tpos, kv_s, tid);
+    if (my_sub == 0u) tile_pos[slot_i][my_tok] = my_tpos;
+    if (tid == 0u) atomic_store_explicit(&need_rescale[slot_i], 0u, memory_order_relaxed);
+    qsa_mma_dense_stage_kv_pos(kh, my_tpos, kv_s[0], tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qsa_mma_qk_softmax(q_mat, kv_s, tile_pos, s_sg, p_s, diag_m, row_m, row_l, &need_rescale, p.scale, sg, tid);
-    qsa_mma_dense_stage_kv_pos(vh, my_tpos, kv_s, tid);
+    qsa_mma_qk_softmax(q_mat, kv_s[0], tile_pos[slot_i], s_sg, p_s[slot_i], diag_m[slot_i], row_m, row_l, &need_rescale[slot_i], p.scale, sg, tid);
+    qsa_mma_dense_stage_kv_pos(vh, my_tpos, kv_s[1], tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qsa_mma_pv_accum(o_mat, p_s, kv_s, diag_m, &need_rescale, sg);
+    qsa_mma_pv_accum(o_mat, p_s[slot_i], kv_s[1], diag_m[slot_i], &need_rescale[slot_i], sg);
+    slot_i ^= 1u;
   }
 
   if (int(sp) == p.splits - 1) {
     const int tail_start = complete_blks * COMPRESS;
     const int tail_len = q_end - tail_start;
     for (int t_off = 0; t_off < tail_len; t_off += 16) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
       const int cand = tail_start + t_off + int(my_tok);
       const int my_tpos = (cand < q_end && (!has_fork || qsa_tree_vis(p, q_idx, cand))) ? cand : -1;
-      if (my_sub == 0u) tile_pos[my_tok] = my_tpos;
-      if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
-      qsa_mma_dense_stage_kv_pos(kh, my_tpos, kv_s, tid);
+      if (my_sub == 0u) tile_pos[slot_i][my_tok] = my_tpos;
+      if (tid == 0u) atomic_store_explicit(&need_rescale[slot_i], 0u, memory_order_relaxed);
+      qsa_mma_dense_stage_kv_pos(kh, my_tpos, kv_s[0], tid);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_mma_qk_softmax(q_mat, kv_s, tile_pos, s_sg, p_s, diag_m, row_m, row_l, &need_rescale, p.scale, sg, tid);
-      qsa_mma_dense_stage_kv_pos(vh, my_tpos, kv_s, tid);
+      qsa_mma_qk_softmax(q_mat, kv_s[0], tile_pos[slot_i], s_sg, p_s[slot_i], diag_m[slot_i], row_m, row_l, &need_rescale[slot_i], p.scale, sg, tid);
+      qsa_mma_dense_stage_kv_pos(vh, my_tpos, kv_s[1], tid);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      qsa_mma_pv_accum(o_mat, p_s, kv_s, diag_m, &need_rescale, sg);
+      qsa_mma_pv_accum(o_mat, p_s[slot_i], kv_s[1], diag_m[slot_i], &need_rescale[slot_i], sg);
+      slot_i ^= 1u;
     }
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(kv_s);
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(kv_s[0]);
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
     simdgroup_store(o_mat[c], out_s + sg * 64u + uint(c) * 8u, 256u);

@@ -21,7 +21,9 @@ use oxil_server::discovery::{
     expand_tilde, has_fitq_file, home_dir, is_loopback_host, resolve_checkpoint_dir,
     resolve_dflash_dir, resolve_ssd_cache_dir,
 };
-use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5, serve_universal};
+use oxil_server::{
+    AppState, ServerDefaults, build_router, serve_mistral5, serve_universal_with_cache_dir,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -369,7 +371,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         let univ_max_batch = cli
             .max_batch_size
             .unwrap_or_else(|| oxil_models::default_univ_max_batch_size(phys_ram));
-        return serve_universal(
+        return serve_universal_with_cache_dir(
             &model_root,
             df_dir,
             &cli.host,
@@ -379,6 +381,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             univ_max_batch,
             univ_pool_cfg,
             build_server_defaults(&cli),
+            ssd_cache_dir.as_deref(),
         )
         .await;
     }

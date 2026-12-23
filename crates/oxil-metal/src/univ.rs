@@ -1,12 +1,37 @@
 //! Safe Rust handle to OXIL's Universal Direct Metal 4 Transformer + `DFlash2` engine.
 
 use crate::MetalError;
+use crate::ffi_sampling::GpuSampleRowDescFfi;
 use crate::ffi_univ::raw_univ;
 
 pub use crate::ffi_univ::raw_univ::{
-    UnivBufDesc, UnivDFlashDesc, UnivDFlashLayerDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc,
-    UnivVerification,
+    UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
+    UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,
+    UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut, UnivVerification,
 };
+
+fn convert_sample_rows(rows: &[GpuSampleRowDescFfi]) -> Vec<UnivSampleRowDesc> {
+    rows.iter()
+        .map(|r| UnivSampleRowDesc {
+            temperature: r.temperature,
+            top_p: r.top_p,
+            min_p: r.min_p,
+            top_k: r.top_k,
+            repetition_penalty: r.repetition_penalty,
+            frequency_penalty: r.frequency_penalty,
+            presence_penalty: r.presence_penalty,
+            u_draw: r.u_draw,
+            u_accept: r.u_accept,
+            draft_child_id: r.draft_child_id,
+            row_flags: r.row_flags,
+            lane_id: r.lane_id,
+            lane_row_first: r.lane_row_first,
+            ancestors_mask: r.ancestors_mask,
+            mask_row_idx: r.mask_row_idx,
+            exclude_eos: r.exclude_eos,
+        })
+        .collect()
+}
 
 /// Pure Direct Metal 3.1/3.2/4.0 execution engine for any standard/hybrid Transformer family
 /// (`Muse Glimmer`, `Llama`, `Qwen2`, `Qwen3`, `Gemma2`, `Gemma3`, `Mistral`) with optional
@@ -16,7 +41,11 @@ pub struct DirectUnivEngine {
     vocab_size: usize,
     has_dflash: bool,
     dflash_block_size: usize,
+    kv_mode: u32,
 }
+
+/// Alias matching Wave 2D naming (`UnivMetalEngine` == [`DirectUnivEngine`]).
+pub type UnivMetalEngine = DirectUnivEngine;
 
 // SAFETY: Every C++ FFI entrypoint serializes through the engine's internal `std::mutex` and
 // Metal command stream, allowing safe `Arc<DirectUnivEngine>` sharing across worker and `/health`.
@@ -26,19 +55,44 @@ unsafe impl Send for DirectUnivEngine {}
 unsafe impl Sync for DirectUnivEngine {}
 
 impl DirectUnivEngine {
+    /// Verify a draft. Empty logits request greedy IDs; positive temperature enables sparse readback.
+    pub fn verify_draft(
+        &self,
+        draft: &[u32],
+        logits: &mut [f32],
+        tree: bool,
+        sparse_temp: f32,
+    ) -> Result<UnivVerification, MetalError> {
+        raw_univ::oxil_metal_univ_verify(self.handle, draft, logits, tree, sparse_temp)
+            .map_err(MetalError::from)
+    }
+
+    /// Select a verified node and its ancestors for the following commit.
+    pub fn select_leaf(&self, leaf: u32) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_select_leaf(self.handle, leaf).map_err(MetalError::from)
+    }
+
+    /// Opt-in adaptation, unless a valid fixed block was requested.
+    #[must_use]
+    pub fn adaptive_dflash_block(&self) -> bool {
+        raw_univ::oxil_metal_univ_adaptive_block(self.handle).unwrap_or(false)
+    }
+
     /// Maps zero-copy safetensors shards, compiles Metal pipelines, and allocates KV caches.
     pub fn create(desc: &UnivInitDesc) -> Result<Self, MetalError> {
         let handle = raw_univ::oxil_metal_univ_create(desc)?;
+        let kv_mode = raw_univ::oxil_metal_univ_kv_mode(handle).unwrap_or(desc.kv_mode);
         Ok(Self {
             handle,
             vocab_size: desc.vocab_size as usize,
             has_dflash: desc.dflash.enabled,
             dflash_block_size: desc.dflash.block_size as usize,
+            kv_mode,
         })
     }
 
-    /// Runs the standalone GPU math self-test (CenteredRMSNorm, WeightlessQKNorm+Scale+RoPE,
-    /// SigmoidGate, SwiGLU/GeGLU, TQ4 KV pack/decode, Softcap, GroupedConv).
+    /// Runs the standalone GPU math self-test (`q4_gs32_zpf16`, tree-mask, `kv_path_commit`,
+    /// fused `attn_gate`, narrow-vocab, `multi4`, indirect Split-K, and `accept_tree_greedy`).
     #[must_use]
     pub fn selftest() -> bool {
         raw_univ::oxil_metal_univ_selftest()
@@ -62,6 +116,21 @@ impl DirectUnivEngine {
         self.vocab_size
     }
 
+    /// Returns active full-attention KV cache mode label (`"bf16"`, `"tq4"`, or `"q4_asym"`).
+    #[must_use]
+    pub const fn kv_mode_name(&self) -> &'static str {
+        match self.kv_mode {
+            0 => "bf16",
+            1 => "tq4",
+            _ => "q4_asym",
+        }
+    }
+
+    /// Observes committed tokens into the active slot's 64-token 3-tier narrow vocabulary window.
+    pub fn vocab_observe(&self, token_ids: &[u32]) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_vocab_observe(self.handle, token_ids).map_err(MetalError::from)
+    }
+
     /// Resets KV cache position and `DFlash2` ring buffer to empty on the active slot.
     pub fn reset(&self) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_reset(self.handle).map_err(MetalError::from)
@@ -83,8 +152,6 @@ impl DirectUnivEngine {
     }
 
     /// Prefills `token_ids` in chunked Metal 4 command buffers and returns the greedy next token.
-    /// When `out_logits` is `Some(buf)` (`buf.len() == vocab_size`), writes exact FP32 logits
-    /// (including `output_multiplier` + `final_logit_softcap`) for the final prompt token.
     pub fn prefill(
         &self,
         token_ids: &[u32],
@@ -100,9 +167,7 @@ impl DirectUnivEngine {
         }
     }
 
-    /// Decodes `M = token_ids.len()` tokens in ONE Metal 3/4 command buffer (`M = 1` standard
-    /// decode or `M <= 16` `DFlash2` verify). Returns `M` greedy argmax token IDs and optionally
-    /// writes `M * vocab_size` FP32 logits into `out_logits`.
+    /// Decodes `M = token_ids.len()` linear tokens in ONE Metal 3/4 command buffer.
     pub fn decode_step(
         &self,
         token_ids: &[u32],
@@ -118,11 +183,125 @@ impl DirectUnivEngine {
         }
     }
 
-    /// Runs the 5-layer companion `DFlash2` drafter in ONE Metal 3/4 command buffer and returns
+    /// Verifies an arbitrary topological speculative tree (`1 <= L <= 16`) in ONE Metal 3/4 CB.
+    pub fn decode_tree_step(
+        &self,
+        token_ids: &[u32],
+        parents: &[i8],
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<Vec<u32>, MetalError> {
+        if let Some(buf) = out_logits {
+            raw_univ::oxil_metal_univ_decode_tree_step(self.handle, token_ids, parents, true, buf)
+                .map_err(MetalError::from)
+        } else {
+            let mut empty = [];
+            raw_univ::oxil_metal_univ_decode_tree_step(
+                self.handle,
+                token_ids,
+                parents,
+                false,
+                &mut empty,
+            )
+            .map_err(MetalError::from)
+        }
+    }
+
+    /// Stage 1 + async Stage 2 kick: verifies a greedy speculative tree on GPU, runs GPU greedy
+    /// acceptance, asynchronously kicks KV compaction + 5L `DFlash2` lookahead on `stream_tail`,
+    /// and returns accepted path metadata immediately once Stage 1 completes.
+    pub fn decode_tree_step_and_kick_ahead(
+        &self,
+        token_ids: &[u32],
+        parents: &[i8],
+        remaining_budget: u32,
+        eos_ids: &[u32],
+        draft_block_size: u32,
+    ) -> Result<UnivTreeKickOut, MetalError> {
+        raw_univ::oxil_metal_univ_decode_tree_step_and_kick_ahead(
+            self.handle,
+            token_ids,
+            parents,
+            remaining_budget,
+            eos_ids,
+            draft_block_size,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Zero-readback GPU-sampled decode/verify step (optional tree `parents`, exact GPU Top-K/P/Min-P).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step_sampled(
+        &self,
+        token_ids: &[u32],
+        parents: &[i8],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+    ) -> Result<UnivSampleOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_decode_step_sampled(
+            self.handle,
+            token_ids,
+            parents,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Runs the 5-layer companion `DFlash2` drafter in ONE Metal 3/4 CB and returns
     /// `[anchor_id, draft_1, ..., draft_{block_size-1}]`.
     pub fn dflash_draft(&self, anchor_id: u32, block_size: u32) -> Result<Vec<u32>, MetalError> {
         raw_univ::oxil_metal_univ_dflash_draft(self.handle, anchor_id, block_size)
             .map_err(MetalError::from)
+    }
+
+    /// Runs `DFlash2` with 3-tier narrow-vocab `lm_head` and returns the full `S x K x K` lattice.
+    pub fn dflash_draft_lattice(
+        &self,
+        anchor_id: u32,
+        block_size: u32,
+    ) -> Result<UnivDraftLatticeOut, MetalError> {
+        raw_univ::oxil_metal_univ_dflash_draft_lattice(self.handle, anchor_id, block_size)
+            .map_err(MetalError::from)
+    }
+
+    /// Stage 3 of `draft_ahead`: runs narrow-vocab `lm_head` + selector over precomputed
+    /// `ahead_hidden_buf` (or falls back transparently to sync `dflash_draft_lattice`).
+    pub fn dflash_finish_ahead_lattice(
+        &self,
+        anchor_id: u32,
+        block_size: u32,
+    ) -> Result<UnivDraftLatticeOut, MetalError> {
+        raw_univ::oxil_metal_univ_dflash_finish_ahead_lattice(self.handle, anchor_id, block_size)
+            .map_err(MetalError::from)
+    }
+
+    /// Commits a winning tree path `commit_idx` (overlapping GPU `kv_path_commit` on `stream_tail`
+    /// with tap gather + scatter + 5L `DFlash2` + narrow head on `stream`) and returns the lattice.
+    pub fn dflash_commit_tree_and_draft_lattice(
+        &self,
+        commit_idx: &[u32],
+        anchor_id: u32,
+        block_size: u32,
+    ) -> Result<UnivDraftLatticeOut, MetalError> {
+        raw_univ::oxil_metal_univ_dflash_commit_tree_and_draft_lattice(
+            self.handle,
+            commit_idx,
+            anchor_id,
+            block_size,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Drains any in-flight `draft_ahead` Stage-2 command buffer cleanly without running Stage 3.
+    pub fn dflash_cancel_ahead(&self) -> Result<(), MetalError> {
+        raw_univ::oxil_metal_univ_dflash_cancel_ahead(self.handle).map_err(MetalError::from)
     }
 
     /// Commits `n_accepted` tokens from the last `decode_step`, scattering their tapped target
@@ -131,8 +310,7 @@ impl DirectUnivEngine {
         raw_univ::oxil_metal_univ_dflash_commit(self.handle, n_accepted).map_err(MetalError::from)
     }
 
-    /// Fused single-command-buffer `dflash_commit(n_accepted)` + `dflash_draft(anchor_id, block_size)`,
-    /// eliminating an entire Metal submission and CPU-GPU synchronization barrier per step.
+    /// Fused single-command-buffer `dflash_commit(n_accepted)` + `dflash_draft(anchor_id, block_size)`.
     pub fn dflash_commit_and_draft(
         &self,
         n_accepted: u32,
@@ -148,8 +326,7 @@ impl DirectUnivEngine {
         .map_err(MetalError::from)
     }
 
-    /// Prefills one chunk (`1 <= token_ids.len() <= 512`) into the currently bound slot with
-    /// optional `DFlash2` tap capture and final-token FP32 logits (supports cooperative cancel).
+    /// Prefills one chunk (`1 <= token_ids.len() <= 1024`) into the currently bound slot.
     pub fn prefill_chunk(
         &self,
         token_ids: &[u32],
@@ -172,8 +349,7 @@ impl DirectUnivEngine {
         }
     }
 
-    /// Allocates a new isolated Metal 4 session slot (`slot_id >= 1`) with its own KV cache and
-    /// optional lazy `DFlash2` ring buffers (`with_dflash = false` for zero-overhead batch slots).
+    /// Allocates a new isolated Metal 4 session slot (`slot_id >= 1`).
     pub fn slot_create(&self, initial_kv_cap: u32, with_dflash: bool) -> Result<u32, MetalError> {
         raw_univ::oxil_metal_univ_slot_create(self.handle, initial_kv_cap, with_dflash)
             .map_err(MetalError::from)
@@ -184,7 +360,7 @@ impl DirectUnivEngine {
         raw_univ::oxil_metal_univ_slot_destroy(self.handle, slot_id).map_err(MetalError::from)
     }
 
-    /// Binds `slot_id` as the active slot for subsequent single-stream `prefill`/`decode_step`/`dflash` calls.
+    /// Binds `slot_id` as the active slot for subsequent single-stream calls.
     pub fn slot_bind(&self, slot_id: u32) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_slot_bind(self.handle, slot_id).map_err(MetalError::from)
     }
@@ -209,7 +385,7 @@ impl DirectUnivEngine {
         raw_univ::oxil_metal_univ_slot_reset(self.handle, slot_id).map_err(MetalError::from)
     }
 
-    /// Rewinds `slot_id` to `keep_pos` tokens (resetting to 0 if sliding-window slack was exceeded).
+    /// Rewinds `slot_id` to `keep_pos` tokens.
     pub fn slot_truncate(&self, slot_id: u32, keep_pos: u32) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_slot_truncate(self.handle, slot_id, keep_pos)
             .map_err(MetalError::from)
@@ -222,7 +398,6 @@ impl DirectUnivEngine {
     }
 
     /// Clones `[0..prefix_tokens)` KV state from `src_slot` into `dst_slot` (`HotFork`).
-    /// Returns `Ok(false)` cleanly if sliding-window wraparound already overwrote required history.
     pub fn slot_clone_prefix(
         &self,
         src_slot: u32,
@@ -233,9 +408,7 @@ impl DirectUnivEngine {
             .map_err(MetalError::from)
     }
 
-    /// Executes ONE lockstep Direct Metal 4 continuous-batching decode step across `1..=32`
-    /// isolated slots (`slot_ids[r]` fed `tokens[r]`). Returns `[B]` greedy argmax tokens and
-    /// optionally populates `out_logits` (`[B * vocab_size]`).
+    /// Executes ONE lockstep Direct Metal 4 continuous-batching decode step across `1..=32` slots.
     pub fn forward_batch(
         &self,
         slot_ids: &[u32],
@@ -258,31 +431,73 @@ impl DirectUnivEngine {
         }
     }
 
-    /// Verify a draft. Empty logits request greedy IDs; positive temperature enables sparse readback.
-    pub fn verify_draft(
+    /// Executes ONE lockstep Direct Metal 4 batch decode step with zero-readback GPU exact sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch_sampled(
         &self,
-        draft: &[u32],
-        logits: &mut [f32],
-        tree: bool,
-        sparse_temp: f32,
-    ) -> Result<UnivVerification, MetalError> {
-        raw_univ::oxil_metal_univ_verify(self.handle, draft, logits, tree, sparse_temp)
+        slot_ids: &[u32],
+        tokens: &[u32],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+    ) -> Result<UnivSampleOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_decode_batch_sampled(
+            self.handle,
+            slot_ids,
+            tokens,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Executes ragged `B=1..32` packed speculative target verify (`sum(L_b) <= 64`) with
+    /// fused zero-readback GPU exact sampling + Leviathan acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_spec(
+        &self,
+        lanes: &[UnivBatchSpecLaneDesc],
+        tokens: &[u32],
+        parents: &[i8],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+        capture_taps: bool,
+    ) -> Result<UnivSampleOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_forward_batch_spec(
+            self.handle,
+            lanes,
+            tokens,
+            parents,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+            capture_taps,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Executes 1-CB Universal batched KV path commit + DFlash2 tap scatter + batched 5L draft.
+    pub fn dflash_batch_commit_draft(
+        &self,
+        lanes: &[UnivBatchDFlashLaneDesc],
+    ) -> Result<UnivBatchDFlashOut, MetalError> {
+        raw_univ::oxil_metal_univ_dflash_batch_commit_draft(self.handle, lanes)
             .map_err(MetalError::from)
     }
 
-    /// Select a verified node and its ancestors for the following commit.
-    pub fn select_leaf(&self, leaf: u32) -> Result<(), MetalError> {
-        raw_univ::oxil_metal_univ_select_leaf(self.handle, leaf).map_err(MetalError::from)
-    }
-
-    /// Opt-in adaptation, unless a valid fixed block was requested.
-    #[must_use]
-    pub fn adaptive_dflash_block(&self) -> bool {
-        raw_univ::oxil_metal_univ_adaptive_block(self.handle).unwrap_or(false)
-    }
-
-    /// Hardware-optimal default `DFlash2` draft block size (`8` on Apple7/8 M1/M2 where `bm_tg=8`
-    /// reads 30B weights once; `16` on Apple9/10+ M3/M4/M5/M6 where `bm_tg=16`).
+    /// Hardware-optimal default `DFlash2` draft block size (`8` on Apple7/8, `16` on Apple9/10+).
     #[must_use]
     pub fn optimal_dflash_block(&self) -> usize {
         raw_univ::oxil_metal_univ_optimal_dflash_block(self.handle)
@@ -341,8 +556,7 @@ mod tests {
     #[ignore = "GPU kernel shootout on Muse Glimmer 1.5 and Qwen3-4B exact shapes"]
     fn bench_glimmer_qgemm_shootout() -> Result<(), MetalError> {
         let _ = bench_qgemm(1, 9_728, 2_560, 4, 64, 16, true, 0)?;
-        let mut qwen3_sum_auto = 0.0_f64;
-        let mut qwen3_sum_l12 = 0.0_f64;
+        let (mut q3_auto, mut q3_l12) = (0.0_f64, 0.0_f64);
         for &(label, mult, m, n, k) in &[
             ("q3 q    M=1", 36u32, 1u32, 4_096u32, 2_560u32),
             ("q3 k/v  M=1", 72, 1, 1_024, 2_560),
@@ -353,66 +567,20 @@ mod tests {
         ] {
             let r0 = bench_qgemm(m, n, k, 4, 64, 12, true, 0)?;
             let r3 = bench_qgemm(m, n, k, 4, 64, 12, true, 3)?;
-            let r2 = if n > 100_000 {
-                bench_qgemm(m, n, k, 4, 64, 12, true, 2)?.median_us
-            } else {
-                0.0
-            };
-            qwen3_sum_auto += r0.median_us * f64::from(mult);
-            qwen3_sum_l12 += r3.median_us * f64::from(mult);
+            q3_auto += r0.median_us * f64::from(mult);
+            q3_l12 += r3.median_us * f64::from(mult);
             eprintln!(
-                "  {label} x{mult:2} | auto={:7.1}us ({:5.1} GB/s) l12={:7.1}us ({:5.1} GB/s) argmax={:7.1}us",
-                r0.median_us, r0.achieved_gb_s, r3.median_us, r3.achieved_gb_s, r2
+                "  {label} x{mult:2} | auto={:7.1}us ({:5.1} GB/s) l12={:7.1}us ({:5.1} GB/s)",
+                r0.median_us, r0.achieved_gb_s, r3.median_us, r3.achieved_gb_s
             );
         }
         eprintln!(
-            "  => Qwen3-4B total QMV sum: auto={:.2} ms ({:.1} tok/s) | l12={:.2} ms ({:.1} tok/s)",
-            qwen3_sum_auto / 1000.0,
-            1e6 / qwen3_sum_auto,
-            qwen3_sum_l12 / 1000.0,
-            1e6 / qwen3_sum_l12
+            "  => Qwen3-4B QMV sum: auto={:.2} ms ({:.1} tok/s) | l12={:.2} ms ({:.1} tok/s)",
+            q3_auto / 1000.0,
+            1e6 / q3_auto,
+            q3_l12 / 1000.0,
+            1e6 / q3_l12
         );
-        let mut gl_auto = 0.0_f64;
-        let mut gl_skinny = 0.0_f64;
-        let mut gl_wn4 = 0.0_f64;
-        for &(label, mult, m, n, k) in &[
-            ("gl q/ag/o M=8", 168u32, 8u32, 6_656u32, 6_656u32),
-            ("gl k/v    M=8", 112, 8, 512, 6_656),
-            ("gl g/u    M=8", 112, 8, 26_624, 6_656),
-            ("gl down   M=8", 56, 8, 6_656, 26_624),
-            ("gl lm     M=8", 1, 8, 131_072, 6_656),
-        ] {
-            let r0 = bench_qgemm(m, n, k, 4, 64, 8, true, 0)?;
-            let r7 = bench_qgemm(m, n, k, 4, 64, 8, true, 7)?;
-            let r1 = bench_qgemm(m, n, k, 4, 64, 8, true, 1)?;
-            gl_auto += r0.median_us * f64::from(mult);
-            gl_skinny += r7.median_us * f64::from(mult);
-            gl_wn4 += r1.median_us * f64::from(mult);
-            eprintln!(
-                "  {label} x{mult:3} | auto={:7.1}us ({:5.1} GB/s) skinny={:7.1}us ({:5.1} GB/s) wn4={:7.1}us ({:5.1} GB/s)",
-                r0.median_us,
-                r0.achieved_gb_s,
-                r7.median_us,
-                r7.achieved_gb_s,
-                r1.median_us,
-                r1.achieved_gb_s
-            );
-        }
-        eprintln!(
-            "  => Glimmer M=8 total GEMM sum: auto={:.2} ms | skinny={:.2} ms | wn4={:.2} ms",
-            gl_auto / 1000.0,
-            gl_skinny / 1000.0,
-            gl_wn4 / 1000.0
-        );
-        for &(label, m, n, k) in &[
-            ("gl g/u   M=512", 512u32, 26_624u32, 6_656u32),
-            ("gl down  M=512", 512, 6_656, 26_624),
-            ("q3 g/u   M=512", 512, 9_728, 2_560),
-        ] {
-            let r0 = bench_qgemm(m, n, k, 4, 64, 6, true, 0)?;
-            let tf = 2.0 * f64::from(m) * f64::from(n) * f64::from(k) / (r0.median_us * 1e6);
-            eprintln!("  {label} | m64_4x4={:8.1}us ({:.2} TF)", r0.median_us, tf);
-        }
         Ok(())
     }
 }

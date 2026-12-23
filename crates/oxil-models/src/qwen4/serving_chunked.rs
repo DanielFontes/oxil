@@ -14,6 +14,8 @@ use oxil_kv::{
 use crate::ModelError;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::cache_tq4::KvQuantMode;
+use crate::qwen4::dflash_config::DFlashTapMode;
+use crate::qwen4::direct_prefill::DirectPrefillHints;
 use crate::qwen4::hypic_gdn_stream::{
     RecordProfiler, StreamGdnLayerAcc, finish_stream_gdn, init_stream_gdn, step_stream_gdn,
 };
@@ -116,6 +118,15 @@ impl ChunkedPrefillDriver {
                 "chunks must be non-empty with non-empty inner slices".into(),
             ));
         }
+        let planned_tokens: usize = chunks.iter().map(Vec::len).sum();
+        let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+        let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+        store.begin_request(planned_tokens);
+        let hypic_ram_budget = if tight_ws {
+            64 * 1024 * 1024
+        } else {
+            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
+        };
         let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
         let mut plan = store.plan(model_id, &chunk_refs);
         if let Some(last) = plan.last_mut()
@@ -140,7 +151,6 @@ impl ChunkedPrefillDriver {
             });
         }
 
-        let planned_tokens: usize = chunks.iter().map(Vec::len).sum();
         let reserve_tokens = planned_tokens + max_tokens.min(BATCH_PRE_RESERVE_OUTPUT_CAP);
         let mut cache = model.new_cache_reserved(backend, kv_mode, reserve_tokens)?;
         let t_hyd = Instant::now();
@@ -150,7 +160,7 @@ impl ChunkedPrefillDriver {
                 &plan[..prefix_count],
                 store,
                 &mut cache,
-                256 * 1024 * 1024,
+                hypic_ram_budget,
             )?
         } else {
             (0, 0)
@@ -304,8 +314,15 @@ impl ChunkedPrefillDriver {
         }
         row_ev.eval()?;
 
+        let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+        let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+        let hypic_ram_budget = if tight_ws {
+            64 * 1024 * 1024
+        } else {
+            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
+        };
         if store.has_ssd_tier() {
-            let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+            let _ = store.evict_ram_to_budget(hypic_ram_budget);
         }
         if total_tokens >= 1_024 {
             backend.clear_cache();
@@ -364,8 +381,15 @@ impl ChunkedPrefillDriver {
                     None,
                 )?;
                 cache.materialize(backend)?;
+                let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+                let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+                let hypic_ram_budget = if tight_ws {
+                    64 * 1024 * 1024
+                } else {
+                    store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
+                };
                 if store.has_ssd_tier() {
-                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                    let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 }
                 backend.clear_cache();
                 let logits = finish_last_logits(model, backend, &final_hidden)?;
@@ -408,15 +432,15 @@ impl ChunkedPrefillDriver {
                 let hypic_ram_budget = if tight_ws {
                     64 * 1024 * 1024
                 } else {
-                    256 * 1024 * 1024
+                    store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
                 };
                 let chunk_tokens = &self.chunks[chunk_idx];
                 let is_last = chunk_idx + 1 == self.chunks.len();
-                let allow_ram_only = store.has_ssd_tier()
+                let allow_ram_only = store.records_to_ssd()
                     || !tight_ws
                     || running_tokens.saturating_add(chunk_tokens.len() - sub_offset) <= 4_096;
                 let worth_hypic_ram =
-                    store.has_ssd_tier() || chunk_idx == 0 || chunk_tokens.len() >= 128;
+                    store.records_to_ssd() || chunk_idx == 0 || chunk_tokens.len() >= 128;
                 let should_cache = allow_ram_only
                     && worth_hypic_ram
                     && (!is_last
@@ -427,11 +451,19 @@ impl ChunkedPrefillDriver {
                     || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
                     || (is_last && chunk_tokens.len() <= seam_tokens * 2);
 
-                let step_cap = model
-                    .live_prefill_step_tokens(backend)
-                    .min(sub_chunk_budget.max(128));
+                let use_direct = model.direct_prefill_active(backend);
+                let base_cap = if use_direct {
+                    model
+                        .live_prefill_step_tokens(backend)
+                        .min(model.direct_prefill_chunk_cap(backend))
+                } else {
+                    model.live_prefill_step_tokens(backend)
+                };
+                let step_cap = base_cap.min(sub_chunk_budget.max(128));
                 let end = (sub_offset + step_cap).min(chunk_tokens.len());
                 let sub_toks = &chunk_tokens[sub_offset..end];
+                let sub_is_final = is_last && end >= chunk_tokens.len();
+                let hints = DirectPrefillHints::for_serving(true, sub_is_final);
 
                 let hidden = if should_cache {
                     let sub_opts = CaptureOptions {
@@ -442,8 +474,25 @@ impl ChunkedPrefillDriver {
                         },
                         capture_gdn: !is_prefix_only,
                     };
-                    let (h, raw_qsa, pending_gdn) =
-                        model.forward_hidden_capturing(backend, sub_toks, &mut cache, sub_opts)?;
+                    let direct_res = if use_direct {
+                        model.try_forward_prefill_direct_capturing(
+                            backend,
+                            sub_toks,
+                            &mut cache,
+                            sub_opts,
+                            true,
+                            &[],
+                            DFlashTapMode::LayerOutputMean,
+                            hints,
+                        )?
+                    } else {
+                        None
+                    };
+                    let (h, raw_qsa, pending_gdn) = if let Some((h, rq, pg, _)) = direct_res {
+                        (h, rq, pg)
+                    } else {
+                        model.forward_hidden_capturing(backend, sub_toks, &mut cache, sub_opts)?
+                    };
                     let rotary_dim = model.config().rotary_dim();
                     let comp_qsa =
                         compress_qsa_layers(backend, &raw_qsa, rotary_dim, self.kv_mode)?;
@@ -487,6 +536,17 @@ impl ChunkedPrefillDriver {
                             }
                         }
                     }
+                    h
+                } else if use_direct
+                    && let Some((h, _)) = model.try_forward_prefill_direct(
+                        backend,
+                        sub_toks,
+                        &mut cache,
+                        &[],
+                        DFlashTapMode::LayerOutputMean,
+                        hints,
+                    )?
+                {
                     h
                 } else {
                     let (h, _) = model.forward_hidden(backend, sub_toks, &mut cache, 0)?;

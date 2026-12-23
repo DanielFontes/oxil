@@ -90,7 +90,9 @@ impl Qwen4MoeModel {
         let hashes = ChunkMatcher::compute_hashes(model_id, chunks);
         let cfg = store.planner_config();
         let mut prof = RecordProfiler::from_env();
-        let (mut cursor, mut recorded_chunks) = (0usize, 0usize);
+        store.begin_request(total_tokens);
+        let writes_before = store.ssd_chunk_writes();
+        let mut cursor = 0usize;
         let mut last_hidden: Option<Tensor> = None;
         let mut pending_toks: Vec<TokenId> = Vec::new();
         let mut pending_start = 0usize;
@@ -107,7 +109,7 @@ impl Qwen4MoeModel {
 
             let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
             let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
-            let allow_ram_only = store.has_ssd_tier() || !tight_ws || chunk_end <= 4_096;
+            let allow_ram_only = store.records_to_ssd() || !tight_ws || chunk_end <= 4_096;
             // Complete large chunk starting inside the delta: flush pending slice first, then record.
             if allow_ram_only
                 && chunk_start >= matched_tokens
@@ -168,12 +170,14 @@ impl Qwen4MoeModel {
                     PrefixBoundarySnapshot::referencing_chunk(chain_hash, chunk_end, content_hash)
                 });
                 store.insert_chunk_checked(entry, boundary)?;
-                recorded_chunks += 1;
                 if store.has_ssd_tier() {
                     let budget = if tight_ws {
                         64 * 1024 * 1024
                     } else {
-                        HOT_SSD_RAM_BUDGET_BYTES
+                        store.ram_budget(
+                            HOT_SSD_RAM_BUDGET_BYTES,
+                            pure_ram_hypic_cap_bytes(ws_bytes),
+                        )
                     };
                     let _ = store.evict_ram_to_budget(budget);
                 } else {
@@ -232,7 +236,8 @@ impl Qwen4MoeModel {
         let dflash_ref = dflash_ctx.as_ref().map(|(_, r)| &**r);
         let (logits, last_h) =
             self.finalize_hot_hidden(backend, &final_hidden, cache, mtp_ref, dflash_ref)?;
-        Ok((logits, last_h, recorded_chunks))
+        let written = usize::try_from(store.ssd_chunk_writes() - writes_before).unwrap_or(0);
+        Ok((logits, last_h, written))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -148,12 +148,7 @@ void encode_univ_group(UnivEngineImpl& eng, const BufRef& input, unsigned m,
 bool encode_univ_swiglu(UnivEngineImpl& eng, const BufRef& input, unsigned m,
     const BufRef* px, const BufRef* pu, const UnivGpuLinear& gate, const UnivGpuLinear& up,
     const BufRef& output) {
-  if (!try_fuse(eng, input, m, px, pu, {{gate, output}, {up, output}}, true)) return false;
-  eng.stream->barrier();
-  if (px && pu) {
-    encode_prescale_x(*eng.stream, output, *px, *pu, m, gate.rows, false);
-    eng.stream->barrier();
-  }
-  return true;
+  // The caller handles the barrier and next projection's input preparation.
+  return try_fuse(eng, input, m, px, pu, {{gate, output}, {up, output}}, true);
 }
 }  // namespace oxil::metal

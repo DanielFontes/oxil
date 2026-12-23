@@ -154,7 +154,7 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_bytes(&mp, sizeof(mp), 5u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
   } else {
-    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w1_q3 : psos.moe_w1_mxfp4);
+    s.set_pipeline(m5_moe_psos(psos, b.expert_format).w1);
     s.set_buffer(mk_buf(sc, L.mws_lat), 0u);
     s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
     s.set_buffer(mk_buf(b.expert_ptrs_buf), 2u);
@@ -174,7 +174,7 @@ void m5_encode_gdp_and_moe_concurrent(
   s.dispatch(MTLSizeMake(e.gdp_heads, T, 1u), MTLSizeMake(64u, 1u, 1u));
 
   if (T >= 2u) {
-    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w1_q3_dedup : psos.moe_w1_mxfp4_dedup);
+    s.set_pipeline(m5_moe_psos(psos, b.expert_format).w1_dedup);
     s.set_buffer(mk_buf(sc, L.mws_lat), 0u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
     s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
@@ -184,7 +184,7 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_bytes(&mp, sizeof(mp), 6u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
   } else {
-    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
+    s.set_pipeline(m5_moe_psos(psos, b.expert_format).w2_par);
     s.set_buffer(mk_buf(sc, L.mws_mid), 0u);
     s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
     s.set_buffer(mk_buf(sc, L.mws_w), 2u);
@@ -198,7 +198,7 @@ void m5_encode_gdp_and_moe_concurrent(
   // Wave 5: GDP output projection `gdp_wo` + (T>=2 ? moe_w2_dedup : moe_w2_reduce_rmsnorm).
   m5_encode_linear(s, psos, sc, L.ws12, b.gdp_wo, sc, L.upd1, T, false, false, e.relu2_clamp);
   if (T >= 2u) {
-    s.set_pipeline((b.expert_format == 1u) ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
+    s.set_pipeline(m5_moe_psos(psos, b.expert_format).w2_dedup);
     s.set_buffer(mk_buf(sc, L.mws_mid), 0u);
     s.set_buffer(mk_buf(sc, L.mws_w), 1u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 2u);

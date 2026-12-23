@@ -15,7 +15,7 @@ inline std::string build_qwen4_act_preamble(bool use_bf16_hw, bool act_is_f16) {
 #define OXIL_ACT_F16 1
 using OxilActT = half;
 inline float act_ld(half v) { return float(v); }
-inline half act_st(float v) { return half(v); }
+inline half act_st(float v) { return half(metal::clamp(v, -65504.0f, 65504.0f)); }
 inline float w16_ld(ushort bits, bool is_f16) {
   return is_f16 ? float(as_type<half>(bits)) : as_type<float>(uint32_t(bits) << 16u);
 }

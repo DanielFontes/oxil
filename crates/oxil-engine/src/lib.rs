@@ -2,8 +2,10 @@
 
 mod batch_scheduler;
 mod batch_slot;
+mod batch_spec;
 #[cfg(test)]
 mod batch_tests;
+mod batch_waiting_prefix;
 mod decode_dispatch;
 mod emitter;
 mod grammar;

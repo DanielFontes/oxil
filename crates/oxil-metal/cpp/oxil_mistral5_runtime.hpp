@@ -4,6 +4,7 @@
 #include "oxil_context.hpp"
 #include "oxil_encoder.hpp"
 #include "oxil_mistral5.hpp"
+#include "oxil_mistral5_affine.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -54,8 +55,9 @@ struct M5GpuLinear {
   std::size_t b_off = 0;
   std::uint32_t out_dim = 0;
   std::uint32_t in_dim = 0;
-  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Affine Q8 g64, 3 = Affine Q4 g64
+  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Q8 g64, 3 = Q4 g64, 4 = affine
   bool sb_is_f16 = false;
+  std::uint32_t meta = 0;  // format 4: bits | log2(gs) << 4 | f16 << 8
 };
 
 struct M5BufRef {
@@ -246,10 +248,15 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> q4_gemm_m32_nax = nil;
   id<MTLComputePipelineState> q4_gemm_m16_nax = nil;
   id<MTLComputePipelineState> q4_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> bf16_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_tn128_nax = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp_nax = nil;
+  M5AffinePsos aff;
 };
 
 Mistral5PsoTable& mistral5_psos();
@@ -350,7 +357,9 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> hypic_b_f16_buf = nil;
   id<MTLBuffer> hypic_a_scales_buf = nil;
   id<MTLBuffer> hypic_b_scales_buf = nil;
+  id<MTLBuffer> hypic_seam_probe_buf = nil;
   bool hypic_recording = false;
+  bool hypic_seam_probe_captured = false;
   std::uint32_t hypic_slot_id = 0;
   std::uint32_t hypic_seam_skip = 0;
   std::uint32_t hypic_skip_remaining = 0;
@@ -535,6 +544,17 @@ void m5_encode_gdp_and_fitq_moe_concurrent(
     const M5GdpLayerState& st,
     const M5ScratchLayout& L,
     std::uint32_t T,
+    bool save_snaps);
+
+void m5_encode_gdp_and_moe_batch_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    M5SessionSlot* const* bslots,
+    const M5ScratchLayout& L_sc,
+    std::uint32_t B,
+    std::uint32_t L,
     bool save_snaps);
 
 M5GpuLinear m5_resolve_linear(

@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 use oxil_kv::{
-    CachedChunkEntry, ChunkMatcher, ChunkReuseMode, GdnFileTransition, HypicStore, PreRopeChunk,
-    PrefixBoundarySnapshot,
+    CachedChunkEntry, ChunkMatcher, ChunkReuseMode, GdnFileTransition, HypicStore, PlannedChunk,
+    PreRopeChunk, PrefixBoundarySnapshot,
 };
 
 use crate::ModelError;
@@ -58,7 +58,7 @@ pub struct ServingPrefillOutput {
     pub report: HypicPrefillReport,
     /// Number of chunks hydrated from the tiered `NVMe` SSD store (when enabled).
     pub ssd_hydrated_chunks: usize,
-    /// Number of newly recorded chunks persisted to `HypicStore` / `NVMe` SSD during this prefill.
+    /// Number of chunk writes queued to the `NVMe` SSD tier during this prefill.
     pub ssd_recorded_chunks: usize,
     /// Wall time spent hydrating chunks from `NVMe` SSD in milliseconds.
     pub ssd_hydrate_ms: f64,
@@ -116,10 +116,13 @@ impl Qwen4MoeModel {
         }
         let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
         let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+        store.begin_request(chunks.iter().map(|c| c.len()).sum());
+        let writes_before = store.ssd_chunk_writes();
+        // Under `eviction`, keep the larger pure-RAM cap so entries are not spilled early.
         let hypic_ram_budget = if tight_ws {
             64 * 1024 * 1024
         } else {
-            256 * 1024 * 1024
+            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
         };
         let mut plan = store.plan(model_id, chunks);
         if let Some(last) = plan.last_mut()
@@ -136,39 +139,19 @@ impl Qwen4MoeModel {
             .any(|p| p.mode != ChunkReuseMode::FullPrefill);
 
         if has_suffix_stitch {
-            let t_hyd = Instant::now();
-            let hydrated = store.hydrate_for_plan(backend, &plan)?;
-            let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
-            let mut dflash_ring = dflash.map(DFlash2DraftModel::new_ring);
-            let (final_hidden, cache, report) = self.prefill_with_hypic_hidden(
+            return self.prefill_suffix_stitch_for_serving(
                 backend,
                 model_id,
                 chunks,
                 store,
                 kv_mode,
-                dflash.zip(dflash_ring.as_mut()),
-            )?;
-            cache.materialize(backend)?;
-            if let Some(ring) = dflash_ring.as_ref() {
-                ring.materialize(backend)?;
-            }
-            if store.has_ssd_tier() {
-                let _ = store.evict_ram_to_budget(hypic_ram_budget);
-            }
-            backend.clear_cache();
-            on_chunk_done(store)?;
-            let mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
-            return self.finish_serving_prefill(
-                backend,
-                &final_hidden,
-                cache,
-                mtp_state,
-                dflash_ring,
-                Vec::new(),
-                report,
-                hydrated,
-                0,
-                hydrate_ms,
+                mtp,
+                dflash,
+                &plan,
+                prefix_count,
+                tight_ws,
+                hypic_ram_budget,
+                &mut on_chunk_done,
             );
         }
 
@@ -176,13 +159,9 @@ impl Qwen4MoeModel {
         // 4-chunk windows (~350 MB peak vs 8-18 GB at 500K!) and record new tail.
         let planned_tokens: usize = chunks.iter().map(|c| c.len()).sum();
         let mut cache = self.new_cache_reserved(backend, kv_mode, planned_tokens)?;
-        // When DFlash2 is active on >=64K prompts, skip eager MTP KV reserve & prefill (saves
-        // +335 MB..1.12 GB RAM and ~35s wasted prefill at 500K while DFlash2 serves decode).
-        let effective_mtp = if dflash.is_some() && planned_tokens >= 65_536 {
-            None
-        } else {
-            mtp
-        };
+        // When DFlash2 is active, skip eager MTP KV reserve & prefill at ALL lengths (saves
+        // 2 sync eval()s + 1 transformer layer per prefill substep; lazy HotMtpState still handles fallback).
+        let effective_mtp = if dflash.is_some() { None } else { mtp };
         let mut mtp_state = effective_mtp.map(|_| HotMtpState::new(kv_mode));
         if let Some(ms) = mtp_state.as_mut() {
             ms.reserve(backend, self, planned_tokens)?;
@@ -215,7 +194,6 @@ impl Qwen4MoeModel {
         let cfg = store.planner_config();
         let mut prof = RecordProfiler::from_env();
         let mut running_tokens = reused_tokens;
-        let mut recorded_chunks = 0usize;
         let mut last_hidden: Option<Tensor> = None;
         let mut mid_checkpoints: Vec<ServingMidCheckpoint> = Vec::new();
 
@@ -225,13 +203,13 @@ impl Qwen4MoeModel {
             let is_last = idx + 1 == chunks.len();
             // Decide BEFORE running `record_chunk_streamed` whether this chunk will be persisted
             // so tight 24 GB Macs running `--no-ssd-cache` beyond 4K skip QSA/GDN capture entirely.
-            let allow_ram_only = store.has_ssd_tier()
+            let allow_ram_only = store.records_to_ssd()
                 || !tight_ws
                 || running_tokens.saturating_add(chunk_tokens.len()) <= 4_096;
             // In pure-RAM `--no-ssd-cache` mode, skip spending ~33 MiB of GDN state per tiny
             // unique mid-turn chunk (< 128 tok); `HotSessionPool` already preserves exact turn
             // state in O(1), while `idx == 0` system prompts and >= 128-tok chunks still cache.
-            let worth_hypic_ram = store.has_ssd_tier() || idx == 0 || chunk_tokens.len() >= 128;
+            let worth_hypic_ram = store.records_to_ssd() || idx == 0 || chunk_tokens.len() >= 128;
             let should_cache = allow_ram_only
                 && worth_hypic_ram
                 && (!is_last || chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS);
@@ -240,7 +218,7 @@ impl Qwen4MoeModel {
                 || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
                 || (is_last && chunk_tokens.len() <= cfg.seam_tokens * 2);
 
-            let (hidden, qsa_layers, gdn_layers) = self.record_chunk_streamed(
+            let (hidden, qsa_layers, gdn_layers) = self.record_chunk_streamed_with_hints(
                 backend,
                 chunk_tokens,
                 &mut cache,
@@ -252,11 +230,13 @@ impl Qwen4MoeModel {
                     kv_mode,
                     chunk_start_global: running_tokens,
                 },
-                mtp.zip(mtp_state.as_mut()),
+                effective_mtp.zip(mtp_state.as_mut()),
                 dflash
                     .zip(dflash_ring.as_mut())
                     .map(|(df, ring)| (df, ring, dflash_tap_start)),
                 &mut prof,
+                effective_mtp.is_none(),
+                is_last,
             )?;
             running_tokens += chunk_tokens.len();
             report.recomputed_tokens += chunk_tokens.len();
@@ -285,7 +265,6 @@ impl Qwen4MoeModel {
                     content_hash,
                 );
                 store.insert_chunk_checked(entry, Some(boundary))?;
-                recorded_chunks += 1;
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 } else {
@@ -345,7 +324,235 @@ impl Qwen4MoeModel {
             mid_checkpoints,
             report,
             hydrated,
-            recorded_chunks,
+            usize::try_from(store.ssd_chunk_writes() - writes_before).unwrap_or(0),
+            hydrate_ms,
+        )
+    }
+
+    /// Handles `HYPIC` suffix-stitching serving prefill:
+    /// 1. Persists recomputed leading prefix chunks (especially Chunk 0) + their
+    ///    `PrefixBoundarySnapshot` back into `HypicStore` so identical repeats at 24.7K+ hit
+    ///    100% cache on subsequent turns instead of staying stuck at 66.6%.
+    /// 2. Splits off the trailing `<= 5` tokens of the final chunk to capture an exact
+    ///    `ServingMidCheckpoint` (`<= prefill_len - 1`, at `prefill_len - 5` when available)
+    ///    so `HotSessionPool` hits `HotRewind` on identical repeats.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn prefill_suffix_stitch_for_serving<F>(
+        &self,
+        backend: &MlxBackend,
+        model_id: &str,
+        chunks: &[&[TokenId]],
+        store: &mut HypicStore,
+        kv_mode: KvQuantMode,
+        mtp: Option<&MtpDraftModel>,
+        dflash: Option<&DFlash2DraftModel>,
+        initial_plan: &[PlannedChunk],
+        prefix_count: usize,
+        tight_ws: bool,
+        hypic_ram_budget: u64,
+        on_chunk_done: &mut F,
+    ) -> Result<ServingPrefillOutput, ModelError>
+    where
+        F: FnMut(&mut HypicStore) -> Result<(), ModelError>,
+    {
+        let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+        let total_tokens: usize = chunks.iter().map(|c| c.len()).sum();
+        let writes_before = store.ssd_chunk_writes();
+        let t_hyd = Instant::now();
+        let mut hydrated = 0usize;
+        let mut pre_recorded_tokens = 0usize;
+
+        // 1. Persist any recomputed leading prefix chunks (incl. Chunk 0 when `prefix_count == 0`)
+        //    so their `PrefixBoundarySnapshot` is indexed in `HypicStore` for subsequent turns.
+        let first_stitched = prefix_count
+            + initial_plan[prefix_count..]
+                .iter()
+                .position(|p| p.mode != ChunkReuseMode::FullPrefill)
+                .unwrap_or(0);
+        let lead_total: usize = chunks[..first_stitched].iter().map(|c| c.len()).sum();
+        let allow_record_lead = first_stitched > prefix_count
+            && (store.records_to_ssd() || !tight_ws || lead_total <= 4_096);
+        if allow_record_lead {
+            let mut lead_cache = self.new_cache_reserved(backend, kv_mode, lead_total)?;
+            let mut running = 0usize;
+            let mut prefix_ok = true;
+            if prefix_count > 0 {
+                let (restored, hyd) = self.restore_exact_prefix_streamed(
+                    backend,
+                    &initial_plan[..prefix_count],
+                    store,
+                    &mut lead_cache,
+                    hypic_ram_budget,
+                )?;
+                hydrated += hyd;
+                running = chunks[..restored].iter().map(|c| c.len()).sum();
+                prefix_ok = restored == prefix_count;
+            }
+            if prefix_ok {
+                let cfg = store.planner_config();
+                let mut prof = RecordProfiler::from_env();
+                for idx in prefix_count..first_stitched {
+                    let c_toks = chunks[idx];
+                    let is_prefix_only = idx == 0 || c_toks.len() < MIN_AFFINE_CHUNK_TOKENS;
+                    let (_h, qsa_layers, gdn_layers) = self.record_chunk_streamed_with_hints(
+                        backend,
+                        c_toks,
+                        &mut lead_cache,
+                        StreamRecordOpts {
+                            seam_tokens: cfg.seam_tokens,
+                            is_prefix_only,
+                            capture_qsa: true,
+                            decay_threshold: cfg.decay_threshold,
+                            kv_mode,
+                            chunk_start_global: running,
+                        },
+                        None,
+                        None,
+                        &mut prof,
+                        true,
+                        false,
+                    )?;
+                    running += c_toks.len();
+                    let (ple_conv_state_end, ple_token_history_end) =
+                        extract_ple_state(&lead_cache, self.ple_layer_index());
+                    let n = c_toks.len();
+                    let content_hash = initial_plan[idx].hash;
+                    let chain_hash = initial_plan[idx].chain_hash;
+                    let entry = CachedChunkEntry {
+                        hash: content_hash,
+                        token_len: n,
+                        qsa: PreRopeChunk {
+                            token_len: n,
+                            layers: qsa_layers,
+                        },
+                        gdn: GdnFileTransition {
+                            token_len: n,
+                            layers: gdn_layers,
+                            ple_conv_state_end,
+                            ple_token_history_end,
+                        },
+                    };
+                    let boundary = PrefixBoundarySnapshot::referencing_chunk(
+                        chain_hash,
+                        running,
+                        content_hash,
+                    );
+                    store.insert_chunk_checked(entry, Some(boundary))?;
+                    pre_recorded_tokens += n;
+                }
+            }
+            drop(lead_cache);
+            backend.clear_cache();
+        }
+
+        // 2. Re-plan & hydrate required chunks (including any newly recorded prefix chunks).
+        let mut active_plan = store.plan(model_id, chunks);
+        if let Some(last) = active_plan.last_mut()
+            && last.mode != ChunkReuseMode::FullPrefill
+        {
+            last.mode = ChunkReuseMode::FullPrefill;
+        }
+        hydrated += store.hydrate_for_plan(backend, &active_plan)?;
+        let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
+
+        // 3. Split off trailing `<= 5` tokens of the final chunk to populate `mid_checkpoints`
+        //    (at `prefill_len.saturating_sub(5)` when the final chunk has `> 5` tokens, or
+        //    `prefill_len - (last.len() - 1)` for short 2..=5 token generation primers).
+        let last_chunk = chunks[chunks.len() - 1];
+        let tail_len = if !tight_ws && last_chunk.len() >= 2 {
+            if last_chunk.len() > 5 {
+                5
+            } else {
+                last_chunk.len() - 1
+            }
+        } else {
+            0
+        };
+        let mut head_chunks: Vec<&[TokenId]> = chunks.to_vec();
+        let tail_tokens: &[TokenId] = if tail_len > 0 {
+            let split = last_chunk.len() - tail_len;
+            head_chunks[chunks.len() - 1] = &last_chunk[..split];
+            &last_chunk[split..]
+        } else {
+            &[]
+        };
+
+        let mut dflash_ring = dflash.map(DFlash2DraftModel::new_ring);
+        let (mut final_hidden, mut cache, mut report) = self.prefill_with_hypic_hidden(
+            backend,
+            model_id,
+            &head_chunks,
+            store,
+            kv_mode,
+            dflash.zip(dflash_ring.as_mut()),
+        )?;
+
+        let mut mid_checkpoints = Vec::new();
+        if !tail_tokens.is_empty() {
+            cache.materialize(backend)?;
+            if let Some(ring) = dflash_ring.as_ref() {
+                ring.materialize(backend)?;
+            }
+            let cp_len = total_tokens.saturating_sub(tail_tokens.len());
+            if cp_len > 0 {
+                mid_checkpoints.push(ServingMidCheckpoint {
+                    token_len: cp_len,
+                    snap: cache.snapshot_hot(),
+                    mtp_snap: None,
+                    dflash_snap: dflash_ring.as_ref().map(DFlashKvRing::snapshot),
+                });
+            }
+            final_hidden = if let Some((df, ring)) = dflash.zip(dflash_ring.as_mut()) {
+                let (h, _, maybe_taps) = self.forward_hidden_tapped(
+                    backend,
+                    tail_tokens,
+                    &mut cache,
+                    0,
+                    &df.config().target_layer_ids,
+                    df.tap_mode(),
+                )?;
+                if let Some(taps) = maybe_taps {
+                    df.append_context_hidden(backend, &taps, ring)?;
+                    ring.observe_token_ids(tail_tokens);
+                } else {
+                    ring.advance_skipped_prefix(tail_tokens.len());
+                }
+                h
+            } else {
+                self.forward_hidden(backend, tail_tokens, &mut cache, 0)?.0
+            };
+            report.total_tokens = total_tokens;
+            report.recomputed_tokens += tail_tokens.len();
+        }
+        if pre_recorded_tokens > 0 {
+            report.prefix_reused_tokens = report
+                .prefix_reused_tokens
+                .saturating_sub(pre_recorded_tokens);
+            report.recomputed_tokens += pre_recorded_tokens;
+        }
+
+        cache.materialize(backend)?;
+        if let Some(ring) = dflash_ring.as_ref() {
+            ring.materialize(backend)?;
+        }
+        if store.has_ssd_tier() {
+            let _ = store.evict_ram_to_budget(hypic_ram_budget);
+        } else {
+            let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
+        }
+        backend.clear_cache();
+        on_chunk_done(store)?;
+        let mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
+        self.finish_serving_prefill(
+            backend,
+            &final_hidden,
+            cache,
+            mtp_state,
+            dflash_ring,
+            mid_checkpoints,
+            report,
+            hydrated,
+            usize::try_from(store.ssd_chunk_writes() - writes_before).unwrap_or(0),
             hydrate_ms,
         )
     }

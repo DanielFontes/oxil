@@ -151,7 +151,17 @@ inline void m5_q3_unpack16_rowmajor64(
   dst[3] = half4(fma(float4(uint4((w24_1 >> 12u) & 7u, (w24_1 >> 15u) & 7u, (w24_1 >> 18u) & 7u, (w24_1 >> 21u) & 7u)), sc, bi));
 }
 
-// Helper: unpack 16 MXFP4 weights row-major into `Bs[r][q*16..q*16+15]` via vectorized `half4` stores!
+// Branchless SIMD4 FP4 E2M1 -> FP16 decode (ZERO constant-memory LUT serialization!).
+inline half4 m5_e2m1_x4_h4_grp(uint16_t packed) {
+  const ushort4 n = ushort4(packed & 15u, (packed >> 4u) & 15u, (packed >> 8u) & 15u, (packed >> 12u) & 15u);
+  const ushort4 s = (n & 8u) << 12u;
+  const ushort4 m = n & 7u;
+  const ushort4 h_ge2 = ushort4(0x3800u) + (m << 9u);
+  const ushort4 h_lt2 = select(ushort4(0u), ushort4(0x3800u), m == 1u);
+  return as_type<half4>(s | select(h_ge2, h_lt2, m < 2u));
+}
+
+// Helper: unpack 16 MXFP4 weights row-major into `Bs[r][q*16..q*16+15]` via branchless SIMD4 E2M1!
 inline void m5_mxfp4_unpack16_rowmajor64(
     const device uint8_t* w,
     const device uint8_t* s,
@@ -167,14 +177,11 @@ inline void m5_mxfp4_unpack16_rowmajor64(
   const float sc = m5_ue8m0(s[size_t(gn) * size_t(n_blocks) + size_t(blk)]);
   const size_t byte_off = size_t(gn) * size_t(cols >> 1u) + size_t(g << 5u) + size_t(q << 3u);
   const uchar4 p0 = m5_ld_uchar4_safe(w + byte_off), p1 = m5_ld_uchar4_safe(w + byte_off + 4u);
-  dst[0] = half4(kM5Fp4Lut[p0.x & 15u] * sc, kM5Fp4Lut[p0.x >> 4u] * sc,
-                 kM5Fp4Lut[p0.y & 15u] * sc, kM5Fp4Lut[p0.y >> 4u] * sc);
-  dst[1] = half4(kM5Fp4Lut[p0.z & 15u] * sc, kM5Fp4Lut[p0.z >> 4u] * sc,
-                 kM5Fp4Lut[p0.w & 15u] * sc, kM5Fp4Lut[p0.w >> 4u] * sc);
-  dst[2] = half4(kM5Fp4Lut[p1.x & 15u] * sc, kM5Fp4Lut[p1.x >> 4u] * sc,
-                 kM5Fp4Lut[p1.y & 15u] * sc, kM5Fp4Lut[p1.y >> 4u] * sc);
-  dst[3] = half4(kM5Fp4Lut[p1.z & 15u] * sc, kM5Fp4Lut[p1.z >> 4u] * sc,
-                 kM5Fp4Lut[p1.w & 15u] * sc, kM5Fp4Lut[p1.w >> 4u] * sc);
+  const uint u0 = as_type<uint>(p0), u1 = as_type<uint>(p1);
+  dst[0] = half4(float4(m5_e2m1_x4_h4_grp(uint16_t(u0 & 0xFFFFu))) * sc);
+  dst[1] = half4(float4(m5_e2m1_x4_h4_grp(uint16_t(u0 >> 16u))) * sc);
+  dst[2] = half4(float4(m5_e2m1_x4_h4_grp(uint16_t(u1 & 0xFFFFu))) * sc);
+  dst[3] = half4(float4(m5_e2m1_x4_h4_grp(uint16_t(u1 >> 16u))) * sc);
 }
 
 // Helper: load `nb` (<= 32) rows into `As[32][72]` using precomputed `batch_row[32]` (ZERO div!).

@@ -514,30 +514,34 @@ kernel void oxil_m5_bf16_gemm_mma(
   const uint n_sg = n0 + sg_n;
   for (uint im = 0u; im < 4u; ++im) {
     const uint m_row_base = m_sg + im * 8u;
-    if (m_row_base >= p.T) break;
-    const uint m_cnt = metal::min(8u, p.T - m_row_base);
-    simdgroup_store(acc[im][0], out_s + 0u,   8u);
-    simdgroup_store(acc[im][1], out_s + 64u,  8u);
-    simdgroup_store(acc[im][2], out_s + 128u, 8u);
-    simdgroup_store(acc[im][3], out_s + 192u, 8u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64u; e += 32u) {
-      const uint r = e >> 3u, c = e & 7u;
-      if (r < m_cnt) {
-        const size_t row_off = size_t(m_row_base + r) * size_t(p.N);
+    const bool sg_ok = (m_row_base < p.T);
+    if (sg_ok) {
+      simdgroup_store(acc[im][0], out_s + 0u,   8u);
+      simdgroup_store(acc[im][1], out_s + 64u,  8u);
+      simdgroup_store(acc[im][2], out_s + 128u, 8u);
+      simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_ok) {
+      const uint m_cnt = metal::min(8u, p.T - m_row_base);
+      for (uint e = lane; e < 64u; e += 32u) {
+        const uint r = e >> 3u, c = e & 7u;
+        if (r < m_cnt) {
+          const size_t row_off = size_t(m_row_base + r) * size_t(p.N);
 #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) {
-          const uint gn = n_sg + j * 8u + c;
-          if (gn < p.N) {
-            float v = out_s[j * 64u + e];
-            if (p.apply_relu2 != 0u) v = m5_clamped_relu2(v, p.clamp_scale, p.inv_clamp_scale);
-            if (p.out_f32 != 0u) reinterpret_cast<device float*>(y_raw)[row_off + size_t(gn)] = v;
-            else reinterpret_cast<device ushort*>(y_raw)[row_off + size_t(gn)] = m5_bf16_st(v);
+          for (uint j = 0u; j < 4u; ++j) {
+            const uint gn = n_sg + j * 8u + c;
+            if (gn < p.N) {
+              float v = out_s[j * 64u + e];
+              if (p.apply_relu2 != 0u) v = m5_clamped_relu2(v, p.clamp_scale, p.inv_clamp_scale);
+              if (p.out_f32 != 0u) reinterpret_cast<device float*>(y_raw)[row_off + size_t(gn)] = v;
+              else reinterpret_cast<device ushort*>(y_raw)[row_off + size_t(gn)] = m5_bf16_st(v);
+            }
           }
         }
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -641,30 +645,34 @@ kernel void oxil_m5_fp8_gemm_mma(
   const uint n_sg = n0 + sg_n;
   for (uint im = 0u; im < 4u; ++im) {
     const uint m_row_base = m_sg + im * 8u;
-    if (m_row_base >= p.T) break;
-    const uint m_cnt = metal::min(8u, p.T - m_row_base);
-    simdgroup_store(acc[im][0], out_s + 0u,   8u);
-    simdgroup_store(acc[im][1], out_s + 64u,  8u);
-    simdgroup_store(acc[im][2], out_s + 128u, 8u);
-    simdgroup_store(acc[im][3], out_s + 192u, 8u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64u; e += 32u) {
-      const uint r = e >> 3u, c = e & 7u;
-      if (r < m_cnt) {
-        const size_t row_off = size_t(m_row_base + r) * size_t(p.N);
+    const bool sg_ok = (m_row_base < p.T);
+    if (sg_ok) {
+      simdgroup_store(acc[im][0], out_s + 0u,   8u);
+      simdgroup_store(acc[im][1], out_s + 64u,  8u);
+      simdgroup_store(acc[im][2], out_s + 128u, 8u);
+      simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_ok) {
+      const uint m_cnt = metal::min(8u, p.T - m_row_base);
+      for (uint e = lane; e < 64u; e += 32u) {
+        const uint r = e >> 3u, c = e & 7u;
+        if (r < m_cnt) {
+          const size_t row_off = size_t(m_row_base + r) * size_t(p.N);
 #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) {
-          const uint gn = n_sg + j * 8u + c;
-          if (gn < p.N) {
-            float v = out_s[j * 64u + e];
-            if (p.apply_relu2 != 0u) v = m5_clamped_relu2(v, p.clamp_scale, p.inv_clamp_scale);
-            if (p.out_f32 != 0u) reinterpret_cast<device float*>(y_raw)[row_off + size_t(gn)] = v;
-            else reinterpret_cast<device ushort*>(y_raw)[row_off + size_t(gn)] = m5_bf16_st(v);
+          for (uint j = 0u; j < 4u; ++j) {
+            const uint gn = n_sg + j * 8u + c;
+            if (gn < p.N) {
+              float v = out_s[j * 64u + e];
+              if (p.apply_relu2 != 0u) v = m5_clamped_relu2(v, p.clamp_scale, p.inv_clamp_scale);
+              if (p.out_f32 != 0u) reinterpret_cast<device float*>(y_raw)[row_off + size_t(gn)] = v;
+              else reinterpret_cast<device ushort*>(y_raw)[row_off + size_t(gn)] = m5_bf16_st(v);
+            }
           }
         }
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

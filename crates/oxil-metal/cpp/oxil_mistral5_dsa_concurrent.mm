@@ -127,7 +127,7 @@ void m5_encode_dsa_and_moe_concurrent(
       e.dsa_ln_eps, split_k, 0u, 0u};
 
   const bool is_fitq = (d.expert_format == 2u);
-  const bool is_q3 = (d.expert_format == 1u);
+  const M5MoePsos mps = m5_moe_psos(psos, d.expert_format);
   const std::uint32_t M = T * e.moe_top_k;
   const std::uint32_t w1_rot_m = d.fitq_shared_w1_isign ? T : M;
   const std::uint32_t w1_slot_div = d.fitq_shared_w1_isign ? e.moe_top_k : 1u;
@@ -177,7 +177,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_buffer(mk_buf(sc, L.dedup_ind), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
       s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     } else {
-      s.set_pipeline(is_q3 ? psos.moe_w1_q3 : psos.moe_w1_mxfp4);
+      s.set_pipeline(mps.w1);
       s.set_buffer(mk_buf(sc, L.mws_lat), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
       s.set_buffer(mk_buf(d.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.mws_mid), 3u);
       s.set_bytes(&mp, sizeof(mp), 4u);
@@ -203,14 +203,14 @@ void m5_encode_dsa_and_moe_concurrent(
         run_w1(fw1->w1, 0u, 0u, 32u);
       }
     } else if (T >= 2u) {
-      s.set_pipeline(is_q3 ? psos.moe_w1_q3_dedup : psos.moe_w1_mxfp4_dedup);
+      s.set_pipeline(mps.w1_dedup);
       s.set_buffer(mk_buf(sc, L.mws_lat), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
       s.set_buffer(mk_buf(sc, L.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
       s.set_buffer(mk_buf(d.expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.mws_mid), 5u);
       s.set_bytes(&mp, sizeof(mp), 6u);
       s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     } else {
-      s.set_pipeline(is_q3 ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
+      s.set_pipeline(mps.w2_par);
       s.set_buffer(mk_buf(sc, L.mws_mid), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
       s.set_buffer(mk_buf(sc, L.mws_w), 2u); s.set_buffer(mk_buf(d.expert_ptrs_buf), 3u);
       s.set_buffer(mk_buf(sc, L.mws_slot_out), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
@@ -226,7 +226,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_bytes(&rp2, sizeof(rp2), 4u);
       s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
     } else if (T >= 2u) {
-      s.set_pipeline(is_q3 ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
+      s.set_pipeline(mps.w2_dedup);
       s.set_buffer(mk_buf(sc, L.mws_mid), 0u); s.set_buffer(mk_buf(sc, L.mws_w), 1u);
       s.set_buffer(mk_buf(sc, L.dedup_eids), 2u); s.set_buffer(mk_buf(sc, L.dedup_offs), 3u);
       s.set_buffer(mk_buf(sc, L.dedup_slots), 4u); s.set_buffer(mk_buf(d.expert_ptrs_buf), 5u);

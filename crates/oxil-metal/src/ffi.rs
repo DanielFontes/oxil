@@ -411,6 +411,9 @@ pub(crate) mod raw {
         expert_format: u8,
         experts: Vec<M5ExpertDesc>,
         fitq_experts: Vec<M5FitqExpertDesc>,
+        /// Affine `switch_mlp` layout (`expert_format == 3`): `w1 | w2 << 16`, each
+        /// `bits | log2(group_size) << 4 | f16_scales << 8`.
+        expert_meta: u32,
     }
 
     #[derive(Clone, Default)]
@@ -447,6 +450,9 @@ pub(crate) mod raw {
         expert_format: u8,
         experts: Vec<M5ExpertDesc>,
         fitq_experts: Vec<M5FitqExpertDesc>,
+        /// Affine `switch_mlp` layout (`expert_format == 3`): `w1 | w2 << 16`, each
+        /// `bits | log2(group_size) << 4 | f16_scales << 8`.
+        expert_meta: u32,
     }
 
     #[derive(Clone)]

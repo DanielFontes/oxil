@@ -46,13 +46,56 @@ impl MemoryGuardConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryGuard {
     config: MemoryGuardConfig,
+    headroom_soft_bytes: u64,
+    headroom_hard_bytes: u64,
 }
 
 impl MemoryGuard {
-    /// Builds a new guard from the supplied watermarks.
+    /// Builds a new guard from the supplied watermarks, scaling the live-headroom thresholds to
+    /// this host's physical RAM.
     #[must_use]
-    pub const fn new(config: MemoryGuardConfig) -> Self {
-        Self { config }
+    pub fn new(config: MemoryGuardConfig) -> Self {
+        // Unit tests default to the unscaled thresholds, independent of the host.
+        let physical_bytes = if cfg!(test) {
+            0
+        } else {
+            physical_memory_bytes()
+        };
+        Self::with_physical_ram(config, physical_bytes)
+    }
+
+    /// [`Self::new`] for an explicit physical RAM size (`0` = unknown, unscaled thresholds).
+    ///
+    /// Macs below 32 GiB use `Soft = min(6 GiB, RAM / 4)` and `Hard = min(3 GiB, RAM / 10)` so
+    /// healthy model loads on 8-24 GB machines are not rejected.
+    #[must_use]
+    pub fn with_physical_ram(config: MemoryGuardConfig, physical_bytes: u64) -> Self {
+        let (headroom_soft_bytes, headroom_hard_bytes) = if physical_bytes == 0 {
+            (HEADROOM_SOFT_BYTES, HEADROOM_HARD_BYTES)
+        } else {
+            (
+                HEADROOM_SOFT_BYTES.min(physical_bytes / 4),
+                HEADROOM_HARD_BYTES.min(physical_bytes / 10),
+            )
+        };
+        Self {
+            config,
+            headroom_soft_bytes,
+            headroom_hard_bytes,
+        }
+    }
+
+    /// Classifies system-wide free RAM headroom (`0` = unavailable -> `Ok`; a saturated host
+    /// reports `1` -> `Hard`).
+    #[must_use]
+    pub(crate) const fn headroom_pressure(&self, free_bytes: u64) -> MemoryPressureLevel {
+        if free_bytes == 0 || free_bytes >= self.headroom_soft_bytes {
+            MemoryPressureLevel::Ok
+        } else if free_bytes >= self.headroom_hard_bytes {
+            MemoryPressureLevel::Soft
+        } else {
+            MemoryPressureLevel::Hard
+        }
     }
 
     /// Returns the configured process memory ceiling.
@@ -82,15 +125,44 @@ impl MemoryGuard {
         self.config.retry_after_secs
     }
 
-    /// Evaluates pressure using `max(gpu_active, phys_footprint)` and macOS kernel VM pressure
-    /// (`kern.memorystatus_vm_pressure_level`: `2` = warn -> `Soft`, `4` = critical -> `Hard`).
+    /// Evaluates pressure using `max(gpu_active, phys_footprint)`, macOS kernel VM pressure
+    /// (`kern.memorystatus_vm_pressure_level`: `2` = warn -> `Soft`, `4` = critical -> `Hard`), and
+    /// live system-wide free RAM headroom (so peer VMs and apps count before macOS swaps).
     #[must_use]
     pub fn evaluate(
         &self,
         gpu_active: ByteBudget,
         phys_footprint: ByteBudget,
     ) -> MemoryPressureLevel {
-        self.evaluate_with_kernel_pressure(gpu_active, phys_footprint, macos_vm_pressure_level())
+        self.evaluate_with_headroom(
+            gpu_active,
+            phys_footprint,
+            macos_vm_pressure_level(),
+            live_headroom_bytes(),
+        )
+    }
+
+    /// [`Self::evaluate_with_kernel_pressure`] escalated by live-headroom pressure, regardless of
+    /// how small OXIL's own footprint ratio is.
+    #[must_use]
+    pub fn evaluate_with_headroom(
+        &self,
+        gpu_active: ByteBudget,
+        phys_footprint: ByteBudget,
+        kernel_pressure: u32,
+        free_headroom_bytes: u64,
+    ) -> MemoryPressureLevel {
+        let own = self.evaluate_with_kernel_pressure(gpu_active, phys_footprint, kernel_pressure);
+        if self.config.ceiling.as_bytes() == 0 {
+            return own;
+        }
+        match (self.headroom_pressure(free_headroom_bytes), own) {
+            (MemoryPressureLevel::Hard, _) | (_, MemoryPressureLevel::Hard) => {
+                MemoryPressureLevel::Hard
+            }
+            (MemoryPressureLevel::Soft, _) => MemoryPressureLevel::Soft,
+            (MemoryPressureLevel::Ok, own) => own,
+        }
     }
 
     /// Pure threshold + kernel-pressure evaluator (`kernel_pressure`: `1`=normal, `2`=warn, `4`=critical).
@@ -158,6 +230,38 @@ impl MemoryGuard {
             }),
         }
     }
+}
+
+/// Live free RAM below this is `Soft` pressure (scaled down below 32 GiB of physical RAM).
+const HEADROOM_SOFT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Live free RAM below this is `Hard` pressure (scaled down below 32 GiB of physical RAM).
+const HEADROOM_HARD_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Free headroom left after allocating `need_bytes`, keeping `0` reserved for "unavailable".
+#[must_use]
+pub(crate) fn projected_headroom_bytes(free_bytes: u64, need_bytes: u64) -> u64 {
+    if free_bytes == 0 {
+        0
+    } else {
+        free_bytes.saturating_sub(need_bytes).max(1)
+    }
+}
+
+/// Live `host_statistics64` headroom (free RAM after wired, compressed, and anonymous pages).
+#[cfg(not(test))]
+pub(crate) fn live_headroom_bytes() -> u64 {
+    oxil_backend::oxil_metal::free_ram_headroom_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Simulated headroom for this test thread, so results never depend on the host's load.
+    pub(crate) static TEST_HEADROOM_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn live_headroom_bytes() -> u64 {
+    TEST_HEADROOM_BYTES.get()
 }
 
 /// Reads the current process `phys_footprint` ledger from the Darwin kernel.
@@ -444,6 +548,96 @@ mod tests {
         assert_eq!(default_hot_checkpoints(48 * GIB), 4);
         assert_eq!(default_hot_checkpoints(64 * GIB), 4);
         assert_eq!(default_hot_checkpoints(0), 4);
+    }
+
+    #[test]
+    fn low_live_headroom_escalates_even_when_footprint_is_small() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(54 * GIB)));
+        let used = ByteBudget(20 * GIB); // ratio 0.37
+        for (free, want) in [
+            (8 * GIB, MemoryPressureLevel::Ok),
+            (6 * GIB - 1, MemoryPressureLevel::Soft),
+            (3 * GIB - 1, MemoryPressureLevel::Hard),
+            (0, MemoryPressureLevel::Ok),
+        ] {
+            TEST_HEADROOM_BYTES.set(free);
+            assert_eq!(guard.evaluate(used, used), want, "free={free}");
+        }
+        TEST_HEADROOM_BYTES.set(0);
+        // Disabled ceiling stays disabled.
+        let off = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(0)));
+        assert_eq!(
+            off.evaluate_with_headroom(used, used, 1, GIB),
+            MemoryPressureLevel::Ok
+        );
+    }
+
+    #[test]
+    fn saturated_ram_is_hard_pressure_on_every_mac_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for phys in [0, 8, 16, 24, 32, 64, 512] {
+            let config = MemoryGuardConfig::with_ceiling(ByteBudget(6 * GIB));
+            let guard = MemoryGuard::with_physical_ram(config, phys * GIB);
+            let used = ByteBudget(GIB);
+            assert_eq!(
+                guard.evaluate_with_headroom(used, used, 1, 1),
+                MemoryPressureLevel::Hard,
+                "phys={phys}"
+            );
+        }
+        assert_eq!(projected_headroom_bytes(0, GIB), 0);
+        assert_eq!(projected_headroom_bytes(GIB, 2 * GIB), 1);
+        assert_eq!(projected_headroom_bytes(3 * GIB, GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn headroom_thresholds_scale_on_small_macs_only() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        use MemoryPressureLevel::{Hard, Ok, Soft};
+        // (physical GiB, lowest `Ok` headroom MiB, lowest `Soft` headroom MiB)
+        for (phys, soft_mib, hard_mib) in [
+            (8, 2_048, 820),
+            (16, 4_096, 1_639),
+            (24, 6_144, 2_458),
+            (32, 6_144, 3_072),
+            (64, 6_144, 3_072),
+        ] {
+            let ceiling = default_memory_ceiling(phys * GIB);
+            let config = MemoryGuardConfig::with_ceiling(ceiling);
+            let guard = MemoryGuard::with_physical_ram(config, phys * GIB);
+            let used = ByteBudget(ceiling.as_bytes() / 2 - GIB); // ratio < 0.50
+            for (free, want) in [
+                (soft_mib * MIB, Ok),
+                ((soft_mib - 1) * MIB, Soft),
+                (hard_mib * MIB, Soft),
+                ((hard_mib - 1) * MIB, Hard),
+            ] {
+                assert_eq!(
+                    guard.evaluate_with_headroom(used, used, 1, free),
+                    want,
+                    "phys={phys} free={free}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peer_vm_on_64_gb_mac_still_trips_headroom_watermarks() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let config = MemoryGuardConfig::with_ceiling(default_memory_ceiling(64 * GIB));
+        let guard = MemoryGuard::with_physical_ram(config, 64 * GIB);
+        // 64 GiB - 16 GiB VM - 24 GiB OXIL - other apps leaves only a few GiB free.
+        let used = ByteBudget(24 * GIB);
+        assert_eq!(
+            guard.evaluate_with_headroom(used, used, 1, 5 * GIB),
+            MemoryPressureLevel::Soft
+        );
+        assert_eq!(
+            guard.evaluate_with_headroom(used, used, 1, 2 * GIB),
+            MemoryPressureLevel::Hard
+        );
     }
 
     #[test]

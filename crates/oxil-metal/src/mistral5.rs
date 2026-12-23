@@ -27,6 +27,13 @@ pub fn verify_batch_kernels() -> f32 {
     raw_m5::oxil_metal_m5_verify_batch_kernels()
 }
 
+/// GPU-vs-FP32-CPU parity of the MLX affine (2/3/4/5/6/8-bit, `gs` 32/64/128) trunk linears,
+/// `lm_head` argmax and stacked `switch_mlp` `MoE` pipelines. Returns the worst relative L2 error.
+#[must_use]
+pub fn verify_affine() -> f32 {
+    raw_m5::oxil_metal_m5_verify_affine()
+}
+
 /// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
 /// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
@@ -170,6 +177,27 @@ impl Mistral5MetalEngine {
             self.handle,
             slot_ids,
             tokens,
+            copy_logits,
+            out_logits,
+        )?)
+    }
+
+    /// Executes one shared-weight speculative MTP verify step across `B` (`1..=4`) isolated slots x
+    /// `verify_len` (`2..=4`) tokens per slot, returning `[B * verify_len]` argmax token IDs and
+    /// optionally copying `[B * verify_len * vocab_size]` FP32 logits.
+    pub fn forward_batch_mtp(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        verify_len: u32,
+        copy_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<Vec<u32>, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_forward_batch_mtp(
+            self.handle,
+            slot_ids,
+            tokens,
+            verify_len,
             copy_logits,
             out_logits,
         )?)

@@ -85,6 +85,14 @@ impl Mistral5BatchSlotGuard {
             .map_err(metal_err)
     }
 
+    /// Current committed MTP KV position in this slot.
+    pub fn mtp_kv_pos(&self) -> Result<u32, ModelError> {
+        self.model
+            .engine()
+            .slot_mtp_kv_pos(self.slot_id)
+            .map_err(metal_err)
+    }
+
     /// Current live unified RAM bytes owned by this slot.
     #[must_use]
     pub fn mem_bytes(&self) -> u64 {
@@ -455,9 +463,15 @@ impl Mistral5SessionManager {
             }
         }
 
-        // Sync MTP KV during prefill for long batch prompts so both `M5S1` SSD chunks and the
-        // committed `HotSessionPool` slot have exact `mtp_kv_pos` for Turn 2 `MTP depth=3`.
-        let sync_mtp = should_persist && self.model.mtp_enabled();
+        // Sync MTP KV during prefill for EVERY batch slot whenever the prefix itself has synced
+        // MTP state so concurrent `B = 2..4` Shared-MTP and `HotSessionPool` Turn 2 stay live!
+        let mtp_prefix_synced = start_pos == 0
+            || self
+                .model
+                .engine()
+                .slot_mtp_kv_pos(slot_id)
+                .is_ok_and(|mp| mp.saturating_add(1) as usize == start_pos);
+        let sync_mtp = self.model.mtp_enabled() && mtp_prefix_synced;
         let (first_tok, logits, pre_ms, ssd_recorded) =
             if should_persist && media_spans.is_empty() && self.ssd.is_some() && !chunks.is_empty()
             {

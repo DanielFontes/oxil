@@ -1,7 +1,9 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_attn_nax.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <cmath>
+#include <cstring>
 
 namespace oxil::metal {
 
@@ -319,7 +321,13 @@ void encode_q4_qsa_branch(
   }
 
   const std::uint32_t eff_kv = has_sparse ? (qa.block_topk * qa.compress_ratio) : (lc.kv_offset + L);
-  const std::int32_t splits = (eff_kv >= 512u) ? 8 : ((eff_kv >= 128u) ? 4 : 1);
+  const std::uint32_t gpu_cores = std::max<std::uint32_t>(OxilContext::instance().caps().gpu_cores, 8u);
+  const std::uint32_t base_tgs = std::max(1u, qa.num_kv_heads * L);
+  const std::uint32_t max_sp = (eff_kv >= 512u) ? 8u : ((eff_kv >= 128u) ? 4u : 1u);
+  const std::uint32_t target_tgs = std::clamp(gpu_cores * 2u, 32u, 160u);
+  const std::int32_t splits = (eff_kv < 128u)
+      ? 1
+      : static_cast<std::int32_t>(std::clamp((target_tgs + base_tgs - 1u) / base_tgs, 1u, max_sp));
   const std::uint32_t fused_w =
       (2u * qa.num_heads + 2u * qa.num_kv_heads) * qa.head_dim + (qa.idx_heads + 1u) * qa.idx_dim;
   Q4QsaAttnParams ap{
@@ -330,7 +338,16 @@ void encode_q4_qsa_branch(
       lc.kv_is_tq4 ? 1u : 0u, fused_w, 0u, 0u,
       {tree.mask_packed[0], tree.mask_packed[1], tree.mask_packed[2], tree.mask_packed[3],
        tree.mask_packed[4], tree.mask_packed[5], tree.mask_packed[6], tree.mask_packed[7]}};
-  if (lc.kv_is_tq4) {
+  Q4QsaNaxParams nax_ap{};
+  std::memcpy(&nax_ap, &ap, sizeof(nax_ap));
+  const bool used_qsa_nax = stream.using_metal4() && oxil_attn_nax_prefill_ok() &&
+      qa.head_dim == 256u && qa.compress_ratio == 4u && (L >= 2u || !has_sparse) &&
+      encode_qwen4_qsa_attn_nax(
+          stream, sc.qsa_q, k_main, lc.kv_is_tq4 ? k_sc : k_main,
+          v_main, lc.kv_is_tq4 ? v_sc : v_main, sc.qsa_top_blks, sc.qsa_gated,
+          sc.qsa_part_o, sc.qsa_part_m, sc.qsa_part_l, sc.qsa_fused, nax_ap, f16);
+  if (used_qsa_nax) {
+  } else if (lc.kv_is_tq4) {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", f16));
     stream.set_buffer(sc.qsa_q, 0);
     stream.set_buffer(k_main, 1);

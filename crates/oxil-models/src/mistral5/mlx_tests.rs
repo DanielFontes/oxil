@@ -16,9 +16,10 @@ use super::mlx_test_fixtures::{
     NUM_RES, StWriter, TOP_K, VOCAB_SIZE, add_dsa_pair, add_gdp_pair, add_linear_pair,
     add_moe_pair, add_wide_logits, det_vec, write_tokenizers,
 };
+use super::mlx_test_quant::MlxQuant;
 use super::{Mistral5Config, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, TekkenTokenizer};
 
-fn build_paired_synthetic_checkpoints(nat_dir: &Path, mlx_dir: &Path) {
+fn build_paired_synthetic_checkpoints(nat_dir: &Path, mlx_dir: &Path, quant: Option<MlxQuant>) {
     fs::create_dir_all(nat_dir).expect("mkdir nat");
     fs::create_dir_all(mlx_dir).expect("mkdir mlx");
     write_tokenizers(nat_dir, mlx_dir);
@@ -131,7 +132,7 @@ fn build_paired_synthetic_checkpoints(nat_dir: &Path, mlx_dir: &Path) {
     .expect("write config.json");
 
     let mut nat = StWriter::new();
-    let mut mlx = StWriter::new();
+    let mut mlx = StWriter::with_quant(quant);
     let fnw = vec![1.0f32; DIM];
 
     // Embeddings (Affine Q8 on MLX, BF16 on native), readout, final norm, lm_head.
@@ -394,7 +395,7 @@ fn mistral5_mlx_format_end_to_end_loader_and_logit_mtp_parity() {
     let _ = fs::remove_dir_all(&base);
     let nat_dir = base.join("native");
     let mlx_dir = base.join("mlx");
-    build_paired_synthetic_checkpoints(&nat_dir, &mlx_dir);
+    build_paired_synthetic_checkpoints(&nat_dir, &mlx_dir, None);
 
     assert!(Mistral5Config::is_mistral5_dir(&nat_dir));
     assert!(Mistral5Config::is_mistral5_dir(&mlx_dir));
@@ -472,4 +473,96 @@ fn mistral5_mlx_format_end_to_end_loader_and_logit_mtp_parity() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+fn rel_l2(reference: &[f32], got: &[f32]) -> f64 {
+    let (mut err, mut norm) = (0.0f64, 0.0f64);
+    for (&r, &g) in reference.iter().zip(got) {
+        err += f64::from(r - g).powi(2);
+        norm += f64::from(r).powi(2);
+    }
+    (err / norm.max(1e-24)).sqrt()
+}
+
+/// Runs prefill (dedup and grouped `MoE`), MTP draft, `T = 1` and `T = 4` decode on a mixed-bit
+/// affine checkpoint against its bit-identical native BF16 + MXFP4 twin.
+fn assert_mixed_bit_parity(tag: &str, quant: MlxQuant) {
+    let base = std::env::temp_dir().join(format!("oxil_m5_aff_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let nat_dir = base.join("native");
+    let mlx_dir = base.join("mlx");
+    build_paired_synthetic_checkpoints(&nat_dir, &mlx_dir, Some(quant));
+
+    let opts = Mistral5LoadOptions {
+        kv_mode: Mistral5KvMode::Fp8,
+        enable_mtp: true,
+        quantize_trunk_fp8: false,
+        vision_mode: crate::qwen4::VisionMode::Off,
+    };
+    let m_nat = Mistral5Model::load(&nat_dir, opts).expect("load native mistral5");
+    let m_mlx = Mistral5Model::load(&mlx_dir, opts).expect("load affine mlx mistral5");
+    assert!(m_mlx.mtp_enabled());
+
+    for len in [10u32, 24] {
+        let prompt: Vec<u32> = (0..len).map(|i| (i * 37 + 1) % 300).collect();
+        m_nat.engine().reset_cache().expect("reset nat");
+        m_mlx.engine().reset_cache().expect("reset mlx");
+        let (tok_nat, l_nat, _) = m_nat.prefill(&prompt, 8, true, true).expect("nat prefill");
+        let (tok_mlx, l_mlx, _) = m_mlx.prefill(&prompt, 8, true, true).expect("mlx prefill");
+        let err = rel_l2(&l_nat, &l_mlx);
+        assert!(err < 1e-3, "{tag} prefill T={len}: rel_l2={err:e}");
+        assert_eq!(tok_nat, tok_mlx, "{tag} prefill T={len} argmax");
+
+        let draft_nat = m_nat.engine().mtp_draft(tok_nat, 3).expect("nat draft");
+        let draft_mlx = m_mlx.engine().mtp_draft(tok_mlx, 3).expect("mlx draft");
+        assert_eq!(
+            draft_nat.draft_tokens, draft_mlx.draft_tokens,
+            "{tag} MTP draft"
+        );
+
+        for tokens in [vec![tok_nat], vec![7, 19, 101, 3]] {
+            let mut a = vec![0.0f32; VOCAB_SIZE];
+            let mut b = vec![0.0f32; VOCAB_SIZE];
+            let out_nat = m_nat
+                .engine()
+                .forward(&tokens, true, false, false, false, &mut a)
+                .expect("nat forward");
+            let out_mlx = m_mlx
+                .engine()
+                .forward(&tokens, true, false, false, false, &mut b)
+                .expect("mlx forward");
+            let err = rel_l2(&a, &b);
+            let t = tokens.len();
+            assert!(err < 1e-3, "{tag} forward T={t}: rel_l2={err:e}");
+            assert_eq!(
+                out_nat.argmax_tokens, out_mlx.argmax_tokens,
+                "{tag} T={t} argmax"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mistral5_mlx_oq3e_mixed_3bit_6bit_trunk_and_3bit_experts() {
+    assert_mixed_bit_parity(
+        "q3q6",
+        MlxQuant {
+            trunk: &[(3, 64), (6, 64), (3, 128), (6, 32)],
+            experts: [(3, 64), (3, 64)],
+            f16_scales: false,
+        },
+    );
+}
+
+#[test]
+fn mistral5_mlx_affine_all_widths_trunk_and_mixed_experts() {
+    assert_mixed_bit_parity(
+        "q2458",
+        MlxQuant {
+            trunk: &[(2, 32), (4, 128), (5, 64), (8, 32), (4, 64), (8, 64)],
+            experts: [(5, 32), (2, 128)],
+            f16_scales: true,
+        },
+    );
 }

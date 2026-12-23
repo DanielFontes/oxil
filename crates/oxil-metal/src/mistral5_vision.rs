@@ -16,6 +16,13 @@ pub fn verify_vision_vit() -> f32 {
     raw_m5::oxil_metal_m5_verify_vision_vit()
 }
 
+/// Runs the standalone GPU Metal 4 Vision ViT FP8 E4M3 + UE8M0 GEMM parity self-test
+/// (`fp8_gemm_mma` + `fp8_gemm_m8`) against a pure CPU FP32 reference, returning max relative L2 error.
+#[must_use]
+pub fn verify_vision_vit_fp8() -> f32 {
+    raw_m5::oxil_metal_m5_verify_vision_vit_fp8()
+}
+
 /// Owned handle to a lazy Direct Metal 4 Mistral 5 Vision ViT engine (`Send + Sync`, mutex-guarded in C++).
 pub struct Mistral5VisionMetalEngine {
     handle: u64,
@@ -73,6 +80,15 @@ mod tests {
         assert!(
             rel_l2.is_finite() && rel_l2 < 5e-3,
             "Mistral 5 Vision ViT GPU-vs-CPU FP32 oracle rel L2 error too high: {rel_l2}"
+        );
+    }
+
+    #[test]
+    fn m5_metal4_vision_vit_fp8_fp32_oracle_parity() {
+        let rel_l2 = verify_vision_vit_fp8();
+        assert!(
+            rel_l2.is_finite() && rel_l2 < 5e-3,
+            "Mistral 5 Vision ViT FP8 GPU-vs-CPU dequant oracle rel L2 error too high: {rel_l2}"
         );
     }
 }

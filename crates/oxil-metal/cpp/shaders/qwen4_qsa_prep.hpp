@@ -153,7 +153,7 @@ kernel void oxil_q4_qsa_prep_scatter(
         const uint g0 = b * 64u + lane * 2u;
         float a = tmp_v[g0], bb = tmp_v[g0 + 1u];
         const float bss = simd_sum(a * a + bb * bb);
-        const half sf = half(metal::sqrt(bss / 64.0f) + 1e-8f);
+        const half sf = half(metal::min(metal::sqrt(bss / 64.0f) + 1e-8f, 65504.0f));
         const float inv_s = 1.0f / metal::max(float(sf), 1e-6f);
         a = a * inv_s * q4_tq4_sign(g0);
         bb = bb * inv_s * q4_tq4_sign(g0 + 1u);
@@ -179,7 +179,7 @@ kernel void oxil_q4_qsa_prep_scatter(
         const uint g0 = b * 64u + lane * 2u;
         float a = tmp_v[g0], bb = tmp_v[g0 + 1u];
         const float bss = simd_sum(a * a + bb * bb);
-        const half sf = half(metal::sqrt(bss / 64.0f) + 1e-8f);
+        const half sf = half(metal::min(metal::sqrt(bss / 64.0f) + 1e-8f, 65504.0f));
         const float inv_s = 1.0f / metal::max(float(sf), 1e-6f);
         a = a * inv_s * q4_tq4_sign(g0);
         bb = bb * inv_s * q4_tq4_sign(g0 + 1u);
@@ -213,6 +213,198 @@ kernel void oxil_q4_qsa_prep_scatter(
     const uint ic = p.D_IDX / 32u;
     device OxilActT* dst = k_idx_out + size_t(tok) * size_t(p.D_IDX);
     for (uint j = 0u; j < ic; ++j) dst[j * 32u + lane] = f_tok[src_off + size_t(j * 32u + lane)];
+  }
+}
+
+struct Q4QsaPrepLinearParams {
+  uint NQ;
+  uint NKV;
+  uint D;
+  uint N_IDX;
+  uint D_IDX;
+  uint L;
+  uint kv_cap;
+  uint past_len;
+  int rope_offset;
+  uint kv_is_tq4;
+  float neg_log2_step;
+  float eps;
+  uint flags;      // bit0: has_sparse, bit1: capture_qsa, bit2: is_linear
+  uint strip_rows; // S_rows for strip-major q_idx_out layout (0 or >= L -> standard [N_IDX, L, D_IDX])
+  uint pad0;
+  uint pad1;
+};
+
+// Linear prefill QSA split + Q/K/Q_idx zero-centered norm + NeoX RoPE (rot=64) + KV scatter
+// (BF16/F16 or Block-H64 TQ4) + optional HYPIC capture writes (`cap_pre_rope_k`, `cap_v`, `cap_raw_k_idx`).
+// Skips the `N_IDX` Q-idx TGs when `!has_sparse`, and writes `q_idx_out` in `strip_rows`-major layout
+// so host-side strip-mining works with ZERO edits to `qwen4_qsa_select.hpp`!
+// Grid: {1, NQ + 2*NKV + (has_sparse ? N_IDX : 0) + 1, L}, TG: {32, 1, 1}.
+kernel void oxil_q4_qsa_prep_scatter_linear(
+    const device OxilActT* fused [[buffer(0)]],
+    const device OxilActT* q_norm [[buffer(1)]],
+    const device OxilActT* k_norm [[buffer(2)]],
+    const device OxilActT* q_idx_norm [[buffer(3)]],
+    device OxilActT* q_out [[buffer(4)]],
+    device OxilActT* q_idx_out [[buffer(5)]],
+    device OxilActT* k_idx_out [[buffer(6)]],
+    device uint8_t* k_cache_main [[buffer(7)]],
+    device half* k_cache_scales [[buffer(8)]],
+    device uint8_t* v_cache_main [[buffer(9)]],
+    device half* v_cache_scales [[buffer(10)]],
+    constant Q4QsaPrepLinearParams& p [[buffer(11)]],
+    device OxilActT* cap_pre_rope_k [[buffer(12)]],
+    device OxilActT* cap_v [[buffer(13)]],
+    device OxilActT* cap_raw_k_idx [[buffer(14)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint tg = tgp.y;
+  const uint tok = tgp.z;
+  if (tok >= p.L) return;
+  const bool has_sparse = (p.flags & 1u) != 0u;
+  const bool do_cap = (p.flags & 2u) != 0u;
+  const bool do_cap_v = (p.flags & 8u) != 0u;
+  const size_t fused_w = size_t(2u * p.NQ + 2u * p.NKV) * size_t(p.D)
+                       + size_t(p.N_IDX + 1u) * size_t(p.D_IDX);
+  const device OxilActT* f_tok = fused + size_t(tok) * fused_w;
+  const float pos = float(p.rope_offset + int(tok));
+  const float angle = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
+  const float cs = metal::precise::cos(angle);
+  const float sn = metal::precise::sin(angle);
+  const uint n_chunks = p.D / 32u;
+
+  threadgroup float tmp_v[256];
+
+  if (tg < p.NQ) {
+    const size_t src_off = size_t(tg) * size_t(2u * p.D);
+    float v[8];
+    float ss = 0.0f;
+    for (uint j = 0u; j < n_chunks; ++j) {
+      v[j] = act_ld(f_tok[src_off + size_t(j * 32u + lane)]);
+      ss = fma(v[j], v[j], ss);
+    }
+    const float inv = metal::rsqrt(simd_sum(ss) / float(p.D) + p.eps);
+    for (uint j = 0u; j < n_chunks; ++j) {
+      const uint idx = j * 32u + lane;
+      v[j] = act_ld(act_st(v[j] * inv * (1.0f + act_ld(q_norm[idx]))));
+    }
+    const float r0 = v[0] * cs - v[1] * sn;
+    const float r1 = v[0] * sn + v[1] * cs;
+    v[0] = r0; v[1] = r1;
+    device OxilActT* dst = q_out + (size_t(tg) * size_t(p.L) + size_t(tok)) * size_t(p.D);
+    for (uint j = 0u; j < n_chunks; ++j) dst[j * 32u + lane] = act_st(v[j]);
+  } else if (tg < p.NQ + p.NKV) {
+    const uint kh = tg - p.NQ;
+    const size_t src_off = size_t(p.NQ * 2u * p.D) + size_t(kh) * size_t(p.D);
+    float v[8];
+    float ss = 0.0f;
+    for (uint j = 0u; j < n_chunks; ++j) {
+      v[j] = act_ld(f_tok[src_off + size_t(j * 32u + lane)]);
+      ss = fma(v[j], v[j], ss);
+    }
+    const float inv = metal::rsqrt(simd_sum(ss) / float(p.D) + p.eps);
+    for (uint j = 0u; j < n_chunks; ++j) {
+      const uint idx = j * 32u + lane;
+      const OxilActT kn = act_st(v[j] * inv * (1.0f + act_ld(k_norm[idx])));
+      if (do_cap) {
+        cap_pre_rope_k[(size_t(kh) * size_t(p.L) + size_t(tok)) * size_t(p.D) + size_t(idx)] = kn;
+      }
+      v[j] = act_ld(kn);
+    }
+    const float r0 = v[0] * cs - v[1] * sn;
+    const float r1 = v[0] * sn + v[1] * cs;
+    v[0] = r0; v[1] = r1;
+    const size_t slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.past_len + tok);
+    if (p.kv_is_tq4 == 0u) {
+      device OxilActT* dst = reinterpret_cast<device OxilActT*>(k_cache_main) + slot * size_t(p.D);
+      for (uint j = 0u; j < n_chunks; ++j) dst[j * 32u + lane] = act_st(v[j]);
+    } else {
+      for (uint j = 0u; j < n_chunks; ++j) tmp_v[j * 32u + lane] = act_ld(act_st(v[j]));
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint nb = p.D / 64u;
+      device uint8_t* c_dst = k_cache_main + slot * size_t(p.D / 2u);
+      device half* s_dst = k_cache_scales + slot * size_t(nb);
+      for (uint b = 0u; b < nb; ++b) {
+        const uint g0 = b * 64u + lane * 2u;
+        float a = tmp_v[g0], bb = tmp_v[g0 + 1u];
+        const float bss = simd_sum(a * a + bb * bb);
+        const half sf = half(metal::min(metal::sqrt(bss / 64.0f) + 1e-8f, 65504.0f));
+        const float inv_s = 1.0f / metal::max(float(sf), 1e-6f);
+        a = a * inv_s * q4_tq4_sign(g0);
+        bb = bb * inv_s * q4_tq4_sign(g0 + 1u);
+        q4_fwht64(a, bb, lane);
+        c_dst[b * 32u + lane] = uint8_t(q4_tq4_quantize(a) | (q4_tq4_quantize(bb) << 4u));
+        if (lane == 0u) s_dst[b] = sf;
+      }
+    }
+  } else if (tg < p.NQ + 2u * p.NKV) {
+    const uint kh = tg - (p.NQ + p.NKV);
+    const size_t src_off = size_t(p.NQ * 2u * p.D + p.NKV * p.D) + size_t(kh) * size_t(p.D);
+    const size_t slot = size_t(kh) * size_t(p.kv_cap) + size_t(p.past_len + tok);
+    if (do_cap_v) {
+      device OxilActT* cdst = cap_v + (size_t(kh) * size_t(p.L) + size_t(tok)) * size_t(p.D);
+      for (uint j = 0u; j < n_chunks; ++j) {
+        cdst[j * 32u + lane] = f_tok[src_off + size_t(j * 32u + lane)];
+      }
+    }
+    if (p.kv_is_tq4 == 0u) {
+      device OxilActT* dst = reinterpret_cast<device OxilActT*>(v_cache_main) + slot * size_t(p.D);
+      for (uint j = 0u; j < n_chunks; ++j) dst[j * 32u + lane] = f_tok[src_off + size_t(j * 32u + lane)];
+    } else {
+      for (uint j = 0u; j < n_chunks; ++j) tmp_v[j * 32u + lane] = act_ld(f_tok[src_off + size_t(j * 32u + lane)]);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint nb = p.D / 64u;
+      device uint8_t* c_dst = v_cache_main + slot * size_t(p.D / 2u);
+      device half* s_dst = v_cache_scales + slot * size_t(nb);
+      for (uint b = 0u; b < nb; ++b) {
+        const uint g0 = b * 64u + lane * 2u;
+        float a = tmp_v[g0], bb = tmp_v[g0 + 1u];
+        const float bss = simd_sum(a * a + bb * bb);
+        const half sf = half(metal::min(metal::sqrt(bss / 64.0f) + 1e-8f, 65504.0f));
+        const float inv_s = 1.0f / metal::max(float(sf), 1e-6f);
+        a = a * inv_s * q4_tq4_sign(g0);
+        bb = bb * inv_s * q4_tq4_sign(g0 + 1u);
+        q4_fwht64(a, bb, lane);
+        c_dst[b * 32u + lane] = uint8_t(q4_tq4_quantize(a) | (q4_tq4_quantize(bb) << 4u));
+        if (lane == 0u) s_dst[b] = sf;
+      }
+    }
+  } else if (has_sparse && tg < p.NQ + 2u * p.NKV + p.N_IDX) {
+    const uint ih = tg - (p.NQ + 2u * p.NKV);
+    const size_t src_off = size_t(p.NQ * 2u * p.D + 2u * p.NKV * p.D) + size_t(ih) * size_t(p.D_IDX);
+    const uint ic = p.D_IDX / 32u;
+    float v[4];
+    float ss = 0.0f;
+    for (uint j = 0u; j < ic; ++j) {
+      v[j] = act_ld(f_tok[src_off + size_t(j * 32u + lane)]);
+      ss = fma(v[j], v[j], ss);
+    }
+    const float inv = metal::rsqrt(simd_sum(ss) / float(p.D_IDX) + p.eps);
+    for (uint j = 0u; j < ic; ++j) {
+      const uint idx = j * 32u + lane;
+      v[j] = act_ld(act_st(v[j] * inv * (1.0f + act_ld(q_idx_norm[idx]))));
+    }
+    const float r0 = v[0] * cs - v[1] * sn;
+    const float r1 = v[0] * sn + v[1] * cs;
+    v[0] = r0; v[1] = r1;
+    const uint sr = (p.strip_rows > 0u && p.strip_rows < p.L) ? p.strip_rows : p.L;
+    const uint strip = tok / sr;
+    const uint q0 = strip * sr;
+    const uint s_len = metal::min(sr, p.L - q0);
+    const uint local_t = tok - q0;
+    const size_t row_off = size_t(q0) * size_t(p.N_IDX) + size_t(ih) * size_t(s_len) + size_t(local_t);
+    device OxilActT* dst = q_idx_out + row_off * size_t(p.D_IDX);
+    for (uint j = 0u; j < ic; ++j) dst[j * 32u + lane] = act_st(v[j]);
+  } else {
+    const size_t src_off = size_t(p.NQ * 2u * p.D + 2u * p.NKV * p.D + p.N_IDX * p.D_IDX);
+    const uint ic = p.D_IDX / 32u;
+    device OxilActT* dst = k_idx_out + size_t(tok) * size_t(p.D_IDX);
+    device OxilActT* cdst = do_cap ? (cap_raw_k_idx + size_t(tok) * size_t(p.D_IDX)) : nullptr;
+    for (uint j = 0u; j < ic; ++j) {
+      const OxilActT val = f_tok[src_off + size_t(j * 32u + lane)];
+      dst[j * 32u + lane] = val;
+      if (do_cap) cdst[j * 32u + lane] = val;
+    }
   }
 }
 

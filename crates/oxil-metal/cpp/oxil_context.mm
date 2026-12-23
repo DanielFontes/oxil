@@ -1,4 +1,5 @@
 #import "oxil_context.hpp"
+#import "oxil_nax_reg.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
@@ -145,7 +146,7 @@ std::uint64_t OxilContext::free_ram_headroom_bytes() noexcept {
   const std::uint64_t unavail =
       (std::uint64_t(vm.wire_count) + std::uint64_t(vm.compressor_page_count) + non_purge_anon) *
       std::uint64_t(page_sz);
-  return (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+  return (total_ram > unavail) ? (total_ram - unavail) : 1ULL;
 }
 
 std::uint64_t OxilContext::avail_ram_bytes() noexcept {
@@ -155,6 +156,7 @@ std::uint64_t OxilContext::avail_ram_bytes() noexcept {
     return 0ULL;
   }
   std::uint64_t avail = free_ram_headroom_bytes();
+  if (avail == 0ULL) return 0ULL;
   // Add back this process's own anonymous footprint so already-loaded MLX/owned weights are
   // never double-subtracted when `OxilContext::instance()` initializes after model load!
   rusage_info_v4 ru{};
@@ -186,7 +188,9 @@ OxilContext::OxilContext() {
 
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      queue_m4_ = [device_ newMTL4CommandQueue];
+      const char* no_m4 = std::getenv("OXIL_NO_METAL4");
+      const bool allow_m4 = (!no_m4 || no_m4[0] == '\0' || no_m4[0] == '0');
+      queue_m4_ = allow_m4 ? [device_ newMTL4CommandQueue] : nil;
       caps_.has_metal4_queue = (queue_m4_ != nil);
       const char* no_nax = std::getenv("OXIL_NO_METAL4_NAX");
       const bool allow_nax = (!no_nax || no_nax[0] == '\0' || no_nax[0] == '0');
@@ -224,6 +228,7 @@ OxilContext::OxilContext() {
     }
 
     init_residency();
+    std::atexit([]() { OxilContext::instance().flush_binary_archive(true); });
   }
 }
 
@@ -237,7 +242,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v023r1_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v024r6_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -285,11 +290,11 @@ void OxilContext::init_residency() {
       caps_.has_residency_set = false;
       return;
     }
-    // Hard-cap weight residency shards at 16 (well below Metal's 32-set-per-queue limit,
+    // Hard-cap weight residency shards at 16 (well below Metal's 32-set-per-CB limit,
     // leaving 16+ slots free for OxilBatchResidency's <= 10 per-CB sets on all Macs up to 512 GB).
     // Note: `requestResidency` (wired pinning) is separately gated by `pin_budget` in
-    // `ensure_weight_residency_m4()`, so address-table registration only needs a generous ceiling
-    // to keep Metal 4 + NAX active on tight-RAM M5/M6 Macs without forcing persistent wiring.
+    // `touch_weight_residency_detached()`, so address-table registration only needs a generous
+    // ceiling to keep Metal 4 + NAX active on tight-RAM M5/M6 Macs without forcing persistent wiring.
     constexpr std::uint64_t kMaxWeightShards = 16ULL;
     const std::uint64_t ws = caps_.recommended_working_set_bytes;
     std::uint64_t total_ram = 0ULL;
@@ -302,6 +307,7 @@ void OxilContext::init_residency() {
         (max_residency_bytes_ > 0ULL) ? (max_residency_bytes_ / kMaxWeightShards) : (2048ULL << 20);
     shard_cap_bytes_ = std::max<std::uint64_t>(target, 512ULL << 20);
     caps_.has_residency_set = true;
+    heartbeat_.init(device_);
   }
 #endif
 }
@@ -439,9 +445,14 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
   return it->second;
 }
 
-void OxilContext::flush_binary_archive() {
+void OxilContext::flush_binary_archive(bool force) {
   std::lock_guard<std::mutex> lk(archive_mu_);
   if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && last_archive_flush_.time_since_epoch().count() != 0 &&
+      std::chrono::duration_cast<std::chrono::seconds>(now - last_archive_flush_).count() < 60) {
+    return;
+  }
   @autoreleasepool {
     std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());
     NSURL* tmp_url = file_url(tmp);
@@ -455,6 +466,7 @@ void OxilContext::flush_binary_archive() {
       std::filesystem::remove(tmp, ec);
     }
     archive_dirty_ = false;
+    last_archive_flush_ = now;
   }
 }
 
@@ -492,7 +504,7 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
         weight_residency_capped_ = true;
         return;
       }
-      weight_shards_.push_back(WeightResShard{set, 0ULL, true, false, false, false});
+      weight_shards_.push_back(WeightResShard{set, 0ULL, true});
       target_idx = weight_shards_.size() - 1u;
     } else {
       // At kMaxWeightShards: place in the least-loaded shard to keep total sets strictly <= 16.
@@ -508,8 +520,7 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
     weight_allocs_.emplace(key, bytes);
     weight_bytes_ += bytes;
     weight_res_dirty_ = true;
-    weight_m3_ready_.store(false, std::memory_order_release);
-    weight_m4_ready_.store(false, std::memory_order_release);
+    weight_detached_ready_.store(false, std::memory_order_release);
   }
 #else
   (void)buf;
@@ -538,25 +549,11 @@ void OxilContext::clear_weight_residency() {
   if (!caps_.has_residency_set) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
-    weight_m3_ready_.store(false, std::memory_order_release);
-    weight_m4_ready_.store(false, std::memory_order_release);
+    weight_detached_ready_.store(false, std::memory_order_release);
+    heartbeat_.disarm_sync(true);
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
-      if (shard.requested) {
-        [set endResidency];
-        shard.requested = false;
-      }
-      if (shard.attached_m3 && queue_m3_) {
-        [queue_m3_ removeResidencySet:set];
-      }
-#if OXIL_HAS_METAL4_SDK
-      if (@available(macOS 26.0, *)) {
-        if (shard.attached_m4 && queue_m4_) {
-          [queue_m4_ removeResidencySet:set];
-        }
-      }
-#endif
       [set removeAllAllocations];
       [set commit];
     }
@@ -590,91 +587,84 @@ bool OxilContext::weight_residency_capped() const {
   return weight_residency_capped_;
 }
 
-void OxilContext::ensure_weight_residency_m3() {
+bool OxilContext::compute_allow_weight_pin_locked() const noexcept {
+  const std::uint64_t ws_lim = caps_.recommended_working_set_bytes;
+  const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
+  std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
+  const std::uint64_t avail = avail_ram_bytes();
+  if (avail > 0ULL) {
+    const std::uint64_t os_cap = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : 0ULL;
+    pin_budget = std::min(pin_budget, os_cap);
+  }
+  const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
+  const bool force_off = (pin_env != nullptr && pin_env[0] == '0');
+  const bool force_on = (pin_env != nullptr && pin_env[0] == '1');
+  const std::uint64_t auto_budget = std::min((ws_lim * 82ULL) / 100ULL, pin_budget);
+  // Avoid default requestResidency wiring on Apple7/8 (M1/M2) where macOS 27.2+ Metal 4
+  // residency pinning of large file-backed NoCopy buffers can stall/hang first dispatch (#44).
+  const bool auto_arch_ok = (caps_.apple_family >= 9u);
+  return !force_off && weight_bytes_ > 0ULL &&
+         (force_on ? (weight_bytes_ <= pin_budget)
+                   : (auto_arch_ok && weight_bytes_ <= auto_budget));
+}
+
+void OxilContext::touch_weight_residency_detached() {
 #if OXIL_HAS_METAL32_SDK
-  if (!caps_.has_residency_set || !queue_m3_) return;
-  if (weight_m3_ready_.load(std::memory_order_acquire)) return;
+  if (!caps_.has_residency_set) return;
+  heartbeat_.touch();
+  if (weight_detached_ready_.load(std::memory_order_acquire) && !heartbeat_.needs_rearm()) {
+    return;
+  }
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
-    weight_m4_ready_.store(false, std::memory_order_release);
+    std::vector<id> sets_snap;
+    sets_snap.reserve(weight_shards_.size());
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
-      // Keep weight shards attached to only one active queue at a time (M3 xor M4) so both
-      // queues never hold competing residency bindings simultaneously under tight RAM.
-#if OXIL_HAS_METAL4_SDK
-      if (@available(macOS 26.0, *)) {
-        if (shard.attached_m4 && queue_m4_) {
-          [queue_m4_ removeResidencySet:set];
-          shard.attached_m4 = false;
-        }
-      }
-#endif
       if (shard.dirty) {
         [set commit];
         shard.dirty = false;
       }
-      if (!shard.attached_m3) {
-        [queue_m3_ addResidencySet:set];
-        shard.attached_m3 = true;
+      if (shard.bytes > 0ULL) {
+        sets_snap.push_back(set);
       }
     }
     weight_res_dirty_ = false;
-    weight_m3_ready_.store(true, std::memory_order_release);
+    const bool allow_pin = compute_allow_weight_pin_locked();
+    heartbeat_.arm(std::move(sets_snap), allow_pin);
+    weight_detached_ready_.store(true, std::memory_order_release);
   }
 #endif
 }
 
-void OxilContext::ensure_weight_residency_m4() {
 #if OXIL_HAS_METAL4_SDK
-  if (!caps_.has_residency_set) return;
-  if (weight_m4_ready_.load(std::memory_order_acquire)) return;
-  if (@available(macOS 26.0, *)) {
-    if (!queue_m4_) return;
+void OxilContext::attach_weight_residency_cb_m4(id<MTL4CommandBuffer> cb) {
+  if (!cb || !caps_.has_residency_set) return;
+  if (caps_.has_metal4_nax && oxil_nax_splitk_available()) {
+    nax_reg_ensure_split_buf_pinned(device_);
+  }
+  touch_weight_residency_detached();
+  id<MTLResidencySet> sets[16];
+  NSUInteger n = 0;
+  {
     std::lock_guard<std::mutex> lk(res_mu_);
-    weight_m3_ready_.store(false, std::memory_order_release);
-    const std::uint64_t ws_lim = caps_.recommended_working_set_bytes;
-    const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
-    std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
-    const std::uint64_t avail = avail_ram_bytes();
-    if (avail > 0ULL) {
-      const std::uint64_t os_cap = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : 0ULL;
-      pin_budget = std::min(pin_budget, os_cap);
-    }
-    const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
-    const bool force_off = (pin_env != nullptr && pin_env[0] == '0');
-    const bool force_on = (pin_env != nullptr && pin_env[0] == '1');
-    const std::uint64_t auto_budget = std::min((ws_lim * 82ULL) / 100ULL, pin_budget);
-    const bool allow_pin = !force_off && weight_bytes_ > 0ULL &&
-                           (force_on ? (weight_bytes_ <= pin_budget) : (weight_bytes_ <= auto_budget));
     for (auto& shard : weight_shards_) {
+      if (n >= 16u) break;
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
-      if (!set) continue;
-      if (shard.attached_m3 && queue_m3_) {
-        [queue_m3_ removeResidencySet:set];
-        shard.attached_m3 = false;
-      }
+      if (!set || shard.bytes == 0ULL) continue;
       if (shard.dirty) {
         [set commit];
         shard.dirty = false;
       }
-      if (allow_pin && !shard.requested) {
-        [set requestResidency];
-        shard.requested = true;
-      } else if (!allow_pin && shard.requested) {
-        [set endResidency];
-        shard.requested = false;
-      }
-      if (!shard.attached_m4) {
-        [queue_m4_ addResidencySet:set];
-        shard.attached_m4 = true;
-      }
+      sets[n++] = set;
     }
-    weight_res_dirty_ = false;
-    weight_m4_ready_.store(true, std::memory_order_release);
   }
-#endif
+  if (n > 0u) {
+    [cb useResidencySets:sets count:n];
+  }
 }
+#endif
 
 std::uint64_t oxil_metal_free_ram_headroom_bytes() {
   return OxilContext::free_ram_headroom_bytes();

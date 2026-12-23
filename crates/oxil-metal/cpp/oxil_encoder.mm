@@ -83,24 +83,25 @@ void OxilCommandStream::ensure_m4_resources() {
     event_val_ = 0;
     fb_m4_.reset();
     commit_opts_m4_ = nil;
-    if (m4_timing_enabled()) {
-      fb_m4_ = std::make_shared<M4FeedbackState>();
-      commit_opts_m4_ = [[MTL4CommitOptions alloc] init];
-      if (commit_opts_m4_) {
-        auto st = fb_m4_;
-        [commit_opts_m4_ addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-          const std::uint64_t gen = st->cb_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool want_timing = m4_timing_enabled();
+    fb_m4_ = std::make_shared<M4FeedbackState>();
+    commit_opts_m4_ = [[MTL4CommitOptions alloc] init];
+    if (commit_opts_m4_) {
+      auto st = fb_m4_;
+      [commit_opts_m4_ addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        const std::uint64_t gen = st->cb_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (want_timing) {
           const CFTimeInterval gs = feedback.GPUStartTime, ge = feedback.GPUEndTime;
           if (ge > gs) st->gpu_ms.store((ge - gs) * 1000.0, std::memory_order_release);
-          if (feedback.error != nil) {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->err_msg = feedback.error.localizedDescription.UTF8String
-                ? feedback.error.localizedDescription.UTF8String
-                : "unknown Metal 4 GPU error";
-            st->fail_gen.store(gen, std::memory_order_release);
-          }
-        }];
-      }
+        }
+        if (feedback.error != nil) {
+          std::lock_guard<std::mutex> lk(st->mu);
+          st->err_msg = feedback.error.localizedDescription.UTF8String
+              ? feedback.error.localizedDescription.UTF8String
+              : "unknown Metal 4 GPU error";
+          st->fail_gen.store(gen, std::memory_order_release);
+        }
+      }];
     }
     m4_poisoned_ = false;
     ++residency_gen_;
@@ -120,7 +121,6 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      if (attach_weights_) ctx.ensure_weight_residency_m4();
       if (m4_poisoned_) {
         // Recover from an earlier Metal 4 fault/timeout with fresh allocators, uniform rings,
         // shared event, and feedback handler so a hung CB can never taint future commits!
@@ -134,6 +134,7 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
       [alloc_m4_[ring_slot_] reset];
       [cb_m4_ beginCommandBufferWithAllocator:alloc_m4_[ring_slot_]];
       cb_open_ = true;
+      if (attach_weights_) ctx.attach_weight_residency_cb_m4(cb_m4_);
       enc_m4_ = [cb_m4_ computeCommandEncoder];
       if (!enc_m4_) {
         [cb_m4_ endCommandBuffer];
@@ -145,7 +146,7 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
     }
 #endif
   }
-  if (attach_weights_) ctx.ensure_weight_residency_m3();
+  if (attach_weights_) ctx.touch_weight_residency_detached();
   cb_m3_ = retained
       ? [ctx.queue_m3() commandBuffer]
       : [ctx.queue_m3() commandBufferWithUnretainedReferences];

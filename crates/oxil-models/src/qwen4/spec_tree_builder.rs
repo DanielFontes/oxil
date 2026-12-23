@@ -297,8 +297,8 @@ fn generate_greedy_children_for_node(
     let prev_c = parent_dflash_cand.unwrap_or(0);
     let row_base = (slot * k + prev_c) * k;
     let mut row_scores = vec![0.0_f32; k];
-    for c in 0..k {
-        row_scores[c] = draft.unary_logits[slot][c] + draft.pair_scores[row_base + c];
+    for (c, score) in row_scores.iter_mut().enumerate() {
+        *score = draft.unary_logits[slot][c] + draft.pair_scores[row_base + c];
     }
     let inv_t = if temperature > 0.0 {
         1.0 / f64::from(temperature.max(1e-5))

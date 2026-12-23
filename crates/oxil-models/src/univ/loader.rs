@@ -1,182 +1,104 @@
 //! Zero-copy Safetensors shard mapper building `UnivInitDesc` for `DirectUnivEngine`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use crate::ModelError;
+use crate::safetensors_catalog::{SafetensorsCatalog, ShardLayout, filter_shards};
+use crate::univ::spec::{UnivDFlashConfig, UniversalConfig};
 use oxil_metal::univ::{
     UnivBufDesc, UnivDFlashDesc, UnivDFlashLayerDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc,
 };
-use serde_json::Value;
 
-use crate::ModelError;
-use crate::univ::spec::{UnivDFlashConfig, UniversalConfig};
+const LAYOUT: ShardLayout = ShardLayout {
+    index_names: &["model.safetensors.index.json"],
+    prefer_single: true,
+};
 
-#[derive(Debug, Clone)]
-struct TensorLoc {
+#[derive(Clone, Copy)]
+struct TensorLoc<'a> {
     shard_idx: u32,
     abs_offset: u64,
-    dtype: String,
-    shape: Vec<usize>,
+    dtype: &'a str,
+    shape: &'a [usize],
 }
 
-struct ShardRegistry {
-    paths: Vec<String>,
-    tensors: HashMap<String, TensorLoc>,
+/// Tensors of one checkpoint directory, numbered into the engine-wide shard list, plus the
+/// directory's default quantization.
+struct TensorDir {
+    catalog: SafetensorsCatalog,
+    base: u32,
+    bits: u32,
+    gs: u32,
 }
 
-impl ShardRegistry {
-    fn new() -> Self {
-        Self {
-            paths: Vec::new(),
-            tensors: HashMap::new(),
-        }
-    }
-
-    fn register_dir(&mut self, dir: &Path) -> Result<HashMap<String, TensorLoc>, ModelError> {
-        let mut local_map = HashMap::new();
-        let shard_files = discover_shard_files(dir)?;
-        for path in shard_files {
-            let shard_idx = u32::try_from(self.paths.len())
-                .map_err(|_| ModelError::InvalidShape("too many safetensors shards".into()))?;
-            self.paths.push(path.display().to_string());
-            parse_safetensors_header(&path, shard_idx, &mut local_map)?;
-        }
-        for (k, v) in &local_map {
-            self.tensors.insert(k.clone(), v.clone());
-        }
-        Ok(local_map)
-    }
-}
-
-fn discover_shard_files(dir: &Path) -> Result<Vec<PathBuf>, ModelError> {
-    let idx_path = dir.join("model.safetensors.index.json");
-    if idx_path.is_file() {
-        let raw = fs::read_to_string(&idx_path).map_err(|source| ModelError::ConfigIo {
-            path: idx_path,
-            source,
-        })?;
-        let val: Value = serde_json::from_str(&raw)?;
-        let wm = val
-            .get("weight_map")
-            .and_then(Value::as_object)
-            .ok_or_else(|| ModelError::InvalidShape("missing weight_map in index.json".into()))?;
-        let mut names: Vec<String> = wm
-            .values()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        names.sort();
-        names.dedup();
-        return Ok(names.into_iter().map(|n| dir.join(n)).collect());
-    }
-    let single = dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single]);
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|source| ModelError::ConfigIo {
-            path: dir.to_path_buf(),
-            source,
-        })?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+impl TensorDir {
+    fn open(paths: &mut Vec<String>, dir: &Path, bits: u32, gs: u32) -> Result<Self, ModelError> {
+        let catalog = SafetensorsCatalog::open(dir, LAYOUT)?;
+        let base = u32::try_from(paths.len())
+            .map_err(|_| ModelError::InvalidShape("too many safetensors shards".into()))?;
+        paths.extend(catalog.shard_paths.iter().map(|p| p.display().to_string()));
+        Ok(Self {
+            catalog,
+            base,
+            bits,
+            gs,
         })
-        .collect();
-    files.sort();
-    if files.is_empty() {
-        return Err(ModelError::MissingWeight(format!(
-            "no .safetensors files in {}",
-            dir.display()
-        )));
     }
-    Ok(files)
-}
 
-fn parse_safetensors_header(
-    path: &Path,
-    shard_idx: u32,
-    out: &mut HashMap<String, TensorLoc>,
-) -> Result<(), ModelError> {
-    let mut f = File::open(path).map_err(|source| ModelError::ConfigIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf)
-        .map_err(|source| ModelError::ConfigIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let hlen = u64::from_le_bytes(len_buf);
-    let hlen_usize = usize::try_from(hlen)
-        .map_err(|_| ModelError::InvalidShape("safetensors header size overflow".into()))?;
-    let mut hbuf = vec![0u8; hlen_usize];
-    f.read_exact(&mut hbuf)
-        .map_err(|source| ModelError::ConfigIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let map: BTreeMap<String, Value> = serde_json::from_slice(&hbuf)?;
-    let data_base = 8u64 + hlen;
-    for (name, entry) in map {
-        if name == "__metadata__" {
-            continue;
-        }
-        let dtype = entry
-            .get("dtype")
-            .and_then(Value::as_str)
-            .unwrap_or("BF16")
-            .to_owned();
-        let shape: Vec<usize> = entry
-            .get("shape")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_u64().and_then(|x| usize::try_from(x).ok()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let start = entry
-            .get("data_offsets")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.insert(
-            name,
-            TensorLoc {
-                shard_idx,
-                abs_offset: data_base + start,
-                dtype,
-                shape,
-            },
-        );
+    #[allow(clippy::cast_possible_truncation)]
+    fn loc(&self, name: &str) -> Option<TensorLoc<'_>> {
+        self.catalog.get(name).map(|(idx, meta)| TensorLoc {
+            shard_idx: self.base + idx as u32,
+            abs_offset: meta.file_start as u64,
+            dtype: &meta.dtype_name,
+            shape: &meta.shape,
+        })
     }
-    Ok(())
+
+    fn contains(&self, name: &str) -> bool {
+        self.catalog.get(name).is_some()
+    }
+
+    fn linear(&self, stem: &str, rows: usize, cols: usize) -> Result<UnivLinearDesc, ModelError> {
+        resolve_linear(self, stem, rows, cols)
+            .ok_or_else(|| ModelError::MissingWeight(format!("{stem}.weight")))
+    }
+
+    fn opt_linear(&self, stem: &str, rows: usize, cols: usize) -> UnivLinearDesc {
+        resolve_linear(self, stem, rows, cols).unwrap_or_default()
+    }
+
+    fn opt_buf(&self, key: &str) -> UnivBufDesc {
+        self.loc(key)
+            .map_or_else(UnivBufDesc::default, |loc| UnivBufDesc {
+                shard: loc.shard_idx,
+                off: loc.abs_offset,
+                is_f16: loc.dtype == "F16",
+                present: true,
+            })
+    }
+
+    fn buf(&self, key: &str) -> Result<UnivBufDesc, ModelError> {
+        Some(self.opt_buf(key))
+            .filter(|b| b.present)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
 fn resolve_linear(
-    map: &HashMap<String, TensorLoc>,
+    dir: &TensorDir,
     stem: &str,
     expected_rows: usize,
     expected_cols: usize,
-    default_bits: u32,
-    default_gs: u32,
 ) -> Option<UnivLinearDesc> {
-    let w = map.get(&format!("{stem}.weight"))?;
+    let (default_bits, default_gs) = (dir.bits, dir.gs);
+    let w = dir.loc(&format!("{stem}.weight"))?;
     let rows = w.shape.first().copied().unwrap_or(expected_rows);
     let w_cols = w.shape.get(1).copied().unwrap_or(expected_cols);
     if let (Some(s), Some(b)) = (
-        map.get(&format!("{stem}.scales")),
-        map.get(&format!("{stem}.biases")),
+        dir.loc(&format!("{stem}.scales")),
+        dir.loc(&format!("{stem}.biases")),
     ) {
         let s_cols = s.shape.get(1).copied().unwrap_or(1).max(1);
         let cols = if expected_cols > 0 {
@@ -222,37 +144,6 @@ fn resolve_linear(
     }
 }
 
-fn require_linear(
-    map: &HashMap<String, TensorLoc>,
-    stem: &str,
-    rows: usize,
-    cols: usize,
-    bits: u32,
-    gs: u32,
-) -> Result<UnivLinearDesc, ModelError> {
-    resolve_linear(map, stem, rows, cols, bits, gs)
-        .ok_or_else(|| ModelError::MissingWeight(format!("{stem}.weight")))
-}
-
-fn resolve_buf(map: &HashMap<String, TensorLoc>, key: &str) -> UnivBufDesc {
-    map.get(key)
-        .map_or_else(UnivBufDesc::default, |loc| UnivBufDesc {
-            shard: loc.shard_idx,
-            off: loc.abs_offset,
-            is_f16: loc.dtype == "F16",
-            present: true,
-        })
-}
-
-fn require_buf(map: &HashMap<String, TensorLoc>, key: &str) -> Result<UnivBufDesc, ModelError> {
-    let b = resolve_buf(map, key);
-    if b.present {
-        Ok(b)
-    } else {
-        Err(ModelError::MissingWeight(key.to_owned()))
-    }
-}
-
 /// Builds the complete zero-copy `UnivInitDesc` for `DirectUnivEngine::create`.
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub fn build_univ_init_desc(
@@ -261,12 +152,17 @@ pub fn build_univ_init_desc(
     dflash_dir: Option<&Path>,
     kv_mode: u32,
 ) -> Result<UnivInitDesc, ModelError> {
-    let mut reg = ShardRegistry::new();
-    let base_map = reg.register_dir(model_dir)?;
+    let mut shard_paths = Vec::new();
+    let base = TensorDir::open(
+        &mut shard_paths,
+        model_dir,
+        cfg.quant_bits,
+        cfg.quant_group_size,
+    )?;
 
-    let prefix = if base_map.contains_key("language_model.model.embed_tokens.weight") {
+    let prefix = if base.contains("language_model.model.embed_tokens.weight") {
         "language_model.model"
-    } else if base_map.contains_key("model.embed_tokens.weight") {
+    } else if base.contains("model.embed_tokens.weight") {
         "model"
     } else {
         return Err(ModelError::MissingWeight(
@@ -280,47 +176,19 @@ pub fn build_univ_init_desc(
     let q_dim = cfg.num_heads * cfg.head_dim;
     let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
-    let embed_tokens = require_linear(
-        &base_map,
-        &format!("{prefix}.embed_tokens"),
-        v,
-        h,
-        cfg.quant_bits,
-        cfg.quant_group_size,
-    )?;
-    let final_norm = require_buf(&base_map, &format!("{prefix}.norm.weight"))?;
-    let lm_head = resolve_linear(
-        &base_map,
-        "language_model.lm_head",
-        v,
-        h,
-        cfg.quant_bits,
-        cfg.quant_group_size,
-    )
-    .or_else(|| {
-        resolve_linear(
-            &base_map,
-            "lm_head",
-            v,
-            h,
-            cfg.quant_bits,
-            cfg.quant_group_size,
-        )
-    })
-    .unwrap_or(embed_tokens);
+    let embed_tokens = base.linear(&format!("{prefix}.embed_tokens"), v, h)?;
+    let final_norm = base.buf(&format!("{prefix}.norm.weight"))?;
+    let lm_head = resolve_linear(&base, "language_model.lm_head", v, h)
+        .or_else(|| resolve_linear(&base, "lm_head", v, h))
+        .unwrap_or(embed_tokens);
 
     let mut layers = Vec::with_capacity(cfg.num_layers);
-    for i in 0..cfg.num_layers {
+    for (i, sched) in cfg.layer_schedule.iter().enumerate() {
         let lp = format!("{prefix}.layers.{i}");
-        let sched = cfg.layer_schedule[i];
-        let input_norm = require_buf(&base_map, &format!("{lp}.input_layernorm.weight"))?;
-        let raw_post_attn =
-            resolve_buf(&base_map, &format!("{lp}.post_attention_layernorm.weight"));
-        let raw_pre_ffn = resolve_buf(&base_map, &format!("{lp}.pre_feedforward_layernorm.weight"));
-        let raw_post_ffn = resolve_buf(
-            &base_map,
-            &format!("{lp}.post_feedforward_layernorm.weight"),
-        );
+        let input_norm = base.buf(&format!("{lp}.input_layernorm.weight"))?;
+        let raw_post_attn = base.opt_buf(&format!("{lp}.post_attention_layernorm.weight"));
+        let raw_pre_ffn = base.opt_buf(&format!("{lp}.pre_feedforward_layernorm.weight"));
+        let raw_post_ffn = base.opt_buf(&format!("{lp}.post_feedforward_layernorm.weight"));
 
         // Sandwich-norm models (Muse Glimmer, Gemma2/3) have all 4 norms; standard pre-norm
         // models (Llama, Qwen2/3, Mistral) use `post_attention_layernorm` as the pre-MLP norm.
@@ -339,78 +207,23 @@ pub fn build_univ_init_desc(
             )));
         }
 
+        let attn = |name: &str| format!("{lp}.self_attn.{name}");
+        let mlp = |name: &str| format!("{lp}.mlp.{name}");
         layers.push(UnivLayerDesc {
             input_norm,
             post_attn_norm,
             pre_ffn_norm,
             post_ffn_norm,
-            q_proj: require_linear(
-                &base_map,
-                &format!("{lp}.self_attn.q_proj"),
-                q_dim,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            k_proj: require_linear(
-                &base_map,
-                &format!("{lp}.self_attn.k_proj"),
-                kv_dim,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            v_proj: require_linear(
-                &base_map,
-                &format!("{lp}.self_attn.v_proj"),
-                kv_dim,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            o_proj: require_linear(
-                &base_map,
-                &format!("{lp}.self_attn.o_proj"),
-                h,
-                q_dim,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            attn_gate_proj: resolve_linear(
-                &base_map,
-                &format!("{lp}.self_attn.gate_proj"),
-                q_dim,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )
-            .unwrap_or_default(),
-            q_norm: resolve_buf(&base_map, &format!("{lp}.self_attn.q_norm.weight")),
-            k_norm: resolve_buf(&base_map, &format!("{lp}.self_attn.k_norm.weight")),
-            gate_proj: require_linear(
-                &base_map,
-                &format!("{lp}.mlp.gate_proj"),
-                inter,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            up_proj: require_linear(
-                &base_map,
-                &format!("{lp}.mlp.up_proj"),
-                inter,
-                h,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
-            down_proj: require_linear(
-                &base_map,
-                &format!("{lp}.mlp.down_proj"),
-                h,
-                inter,
-                cfg.quant_bits,
-                cfg.quant_group_size,
-            )?,
+            q_proj: base.linear(&attn("q_proj"), q_dim, h)?,
+            k_proj: base.linear(&attn("k_proj"), kv_dim, h)?,
+            v_proj: base.linear(&attn("v_proj"), kv_dim, h)?,
+            o_proj: base.linear(&attn("o_proj"), h, q_dim)?,
+            attn_gate_proj: base.opt_linear(&attn("gate_proj"), q_dim, h),
+            q_norm: base.opt_buf(&attn("q_norm.weight")),
+            k_norm: base.opt_buf(&attn("k_norm.weight")),
+            gate_proj: base.linear(&mlp("gate_proj"), inter, h)?,
+            up_proj: base.linear(&mlp("up_proj"), inter, h)?,
+            down_proj: base.linear(&mlp("down_proj"), h, inter)?,
             rope_theta: sched.rope_theta,
             sliding_window: sched.sliding_window,
             is_sliding: sched.is_sliding,
@@ -419,13 +232,13 @@ pub fn build_univ_init_desc(
     }
 
     let dflash = if let Some(df_dir) = dflash_dir {
-        build_dflash_desc(&mut reg, df_dir, cfg)?
+        build_dflash_desc(&mut shard_paths, df_dir, cfg)?
     } else {
         UnivDFlashDesc::default()
     };
 
     let mut desc = UnivInitDesc {
-        shard_paths: reg.paths,
+        shard_paths,
         hidden_size: h as u32,
         intermediate_size: inter as u32,
         vocab_size: v as u32,
@@ -547,27 +360,24 @@ fn compact_referenced_shards(desc: &mut UnivInitDesc) {
     if used.iter().all(|&x| x) {
         return;
     }
-    let mut remap = vec![0u32; desc.shard_paths.len()];
-    let mut next_paths = Vec::with_capacity(desc.shard_paths.len());
-    for (old_idx, path) in desc.shard_paths.drain(..).enumerate() {
-        if used[old_idx] {
-            remap[old_idx] = u32::try_from(next_paths.len()).unwrap_or(0);
-            next_paths.push(path);
-        }
-    }
-    desc.shard_paths = next_paths;
+    let remap = filter_shards(&mut desc.shard_paths, |i| used[i]);
     for_each_shard_mut(desc, |s| *s = remap[*s as usize]);
 }
 
 #[allow(clippy::cast_possible_truncation)]
 fn build_dflash_desc(
-    reg: &mut ShardRegistry,
+    shard_paths: &mut Vec<String>,
     df_dir: &Path,
     target: &UniversalConfig,
 ) -> Result<UnivDFlashDesc, ModelError> {
     let df_cfg = UnivDFlashConfig::from_dir(df_dir, target)?;
-    let map = reg.register_dir(df_dir)?;
-    let pfx = if map.contains_key("model.fc.weight") {
+    let map = TensorDir::open(
+        shard_paths,
+        df_dir,
+        df_cfg.quant_bits,
+        df_cfg.quant_group_size,
+    )?;
+    let pfx = if map.contains("model.fc.weight") {
         "model."
     } else {
         ""
@@ -579,32 +389,14 @@ fn build_dflash_desc(
     let fc_in = df_cfg.target_layer_ids.len() * h;
     let conv_out = 2 * df_cfg.conv_taps * (h / df_cfg.conv_group_size.max(1));
 
-    let fc = require_linear(
-        &map,
-        &format!("{pfx}fc"),
-        h,
-        fc_in,
-        df_cfg.quant_bits,
-        df_cfg.quant_group_size,
-    )?;
-    let hidden_norm = require_buf(&map, &format!("{pfx}hidden_norm.weight"))?;
-    let final_norm = require_buf(&map, &format!("{pfx}norm.weight"))?;
+    let fc = map.linear(&format!("{pfx}fc"), h, fc_in)?;
+    let hidden_norm = map.buf(&format!("{pfx}hidden_norm.weight"))?;
+    let final_norm = map.buf(&format!("{pfx}norm.weight"))?;
     let sel_rank = df_cfg.selector_rank;
-    let selector_hidden_proj = resolve_linear(
-        &map,
-        &format!("{pfx}candidate_selector.hidden_projection"),
-        sel_rank,
-        h,
-        df_cfg.quant_bits,
-        df_cfg.quant_group_size,
-    )
-    .unwrap_or_default();
-    let selector_pred_cb = resolve_buf(
-        &map,
-        &format!("{pfx}candidate_selector.predecessor_codebook"),
-    );
-    let selector_succ_cb =
-        resolve_buf(&map, &format!("{pfx}candidate_selector.successor_codebook"));
+    let selector = |name: &str| format!("{pfx}candidate_selector.{name}");
+    let selector_hidden_proj = map.opt_linear(&selector("hidden_projection"), sel_rank, h);
+    let selector_pred_cb = map.opt_buf(&selector("predecessor_codebook"));
+    let selector_succ_cb = map.opt_buf(&selector("successor_codebook"));
     let effective_sel_rank = if selector_hidden_proj.present {
         selector_hidden_proj.rows
     } else {
@@ -614,87 +406,28 @@ fn build_dflash_desc(
     let mut layers = Vec::with_capacity(df_cfg.num_layers);
     for i in 0..df_cfg.num_layers {
         let lp = format!("{pfx}layers.{i}");
+        let attn = |name: &str| format!("{lp}.self_attn.{name}");
+        let mlp = |name: &str| format!("{lp}.mlp.{name}");
         layers.push(UnivDFlashLayerDesc {
-            input_norm: require_buf(&map, &format!("{lp}.input_layernorm.weight"))?,
-            post_attn_norm: require_buf(&map, &format!("{lp}.post_attention_layernorm.weight"))?,
-            q_proj: require_linear(
-                &map,
-                &format!("{lp}.self_attn.q_proj"),
-                q_dim,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            k_proj: require_linear(
-                &map,
-                &format!("{lp}.self_attn.k_proj"),
-                kv_dim,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            v_proj: require_linear(
-                &map,
-                &format!("{lp}.self_attn.v_proj"),
-                kv_dim,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            o_proj: require_linear(
-                &map,
-                &format!("{lp}.self_attn.o_proj"),
-                h,
-                q_dim,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            q_norm: require_buf(&map, &format!("{lp}.self_attn.q_norm.weight"))?,
-            k_norm: require_buf(&map, &format!("{lp}.self_attn.k_norm.weight"))?,
-            gate_proj: require_linear(
-                &map,
-                &format!("{lp}.mlp.gate_proj"),
-                inter,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            up_proj: require_linear(
-                &map,
-                &format!("{lp}.mlp.up_proj"),
-                inter,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            down_proj: require_linear(
-                &map,
-                &format!("{lp}.mlp.down_proj"),
-                h,
-                inter,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )?,
-            attn_conv_base: resolve_buf(&map, &format!("{lp}.attention_conv.base_kernel")),
-            attn_conv_proj: resolve_linear(
-                &map,
+            input_norm: map.buf(&format!("{lp}.input_layernorm.weight"))?,
+            post_attn_norm: map.buf(&format!("{lp}.post_attention_layernorm.weight"))?,
+            q_proj: map.linear(&attn("q_proj"), q_dim, h)?,
+            k_proj: map.linear(&attn("k_proj"), kv_dim, h)?,
+            v_proj: map.linear(&attn("v_proj"), kv_dim, h)?,
+            o_proj: map.linear(&attn("o_proj"), h, q_dim)?,
+            q_norm: map.buf(&attn("q_norm.weight"))?,
+            k_norm: map.buf(&attn("k_norm.weight"))?,
+            gate_proj: map.linear(&mlp("gate_proj"), inter, h)?,
+            up_proj: map.linear(&mlp("up_proj"), inter, h)?,
+            down_proj: map.linear(&mlp("down_proj"), h, inter)?,
+            attn_conv_base: map.opt_buf(&format!("{lp}.attention_conv.base_kernel")),
+            attn_conv_proj: map.opt_linear(
                 &format!("{lp}.attention_conv.kernel_projection"),
                 conv_out,
                 h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )
-            .unwrap_or_default(),
-            mlp_conv_base: resolve_buf(&map, &format!("{lp}.mlp_conv.base_kernel")),
-            mlp_conv_proj: resolve_linear(
-                &map,
-                &format!("{lp}.mlp_conv.kernel_projection"),
-                conv_out,
-                h,
-                df_cfg.quant_bits,
-                df_cfg.quant_group_size,
-            )
-            .unwrap_or_default(),
+            ),
+            mlp_conv_base: map.opt_buf(&format!("{lp}.mlp_conv.base_kernel")),
+            mlp_conv_proj: map.opt_linear(&format!("{lp}.mlp_conv.kernel_projection"), conv_out, h),
         });
     }
 
@@ -736,9 +469,10 @@ mod tests {
         let Ok(home) = std::env::var("HOME") else {
             return Ok(());
         };
-        let glimmer = PathBuf::from(&home).join("models/Duckets/Muse-Glimmer-1.5-30B-MLX-4bit");
-        let dflash =
-            PathBuf::from(&home).join("models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit");
+        let glimmer =
+            std::path::PathBuf::from(&home).join("models/Duckets/Muse-Glimmer-1.5-30B-MLX-4bit");
+        let dflash = std::path::PathBuf::from(&home)
+            .join("models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit");
         if glimmer.is_dir() && dflash.is_dir() {
             let cfg = UniversalConfig::from_dir(&glimmer)?;
             let desc = build_univ_init_desc(&glimmer, &cfg, Some(&dflash), 1)?;
@@ -759,7 +493,7 @@ mod tests {
             // Vision-only shard 4 (3.5 GB) must be pruned so only 3 text + 1 draft shard remain.
             assert_eq!(desc.shard_paths.len(), 4);
         }
-        let qwen3 = PathBuf::from(&home).join("models/mlx-community/Qwen3-4B-4bit");
+        let qwen3 = std::path::PathBuf::from(&home).join("models/mlx-community/Qwen3-4B-4bit");
         if qwen3.is_dir() {
             let cfg = UniversalConfig::from_dir(&qwen3)?;
             let desc = build_univ_init_desc(&qwen3, &cfg, None, 1)?;

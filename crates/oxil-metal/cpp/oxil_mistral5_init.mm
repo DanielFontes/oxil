@@ -269,8 +269,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       if (eng->tok_emb_file_off + emb_bytes > eng->shards[eng->tok_emb_shard].mmap_len) {
         throw std::runtime_error("oxil-metal m5: tok_embeddings range exceeds mapped shard");
       }
-    } else if (eng->tok_emb_bits == 8u || eng->tok_emb_bits == 4u) {
-      if ((eng->dim % eng->tok_emb_gs) != 0u || (eng->tok_emb_gs % 2u) != 0u ||
+    } else if ((eng->tok_emb_bits >= 2u && eng->tok_emb_bits <= 6u) || eng->tok_emb_bits == 8u) {
+      if ((eng->dim % eng->tok_emb_gs) != 0u || (eng->tok_emb_gs % 8u) != 0u ||
           init.tok_emb_scales.shard_idx >= eng->shards.size() ||
           init.tok_emb_biases.shard_idx >= eng->shards.size()) {
         throw std::runtime_error("oxil-metal m5: invalid affine tok_embeddings params");
@@ -295,7 +295,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->wide_readout_logit = m5_resolve_buf_ref(
         *eng, dev, init.wide_readout_logit, eng->num_residuals * 2u, head_bufs);
     eng->final_norm = m5_resolve_buf_ref(*eng, dev, init.final_norm, eng->dim * 2u, head_bufs);
-    eng->lm_head = m5_resolve_linear(*eng, dev, init.lm_head, false, head_bufs);
+    eng->lm_head = m5_resolve_linear_any(*eng, dev, init.lm_head, false, head_bufs);
 
     std::uint32_t gdp_cnt = 0u, dsa_cnt = 0u;
     eng->blocks.reserve(init.blocks.size());
@@ -320,13 +320,13 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
 
       if (!bd.is_dsa) {
         gb.gdp_idx = gdp_cnt++;
-        gb.gdp_wq = m5_resolve_linear(*eng, dev, bd.gdp_wq, false, bbufs);
-        gb.gdp_wk = m5_resolve_linear(*eng, dev, bd.gdp_wk, false, bbufs);
-        gb.gdp_wv = m5_resolve_linear(*eng, dev, bd.gdp_wv, false, bbufs);
-        gb.gdp_wo_gate = m5_resolve_linear(*eng, dev, bd.gdp_wo_gate, false, bbufs);
-        gb.gdp_w_decay = m5_resolve_linear(*eng, dev, bd.gdp_w_decay, false, bbufs);
-        gb.gdp_w_beta = m5_resolve_linear(*eng, dev, bd.gdp_w_beta, false, bbufs);
-        gb.gdp_wo = m5_resolve_linear(*eng, dev, bd.gdp_wo, false, bbufs);
+        gb.gdp_wq = m5_resolve_linear_any(*eng, dev, bd.gdp_wq, false, bbufs);
+        gb.gdp_wk = m5_resolve_linear_any(*eng, dev, bd.gdp_wk, false, bbufs);
+        gb.gdp_wv = m5_resolve_linear_any(*eng, dev, bd.gdp_wv, false, bbufs);
+        gb.gdp_wo_gate = m5_resolve_linear_any(*eng, dev, bd.gdp_wo_gate, false, bbufs);
+        gb.gdp_w_decay = m5_resolve_linear_any(*eng, dev, bd.gdp_w_decay, false, bbufs);
+        gb.gdp_w_beta = m5_resolve_linear_any(*eng, dev, bd.gdp_w_beta, false, bbufs);
+        gb.gdp_wo = m5_resolve_linear_any(*eng, dev, bd.gdp_wo, false, bbufs);
         gb.gdp_q_conv = m5_resolve_buf_ref(*eng, dev, bd.gdp_q_conv, eng->gdp_heads * 128u * 4u * 2u, bbufs);
         gb.gdp_k_conv = m5_resolve_buf_ref(*eng, dev, bd.gdp_k_conv, eng->gdp_heads * eng->gdp_hh * 128u * 4u * 2u, bbufs);
         gb.gdp_v_conv = m5_resolve_buf_ref(*eng, dev, bd.gdp_v_conv, eng->gdp_heads * eng->gdp_hh * 64u * 4u * 2u, bbufs);
@@ -335,18 +335,18 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         gb.gdp_o_norm = m5_resolve_buf_ref(*eng, dev, bd.gdp_o_norm, eng->gdp_heads * 64u * 2u, bbufs);
       } else {
         gb.dsa_idx = dsa_cnt++;
-        gb.dsa_wq = m5_resolve_linear(*eng, dev, bd.dsa_wq, q_fp8, bbufs);
-        gb.dsa_wk = m5_resolve_linear(*eng, dev, bd.dsa_wk, q_fp8, bbufs);
-        gb.dsa_wv = m5_resolve_linear(*eng, dev, bd.dsa_wv, q_fp8, bbufs);
-        gb.dsa_wo = m5_resolve_linear(*eng, dev, bd.dsa_wo, q_fp8, bbufs);
+        gb.dsa_wq = m5_resolve_linear_any(*eng, dev, bd.dsa_wq, q_fp8, bbufs);
+        gb.dsa_wk = m5_resolve_linear_any(*eng, dev, bd.dsa_wk, q_fp8, bbufs);
+        gb.dsa_wv = m5_resolve_linear_any(*eng, dev, bd.dsa_wv, q_fp8, bbufs);
+        gb.dsa_wo = m5_resolve_linear_any(*eng, dev, bd.dsa_wo, q_fp8, bbufs);
         if (bd.has_indexer) {
           gb.idx_q_ln_w = m5_resolve_buf_ref(*eng, dev, bd.idx_q_ln_w, eng->dim * 2u, bbufs);
           gb.idx_q_ln_b = m5_resolve_buf_ref(*eng, dev, bd.idx_q_ln_b, eng->dim * 2u, bbufs);
           gb.idx_k_ln_w = m5_resolve_buf_ref(*eng, dev, bd.idx_k_ln_w, eng->dsa_idx_dim * 2u, bbufs);
           gb.idx_k_ln_b = m5_resolve_buf_ref(*eng, dev, bd.idx_k_ln_b, eng->dsa_idx_dim * 2u, bbufs);
-          gb.idx_wq_b = m5_resolve_linear(*eng, dev, bd.idx_wq_b, q_fp8, bbufs);
-          gb.idx_wk = m5_resolve_linear(*eng, dev, bd.idx_wk, false, bbufs);
-          gb.idx_w_proj = m5_resolve_linear(*eng, dev, bd.idx_w_proj, false, bbufs);
+          gb.idx_wq_b = m5_resolve_linear_any(*eng, dev, bd.idx_wq_b, q_fp8, bbufs);
+          gb.idx_wk = m5_resolve_linear_any(*eng, dev, bd.idx_wk, false, bbufs);
+          gb.idx_w_proj = m5_resolve_linear_any(*eng, dev, bd.idx_w_proj, false, bbufs);
         }
       }
 
@@ -356,23 +356,26 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         gb.ffn_ret_logit = m5_resolve_buf_ref(*eng, dev, bd.ffn_ret_logit, eng->num_residuals * 2u, bbufs);
         gb.ffn_norm = m5_resolve_buf_ref(*eng, dev, bd.ffn_norm, eng->dim * 2u, bbufs);
         if (bd.ffn_kind == 1u) {
-          gb.dense_w1 = m5_resolve_linear(*eng, dev, bd.dense_w1, q_fp8, bbufs);
-          gb.dense_w2 = m5_resolve_linear(*eng, dev, bd.dense_w2, q_fp8, bbufs);
+          gb.dense_w1 = m5_resolve_linear_any(*eng, dev, bd.dense_w1, q_fp8, bbufs);
+          gb.dense_w2 = m5_resolve_linear_any(*eng, dev, bd.dense_w2, q_fp8, bbufs);
         } else {
           gb.shortcut_read_logit = m5_resolve_buf_ref(*eng, dev, bd.shortcut_read_logit, eng->num_residuals * 2u, bbufs);
           gb.shortcut_norm = m5_resolve_buf_ref(*eng, dev, bd.shortcut_norm, eng->dim * 2u, bbufs);
-          gb.moe_gate = m5_resolve_linear(*eng, dev, bd.moe_gate, false, bbufs);
+          gb.moe_gate = m5_resolve_linear_any(*eng, dev, bd.moe_gate, false, bbufs);
           gb.moe_router_bias_f32 = m5_build_router_bias_f32(*eng, dev, bd.moe_router_bias, eng->moe_num_experts, bbufs);
-          gb.moe_down = m5_resolve_linear(*eng, dev, bd.moe_down, false, bbufs);
-          gb.moe_up = m5_resolve_linear(*eng, dev, bd.moe_up, false, bbufs);
+          gb.moe_down = m5_resolve_linear_any(*eng, dev, bd.moe_down, false, bbufs);
+          gb.moe_up = m5_resolve_linear_any(*eng, dev, bd.moe_up, false, bbufs);
           gb.moe_latent_norm = m5_resolve_buf_ref(*eng, dev, bd.moe_latent_norm, eng->moe_latent_dim * 2u, bbufs);
-          gb.shared_w1 = m5_resolve_linear(*eng, dev, bd.shared_w1, q_fp8, bbufs);
-          gb.shared_w2 = m5_resolve_linear(*eng, dev, bd.shared_w2, q_fp8, bbufs);
+          gb.shared_w1 = m5_resolve_linear_any(*eng, dev, bd.shared_w1, q_fp8, bbufs);
+          gb.shared_w2 = m5_resolve_linear_any(*eng, dev, bd.shared_w2, q_fp8, bbufs);
           gb.expert_format = bd.expert_format;
           if (bd.expert_format == 2u) {
             gb.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
                 *eng, dev, bd.fitq_experts, ebufs,
                 gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
+          } else if (bd.expert_format == kM5ExpertAffine) {
+            gb.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
+                *eng, dev, bd.experts, bd.expert_meta, ebufs);
           } else {
             gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(
                 *eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
@@ -408,33 +411,36 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       m.norm_e = m5_resolve_buf_ref(*eng, dev, init.mtp.norm_e, eng->dim * 2u, mb);
       m.norm_h = m5_resolve_buf_ref(*eng, dev, init.mtp.norm_h, eng->dim * 2u, mb);
       m.final_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.final_norm, eng->dim * 2u, mb);
-      m.input_proj = m5_resolve_linear(*eng, dev, init.mtp.input_proj, q_fp8, mb);
+      m.input_proj = m5_resolve_linear_any(*eng, dev, init.mtp.input_proj, q_fp8, mb);
       m.attn_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.attn_norm, eng->dim * 2u, mb);
       m.ffn_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.ffn_norm, eng->dim * 2u, mb);
-      m.dsa_wq = m5_resolve_linear(*eng, dev, init.mtp.dsa_wq, q_fp8, mb);
-      m.dsa_wk = m5_resolve_linear(*eng, dev, init.mtp.dsa_wk, q_fp8, mb);
-      m.dsa_wv = m5_resolve_linear(*eng, dev, init.mtp.dsa_wv, q_fp8, mb);
-      m.dsa_wo = m5_resolve_linear(*eng, dev, init.mtp.dsa_wo, q_fp8, mb);
+      m.dsa_wq = m5_resolve_linear_any(*eng, dev, init.mtp.dsa_wq, q_fp8, mb);
+      m.dsa_wk = m5_resolve_linear_any(*eng, dev, init.mtp.dsa_wk, q_fp8, mb);
+      m.dsa_wv = m5_resolve_linear_any(*eng, dev, init.mtp.dsa_wv, q_fp8, mb);
+      m.dsa_wo = m5_resolve_linear_any(*eng, dev, init.mtp.dsa_wo, q_fp8, mb);
       m.idx_q_ln_w = m5_resolve_buf_ref(*eng, dev, init.mtp.idx_q_ln_w, eng->dim * 2u, mb);
       m.idx_q_ln_b = m5_resolve_buf_ref(*eng, dev, init.mtp.idx_q_ln_b, eng->dim * 2u, mb);
       m.idx_k_ln_w = m5_resolve_buf_ref(*eng, dev, init.mtp.idx_k_ln_w, eng->dsa_idx_dim * 2u, mb);
       m.idx_k_ln_b = m5_resolve_buf_ref(*eng, dev, init.mtp.idx_k_ln_b, eng->dsa_idx_dim * 2u, mb);
-      m.idx_wq_b = m5_resolve_linear(*eng, dev, init.mtp.idx_wq_b, q_fp8, mb);
-      m.idx_wk = m5_resolve_linear(*eng, dev, init.mtp.idx_wk, false, mb);
-      m.idx_w_proj = m5_resolve_linear(*eng, dev, init.mtp.idx_w_proj, false, mb);
+      m.idx_wq_b = m5_resolve_linear_any(*eng, dev, init.mtp.idx_wq_b, q_fp8, mb);
+      m.idx_wk = m5_resolve_linear_any(*eng, dev, init.mtp.idx_wk, false, mb);
+      m.idx_w_proj = m5_resolve_linear_any(*eng, dev, init.mtp.idx_w_proj, false, mb);
       m.shortcut_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.shortcut_norm, eng->dim * 2u, mb);
-      m.moe_gate = m5_resolve_linear(*eng, dev, init.mtp.moe_gate, false, mb);
+      m.moe_gate = m5_resolve_linear_any(*eng, dev, init.mtp.moe_gate, false, mb);
       m.moe_router_bias_f32 = m5_build_router_bias_f32(*eng, dev, init.mtp.moe_router_bias, eng->moe_num_experts, mb);
-      m.moe_down = m5_resolve_linear(*eng, dev, init.mtp.moe_down, false, mb);
-      m.moe_up = m5_resolve_linear(*eng, dev, init.mtp.moe_up, false, mb);
+      m.moe_down = m5_resolve_linear_any(*eng, dev, init.mtp.moe_down, false, mb);
+      m.moe_up = m5_resolve_linear_any(*eng, dev, init.mtp.moe_up, false, mb);
       m.moe_latent_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.moe_latent_norm, eng->moe_latent_dim * 2u, mb);
-      m.shared_w1 = m5_resolve_linear(*eng, dev, init.mtp.shared_w1, q_fp8, mb);
-      m.shared_w2 = m5_resolve_linear(*eng, dev, init.mtp.shared_w2, q_fp8, mb);
+      m.shared_w1 = m5_resolve_linear_any(*eng, dev, init.mtp.shared_w1, q_fp8, mb);
+      m.shared_w2 = m5_resolve_linear_any(*eng, dev, init.mtp.shared_w2, q_fp8, mb);
       m.expert_format = init.mtp.expert_format;
       if (init.mtp.expert_format == 2u) {
         m.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
             *eng, dev, init.mtp.fitq_experts, mb,
             m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign);
+      } else if (init.mtp.expert_format == kM5ExpertAffine) {
+        m.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
+            *eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
       } else {
         m.expert_ptrs_buf = m5_build_expert_ptrs_buf(
             *eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
@@ -453,7 +459,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->next_slot_id = 1u;
     eng->mark_slot_bucket_dirty(0u);
 
-    eng->tok_id_buf = [dev newBufferWithLength:1024u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    eng->tok_id_buf = [dev newBufferWithLength:2048u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
         std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
@@ -493,12 +499,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         std::size_t(eng->vocab_size) * (eng->dim / 32u) * 3u * sizeof(std::uint32_t) +
         std::size_t(eng->vocab_size) * (eng->dim / 64u) * 4u;
     const char* no_q3_draft = std::getenv("OXIL_M5_NO_Q3_DRAFT_HEAD");
+    const std::uint64_t q3_budget_b = std::max(pin_b, (eff_ws > (1ULL << 30)) ? (eff_ws - (1ULL << 30)) : eff_ws);
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
+        eng->lm_head.format != kM5GpuLinearAffine &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
-        ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= pin_b) : (avail_ram >= (40ULL << 30)));
+        ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));
     if (build_q3_draft) {
       const std::size_t n_groups = eng->dim / 64u;
       const std::size_t n_halves = eng->dim / 32u;
@@ -579,12 +587,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     // Zero-copy GPU-resident `tok_embeddings` for 1-CB multi-step MTP drafting (`d=1..3`, ZERO CPU
     // syncs between draft steps!) when deduplicated working set leaves >= 2 GiB KV/scratch headroom.
     const char* no_gpu_emb = std::getenv("OXIL_M5_NO_GPU_MTP_EMBED");
+    const std::uint32_t eb = eng->tok_emb_bits;  // GPU embed kernel unpacks Q4/Q8 only
     if (eng->mtp.enabled && eng->stages.size() == 1u &&
+        (eb == 0u || eb == 4u || eb == 8u || eb == 16u) &&
         (!no_gpu_emb || no_gpu_emb[0] == '0' || no_gpu_emb[0] == '\0')) {
       const std::size_t emb_b = (eng->tok_emb_bits == 0u || eng->tok_emb_bits == 16u)
           ? (std::size_t(eng->vocab_size) * eng->dim * 2u)
           : (std::size_t(eng->vocab_size) * ((std::size_t(eng->dim) * eng->tok_emb_bits) / 8u));
-      const std::size_t sb_b = (eng->tok_emb_bits == 4u || eng->tok_emb_bits == 8u)
+      const std::size_t sb_b = (eb == 4u || eb == 8u)
           ? (std::size_t(eng->vocab_size) * (eng->dim / eng->tok_emb_gs) * 2u)
           : 0u;
       std::vector<id<MTLBuffer>> ubufs = eng->stages[0].weight_bufs;
@@ -592,7 +602,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       m5_dedup_bufs(ubufs);
       std::uint64_t ubytes = 0u;
       for (id<MTLBuffer> b : ubufs) ubytes += static_cast<std::uint64_t>(b.length);
-      if (ubytes + emb_b + 2u * sb_b <= pin_b) {
+      const std::uint64_t emb_budget_b = pin_b;
+      if (ubytes + emb_b + 2u * sb_b <= emb_budget_b) {
         auto map_nc = [&](std::uint32_t sh_idx, std::size_t off, std::size_t len,
                           std::vector<id<MTLBuffer>>& dst) -> M5BufRef {
           auto& sh = eng->shards[sh_idx];
@@ -735,7 +746,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
   tbl.gdp_prep_prefill = get("m5_gdp_prep_prefill_v1", g_src, "oxil_m5_gdp_prep_prefill");
   tbl.gdp_conv_commit = get("m5_gdp_conv_commit_v1", g_src, "oxil_m5_gdp_conv_commit");
-  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v3", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v4", g_src, "oxil_m5_gdp_recur_h3");
   tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");

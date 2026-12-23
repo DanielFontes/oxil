@@ -133,12 +133,14 @@ UnivVerification oxil_metal_univ_verify(std::uint64_t handle, rust::Slice<const 
   std::array<std::uint32_t, 16> tokens{};
   std::copy(draft.begin(), draft.end(), tokens.begin());
   auto& plan = eng.dflash.tree;
+  std::int8_t parents[16]{-1};
   const bool branch = tree && m == plan.size && plan.slot == eng.active_slot_id &&
                       plan.position == eng.active_slot().kv_pos && plan.tokens[0] == tokens[0];
   if (branch) {
     for (unsigned i = 0; i < m; ++i) {
       tokens[i] = result.nodes[i] = plan.tokens[i];
       result.parents[i] = plan.parents[i];
+      if (i) parents[i] = static_cast<std::int8_t>(plan.parents[i]);
       result.tree_depth = std::max(result.tree_depth, (plan.depths[i / 8] >> (4 * (i % 8))) & 15u);
     }
   }
@@ -155,14 +157,15 @@ UnivVerification oxil_metal_univ_verify(std::uint64_t handle, rust::Slice<const 
     if (!dense) {
       const auto pos = eng.active_slot().kv_pos;
       observed.resize(reference.size());
-      eng.run_target_forward(tokens.data(), m, false, false, true, observed.data(), nullptr, branch);
+      eng.run_target_forward(tokens.data(), m, false, false, true, observed.data(), nullptr,
+                             false, branch ? parents : nullptr);
       eng.active_slot().kv_pos = pos;
     }
   }
   if (!dense) for (unsigned i = 0; i < m; ++i) result.argmax.push_back(0);
   eng.run_target_forward(tokens.data(), m, true, false, dense,
       dense && !sparse ? logits.data() : nullptr, dense ? nullptr : result.argmax.data(),
-      branch, sparse ? sparse_temp : 0.0f);
+       false, branch ? parents : nullptr, nullptr, nullptr, sparse ? sparse_temp : 0.0f);
   const auto* src = static_cast<const float*>(eng.logits_f32_buf.contents);
   if (check) check_rows(reference, dense ? src : observed.data(), eng.vocab_size, result.argmax);
   if (!sparse) return result;

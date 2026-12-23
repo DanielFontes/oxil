@@ -28,6 +28,7 @@ class OxilCommandStream {
   OxilCommandStream& operator=(const OxilCommandStream&) = delete;
 
   bool using_metal4() const noexcept { return use_m4_; }
+  bool attaches_weights() const noexcept { return attach_weights_; }
 
   // Begins a new command buffer + concurrent compute encoder (`retained=true` retains bound buffers for async CBs;
   // optional `wait_ev`/`wait_val` inserts a GPU-side Metal 3 MTLEvent wait for untracked MLX buffers).

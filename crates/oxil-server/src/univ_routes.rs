@@ -17,7 +17,7 @@ use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use oxil_engine::{
     EngineError, FinishReason, GenerationEvent, InferenceMetrics, UsageStats,
     current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
@@ -48,6 +48,9 @@ use crate::schema::{
 };
 use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_timestamp_secs};
 use crate::univ_batch::{UnivBatchEvent, UnivBatchWorker};
+
+mod telemetry;
+use telemetry::{TelemetryPath, log_univ_telemetry};
 
 /// Shared runtime state for a Universal Direct Metal 4 HTTP server with multi-slot
 /// `HotSessionPool` and `B = 1..32` continuous batching.
@@ -102,7 +105,43 @@ pub async fn serve_universal(
     pool_cfg: UnivHotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
-    let model = Arc::new(UniversalModel::load(model_dir, dflash_dir, kv_tq4)?);
+    serve_universal_with_cache_dir(
+        model_dir,
+        dflash_dir,
+        host,
+        port,
+        kv_tq4,
+        allow_local_media,
+        max_batch_size,
+        pool_cfg,
+        defaults,
+        None,
+    )
+    .await
+}
+
+/// Serves Universal models with optional request statistics in the CLI cache directory.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_universal_with_cache_dir(
+    model_dir: &Path,
+    dflash_dir: Option<&Path>,
+    host: &str,
+    port: u16,
+    kv_tq4: bool,
+    allow_local_media: bool,
+    max_batch_size: usize,
+    pool_cfg: UnivHotPoolConfig,
+    defaults: ServerDefaults,
+    cache_dir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let model_dir_owned = model_dir.to_path_buf();
+    let dflash_dir_owned = dflash_dir.map(Path::to_path_buf);
+    let model = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            UniversalModel::load(&model_dir_owned, dflash_dir_owned.as_deref(), kv_tq4)
+        })
+        .await??,
+    );
     let model_id = model.config.model_id.clone();
     let architecture = model.config.family.as_str().to_owned();
     let max_context_tokens = model.config.max_position_embeddings;
@@ -142,36 +181,16 @@ pub async fn serve_universal(
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "oxil-server (Universal Metal 4) listening on OpenAI + Anthropic endpoints");
-    axum::serve(listener, build_universal_router(state))
+    let mut router = build_universal_router(state);
+    if let Some(dir) = cache_dir {
+        router = router.layer(Extension(TelemetryPath(dir.join("telemetry.jsonl"))));
+    }
+    axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn log_univ_telemetry(endpoint: &str, arch: &str, out: &UniversalGenOutcome) {
-    let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
-    let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
-    info!(
-        endpoint,
-        arch,
-        prompt = out.prompt_tokens,
-        cached = out.cached_tokens,
-        comp = out.completion_tokens,
-        ttft_ms = format!("{:.1}", out.ttft_ms),
-        dec_ts = format!("{:.1}", out.decode_tok_s),
-        al = format!("{:.2}", out.mean_accept_len),
-        block = out.block_size,
-        steps = out.verify_steps,
-        draft_ms = format!("{:.1}", out.draft_ms),
-        verify_ms = format!("{:.1}", out.verify_ms),
-        kv_mib = format!("{:.1}", kv_mib),
-        phys_gb = format!("{:.2}", phys_gb),
-        finish = out.finish_reason,
-        "universal request telemetry"
-    );
 }
 
 async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value> {
@@ -295,6 +314,7 @@ fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
 #[allow(clippy::too_many_lines)]
 async fn univ_chat_completions(
     State(state): State<Arc<UniversalAppState>>,
+    telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     if req.messages.is_empty() {
@@ -444,7 +464,13 @@ async fn univ_chat_completions(
                         }
                     }
                     UnivBatchEvent::Done(out) => {
-                        log_univ_telemetry("openai_sse", &arch_clone, &out);
+                        log_univ_telemetry(
+                            telemetry.as_ref(),
+                            "openai_sse",
+                            &arch_clone,
+                            resolved_temp,
+                            &out,
+                        );
                         if !out.parsed.tool_calls.is_empty() {
                             let deltas: Vec<OpenAiToolCallDelta> = out
                                 .parsed
@@ -543,7 +569,13 @@ async fn univ_chat_completions(
             "Universal worker closed before completion".into(),
         ))
     })?;
-    log_univ_telemetry("openai_json", &state.architecture, &out);
+    log_univ_telemetry(
+        telemetry.as_ref(),
+        "openai_json",
+        &state.architecture,
+        resolved_temp,
+        &out,
+    );
 
     let tool_calls: Vec<OpenAiToolCallOut> = out
         .parsed
@@ -590,6 +622,7 @@ async fn univ_chat_completions(
 
 async fn univ_anthropic_messages(
     State(state): State<Arc<UniversalAppState>>,
+    telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
@@ -699,7 +732,13 @@ async fn univ_anthropic_messages(
                     }
                 }
                 UnivBatchEvent::Done(out) => {
-                    log_univ_telemetry("anthropic", &arch_clone, &out);
+                    log_univ_telemetry(
+                        telemetry.as_ref(),
+                        "anthropic",
+                        &arch_clone,
+                        resolved_temp,
+                        &out,
+                    );
                     for tc in out.parsed.tool_calls {
                         let _ = ev_tx.send(GenerationEvent::ToolCall(tc));
                     }

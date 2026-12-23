@@ -386,7 +386,7 @@ kernel void oxil_qgemm_skinny_m(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint ROWS_TG = (OXIL_TG / 8u) * OXIL_NR;
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
   constexpr size_t W_STEP = 256u * size_t(OXIL_BITS) / 8u;
   const uint tid = sg * 32u + lane;
   const uint q_id = lane >> 3u;
@@ -517,7 +517,7 @@ kernel void oxil_lm_head_argmax_skinny_stage1(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
   constexpr size_t W_STEP = 256u * size_t(OXIL_BITS) / 8u;
   const uint tid = sg * 32u + lane;
   const uint q_id = lane >> 3u;
@@ -530,8 +530,8 @@ kernel void oxil_lm_head_argmax_skinny_stage1(
   const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
   const size_t n_groups = size_t(p.K) >> G_SHIFT;
   const size_t lane_off = size_t(q_lane * 32u) * size_t(OXIL_BITS) / 8u;
-  const size_t s0 = ok0 ? size_t(r0) : 0u;
-  const size_t s1 = ok1 ? size_t(r0 + 1u) : s0;
+  const size_t s0 = ok0 ? size_t(oxil_map_row(r0, p)) : 0u;
+  const size_t s1 = ok1 ? size_t(oxil_map_row(r0 + 1u, p)) : s0;
   const device uint8_t* wp0 = w + s0 * w_row_bytes + lane_off;
   const device uint8_t* wp1 = w + s1 * w_row_bytes + lane_off;
   const device ushort* sp0 = scales + s0 * n_groups;
@@ -605,7 +605,7 @@ kernel void oxil_lm_head_argmax_skinny_stage1(
   for (uint tok = sg; tok < p.M; tok += 4u) {
     const uint col = n_base + lane;
     float v = (col < p.N) ? out_s[tok * 32u + lane] : -FLT_MAX;
-    uint id = (col < p.N) ? col : 0xFFFFFFFFu;
+    uint id = (col < p.N) ? oxil_map_row(col, p) : 0xFFFFFFFFu;
     for (ushort d = 16; d >= 1; d >>= 1) {
       const float ov = simd_shuffle_down(v, d);
       const uint oi = simd_shuffle_down(id, d);

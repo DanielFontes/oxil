@@ -334,6 +334,59 @@ pub(crate) fn decide_univ_route(
     UnivRoutePlan::Cold
 }
 
+/// Eviction victim choice for Universal `HotSessionPool` under RAM or slot pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnivEvictChoice {
+    /// Always release the ephemeral `parked_side_slot` before touching persistent `hot_slots`.
+    ParkedSide,
+    /// Evict persistent `hot_slots[idx]`.
+    HotSlot(usize),
+}
+
+/// Selects the lowest-cost Universal eviction victim:
+/// 1. Always drops `parked_side_slot` FIRST before evicting any persistent `hot_slots` entry.
+/// 2. Otherwise delegates to [`select_cost_aware_hot_victim`].
+#[must_use]
+pub(crate) fn select_univ_eviction_victim(
+    has_parked_side: bool,
+    slots: &[(u32, usize, u64)],
+    protected_slot_id: Option<u32>,
+) -> Option<UnivEvictChoice> {
+    if has_parked_side {
+        return Some(UnivEvictChoice::ParkedSide);
+    }
+    select_cost_aware_hot_victim(slots, protected_slot_id).map(UnivEvictChoice::HotSlot)
+}
+
+/// Cost-aware persistent slot victim picker: if the oldest LRU slot is a large protected session
+/// (`>= PROTECTED_HOT_MIN_TOKENS`), prefers evicting any strictly cheaper idle slot
+/// (`slot.tokens * 2 <= oldest.tokens`) before discarding the large session.
+#[must_use]
+pub(crate) fn select_cost_aware_hot_victim(
+    slots: &[(u32, usize, u64)],
+    protected_slot_id: Option<u32>,
+) -> Option<usize> {
+    let (oldest_idx, &(_, oldest_len, _)) = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, (sid, _, _))| Some(*sid) != protected_slot_id)
+        .min_by_key(|(_, (_, _, tick))| *tick)?;
+    if oldest_len >= PROTECTED_HOT_MIN_TOKENS
+        && let Some((cheaper_idx, _)) = slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(sid, len, _))| {
+                i != oldest_idx
+                    && Some(sid) != protected_slot_id
+                    && len.saturating_mul(2) <= oldest_len
+            })
+            .min_by_key(|(_, (_, len, tick))| (*len, *tick))
+    {
+        return Some(cheaper_idx);
+    }
+    Some(oldest_idx)
+}
+
 #[must_use]
 pub(crate) fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -414,5 +467,33 @@ mod tests {
         assert_eq!(default_univ_hot_slots(16 * GIB), 2);
         assert_eq!(default_univ_hot_slots(36 * GIB), 3);
         assert_eq!(default_univ_hot_slots(64 * GIB), 4);
+    }
+
+    #[test]
+    fn eviction_drops_parked_side_first_and_cheaper_idle_before_large_session() {
+        // Slot 10: 40K large protected session (oldest tick=1).
+        // Slot 11: 4K idle session (newer tick=2, 4K * 2 <= 40K).
+        // Slot 12: 30K active protected session (tick=3).
+        let slots = [(10u32, 40_000usize, 1u64), (11, 4_000, 2), (12, 30_000, 3)];
+
+        // 1. When `parked_side_slot` exists, it ALWAYS drops first before any `hot_slots` entry.
+        assert_eq!(
+            select_univ_eviction_victim(true, &slots, Some(12)),
+            Some(UnivEvictChoice::ParkedSide)
+        );
+
+        // 2. Once `parked_side_slot` is gone, strictly cheaper 4K idle slot (idx 1) drops
+        //    BEFORE discarding the 40K large session (idx 0)!
+        assert_eq!(
+            select_univ_eviction_victim(false, &slots, Some(12)),
+            Some(UnivEvictChoice::HotSlot(1))
+        );
+
+        // 3. Without a 2x-cheaper idle alternative, falls back to oldest LRU (idx 0).
+        let similar = [(10u32, 40_000usize, 1u64), (11, 25_000, 2)];
+        assert_eq!(
+            select_univ_eviction_victim(false, &similar, None),
+            Some(UnivEvictChoice::HotSlot(0))
+        );
     }
 }

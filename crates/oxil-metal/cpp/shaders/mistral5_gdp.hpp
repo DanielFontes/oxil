@@ -25,7 +25,7 @@ struct M5GdpParams {
   float lower_bound;
   float eps;             // 1e-5 for o_norm
   uint save_step_states; // 1 = write post-step states to step_ssm_out [T, H, 64, 128]
-  uint pad0;
+  uint probe_at_t;       // >0: snapshot BF16 S into step_ssm_out (as ushort*) at (t + 1) == probe_at_t
   uint pad1;
 };
 
@@ -416,6 +416,17 @@ kernel void oxil_m5_gdp_recur_h3(
           device ushort* o_row = out_bf16 + (size_t(t) * size_t(H) + size_t(h)) * 64u + r0;
           *reinterpret_cast<device ushort4*>(o_row) =
               ushort4(m5_bf16_st(o0), m5_bf16_st(o1), m5_bf16_st(o2), m5_bf16_st(o3));
+        }
+        if (p.probe_at_t != 0u && (t + 1u) == p.probe_at_t) {
+          device ushort* pb = reinterpret_cast<device ushort*>(step_ssm_out) + size_t(h) * size_t(64u * 128u);
+          *reinterpret_cast<device ushort4*>(pb + size_t(r0 + 0u) * 128u + k_off) =
+              ushort4(m5_bf16_st(S0.x), m5_bf16_st(S0.y), m5_bf16_st(S0.z), m5_bf16_st(S0.w));
+          *reinterpret_cast<device ushort4*>(pb + size_t(r0 + 1u) * 128u + k_off) =
+              ushort4(m5_bf16_st(S1.x), m5_bf16_st(S1.y), m5_bf16_st(S1.z), m5_bf16_st(S1.w));
+          *reinterpret_cast<device ushort4*>(pb + size_t(r0 + 2u) * 128u + k_off) =
+              ushort4(m5_bf16_st(S2.x), m5_bf16_st(S2.y), m5_bf16_st(S2.z), m5_bf16_st(S2.w));
+          *reinterpret_cast<device ushort4*>(pb + size_t(r0 + 3u) * 128u + k_off) =
+              ushort4(m5_bf16_st(S3.x), m5_bf16_st(S3.y), m5_bf16_st(S3.z), m5_bf16_st(S3.w));
         }
       }
       if (t0 + 4u < p.T) threadgroup_barrier(mem_flags::mem_threadgroup);

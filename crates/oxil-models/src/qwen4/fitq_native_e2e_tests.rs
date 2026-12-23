@@ -655,16 +655,20 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
     let _ = model_ram.forward(&backend, &prompt, &mut c_l1)?;
     let v_l8 = v_ram.to_vec_f32()?;
     let vocab = model_ram.config().vocab_size;
+    let vocab_i32 = i32::try_from(vocab)?;
     let mut exact_argmax_hits = 0usize;
     for (step, &tok) in draft.iter().enumerate() {
-        let l1 = model_ram
-            .forward(&backend, &[tok], &mut c_l1)?
-            .to_vec_f32()?;
+        let l1_t = model_ram.forward(&backend, &[tok], &mut c_l1)?;
+        let l1 = l1_t.to_vec_f32()?;
+        let st = i32::try_from(step)?;
+        let l8_t = backend.slice(&v_ram, &[0, st, 0], &[1, st + 1, vocab_i32])?;
+        let kl = crate::qwen4::compute_logit_oracle_metrics(&backend, &l8_t, &l1_t)?.kl_fwd;
         let l8_slice = &v_l8[step * vocab..(step + 1) * vocab];
         let (rel, max_d) = rel_l2_and_max(l8_slice, &l1);
+        // Both sides round logits to BF16 (unit roundoff 2^-8), so allow two roundoffs.
         assert!(
-            rel < 5e-3 && max_d <= 1.2e-2,
-            "L=8 vs L=1 drifted at step {step}: rel={rel} max={max_d}"
+            rel < 7.8125e-3 && max_d <= 1.2e-2 && kl < 1e-4,
+            "L=8 vs L=1 drifted at step {step}: rel={rel} max={max_d} kl={kl}"
         );
         let (a8, a1) = (argmax(l8_slice), argmax(&l1));
         if a8 == a1 {
@@ -685,7 +689,6 @@ fn fitq_native_qwen4_4layer_e2e_mixed_moe_mmap_ple_mtp_and_l8_parity()
     // 5b. Direct Metal FITQ L=8 vs unfused libmlx FITQ reference oracle!
     let mut c_ref = model_ram.new_cache_with_kv_mode(KvQuantMode::Bf16);
     let _ = model_ram.forward(&backend, &prompt, &mut c_ref)?;
-    let vocab_i32 = i32::try_from(vocab)?;
     for (step, &tok) in draft.iter().enumerate() {
         let (ref_l, _) =
             model_ram.forward_decode_reference_one(&backend, tok, &mut c_ref, false)?;

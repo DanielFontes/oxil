@@ -73,6 +73,16 @@ bool qgemm_needs_prescale(
     bool using_metal4, std::uint32_t m, std::uint32_t n, std::uint32_t k,
     std::uint32_t bits, std::uint32_t gs, std::uint32_t prefix_rows,
     std::uint32_t dtype_flags, std::uint64_t w_off) noexcept;
+bool qgemm_wants_a9_table16(std::uint32_t m) noexcept;
+bool try_encode_qgemm_nax_or_a9(
+    OxilCommandStream& stream, OxilArena& arena,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params, const BufRef* prescaled_x, const BufRef* prescaled_unscale);
+bool try_encode_lm_head_argmax_a9(
+    OxilCommandStream& stream, OxilArena& arena,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b,
+    const BufRef& tile_vals, const BufRef& tile_ids, const QgemmParams& params,
+    const BufRef* prescaled_x, const BufRef* prescaled_unscale, std::uint32_t& out_n_tiles);
 void encode_qgemm_skinny(
     OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& s,
     const BufRef& b, const BufRef& y, const QgemmParams& params);
@@ -104,6 +114,30 @@ void encode_lm_head_argmax(
     const BufRef& argmax_shared_out,
     std::uint32_t dtype_flags = 0u,
     const BufRef* prescaled_x = nullptr,
+    const BufRef* prescaled_unscale = nullptr,
+    std::uint32_t prefix_rows = 0u,
+    std::uint32_t tail_start = 0u);
+
+// Single-dispatch N-partitioned Q4 projection target (set `n = 0` for unused slots).
+struct QgemmMulti4Target {
+  BufRef w;
+  BufRef s;
+  BufRef b;
+  BufRef y;
+  std::uint32_t n = 0;
+};
+
+bool encode_qgemm_multi4(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    const QgemmMulti4Target targets[4],
+    std::uint32_t m,
+    std::uint32_t k,
+    std::uint32_t bits,
+    std::uint32_t gs,
+    std::uint32_t dtype_flags = 0u,
+    const BufRef* prescaled_x = nullptr,
     const BufRef* prescaled_unscale = nullptr);
 
 void encode_q4_m1_swiglu(
@@ -114,6 +148,37 @@ void encode_q4_m1_swiglu(
     const BufRef& y,
     std::uint32_t n, std::uint32_t k, std::uint32_t gs,
     std::uint32_t dtype_flags = 0u);
+
+void encode_qgemm_nax(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params);
+
+bool encode_qgemm_swiglu_auto(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    const BufRef& wg, const BufRef& sg, const BufRef& bg,
+    const BufRef& wu, const BufRef& su, const BufRef& bu,
+    const BufRef& y,
+    std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t bits, std::uint32_t gs,
+    std::uint32_t dtype_flags,
+    const BufRef* prescaled_x = nullptr,
+    const BufRef* prescaled_unscale = nullptr);
+
+bool oxil_a8_nax_prefill_enabled(
+    std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t bits, std::uint32_t gs, std::uint64_t w_off) noexcept;
+void encode_quantize_x_i8_blk64(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& x_i8, const BufRef& x_sc, const BufRef& x_sum,
+    std::uint32_t m, std::uint32_t k, bool x_f16);
+void encode_qgemm_a8_nax(
+    OxilCommandStream& stream,
+    const BufRef& x_i8, const BufRef& x_sc, const BufRef& x_sum,
+    const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params);
 
 void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs);
 #endif

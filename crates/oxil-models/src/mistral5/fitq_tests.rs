@@ -300,20 +300,20 @@ fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, fo
             let eid = topk_ids[tok * top_k + slot] as usize;
             let rw = f64::from(topk_weights[tok * top_k + slot]);
             let mut mid = vec![0.0_f32; inter_dim];
-            for r in 0..inter_dim {
+            for (r, value) in mid.iter_mut().enumerate() {
                 let mut s = 0.0_f64;
                 for c in 0..latent_dim {
                     s += f64::from(prep.w1_ref[eid][r * latent_dim + c])
                         * f64::from(bf16_to_f32(x_bf16[tok * latent_dim + c]));
                 }
-                mid[r] = bf16_to_f32(f32_to_bf16(clamped_relu2(s as f32, clamp_scale)));
+                *value = bf16_to_f32(f32_to_bf16(clamped_relu2(s as f32, clamp_scale)));
             }
-            for r in 0..latent_dim {
+            for (r, value) in acc.iter_mut().enumerate() {
                 let mut s = 0.0_f64;
-                for c in 0..inter_dim {
-                    s += f64::from(prep.w2_ref[eid][r * inter_dim + c]) * f64::from(mid[c]);
+                for (c, &activation) in mid.iter().enumerate() {
+                    s += f64::from(prep.w2_ref[eid][r * inter_dim + c]) * f64::from(activation);
                 }
-                acc[r] += f64::from(bf16_to_f32(f32_to_bf16((s * rw) as f32)));
+                *value += f64::from(bf16_to_f32(f32_to_bf16((s * rw) as f32)));
             }
         }
         for r in 0..latent_dim {

@@ -207,7 +207,7 @@ void populate_scratch_residency(
   add(eng.staged_experts_buf); add(eng.staged_eptrs_buf);
   add(eng.hypic_a_buf); add(eng.hypic_b_buf);
   add(eng.hypic_a_f16_buf); add(eng.hypic_b_f16_buf);
-  add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf);
+  add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf); add(eng.hypic_seam_probe_buf);
   add(eng.batch_gdp_conv_ptrs_buf); add(eng.batch_gdp_ssm_ptrs_buf);
   s.add_internal_residency(set);
   [set commit];

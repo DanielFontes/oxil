@@ -107,6 +107,11 @@ void pin_hc(const Qwen4HcDesc& hc) {
   pin_lin(hc.up_proj);
 }
 
+// Guarded by Qwen4Runtime::mu: <= 10 QSA `k_idx_ln_buf` pointers (~2.5 KiB) needed by `commit_m4`
+// so `commit_m4` / `taps_m4` never need the 35 GB global target weight residency sets.
+std::vector<std::uint64_t> g_qsa_k_idx_ln_bufs;
+std::uint64_t g_qsa_k_idx_epoch = 0ULL;
+
 }  // namespace
 
 Qwen4Runtime& qwen4_runtime() {
@@ -157,17 +162,17 @@ OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m3() {
-  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false);
+  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false, false);
   return *commit_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
-  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true);
+  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true, false);
   return *commit_m4;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
-  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true);
+  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true, false);
   return *taps_m4;
 }
 
@@ -228,6 +233,7 @@ void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
       pinned_lm == plan.lm_head.w_buf && pinned_n_layers == plan.layers.size()) {
     return;
   }
+  g_qsa_k_idx_ln_bufs.clear();
   pin_lin(plan.embed_tokens);
   pin_hc(plan.final_hc);
   pin_lin(plan.lm_head);
@@ -254,6 +260,7 @@ void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
       pin_raw(ly.qsa.k_norm_buf);
       pin_raw(ly.qsa.q_idx_ln_buf);
       pin_raw(ly.qsa.k_idx_ln_buf);
+      if (ly.qsa.k_idx_ln_buf != 0ULL) g_qsa_k_idx_ln_bufs.push_back(ly.qsa.k_idx_ln_buf);
       pin_lin(ly.qsa.o_proj);
     }
     pin_lin(ly.moe.router);
@@ -268,6 +275,7 @@ void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
   pinned_lm = plan.lm_head.w_buf;
   pinned_n_layers = plan.layers.size();
   pinned_epoch = cur_epoch;
+  g_qsa_k_idx_epoch = cur_epoch;
 }
 
 void Qwen4Runtime::attach_transient_residency(
@@ -281,7 +289,7 @@ void Qwen4Runtime::attach_transient_residency(
   if (!s0.using_metal4()) return;
   std::vector<id<MTLBuffer>> stable;
   std::vector<id<MTLBuffer>> step;
-  stable.reserve(caches.size() * 10u + 10u);
+  stable.reserve(caches.size() * 10u + g_qsa_k_idx_ln_bufs.size() + 10u);
   step.reserve(4u);
   auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
     if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
@@ -296,6 +304,9 @@ void Qwen4Runtime::attach_transient_residency(
   if (body_m4) body_m4->collect_internal_buffers(stable);
   if (commit_m4) commit_m4->collect_internal_buffers(stable);
   if (taps_m4) taps_m4->collect_internal_buffers(stable);
+  if (g_qsa_k_idx_epoch == OxilContext::instance().weight_residency_epoch()) {
+    for (std::uint64_t raw : g_qsa_k_idx_ln_bufs) push_raw(stable, raw);
+  }
   for (const auto& lc : caches) {
     push_raw(stable, lc.gdn_state_buf);
     push_raw(stable, lc.gdn_conv_buf);

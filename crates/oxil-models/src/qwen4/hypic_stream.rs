@@ -11,7 +11,8 @@ use crate::ModelError;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::cache_tq4::KvQuantMode;
 use crate::qwen4::dflash::DFlash2DraftModel;
-use crate::qwen4::dflash_config::DFlashKvRing;
+use crate::qwen4::dflash_config::{DFlashKvRing, DFlashTapMode};
+use crate::qwen4::direct_prefill::DirectPrefillHints;
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hypic_gdn_stream::{
     RecordProfiler, StreamGdnLayerAcc, finish_stream_gdn, init_stream_gdn, step_stream_gdn,
@@ -33,8 +34,35 @@ pub(super) struct StreamRecordOpts {
 
 impl Qwen4MoeModel {
     /// Streams `chunk_tokens` through GPU sub-steps, returning `(final_hidden, compressed_qsa, gdn_layers)`.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_chunk_streamed(
+        &self,
+        backend: &MlxBackend,
+        chunk_tokens: &[TokenId],
+        cache: &mut Qwen4Cache,
+        opts: StreamRecordOpts,
+        mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
+        dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
+        prof: &mut RecordProfiler,
+    ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
+        let only_last_head = mtp_ctx.is_none();
+        self.record_chunk_streamed_with_hints(
+            backend,
+            chunk_tokens,
+            cache,
+            opts,
+            mtp_ctx,
+            dflash_ctx,
+            prof,
+            only_last_head,
+            true,
+        )
+    }
+
+    /// Streams `chunk_tokens` through GPU sub-steps (preferring Pure Direct Metal 3/4 when
+    /// eligible) with explicit Final-Layer Last-Token MoE Skip hints (`only_last_head`, `is_final_chunk`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn record_chunk_streamed_with_hints(
         &self,
         backend: &MlxBackend,
         chunk_tokens: &[TokenId],
@@ -43,6 +71,8 @@ impl Qwen4MoeModel {
         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
         prof: &mut RecordProfiler,
+        only_last_head: bool,
+        is_final_chunk: bool,
     ) -> Result<(Tensor, Vec<QsaLayerChunk>, Vec<GdnLayerTransition>), ModelError> {
         let StreamRecordOpts {
             seam_tokens,
@@ -58,12 +88,19 @@ impl Qwen4MoeModel {
         let mut gdn_acc: Option<Vec<StreamGdnLayerAcc>> = None;
         let mut last_hidden: Option<Tensor> = None;
 
-        let step_cap = self.live_prefill_step_tokens(backend);
+        let use_direct = self.direct_prefill_active(backend);
+        let step_cap = if use_direct {
+            self.live_prefill_step_tokens(backend)
+                .min(self.direct_prefill_chunk_cap(backend))
+        } else {
+            self.live_prefill_step_tokens(backend)
+        };
         let mut offset = 0usize;
         let mut sub_idx = 0usize;
         while offset < chunk_tokens.len() {
             let end = (offset + step_cap).min(chunk_tokens.len());
             let sub_toks = &chunk_tokens[offset..end];
+            let sub_is_final = is_final_chunk && end >= chunk_tokens.len();
             let sub_opts = CaptureOptions {
                 seam_tokens: if !is_prefix_only && sub_idx == 0 {
                     seam_tokens
@@ -75,17 +112,33 @@ impl Qwen4MoeModel {
             prof.sub_steps += 1;
             let t_fwd = prof.tick();
             let sub_end_global = chunk_start_global + end;
-            let (hidden, raw_qsa, pending_gdn, maybe_taps) = if let Some((df, _, tap_start)) =
+            let (tap_layers, tap_mode): (&[usize], DFlashTapMode) = if let Some((df, _, tap_start)) =
                 dflash_ctx.as_ref()
                 && sub_end_global > *tap_start
             {
-                self.forward_hidden_capturing_tapped(
+                (&df.config().target_layer_ids, df.tap_mode())
+            } else {
+                (&[], DFlashTapMode::LayerOutputMean)
+            };
+            let direct_res = if use_direct {
+                self.try_forward_prefill_direct_capturing(
                     backend,
                     sub_toks,
                     cache,
                     sub_opts,
-                    &df.config().target_layer_ids,
-                    df.tap_mode(),
+                    capture_qsa,
+                    tap_layers,
+                    tap_mode,
+                    DirectPrefillHints::for_serving(only_last_head, sub_is_final),
+                )?
+            } else {
+                None
+            };
+            let (hidden, raw_qsa, pending_gdn, maybe_taps) = if let Some(res) = direct_res {
+                res
+            } else if !tap_layers.is_empty() {
+                self.forward_hidden_capturing_tapped(
+                    backend, sub_toks, cache, sub_opts, tap_layers, tap_mode,
                 )?
             } else {
                 let (h, rq, pg) =

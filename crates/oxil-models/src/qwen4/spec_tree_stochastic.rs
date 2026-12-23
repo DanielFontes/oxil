@@ -221,8 +221,8 @@ fn init_stoch_state(
         let prev_c = dflash_cand.unwrap_or(0);
         let row_base = (depth * k + prev_c) * k;
         let mut row_scores = vec![0.0_f32; k];
-        for c in 0..k {
-            row_scores[c] = draft.unary_logits[depth][c] + draft.pair_scores[row_base + c];
+        for (c, score) in row_scores.iter_mut().enumerate() {
+            *score = draft.unary_logits[depth][c] + draft.pair_scores[row_base + c];
         }
         let probs_f64 = softmax_scaled_f64(&row_scores, 1.0 / f64::from(temperature.max(1e-5)));
         let mdf = if sam_next.is_some() { 3 } else { MAX_CHILDREN };

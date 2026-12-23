@@ -16,6 +16,7 @@ mod pretokenize;
 pub mod quantize;
 mod qwen4;
 mod row_cache;
+mod safetensors_catalog;
 mod token_cache;
 mod tokenizer;
 mod tokenizer_hf;
@@ -60,27 +61,31 @@ pub use mistral5::{
     M5YieldableOutcome, Mistral5BatchSlotGuard, Mistral5Config, Mistral5DecodeStats,
     Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
     Mistral5SessionManager, Mistral5VisionConfig, Mistral5VisionTower, SplitMix64, TekkenTokenizer,
-    default_m5_hot_pool_bytes, default_m5_max_batch_size, encode_mistral5_chat,
-    encode_mistral5_chat_multimodal, parse_mistral5_completion,
+    default_m5_hot_pool_bytes, default_m5_max_batch_size, discover_mistral5_vision_dir,
+    encode_mistral5_chat, encode_mistral5_chat_multimodal, is_mistral5_vision_dir,
+    parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_vq::{MmapVqTable, VqMode};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
-    AttentionLayerCache, BatchDecodeOut, BatchLogitsMode, COMPACT_VISION_IDLE_TURNS,
-    ChunkedPrefillDone, ChunkedPrefillDriver, DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel,
-    DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS,
-    GdnLayerCache, HotMtpSnap, HotMtpState, HotSessionSnapshot, HypicPrefillReport,
-    HypicRecordStats, KvQuantMode, LayerCache, LayerTrace, LogitOracleMetrics, MropePositions,
-    MtpDecodeStats, MtpDraftModel, MtpSampleConfig, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES,
-    PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4Cache, Qwen4LoadOptions, Qwen4MoeModel,
-    Qwen4VisionTower, ResolvedPleBacking, ResolvedVisionMode, ServingPrefillOutput,
-    SpecDecodeOutcome, VISION_TOWER_EST_BYTES, VisionMode, VisualGrid, VisualSpan,
-    active_direct_metal_tag, build_mrope_positions, compare_layer_traces,
+    AttentionLayerCache, BATCH_SPEC_MIN_ACCEPT_EMA, BatchDecodeOut, BatchLogitsMode,
+    BatchSpecLaneBudgetInput, COMPACT_VISION_IDLE_TURNS, ChunkedPrefillDone, ChunkedPrefillDriver,
+    DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel, DFlashBatchLaneRequest, DFlashConfig,
+    DFlashKvRing, DFlashKvSnap, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, GdnLayerCache, HotMtpSnap,
+    HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
+    LayerTrace, LogitOracleMetrics, MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
+    PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode,
+    QWEN4_BATCH_SPEC_MAX_ROWS, Qwen4BatchCommitLaneInput, Qwen4BatchCommitResult,
+    Qwen4BatchDraftBlock, Qwen4BatchSpecLaneInput, Qwen4BatchSpecVerifyState, Qwen4Cache,
+    Qwen4LoadOptions, Qwen4MoeModel, Qwen4VisionTower, ResolvedPleBacking, ResolvedVisionMode,
+    ServingPrefillOutput, SpecDecodeOutcome, VISION_TOWER_EST_BYTES, VisionMode, VisualGrid,
+    VisualSpan, active_direct_metal_tag, build_mrope_positions, compare_layer_traces,
     compute_interleaved_mrope_cos_sin, compute_logit_oracle_metrics,
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
     decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
+    plan_qwen4_batch_spec_lens,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;

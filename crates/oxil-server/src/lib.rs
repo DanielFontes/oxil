@@ -7,6 +7,7 @@ mod constraints;
 pub mod discovery;
 mod mistral5_anthropic;
 mod mistral5_batch;
+mod mistral5_batch_mtp;
 mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
@@ -17,6 +18,7 @@ mod schema;
 mod schema_anthropic;
 mod sse;
 mod univ_batch;
+mod univ_batch_spec;
 mod univ_routes;
 
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
@@ -25,7 +27,9 @@ pub use routes::{
     build_router,
 };
 pub use schema::{AnthropicMessagesRequest, ChatCompletionRequest};
-pub use univ_routes::{UniversalAppState, build_universal_router, serve_universal};
+pub use univ_routes::{
+    UniversalAppState, build_universal_router, serve_universal, serve_universal_with_cache_dir,
+};
 
 #[cfg(test)]
 mod tests {

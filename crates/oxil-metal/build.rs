@@ -6,7 +6,10 @@ fn main() {
         "src/ffi_m5.rs",
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
+        "src/ffi_sampling.rs",
+        "src/ffi_qwen4_prefill.rs",
         "cpp/oxil_types.hpp",
+        "cpp/oxil_residency_heartbeat.hpp",
         "cpp/oxil_context.hpp",
         "cpp/oxil_context.mm",
         "cpp/oxil_encoder.hpp",
@@ -16,17 +19,33 @@ fn main() {
         "cpp/oxil_qgemm.hpp",
         "cpp/oxil_qgemm.mm",
         "cpp/oxil_qgemm_skinny.mm",
+        "cpp/oxil_nax_reg.hpp",
+        "cpp/oxil_nax_reg.mm",
+        "cpp/oxil_attn_nax.hpp",
+        "cpp/oxil_attn_nax.mm",
+        "cpp/oxil_v025_attn_verify.mm",
+        "cpp/oxil_qgemm_a9_reg.hpp",
+        "cpp/oxil_qgemm_a9_reg.mm",
+        "cpp/oxil_v025_a9_verify.mm",
         "cpp/oxil_dflash.hpp",
         "cpp/oxil_dflash.mm",
+        "cpp/oxil_dflash_batch.mm",
         "cpp/oxil_qwen4.hpp",
         "cpp/oxil_qwen4.mm",
         "cpp/oxil_qwen4_batch.mm",
         "cpp/oxil_qwen4_batch_waves.mm",
+        "cpp/oxil_qwen4_batch_spec.hpp",
+        "cpp/oxil_qwen4_batch_spec.mm",
+        "cpp/oxil_qwen4_batch_spec_waves.mm",
         "cpp/oxil_qwen4_pso.mm",
         "cpp/oxil_qwen4_encode.mm",
         "cpp/oxil_qwen4_attn.mm",
         "cpp/oxil_qwen4_commit.mm",
         "cpp/oxil_qwen4_fitq.mm",
+        "cpp/oxil_qwen4_prefill.hpp",
+        "cpp/oxil_qwen4_prefill.mm",
+        "cpp/oxil_qwen4_prefill_branches.mm",
+        "cpp/oxil_qwen4_prefill_verify.mm",
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
         "cpp/oxil_v019_qsa_verify.mm",
@@ -34,13 +53,20 @@ fn main() {
         "cpp/oxil_mistral5.hpp",
         "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_vision.hpp",
+        "cpp/oxil_mistral5_vision_internal.hpp",
         "cpp/oxil_mistral5_runtime.hpp",
+        "cpp/oxil_mistral5_affine.hpp",
+        "cpp/oxil_mistral5_affine.mm",
+        "cpp/oxil_mistral5_affine_verify.mm",
         "cpp/oxil_mistral5_init.mm",
         "cpp/oxil_mistral5_linear_ops.mm",
         "cpp/oxil_mistral5_state.mm",
         "cpp/oxil_mistral5_hypic.mm",
         "cpp/oxil_mistral5_vision.mm",
+        "cpp/oxil_mistral5_vision_verify.mm",
         "cpp/oxil_mistral5_batch.mm",
+        "cpp/oxil_mistral5_batch_mtp.mm",
+        "cpp/oxil_mistral5_batch_conc.mm",
         "cpp/oxil_mistral5_residency.mm",
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_concurrent.mm",
@@ -68,15 +94,32 @@ fn main() {
         "cpp/shaders/mistral5_fitq_nax.hpp",
         "cpp/shaders/mistral5_fitq_moe.hpp",
         "cpp/shaders/mistral5_moe_grouped.hpp",
+        "cpp/shaders/mistral5_moe_affine.hpp",
+        "cpp/shaders/mistral5_moe_affine_linear.hpp",
+        "cpp/shaders/mistral5_moe_chained_nax.hpp",
+        "cpp/shaders/nax_reg_common.hpp",
+        "cpp/shaders/oxil_table16_common.hpp",
+        "cpp/shaders/attn_nax_common.hpp",
+        "cpp/shaders/attn_splits_plan.hpp",
+        "cpp/shaders/qwen4_m5_attn_nax.hpp",
+        "cpp/shaders/qwen4_moe_chained_nax.hpp",
         "cpp/shaders/qgemm_m3.hpp",
+        "cpp/shaders/qgemm_m3_a9_reg.hpp",
+        "cpp/shaders/qgemm_m3_a9_fine.hpp",
+        "cpp/shaders/qgemm_m3_multi.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_fast_q4.hpp",
+        "cpp/shaders/qgemm_m3_fast_q4_ext.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
         "cpp/shaders/qgemm_m3_qmv_m2.hpp",
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
+        "cpp/shaders/qgemm_m4_nax_ext.hpp",
+        "cpp/shaders/qgemm_m4_nax_multi.hpp",
+        "cpp/shaders/qgemm_m4_nax_reg.hpp",
         "cpp/shaders/dflash_1cb.hpp",
         "cpp/shaders/dflash_1cb_ops.hpp",
+        "cpp/shaders/dflash_1cb_ring_q4.hpp",
         "cpp/shaders/qwen4_quant_helpers.hpp",
         "cpp/shaders/qwen4_quant_dot32.hpp",
         "cpp/shaders/qwen4_hc_ple.hpp",
@@ -90,6 +133,9 @@ fn main() {
         "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
         "cpp/shaders/qwen4_moe_nax.hpp",
+        "cpp/shaders/qwen4_gdn_prefill.hpp",
+        "cpp/shaders/qwen4_qsa_prefill.hpp",
+        "cpp/shaders/qwen4_moe_prefill.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
         "cpp/shaders/qwen4_fitq_linear.hpp",
         "cpp/shaders/qwen4_fitq_moe.hpp",
@@ -97,22 +143,35 @@ fn main() {
         "cpp/oxil_univ_runtime.hpp",
         "cpp/oxil_univ_init.mm",
         "cpp/oxil_univ_exec.mm",
-        "cpp/oxil_univ_verify.mm",
-        "cpp/oxil_univ_tree.mm",
-        "cpp/shaders/univ_tree.hpp",
+        "cpp/oxil_univ_proj.mm",
         "cpp/oxil_univ_fusion.hpp",
         "cpp/oxil_univ_fusion.mm",
+        "cpp/oxil_univ_verify.mm",
+        "cpp/oxil_univ_tree.mm",
         "cpp/shaders/univ_fusion.hpp",
+        "cpp/shaders/univ_tree.hpp",
+        "cpp/oxil_univ_selftest.mm",
         "cpp/oxil_univ_dflash.mm",
+        "cpp/oxil_univ_dflash_async.mm",
         "cpp/oxil_univ_slots.mm",
         "cpp/oxil_univ_batch.mm",
+        "cpp/oxil_univ_batch_spec.mm",
+        "cpp/oxil_univ_dflash_batch.mm",
         "cpp/shaders/univ_ops.hpp",
+        "cpp/shaders/univ_kv_q4.hpp",
         "cpp/shaders/univ_attn.hpp",
+        "cpp/shaders/univ_attn_decode_m3.hpp",
+        "cpp/shaders/univ_attn_decode_nax.hpp",
         "cpp/shaders/univ_attn_prefill.hpp",
+        "cpp/shaders/univ_attn_prefill_nax.hpp",
         "cpp/shaders/univ_dflash.hpp",
+        "cpp/shaders/univ_dflash_async.hpp",
         "cpp/oxil_cohere_asr.hpp",
         "cpp/oxil_cohere_asr.mm",
         "cpp/shaders/cohere_asr.hpp",
+        "cpp/oxil_gpu_sampling.hpp",
+        "cpp/oxil_gpu_sampling.mm",
+        "cpp/shaders/gpu_sampling.hpp",
     ];
     for file in watched {
         println!("cargo:rerun-if-changed={file}");
@@ -123,31 +182,49 @@ fn main() {
         "src/ffi_m5.rs",
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
+        "src/ffi_sampling.rs",
+        "src/ffi_qwen4_prefill.rs",
     ])
     .file("cpp/oxil_context.mm")
     .file("cpp/oxil_encoder.mm")
     .file("cpp/oxil_arena.mm")
     .file("cpp/oxil_qgemm.mm")
     .file("cpp/oxil_qgemm_skinny.mm")
+    .file("cpp/oxil_nax_reg.mm")
+    .file("cpp/oxil_attn_nax.mm")
+    .file("cpp/oxil_v025_attn_verify.mm")
+    .file("cpp/oxil_qgemm_a9_reg.mm")
+    .file("cpp/oxil_v025_a9_verify.mm")
     .file("cpp/oxil_dflash.mm")
+    .file("cpp/oxil_dflash_batch.mm")
     .file("cpp/oxil_qwen4.mm")
     .file("cpp/oxil_qwen4_batch.mm")
     .file("cpp/oxil_qwen4_batch_waves.mm")
+    .file("cpp/oxil_qwen4_batch_spec.mm")
+    .file("cpp/oxil_qwen4_batch_spec_waves.mm")
     .file("cpp/oxil_qwen4_pso.mm")
     .file("cpp/oxil_qwen4_encode.mm")
     .file("cpp/oxil_qwen4_attn.mm")
     .file("cpp/oxil_qwen4_commit.mm")
     .file("cpp/oxil_qwen4_fitq.mm")
+    .file("cpp/oxil_qwen4_prefill.mm")
+    .file("cpp/oxil_qwen4_prefill_branches.mm")
+    .file("cpp/oxil_qwen4_prefill_verify.mm")
     .file("cpp/oxil_v018_verify.mm")
     .file("cpp/oxil_v019_verify.mm")
     .file("cpp/oxil_v019_qsa_verify.mm")
     .file("cpp/oxil_v021_verify.mm")
     .file("cpp/oxil_mistral5_init.mm")
+    .file("cpp/oxil_mistral5_affine.mm")
+    .file("cpp/oxil_mistral5_affine_verify.mm")
     .file("cpp/oxil_mistral5_linear_ops.mm")
     .file("cpp/oxil_mistral5_state.mm")
     .file("cpp/oxil_mistral5_hypic.mm")
     .file("cpp/oxil_mistral5_vision.mm")
+    .file("cpp/oxil_mistral5_vision_verify.mm")
     .file("cpp/oxil_mistral5_batch.mm")
+    .file("cpp/oxil_mistral5_batch_mtp.mm")
+    .file("cpp/oxil_mistral5_batch_conc.mm")
     .file("cpp/oxil_mistral5_residency.mm")
     .file("cpp/oxil_mistral5_ops.mm")
     .file("cpp/oxil_mistral5_concurrent.mm")
@@ -158,13 +235,19 @@ fn main() {
     .file("cpp/oxil_fitq_encode.mm")
     .file("cpp/oxil_univ_init.mm")
     .file("cpp/oxil_univ_exec.mm")
+    .file("cpp/oxil_univ_proj.mm")
+    .file("cpp/oxil_univ_fusion.mm")
     .file("cpp/oxil_univ_verify.mm")
     .file("cpp/oxil_univ_tree.mm")
-    .file("cpp/oxil_univ_fusion.mm")
+    .file("cpp/oxil_univ_selftest.mm")
     .file("cpp/oxil_univ_dflash.mm")
+    .file("cpp/oxil_univ_dflash_async.mm")
     .file("cpp/oxil_univ_slots.mm")
     .file("cpp/oxil_univ_batch.mm")
+    .file("cpp/oxil_univ_batch_spec.mm")
+    .file("cpp/oxil_univ_dflash_batch.mm")
     .file("cpp/oxil_cohere_asr.mm")
+    .file("cpp/oxil_gpu_sampling.mm")
     .include("cpp")
     .flag("-fobjc-arc")
     .flag_if_supported("-std=c++20")

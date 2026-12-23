@@ -309,17 +309,17 @@ inline void m5_aff_gemm_mma_impl(
         const float bi = m5_aff_ld16(biases[size_t(gn) * n_groups + size_t(g)], w_f16);
         if (BITS == 8u) {
           const uint4 wv = m5_ld_uint4_safe(w + size_t(gn) * row_bytes + size_t(gk));
-          dst[0] = half4(fma(float4(as_type<uchar4>(wv.x)), sc, bi));
-          dst[1] = half4(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
-          dst[2] = half4(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
-          dst[3] = half4(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
+          dst[0] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.x)), sc, bi), -65504.0f, 65504.0f));
+          dst[1] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.y)), sc, bi), -65504.0f, 65504.0f));
+          dst[2] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.z)), sc, bi), -65504.0f, 65504.0f));
+          dst[3] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.w)), sc, bi), -65504.0f, 65504.0f));
         } else {
           const uint2 wv = m5_ld_uint2_safe(w + size_t(gn) * row_bytes + size_t(gk >> 1u));
           const uint a0 = wv.x, a1 = wv.y;
-          dst[0] = half4(fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bi));
-          dst[1] = half4(fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bi));
-          dst[2] = half4(fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bi));
-          dst[3] = half4(fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bi));
+          dst[0] = half4(metal::clamp(fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+          dst[1] = half4(metal::clamp(fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+          dst[2] = half4(metal::clamp(fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+          dst[3] = half4(metal::clamp(fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bi), -65504.0f, 65504.0f));
         }
       } else {
         dst[0] = half4(0.0h); dst[1] = half4(0.0h);
@@ -431,17 +431,17 @@ inline void m5_aff_gemm_m64_impl(
       const float bi = m5_aff_ld16(b_row[g], w_f16);
       if (BITS == 8u) {
         const uint4 wv = m5_ld_uint4_safe(w_row + size_t(gk_w));
-        w_dst[0] = half4(fma(float4(as_type<uchar4>(wv.x)), sc, bi));
-        w_dst[1] = half4(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
-        w_dst[2] = half4(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
-        w_dst[3] = half4(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
+        w_dst[0] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.x)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[1] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.y)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[2] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.z)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[3] = half4(metal::clamp(fma(float4(as_type<uchar4>(wv.w)), sc, bi), -65504.0f, 65504.0f));
       } else {
         const uint2 wv = m5_ld_uint2_safe(w_row + size_t(gk_w >> 1u));
         const uint a0 = wv.x, a1 = wv.y;
-        w_dst[0] = half4(fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bi));
-        w_dst[1] = half4(fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bi));
-        w_dst[2] = half4(fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bi));
-        w_dst[3] = half4(fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bi));
+        w_dst[0] = half4(metal::clamp(fma(float4(float(a0 & 15u), float((a0 >> 4u) & 15u), float((a0 >> 8u) & 15u), float((a0 >> 12u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[1] = half4(metal::clamp(fma(float4(float((a0 >> 16u) & 15u), float((a0 >> 20u) & 15u), float((a0 >> 24u) & 15u), float((a0 >> 28u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[2] = half4(metal::clamp(fma(float4(float(a1 & 15u), float((a1 >> 4u) & 15u), float((a1 >> 8u) & 15u), float((a1 >> 12u) & 15u)), sc, bi), -65504.0f, 65504.0f));
+        w_dst[3] = half4(metal::clamp(fma(float4(float((a1 >> 16u) & 15u), float((a1 >> 20u) & 15u), float((a1 >> 24u) & 15u), float((a1 >> 28u) & 15u)), sc, bi), -65504.0f, 65504.0f));
       }
     } else {
       w_dst[0] = half4(0.0h); w_dst[1] = half4(0.0h);
@@ -473,24 +473,28 @@ inline void m5_aff_gemm_m64_impl(
   const uint n_sg = n0 + sg_n;
   for (uint im = 0u; im < 4u; ++im) {
     const uint m_row_base = m_sg + im * 8u;
-    if (m_row_base >= p.T) break;
-    const uint m_cnt = metal::min(8u, p.T - m_row_base);
-    simdgroup_store(acc[im][0], out_s + 0u,   8u);
-    simdgroup_store(acc[im][1], out_s + 64u,  8u);
-    simdgroup_store(acc[im][2], out_s + 128u, 8u);
-    simdgroup_store(acc[im][3], out_s + 192u, 8u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64u; e += 32u) {
-      const uint r = e >> 3u, c = e & 7u;
-      if (r < m_cnt) {
+    const bool sg_ok = (m_row_base < p.T);
+    if (sg_ok) {
+      simdgroup_store(acc[im][0], out_s + 0u,   8u);
+      simdgroup_store(acc[im][1], out_s + 64u,  8u);
+      simdgroup_store(acc[im][2], out_s + 128u, 8u);
+      simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_ok) {
+      const uint m_cnt = metal::min(8u, p.T - m_row_base);
+      for (uint e = lane; e < 64u; e += 32u) {
+        const uint r = e >> 3u, c = e & 7u;
+        if (r < m_cnt) {
 #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) {
-          const uint gn = n_sg + j * 8u + c;
-          if (gn < p.N) m5_aff_store(y_raw, m_row_base + r, gn, out_s[j * 64u + e], p);
+          for (uint j = 0u; j < 4u; ++j) {
+            const uint gn = n_sg + j * 8u + c;
+            if (gn < p.N) m5_aff_store(y_raw, m_row_base + r, gn, out_s[j * 64u + e], p);
+          }
         }
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

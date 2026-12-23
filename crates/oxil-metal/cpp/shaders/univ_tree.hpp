@@ -64,21 +64,6 @@ kernel void univ_tree_build(
 
 // Each thread owns one word column for all rows. Parent-before-child storage
 // guarantees increasing source rows >= destinations, even across ring wrap.
-kernel void univ_tree_compact(device uint* k [[buffer(0)]], device uint* v [[buffer(1)]],
-    constant uint4& p [[buffer(2)]], constant ulong& path [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.x) return;
-  const size_t col = size_t(gid.y) * p.y * p.x + gid.x;
-  for (uint depth = 1u; depth < p.w; ++depth) {
-    const uint row = uint(path >> (4u * depth)) & 15u;
-    if (row == depth) continue;
-    const size_t src = col + size_t((p.z + row) % p.y) * p.x;
-    const size_t dst = col + size_t((p.z + depth) % p.y) * p.x;
-    k[dst] = k[src];
-    v[dst] = v[src];
-  }
-}
-
 kernel void univ_tree_taps(device uint* taps [[buffer(0)]], constant uint2& p [[buffer(1)]],
     constant ulong& path [[buffer(2)]], uint col [[thread_position_in_grid]]) {
   if (col >= p.x) return;

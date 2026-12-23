@@ -168,7 +168,7 @@ inline void m5_fitq_store_sm4(
   sm[loc_base + 3u] = a3 * rs_row[3];
 }
 
-// Unified 32-lane full-warp FITQ dot for NB in {1, 2, 3, 4} (hoisted CENTRE bias, optional SRAM Xs!).
+// Unified 32-lane full-warp FITQ dot for NB in {1, 2, 4} (2x-rate FP16 dot, centered exact kSub!).
 template <int C, int NB, bool USE_SRAM>
 inline void m5_fitq_qg_full(
     const device uint32_t* w_exp, uint tr, uint g, uint k_tiles, uint cg0, uint cg1,
@@ -176,7 +176,10 @@ inline void m5_fitq_qg_full(
     uint r0, uint r1, uint r2, uint r3, uint lane,
     const device float* rs_row, threadgroup float* sm, uint loc_base) {
   constexpr uint W = uint(fitq_tile_words<C>());
-  constexpr float CENTRE = fitq_centre_f32<C>();
+  constexpr bool HAS_BCORR = (C <= 2 || C == 7);
+  constexpr half kSub = HAS_BCORR ? half(128.0h) : half(fitq_centre_f32<C>());
+  constexpr float kBcorr = HAS_BCORR ? (128.0f - 126.35546875f) : 0.0f;
+  const half4 ch = half4(kSub);
   const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
   const size_t xb0 = size_t(r0) * x_stride_v4;
   const size_t xb1 = (NB >= 2) ? (size_t(r1) * x_stride_v4) : 0u;
@@ -198,20 +201,22 @@ inline void m5_fitq_qg_full(
       const uint t_v4 = (tile_off + lane) * 4u;
 #pragma unroll
       for (uint cq = 0u; cq < 4u; ++cq) {
-        const float4 x0 = float4(USE_SRAM ? x_sram[t_v4 + cq] : x_dev[xb0 + size_t(t_v4 + cq)]);
-        const float4 x1 = (NB >= 2) ? float4(USE_SRAM ? x_sram[x_stride_v4 + t_v4 + cq] : x_dev[xb1 + size_t(t_v4 + cq)]) : float4(0.0f);
-        const float4 x2 = (NB >= 3) ? float4(USE_SRAM ? x_sram[2u * x_stride_v4 + t_v4 + cq] : x_dev[xb2 + size_t(t_v4 + cq)]) : float4(0.0f);
-        const float4 x3 = (NB >= 4) ? float4(USE_SRAM ? x_sram[3u * x_stride_v4 + t_v4 + cq] : x_dev[xb3 + size_t(t_v4 + cq)]) : float4(0.0f);
-        xs0 += (x0.x + x0.y) + (x0.z + x0.w);
-        if constexpr (NB >= 2) xs1 += (x1.x + x1.y) + (x1.z + x1.w);
-        if constexpr (NB >= 3) xs2 += (x2.x + x2.y) + (x2.z + x2.w);
-        if constexpr (NB >= 4) xs3 += (x3.x + x3.y) + (x3.z + x3.w);
+        const half4 x0 = USE_SRAM ? x_sram[t_v4 + cq] : x_dev[xb0 + size_t(t_v4 + cq)];
+        const half4 x1 = (NB >= 2) ? (USE_SRAM ? x_sram[x_stride_v4 + t_v4 + cq] : x_dev[xb1 + size_t(t_v4 + cq)]) : half4(0.0h);
+        const half4 x2 = (NB >= 3) ? (USE_SRAM ? x_sram[2u * x_stride_v4 + t_v4 + cq] : x_dev[xb2 + size_t(t_v4 + cq)]) : half4(0.0h);
+        const half4 x3 = (NB >= 4) ? (USE_SRAM ? x_sram[3u * x_stride_v4 + t_v4 + cq] : x_dev[xb3 + size_t(t_v4 + cq)]) : half4(0.0h);
+        if constexpr (HAS_BCORR) {
+          xs0 += (float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w));
+          if constexpr (NB >= 2) xs1 += (float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w));
+          if constexpr (NB >= 3) xs2 += (float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w));
+          if constexpr (NB >= 4) xs3 += (float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w));
+        }
 #define M5_FITQ_DOT_ROW(STEP_OFF, A, B, CACC, D) { \
-          const float4 wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, (STEP_OFF) + cq))); \
-          (A) += metal::dot(wv, x0); \
-          if constexpr (NB >= 2) (B) += metal::dot(wv, x1); \
-          if constexpr (NB >= 3) (CACC) += metal::dot(wv, x2); \
-          if constexpr (NB >= 4) (D) += metal::dot(wv, x3); \
+          const float4 wf = float4(half4(as_type<uchar4>(fitq_step_d<C>(fw, (STEP_OFF) + cq))) - ch); \
+          (A) += metal::dot(wf, float4(x0)); \
+          if constexpr (NB >= 2) (B) += metal::dot(wf, float4(x1)); \
+          if constexpr (NB >= 3) (CACC) += metal::dot(wf, float4(x2)); \
+          if constexpr (NB >= 4) (D) += metal::dot(wf, float4(x3)); \
         }
         M5_FITQ_DOT_ROW(0u,  a0, b0, c0, d0)
         M5_FITQ_DOT_ROW(4u,  a1, b1, c1, d1)
@@ -221,27 +226,27 @@ inline void m5_fitq_qg_full(
       }
     }
   }
-  { const float bi = xs0 * CENTRE; a0 -= bi; a1 -= bi; a2 -= bi; a3 -= bi; }
+  if constexpr (HAS_BCORR) { const float bi = xs0 * kBcorr; a0 += bi; a1 += bi; a2 += bi; a3 += bi; }
   const float sa0 = simd_sum(a0), sa1 = simd_sum(a1), sa2 = simd_sum(a2), sa3 = simd_sum(a3);
   if (lane == 0u) m5_fitq_store_sm4(sm, loc_base, rs_row, sa0, sa1, sa2, sa3);
   if constexpr (NB >= 2) {
-    const float bi = xs1 * CENTRE; b0 -= bi; b1 -= bi; b2 -= bi; b3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs1 * kBcorr; b0 += bi; b1 += bi; b2 += bi; b3 += bi; }
     const float sb0 = simd_sum(b0), sb1 = simd_sum(b1), sb2 = simd_sum(b2), sb3 = simd_sum(b3);
     if (lane == 0u) m5_fitq_store_sm4(sm + 128u, loc_base, rs_row, sb0, sb1, sb2, sb3);
   }
   if constexpr (NB >= 3) {
-    const float bi = xs2 * CENTRE; c0 -= bi; c1 -= bi; c2 -= bi; c3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs2 * kBcorr; c0 += bi; c1 += bi; c2 += bi; c3 += bi; }
     const float sc0 = simd_sum(c0), sc1 = simd_sum(c1), sc2 = simd_sum(c2), sc3 = simd_sum(c3);
     if (lane == 0u) m5_fitq_store_sm4(sm + 256u, loc_base, rs_row, sc0, sc1, sc2, sc3);
   }
   if constexpr (NB >= 4) {
-    const float bi = xs3 * CENTRE; d0 -= bi; d1 -= bi; d2 -= bi; d3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs3 * kBcorr; d0 += bi; d1 += bi; d2 += bi; d3 += bi; }
     const float sd0 = simd_sum(d0), sd1 = simd_sum(d1), sd2 = simd_sum(d2), sd3 = simd_sum(d3);
     if (lane == 0u) m5_fitq_store_sm4(sm + 384u, loc_base, rs_row, sd0, sd1, sd2, sd3);
   }
 }
 
-// Unified 16-lane half-warp FITQ dot for NB in {1, 2, 3, 4} (`w1` K=768 = 48 = 3x16 tiles, 100% SIMD!).
+// Unified 16-lane half-warp FITQ dot for NB in {1, 2, 4} (`w1` K=768 = 48 = 3x16 tiles, 2x-rate FP16!).
 template <int C, int NB, bool USE_SRAM>
 inline void m5_fitq_qg_hw(
     const device uint32_t* w_exp, uint tr, uint g, uint k_tiles,
@@ -249,7 +254,10 @@ inline void m5_fitq_qg_hw(
     uint r0, uint r1, uint r2, uint r3, uint h_lane,
     const device float* rs_row, threadgroup float* sm, uint loc_base) {
   constexpr uint W = uint(fitq_tile_words<C>());
-  constexpr float CENTRE = fitq_centre_f32<C>();
+  constexpr bool HAS_BCORR = (C <= 2 || C == 7);
+  constexpr half kSub = HAS_BCORR ? half(128.0h) : half(fitq_centre_f32<C>());
+  constexpr float kBcorr = HAS_BCORR ? (128.0f - 126.35546875f) : 0.0f;
+  const half4 ch = half4(kSub);
   const size_t tr_base = size_t(tr) * size_t(k_tiles) * size_t(W);
   const size_t xb0 = size_t(r0) * x_stride_v4;
   const size_t xb1 = (NB >= 2) ? (size_t(r1) * x_stride_v4) : 0u;
@@ -272,20 +280,22 @@ inline void m5_fitq_qg_hw(
     const uint t_v4 = (kt + h_lane) * 4u;
 #pragma unroll
     for (uint cq = 0u; cq < 4u; ++cq) {
-      const float4 x0 = float4(USE_SRAM ? x_sram[t_v4 + cq] : x_dev[xb0 + size_t(t_v4 + cq)]);
-      const float4 x1 = (NB >= 2) ? float4(USE_SRAM ? x_sram[x_stride_v4 + t_v4 + cq] : x_dev[xb1 + size_t(t_v4 + cq)]) : float4(0.0f);
-      const float4 x2 = (NB >= 3) ? float4(USE_SRAM ? x_sram[2u * x_stride_v4 + t_v4 + cq] : x_dev[xb2 + size_t(t_v4 + cq)]) : float4(0.0f);
-      const float4 x3 = (NB >= 4) ? float4(USE_SRAM ? x_sram[3u * x_stride_v4 + t_v4 + cq] : x_dev[xb3 + size_t(t_v4 + cq)]) : float4(0.0f);
-      xs0 += (x0.x + x0.y) + (x0.z + x0.w);
-      if constexpr (NB >= 2) xs1 += (x1.x + x1.y) + (x1.z + x1.w);
-      if constexpr (NB >= 3) xs2 += (x2.x + x2.y) + (x2.z + x2.w);
-      if constexpr (NB >= 4) xs3 += (x3.x + x3.y) + (x3.z + x3.w);
+      const half4 x0 = USE_SRAM ? x_sram[t_v4 + cq] : x_dev[xb0 + size_t(t_v4 + cq)];
+      const half4 x1 = (NB >= 2) ? (USE_SRAM ? x_sram[x_stride_v4 + t_v4 + cq] : x_dev[xb1 + size_t(t_v4 + cq)]) : half4(0.0h);
+      const half4 x2 = (NB >= 3) ? (USE_SRAM ? x_sram[2u * x_stride_v4 + t_v4 + cq] : x_dev[xb2 + size_t(t_v4 + cq)]) : half4(0.0h);
+      const half4 x3 = (NB >= 4) ? (USE_SRAM ? x_sram[3u * x_stride_v4 + t_v4 + cq] : x_dev[xb3 + size_t(t_v4 + cq)]) : half4(0.0h);
+      if constexpr (HAS_BCORR) {
+        xs0 += (float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w));
+        if constexpr (NB >= 2) xs1 += (float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w));
+        if constexpr (NB >= 3) xs2 += (float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w));
+        if constexpr (NB >= 4) xs3 += (float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w));
+      }
 #define M5_FITQ_DOT_ROW_HW(STEP_OFF, A, B, CACC, D) { \
-        const float4 wv = float4(as_type<uchar4>(fitq_step_d<C>(fw, (STEP_OFF) + cq))); \
-        (A) += metal::dot(wv, x0); \
-        if constexpr (NB >= 2) (B) += metal::dot(wv, x1); \
-        if constexpr (NB >= 3) (CACC) += metal::dot(wv, x2); \
-        if constexpr (NB >= 4) (D) += metal::dot(wv, x3); \
+        const float4 wf = float4(half4(as_type<uchar4>(fitq_step_d<C>(fw, (STEP_OFF) + cq))) - ch); \
+        (A) += metal::dot(wf, float4(x0)); \
+        if constexpr (NB >= 2) (B) += metal::dot(wf, float4(x1)); \
+        if constexpr (NB >= 3) (CACC) += metal::dot(wf, float4(x2)); \
+        if constexpr (NB >= 4) (D) += metal::dot(wf, float4(x3)); \
       }
       M5_FITQ_DOT_ROW_HW(0u,  a0, b0, c0, d0)
       M5_FITQ_DOT_ROW_HW(4u,  a1, b1, c1, d1)
@@ -294,21 +304,21 @@ inline void m5_fitq_qg_hw(
 #undef M5_FITQ_DOT_ROW_HW
     }
   }
-  { const float bi = xs0 * CENTRE; a0 -= bi; a1 -= bi; a2 -= bi; a3 -= bi; }
+  if constexpr (HAS_BCORR) { const float bi = xs0 * kBcorr; a0 += bi; a1 += bi; a2 += bi; a3 += bi; }
   m5_fitq_hw_reduce4(a0, a1, a2, a3);
   if (h_lane == 0u) m5_fitq_store_sm4(sm, loc_base, rs_row, a0, a1, a2, a3);
   if constexpr (NB >= 2) {
-    const float bi = xs1 * CENTRE; b0 -= bi; b1 -= bi; b2 -= bi; b3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs1 * kBcorr; b0 += bi; b1 += bi; b2 += bi; b3 += bi; }
     m5_fitq_hw_reduce4(b0, b1, b2, b3);
     if (h_lane == 0u) m5_fitq_store_sm4(sm + 128u, loc_base, rs_row, b0, b1, b2, b3);
   }
   if constexpr (NB >= 3) {
-    const float bi = xs2 * CENTRE; c0 -= bi; c1 -= bi; c2 -= bi; c3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs2 * kBcorr; c0 += bi; c1 += bi; c2 += bi; c3 += bi; }
     m5_fitq_hw_reduce4(c0, c1, c2, c3);
     if (h_lane == 0u) m5_fitq_store_sm4(sm + 256u, loc_base, rs_row, c0, c1, c2, c3);
   }
   if constexpr (NB >= 4) {
-    const float bi = xs3 * CENTRE; d0 -= bi; d1 -= bi; d2 -= bi; d3 -= bi;
+    if constexpr (HAS_BCORR) { const float bi = xs3 * kBcorr; d0 += bi; d1 += bi; d2 += bi; d3 += bi; }
     m5_fitq_hw_reduce4(d0, d1, d2, d3);
     if (h_lane == 0u) m5_fitq_store_sm4(sm + 384u, loc_base, rs_row, d0, d1, d2, d3);
   }
@@ -321,8 +331,7 @@ inline void m5_fitq_qg_chunk(
     uint nb, uint r0, uint r1, uint r2, uint r3, uint lane,
     const device float* rs_row, threadgroup float* sm, uint loc_base) {
   if constexpr (M5_FITQ_MAX_CHUNK >= 4) {
-    if (nb >= 4u) { m5_fitq_qg_full<C, 4, USE_SRAM>(w_exp, tr, g, k_tiles, cg0, cg1, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, lane, rs_row, sm, loc_base); return; }
-    if (nb == 3u) { m5_fitq_qg_full<C, 3, USE_SRAM>(w_exp, tr, g, k_tiles, cg0, cg1, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, lane, rs_row, sm, loc_base); return; }
+    if (nb >= 3u) { m5_fitq_qg_full<C, 4, USE_SRAM>(w_exp, tr, g, k_tiles, cg0, cg1, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, lane, rs_row, sm, loc_base); return; }
     if (nb == 2u) { m5_fitq_qg_full<C, 2, USE_SRAM>(w_exp, tr, g, k_tiles, cg0, cg1, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, lane, rs_row, sm, loc_base); return; }
   } else if constexpr (M5_FITQ_MAX_CHUNK >= 2) {
     if (nb >= 2u) { m5_fitq_qg_full<C, 2, USE_SRAM>(w_exp, tr, g, k_tiles, cg0, cg1, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, lane, rs_row, sm, loc_base); return; }
@@ -337,8 +346,7 @@ inline void m5_fitq_qg_chunk_hw(
     uint nb, uint r0, uint r1, uint r2, uint r3, uint h_lane,
     const device float* rs_row, threadgroup float* sm, uint loc_base) {
   if constexpr (M5_FITQ_MAX_CHUNK >= 4) {
-    if (nb >= 4u) { m5_fitq_qg_hw<C, 4, USE_SRAM>(w_exp, tr, g, k_tiles, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, h_lane, rs_row, sm, loc_base); return; }
-    if (nb == 3u) { m5_fitq_qg_hw<C, 3, USE_SRAM>(w_exp, tr, g, k_tiles, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, h_lane, rs_row, sm, loc_base); return; }
+    if (nb >= 3u) { m5_fitq_qg_hw<C, 4, USE_SRAM>(w_exp, tr, g, k_tiles, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, h_lane, rs_row, sm, loc_base); return; }
     if (nb == 2u) { m5_fitq_qg_hw<C, 2, USE_SRAM>(w_exp, tr, g, k_tiles, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, h_lane, rs_row, sm, loc_base); return; }
   } else if constexpr (M5_FITQ_MAX_CHUNK >= 2) {
     if (nb >= 2u) { m5_fitq_qg_hw<C, 2, USE_SRAM>(w_exp, tr, g, k_tiles, x_dev, x_sram, x_stride_v4, r0, r1, r2, r3, h_lane, rs_row, sm, loc_base); return; }
@@ -527,7 +535,8 @@ kernel void oxil_m5_fitq_moe_w2(
   const uint h_id = lane >> 4u, h_lane = lane & 15u;
 
   threadgroup float sm[M5_FITQ_MAX_CHUNK * 128];
-  threadgroup half4 Xs[1];
+  threadgroup half4 Xs[(M5_FITQ_MAX_CHUNK == 1) ? 1024 : 1];
+  const bool use_sram = (M5_FITQ_MAX_CHUNK == 1) && (x_stride_v4 <= 1024u);
   const uint c_loc = lane * 4u;
 
   for (uint b = s0; b < s1; b += uint(M5_FITQ_MAX_CHUNK)) {
@@ -537,6 +546,12 @@ kernel void oxil_m5_fitq_moe_w2(
     const uint sl2 = (nb > 2u) ? sorted_slots[b + 2u] : sl0;
     const uint sl3 = (nb > 3u) ? sorted_slots[b + 3u] : sl0;
 
+    if (use_sram) {
+      const size_t x_off0 = size_t(sl0) * size_t(x_stride_v4);
+      for (uint k = tid; k < x_stride_v4; k += 256u) Xs[k] = x_rot[x_off0 + size_t(k)];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
 #if M5_FITQ_USE_HW == 1
     for (uint qg_pair = sg * 2u; qg_pair < 32u; qg_pair += 16u) {
       const uint qg = qg_pair + h_id;
@@ -545,8 +560,13 @@ kernel void oxil_m5_fitq_moe_w2(
     }
 #elif M5_FITQ_USE_HW == 0
     for (uint qg = sg; qg < 32u; qg += 8u) {
-      m5_fitq_qg_dispatch<false>(ep.w2_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles, cg0, cg1,
-          x_rot, Xs, x_stride_v4, nb, sl0, sl1, sl2, sl3, lane, rs_exp + size_t(qg * 4u), sm, qg * 4u);
+      if (use_sram) {
+        m5_fitq_qg_dispatch<true>(ep.w2_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles, cg0, cg1,
+            x_rot, Xs, x_stride_v4, nb, sl0, sl1, sl2, sl3, lane, rs_exp + size_t(qg * 4u), sm, qg * 4u);
+      } else {
+        m5_fitq_qg_dispatch<false>(ep.w2_code, w_exp, tr_base + (qg >> 2u), qg & 3u, k_tiles, cg0, cg1,
+            x_rot, Xs, x_stride_v4, nb, sl0, sl1, sl2, sl3, lane, rs_exp + size_t(qg * 4u), sm, qg * 4u);
+      }
     }
 #else
     if (use_hw) {
