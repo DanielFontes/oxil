@@ -53,6 +53,7 @@ fn main() {
         "cpp/oxil_mistral5.hpp",
         "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_vision.hpp",
+        "cpp/oxil_mistral5_vision_internal.hpp",
         "cpp/oxil_mistral5_runtime.hpp",
         "cpp/oxil_mistral5_affine.hpp",
         "cpp/oxil_mistral5_affine.mm",
@@ -62,6 +63,7 @@ fn main() {
         "cpp/oxil_mistral5_state.mm",
         "cpp/oxil_mistral5_hypic.mm",
         "cpp/oxil_mistral5_vision.mm",
+        "cpp/oxil_mistral5_vision_verify.mm",
         "cpp/oxil_mistral5_batch.mm",
         "cpp/oxil_mistral5_batch_mtp.mm",
         "cpp/oxil_mistral5_batch_conc.mm",
@@ -213,6 +215,7 @@ fn main() {
     .file("cpp/oxil_mistral5_state.mm")
     .file("cpp/oxil_mistral5_hypic.mm")
     .file("cpp/oxil_mistral5_vision.mm")
+    .file("cpp/oxil_mistral5_vision_verify.mm")
     .file("cpp/oxil_mistral5_batch.mm")
     .file("cpp/oxil_mistral5_batch_mtp.mm")
     .file("cpp/oxil_mistral5_batch_conc.mm")
