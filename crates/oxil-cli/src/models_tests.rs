@@ -193,7 +193,13 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
     );
     assert!(!should_bundle_m5_vision(&r_vis, &f_vis, false, false));
     assert!(!should_bundle_m5_audio(&r_vis, &f_vis, false, false));
-    assert!(!should_bundle_dflash(&r_vis, &f_vis, false, Some(64), false));
+    assert!(!should_bundle_dflash(
+        &r_vis,
+        &f_vis,
+        false,
+        Some(64),
+        false
+    ));
 
     let (r_asr, f_asr) = resolve_pull_spec("transcribe-nano").unwrap_or_default();
     assert!(!should_bundle_m5_vision(&r_asr, &f_asr, false, false));

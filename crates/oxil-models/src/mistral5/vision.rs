@@ -534,10 +534,7 @@ mod tests {
 
     #[test]
     fn is_mistral5_vision_dir_validates_manifest_and_weights() -> Result<(), Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "oxil-m5-vis-dir-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("oxil-m5-vis-dir-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         assert!(!is_mistral5_vision_dir(&dir));
@@ -563,10 +560,8 @@ mod tests {
     fn build_vision_init_desc_accepts_fp8_safetensors() -> Result<(), Box<dyn Error>> {
         use std::collections::BTreeMap;
 
-        let dir = std::env::temp_dir().join(format!(
-            "oxil-m5-vis-fp8-desc-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("oxil-m5-vis-fp8-desc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
 
@@ -625,22 +620,86 @@ mod tests {
             &[d, 3, patch, patch],
             d * 3 * patch * patch * 2,
         );
-        push_tensor(&mut header, &mut raw, "vision_encoder.ln_pre.weight", "BF16", &[d], d * 2);
-        push_tensor(&mut header, &mut raw, "pre_mm_projector_norm.weight", "BF16", &[d], d * 2);
-        push_fp8(&mut header, &mut raw, "patch_merger.merging_layer", d, d * 4);
-        push_fp8(&mut header, &mut raw, "vision_language_adapter.w_in", out_dim, d);
-        push_fp8(&mut header, &mut raw, "vision_language_adapter.w_out", out_dim, out_dim);
+        push_tensor(
+            &mut header,
+            &mut raw,
+            "vision_encoder.ln_pre.weight",
+            "BF16",
+            &[d],
+            d * 2,
+        );
+        push_tensor(
+            &mut header,
+            &mut raw,
+            "pre_mm_projector_norm.weight",
+            "BF16",
+            &[d],
+            d * 2,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            "patch_merger.merging_layer",
+            d,
+            d * 4,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            "vision_language_adapter.w_in",
+            out_dim,
+            d,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            "vision_language_adapter.w_out",
+            out_dim,
+            out_dim,
+        );
 
         let p = "vision_encoder.transformer.layers.0";
-        push_tensor(&mut header, &mut raw, &format!("{p}.attention_norm.weight"), "BF16", &[d], d * 2);
+        push_tensor(
+            &mut header,
+            &mut raw,
+            &format!("{p}.attention_norm.weight"),
+            "BF16",
+            &[d],
+            d * 2,
+        );
         push_fp8(&mut header, &mut raw, &format!("{p}.attention.wq"), d, d);
         push_fp8(&mut header, &mut raw, &format!("{p}.attention.wk"), d, d);
         push_fp8(&mut header, &mut raw, &format!("{p}.attention.wv"), d, d);
         push_fp8(&mut header, &mut raw, &format!("{p}.attention.wo"), d, d);
-        push_tensor(&mut header, &mut raw, &format!("{p}.ffn_norm.weight"), "BF16", &[d], d * 2);
-        push_fp8(&mut header, &mut raw, &format!("{p}.feed_forward.w1"), inter, d);
-        push_fp8(&mut header, &mut raw, &format!("{p}.feed_forward.w2"), d, inter);
-        push_fp8(&mut header, &mut raw, &format!("{p}.feed_forward.w3"), inter, d);
+        push_tensor(
+            &mut header,
+            &mut raw,
+            &format!("{p}.ffn_norm.weight"),
+            "BF16",
+            &[d],
+            d * 2,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            &format!("{p}.feed_forward.w1"),
+            inter,
+            d,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            &format!("{p}.feed_forward.w2"),
+            d,
+            inter,
+        );
+        push_fp8(
+            &mut header,
+            &mut raw,
+            &format!("{p}.feed_forward.w3"),
+            inter,
+            d,
+        );
 
         let mut hdr_bytes = serde_json::to_vec(&header)?;
         while !(8 + hdr_bytes.len()).is_multiple_of(64) {

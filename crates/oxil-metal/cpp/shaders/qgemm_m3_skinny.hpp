@@ -31,7 +31,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
   return is_f16 ? float4(as_type<half4>(v)) : float4(as_type<bfloat4>(v));
 }
 inline ushort oxil_st16(float v, bool is_f16) {
-  return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
+  return is_f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v));
 }
 )";
   } else {
@@ -44,7 +44,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
   return is_f16 ? float4(as_type<half4>(v)) : as_type<float4>(uint4(v) << 16u);
 }
 inline ushort oxil_st16(float v, bool is_f16) {
-  if (is_f16) return as_type<ushort>(half(v));
+  if (is_f16) return as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f)));
   if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
@@ -633,7 +633,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
   return is_f16 ? float4(as_type<half4>(v)) : float4(as_type<bfloat4>(v));
 }
 inline ushort oxil_st16(float v, bool is_f16) {
-  return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
+  return is_f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v));
 }
 )";
   } else {
@@ -642,7 +642,7 @@ inline float4 oxil_ld16x4(ushort4 v, bool is_f16) {
   return is_f16 ? float4(as_type<half4>(v)) : as_type<float4>(uint4(v) << 16u);
 }
 inline ushort oxil_st16(float v, bool is_f16) {
-  if (is_f16) return as_type<ushort>(half(v));
+  if (is_f16) return as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f)));
   if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);

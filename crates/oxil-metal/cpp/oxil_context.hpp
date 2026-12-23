@@ -44,6 +44,7 @@ struct GpuCaps {
   bool has_metal32_bfloat = false;
   bool has_metal4_queue = false;
   bool has_metal4_nax = false;
+  bool has_direct_qgemm = false;  // direct packed-weight NAX QGEMM passed the startup probe
   bool has_residency_set = false;
   bool binary_archive_active = false;
   GpuTier tier = GpuTier::Apple78Metal31;
@@ -105,6 +106,8 @@ class OxilContext {
   void init_binary_archive();
   void init_residency();
   bool compute_allow_weight_pin_locked() const noexcept;
+  // Compiles the direct packed-weight kernel and checks it against a CPU FP64 reference.
+  bool probe_direct_qgemm();
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_m3_ = nil;

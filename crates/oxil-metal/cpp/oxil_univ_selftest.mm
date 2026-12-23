@@ -56,7 +56,7 @@ bool test_narrow_vocab_and_multi4(id<MTLDevice> dev, std::uint64_t& rng) {
   st.begin();
   encode_qgemm_auto(st, arena, rx, rw, rs, rb, wrap_all(by_f), M, Nfull, K, 4u, GS);
   encode_qgemm_auto(st, arena, rx, rw, rs, rb, wrap_all(by_s), M, Nsub, K, 4u, GS, Npre, Tst);
-  encode_lm_head_argmax(st, arena, rx, rw, rs, rb, M, Nsub, K, 4u, GS, arena.shared_ref(0, M * 4u), 0u, nullptr, nullptr, Npre, Tst);
+  encode_lm_head_argmax(st, arena, rx, rw, rs, rb, M, Nsub, K, 4u, GS, arena.shared_ref(0, M * 4u), 0u, nullptr, nullptr, nullptr, Npre, Tst);
   QgemmMulti4Target t4[4] = {{rw, rs, rb, wrap_all(ym0), 256u}, {rw, rs, rb, wrap_all(ym1), 128u},
                              {rw, rs, rb, wrap_all(ym2), 128u}, {rw, rs, rb, wrap_all(ym3), 256u}};
   if (!encode_qgemm_multi4(st, arena, rx, t4, M, K, 4u, GS)) return false;

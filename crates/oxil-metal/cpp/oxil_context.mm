@@ -228,6 +228,7 @@ OxilContext::OxilContext() {
     }
 
     init_residency();
+    caps_.has_direct_qgemm = caps_.has_metal4_nax && caps_.has_metal32_bfloat && probe_direct_qgemm();
     std::atexit([]() { OxilContext::instance().flush_binary_archive(true); });
   }
 }
@@ -242,7 +243,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v024r6_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v026r1_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
