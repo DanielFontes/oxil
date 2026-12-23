@@ -563,7 +563,17 @@ pub fn cmd_setup(
 
     if let Some(preset) = opt.model_preset {
         if pull {
-            models::cmd_pull(preset, None, false, false, !needs_dflash_pull)?;
+            models::cmd_pull(
+                preset,
+                models::PullOpts {
+                    dir: None,
+                    dry_run: false,
+                    no_use: false,
+                    no_dflash: !needs_dflash_pull,
+                    no_vision: false,
+                    no_audio: false,
+                },
+            )?;
         } else {
             let (_, folder) = models::resolve_pull_spec(preset)?;
             let already_local = list_qwen4_checkpoints()

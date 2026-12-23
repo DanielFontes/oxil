@@ -127,11 +127,34 @@ fn format_column_width_fits_every_checkpoint_format_badge() {
 
 #[test]
 fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
+    let (r_lite, f_lite) = resolve_pull_spec("mistral5-lite").unwrap_or_default();
+    assert_eq!(r_lite, "oxil-engine/Mistral-5-OXIL-Lite");
+    assert_eq!(f_lite, "Mistral-5-OXIL-Lite");
+    assert_eq!(
+        resolve_pull_spec("m5-lite").ok(),
+        Some((r_lite.clone(), f_lite.clone()))
+    );
+    assert!(!should_bundle_dflash(
+        &r_lite,
+        &f_lite,
+        false,
+        Some(32),
+        false
+    ));
+    assert!(should_bundle_m5_vision(&r_lite, &f_lite, false, false));
+    assert!(!should_bundle_m5_vision(&r_lite, &f_lite, true, false));
+    assert!(!should_bundle_m5_vision(&r_lite, &f_lite, false, true));
+    assert!(should_bundle_m5_audio(&r_lite, &f_lite, false, false));
+    assert!(!should_bundle_m5_audio(&r_lite, &f_lite, true, false));
+    assert!(!should_bundle_m5_audio(&r_lite, &f_lite, false, true));
+
     let (r_q25, f_q25) = resolve_pull_spec("mistral5-q2.5").unwrap_or_default();
     assert_eq!(
         r_q25,
         "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q2.5-FITQ-MTP"
     );
+    assert!(should_bundle_m5_vision(&r_q25, &f_q25, false, false));
+    assert!(should_bundle_m5_audio(&r_q25, &f_q25, false, false));
     assert!(!should_bundle_dflash(
         &r_q25,
         &f_q25,
@@ -143,11 +166,16 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
     let (r_q3, f_q3) = resolve_pull_spec("mistral5-q3").unwrap_or_default();
     assert_eq!(r_q3, "oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
     assert_eq!(f_q3, "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP");
+    assert!(should_bundle_m5_vision(&r_q3, &f_q3, false, false));
+    assert!(should_bundle_m5_audio(&r_q3, &f_q3, false, false));
     assert!(!should_bundle_dflash(&r_q3, &f_q3, false, Some(64), false));
 
     let (r_nat, f_nat) = resolve_pull_spec("mistral5-native").unwrap_or_default();
     assert_eq!(r_nat, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
     assert_eq!(f_nat, "NemoChonk-Nano-95B-A7B-Preview");
+    // Native Preview already embeds BF16 Vision, so only Audio is auto-bundled.
+    assert!(!should_bundle_m5_vision(&r_nat, &f_nat, false, false));
+    assert!(should_bundle_m5_audio(&r_nat, &f_nat, false, false));
     assert!(!should_bundle_dflash(
         &r_nat,
         &f_nat,
@@ -159,8 +187,17 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
     let (r_vis, f_vis) = resolve_pull_spec("mistral5-vision").unwrap_or_default();
     assert_eq!(r_vis, "oxil-engine/Mistral5-Vision-FP8");
     assert_eq!(f_vis, "Mistral5-Vision-FP8");
-    assert_eq!(resolve_pull_spec("m5-vision").ok(), Some((r_vis.clone(), f_vis.clone())));
+    assert_eq!(
+        resolve_pull_spec("m5-vision").ok(),
+        Some((r_vis.clone(), f_vis.clone()))
+    );
+    assert!(!should_bundle_m5_vision(&r_vis, &f_vis, false, false));
+    assert!(!should_bundle_m5_audio(&r_vis, &f_vis, false, false));
     assert!(!should_bundle_dflash(&r_vis, &f_vis, false, Some(64), false));
+
+    let (r_asr, f_asr) = resolve_pull_spec("transcribe-nano").unwrap_or_default();
+    assert!(!should_bundle_m5_vision(&r_asr, &f_asr, false, false));
+    assert!(!should_bundle_m5_audio(&r_asr, &f_asr, false, false));
 
     let (r_gl, f_gl) = resolve_pull_spec("glimmer-1.5").unwrap_or_default();
     assert_eq!(r_gl, "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit");
