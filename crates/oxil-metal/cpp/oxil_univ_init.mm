@@ -41,8 +41,7 @@ inline std::size_t align128(std::size_t n) {
 
 inline std::size_t shard_win_bytes(id<MTLDevice> dev) {
   const std::size_t dev_max = static_cast<std::size_t>(dev.maxBufferLength) & ~std::size_t(16383u);
-  const std::size_t w = std::min(kMaxWinBytes, dev_max);
-  return std::max<std::size_t>(w, 128ULL << 20);
+  return std::max<std::size_t>(std::min(kMaxWinBytes, dev_max), 128ULL << 20);
 }
 
 struct UnivAlignedSlabAlloc {
@@ -80,7 +79,7 @@ UnivShardMap map_shard(const std::string& path, id<MTLDevice> dev, bool advise_w
     ::close(fd);
     throw std::runtime_error("oxil-metal univ: invalid shard size " + path);
   }
-  sm.mmap_len = static_cast<std::size_t>(st.st_size);
+  sm.mmap_len = align_page(static_cast<std::size_t>(st.st_size));
   void* ptr = ::mmap(nullptr, sm.mmap_len, PROT_READ, MAP_PRIVATE, fd, 0);
   ::close(fd);
   if (ptr == MAP_FAILED) throw std::runtime_error("oxil-metal univ: mmap failed " + path);
@@ -259,11 +258,11 @@ void compile_univ_psos(UnivEngineImpl& eng) {
 
   const std::string attn_src = build_univ_attn_source(bf16_hw);
   eng.psos.attn_split = ctx.get_pipeline("univ_attn_split_v2" + tag, attn_src.c_str(), "univ_flash_attn_split", lv);
-  eng.psos.attn_gqa_m1 = ctx.get_pipeline("univ_attn_gqa_m1_v7" + tag, attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
+  eng.psos.attn_gqa_m1 = ctx.get_pipeline("univ_attn_gqa_m1_v8" + tag, attn_src.c_str(), "univ_flash_attn_gqa_m1", lv);
   eng.psos.attn_mma = ctx.get_pipeline("univ_attn_mma_v4" + tag, attn_src.c_str(), "univ_flash_attn_mma", lv);
   eng.psos.attn_prefill = ctx.get_pipeline("univ_attn_prefill_v4" + tag, attn_src.c_str(), "univ_flash_attn_prefill_bq64", lv);
   eng.psos.attn_prefill_bq32 = ctx.get_pipeline("univ_attn_prefill_bq32_v2" + tag, attn_src.c_str(), "univ_flash_attn_prefill_bq32", lv);
-  eng.psos.attn_reduce = ctx.get_pipeline("univ_attn_reduce_v2" + tag, attn_src.c_str(), "univ_flash_attn_reduce", lv);
+  eng.psos.attn_reduce = ctx.get_pipeline("univ_attn_reduce_v3" + tag, attn_src.c_str(), "univ_flash_attn_reduce", lv);
 
   if (eng.dflash.enabled) {
     const std::string df_src = build_univ_dflash_source(bf16_hw);
@@ -274,9 +273,9 @@ void compile_univ_psos(UnivEngineImpl& eng) {
     eng.psos.df_ctx_scatter = ctx.get_pipeline("univ_df_ctx_scatter" + tag, df_src.c_str(), "univ_df_ctx_kv_scatter", lv);
     eng.psos.df_qk_prep = ctx.get_pipeline("univ_df_qk_prep" + tag, df_src.c_str(), "univ_df_qk_prep", lv);
     eng.psos.df_ring_attn = ctx.get_pipeline("univ_df_ring_attn" + tag, df_src.c_str(), "univ_df_ring_attn", lv);
-    eng.psos.df_ring_attn_mma = ctx.get_pipeline("univ_df_ring_attn_mma_v2" + tag, df_src.c_str(), "univ_df_ring_attn_mma", lv);
+    eng.psos.df_ring_attn_mma = ctx.get_pipeline("univ_df_ring_attn_mma_v3" + tag, df_src.c_str(), "univ_df_ring_attn_mma", lv);
     if (eng.dflash.has_selector) {
-      eng.psos.df_topk16_s1 = ctx.get_pipeline("univ_df_topk16_s1" + tag, df_src.c_str(), "univ_df_topk16_s1", lv);
+      eng.psos.df_topk16_s1 = ctx.get_pipeline("univ_df_topk16_s1_v2" + tag, df_src.c_str(), "univ_df_topk16_s1", lv);
       eng.psos.df_topk16_s2 = ctx.get_pipeline("univ_df_topk16_s2" + tag, df_src.c_str(), "univ_df_topk16_s2", lv);
       eng.psos.df_pair_scores = ctx.get_pipeline("univ_df_pair_scores" + tag, df_src.c_str(), "univ_df_pair_scores", lv);
     }
@@ -762,7 +761,7 @@ bool oxil_metal_univ_selftest() {
             st.set_buffer(OxilArena::wrap(bpl, 0, bpl.length), 2);
             st.set_buffer(OxilArena::wrap(dst, 0, dst.length), 3);
             st.set_bytes(&ap, sizeof(ap), 4);
-            st.dispatch(MTLSizeMake(1, aNQ, aM), MTLSizeMake(32, 1, 1));
+            st.dispatch(MTLSizeMake(1, aNQ, aM), MTLSizeMake(128, 1, 1));
           }
           st.commit_and_wait();
         };

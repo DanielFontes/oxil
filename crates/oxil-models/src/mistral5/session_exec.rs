@@ -554,17 +554,20 @@ impl Mistral5SessionManager {
                 }
             }
 
-            // Progressive step tapering above 131K keeps single-CB latency below macOS 5s watchdog!
-            let base_step =
-                if oxil_metal::probe_caps().recommended_working_set_bytes >= (34u64 << 30) {
-                    1024
-                } else {
-                    512
-                };
+            // Progressive step tapering above 64K keeps single-CB latency below macOS 5s watchdog!
+            let ws_b = oxil_metal::probe_caps().recommended_working_set_bytes;
+            let base_step = if ws_b >= (44u64 << 30) {
+                2048
+            } else if ws_b >= (34u64 << 30) {
+                1024
+            } else {
+                512
+            };
             let max_step = match pos {
                 524_288.. => 128,
                 262_144.. => 256,
                 131_072.. => 512,
+                65_536.. => base_step.min(1024),
                 _ => base_step,
             };
             let mut end = (pos + max_step).min(total);
@@ -574,9 +577,12 @@ impl Mistral5SessionManager {
                 end = end.min(span.dst_start);
             }
             if let Some(ch) = recording_chunk.and_then(|ci| chunks.get(ci)) {
-                let seam_b = ch.start + HYPIC_M5_SEAM_TOKENS;
-                if seam_b > pos {
-                    end = end.min(seam_b);
+                // Only force a split at `seam_b` if the chunk isn't eligible for inline WY probe capture.
+                if !HYPIC_M5_SEAM_TOKENS.is_multiple_of(8) || ch.len < 16 {
+                    let seam_b = ch.start + HYPIC_M5_SEAM_TOKENS;
+                    if seam_b > pos {
+                        end = end.min(seam_b);
+                    }
                 }
                 if ch.end() > pos {
                     end = end.min(ch.end());
@@ -669,17 +675,12 @@ impl Mistral5SessionManager {
                 if ch.end() == pos && !is_multimodal {
                     let hypic_blob = if recording_chunk == Some(next_chunk_idx) {
                         recording_chunk = None;
-                        if seam_probe_bytes.is_empty() {
-                            hypic_guard.abort();
-                            Vec::new()
-                        } else {
-                            hypic_guard.active = false;
-                            let blob = eng
-                                .hypic_finish_chunk(slot.slot_id, &seam_probe_bytes)
-                                .unwrap_or_default();
-                            seam_probe_bytes.clear();
-                            blob
-                        }
+                        hypic_guard.active = false;
+                        let blob = eng
+                            .hypic_finish_chunk(slot.slot_id, &seam_probe_bytes)
+                            .unwrap_or_default();
+                        seam_probe_bytes.clear();
+                        blob
                     } else {
                         Vec::new()
                     };

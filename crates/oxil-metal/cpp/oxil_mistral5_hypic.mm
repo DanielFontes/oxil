@@ -47,7 +47,7 @@ M5HypicPsoTable& mistral5_hypic_psos() {
     return ctx.get_pipeline(key, src.c_str(), fn, 31u);
   };
   tbl.affine_init = get("m5_gdp_affine_init", "oxil_m5_gdp_affine_init");
-  tbl.affine_step = get("m5_gdp_affine_step", "oxil_m5_gdp_affine_step");
+  tbl.affine_step = get("m5_gdp_affine_step_v2", "oxil_m5_gdp_affine_step");
   tbl.affine_quant_f16 = get("m5_gdp_affine_quant_f16", "oxil_m5_gdp_affine_quant_f16");
   tbl.compose_affine = get("m5_gdp_compose_affine", "oxil_m5_gdp_compose_affine");
   ctx.flush_binary_archive();
@@ -55,9 +55,21 @@ M5HypicPsoTable& mistral5_hypic_psos() {
   return tbl;
 }
 
+inline std::uint32_t m5_hypic_probe_count(std::uint32_t n_layers) {
+  if (n_layers == 0u) return 0u;
+  if (n_layers == 32u) return 4u;
+  const std::uint32_t last = n_layers - 1u;
+  std::uint32_t cand[4] = {0u, last / 3u, (last * 2u) / 3u, last};
+  std::uint32_t cnt = 0u;
+  for (std::uint32_t i = 0u; i < 4u; ++i) {
+    if (cnt == 0u || cand[i] != cand[cnt - 1u]) cand[cnt++] = cand[i];
+  }
+  return cnt;
+}
+
 void ensure_hypic_buffers_locked(Mistral5EngineImpl& eng) {
   if (eng.hypic_a_buf && eng.hypic_b_buf && eng.hypic_a_f16_buf && eng.hypic_b_f16_buf &&
-      eng.hypic_a_scales_buf && eng.hypic_b_scales_buf) {
+      eng.hypic_a_scales_buf && eng.hypic_b_scales_buf && eng.hypic_seam_probe_buf) {
     return;
   }
   id<MTLDevice> dev = OxilContext::instance().device();
@@ -66,6 +78,7 @@ void ensure_hypic_buffers_locked(Mistral5EngineImpl& eng) {
   const std::size_t a_elems = L * H * 128u * 128u;
   const std::size_t b_elems = L * H * 64u * 128u;
   const std::size_t s_elems = L * H;
+  const std::size_t p_layers = std::max<std::size_t>(m5_hypic_probe_count(eng.num_gdp_layers), 1u);
 
   eng.hypic_a_buf = [dev newBufferWithLength:a_elems * sizeof(float)
                                      options:MTLResourceStorageModeShared];
@@ -79,8 +92,10 @@ void ensure_hypic_buffers_locked(Mistral5EngineImpl& eng) {
                                             options:MTLResourceStorageModeShared];
   eng.hypic_b_scales_buf = [dev newBufferWithLength:s_elems * sizeof(float)
                                             options:MTLResourceStorageModeShared];
+  eng.hypic_seam_probe_buf = [dev newBufferWithLength:p_layers * H * 64u * 128u * 2u
+                                              options:MTLResourceStorageModeShared];
   if (!eng.hypic_a_buf || !eng.hypic_b_buf || !eng.hypic_a_f16_buf || !eng.hypic_b_f16_buf ||
-      !eng.hypic_a_scales_buf || !eng.hypic_b_scales_buf) {
+      !eng.hypic_a_scales_buf || !eng.hypic_b_scales_buf || !eng.hypic_seam_probe_buf) {
     throw std::runtime_error("oxil-metal m5: HYPIC GDP affine buffer allocation failed");
   }
 #if OXIL_HAS_METAL32_SDK
@@ -159,6 +174,7 @@ void oxil_metal_m5_hypic_begin_chunk(std::uint64_t handle, std::uint32_t seam_sk
     s.dispatch(MTLSizeMake(12u, eng->gdp_heads, eng->num_gdp_layers), MTLSizeMake(128u, 1u, 1u));
     s.commit_and_wait();
     eng->hypic_recording = true;
+    eng->hypic_seam_probe_captured = false;
     eng->hypic_slot_id = eng->active_slot_id;
     eng->hypic_seam_skip = seam_skip_tokens;
     eng->hypic_skip_remaining = seam_skip_tokens;
@@ -169,6 +185,7 @@ void oxil_metal_m5_hypic_abort_chunk(std::uint64_t handle) {
   auto* eng = lookup_m5_engine(handle);
   std::lock_guard<std::mutex> lk(eng->mu);
   eng->hypic_recording = false;
+  eng->hypic_seam_probe_captured = false;
   eng->hypic_skip_remaining = 0u;
 }
 
@@ -216,8 +233,14 @@ rust::Vec<std::uint8_t> oxil_metal_m5_hypic_finish_chunk(
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
+    const bool use_inline_probe = seam_probe_bytes.empty() && eng->hypic_seam_probe_captured && eng->hypic_seam_probe_buf;
+    const std::size_t probe_len = use_inline_probe
+        ? (std::size_t(m5_hypic_probe_count(eng->num_gdp_layers)) * eng->gdp_heads * 64u * 128u * 2u)
+        : seam_probe_bytes.size();
     eng->hypic_recording = false;
+    eng->hypic_seam_probe_captured = false;
     eng->hypic_skip_remaining = 0u;
+    if (probe_len == 0u) return {};
     ensure_hypic_buffers_locked(*eng);
     const auto& sl = eng->require_slot(slot_id);
     const auto& hpsos = mistral5_hypic_psos();
@@ -255,13 +278,13 @@ rust::Vec<std::uint8_t> oxil_metal_m5_hypic_finish_chunk(
     rust::Vec<std::uint8_t> out;
     out.reserve(
         32u + lh_cnt * 8u + std::size_t(nonzero_a) * a_head_bytes + b_total_bytes +
-        conv_total + hidden_bytes + seam_probe_bytes.size());
+        conv_total + hidden_bytes + probe_len);
     const char magic[4] = {'M', '5', 'H', '1'};
     append_bytes(out, magic, 4u);
     append_u32_le(out, eng->hypic_seam_skip);
     append_u32_le(out, eng->num_gdp_layers);
     append_u32_le(out, eng->gdp_heads);
-    append_u32_le(out, static_cast<std::uint32_t>(seam_probe_bytes.size()));
+    append_u32_le(out, static_cast<std::uint32_t>(probe_len));
     append_u32_le(out, static_cast<std::uint32_t>(conv_total));
     append_u32_le(out, static_cast<std::uint32_t>(hidden_bytes));
     append_u32_le(out, nonzero_a);
@@ -279,7 +302,9 @@ rust::Vec<std::uint8_t> oxil_metal_m5_hypic_finish_chunk(
       append_bytes(out, g.conv_state.contents, g.conv_state.length);
     }
     append_bytes(out, sl.saved_hidden_buf.contents, hidden_bytes);
-    if (!seam_probe_bytes.empty()) {
+    if (use_inline_probe) {
+      append_bytes(out, eng->hypic_seam_probe_buf.contents, probe_len);
+    } else if (!seam_probe_bytes.empty()) {
       append_bytes(out, seam_probe_bytes.data(), seam_probe_bytes.size());
     }
     return out;
@@ -412,6 +437,7 @@ float oxil_metal_m5_verify_hypic_gdp() {
     id<MTLBuffer> b_buf = [dev newBufferWithLength:T * H * HH * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> s_exact = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> s_hypic = [dev newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> probe32 = [dev newBufferWithLength:H * 64u * 128u * 2u options:MTLResourceStorageModeShared];
     id<MTLBuffer> out_bf16 = [dev newBufferWithLength:T * H * 64u * 2u options:MTLResourceStorageModeShared];
     id<MTLBuffer> a_f32 = [dev newBufferWithLength:H * 128u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_f32 = [dev newBufferWithLength:H * 64u * 128u * sizeof(float) options:MTLResourceStorageModeShared];
@@ -469,8 +495,8 @@ float oxil_metal_m5_verify_hypic_gdp() {
         NSError* err = nil;
         rset = [dev newResidencySetWithDescriptor:desc error:&err];
         if (rset) {
-          for (id<MTLBuffer> buf : {q_buf, k_buf, v_buf, g_buf, b_buf, s_exact, s_hypic, out_bf16,
-                                    a_f32, b_f32, a_f16, b_f16, a_sc, b_sc}) {
+          for (id<MTLBuffer> buf : {q_buf, k_buf, v_buf, g_buf, b_buf, s_exact, s_hypic, probe32,
+                                    out_bf16, a_f32, b_f32, a_f16, b_f16, a_sc, b_sc}) {
             [rset addAllocation:buf];
           }
           stream.add_internal_residency(rset);
@@ -481,8 +507,8 @@ float oxil_metal_m5_verify_hypic_gdp() {
     }
 #endif
 
-    // 1. Exact sequential GDP H=3 over all T=128 tokens into s_exact.
-    const M5GdpTestParamsHost gtp{T, H, 128u, 64u, HH, 1u, 0u, 0.0f, 1e-5f, 0u, 0u, 0u};
+    // 1. Exact sequential GDP H=3 over all T=128 tokens into s_exact + inline BF16 seam probe at t=32.
+    const M5GdpTestParamsHost gtp{T, H, 128u, 64u, HH, 1u, 0u, 0.0f, 1e-5f, 0u, 32u, 0u};
     stream.set_pipeline(psos.gdp_recur_h3);
     stream.set_buffer(mk_buf(q_buf), 0u);
     stream.set_buffer(mk_buf(k_buf), 1u);
@@ -491,7 +517,7 @@ float oxil_metal_m5_verify_hypic_gdp() {
     stream.set_buffer(mk_buf(b_buf), 4u);
     stream.set_buffer(mk_buf(s_exact), 5u);
     stream.set_buffer(mk_buf(out_bf16), 6u);
-    stream.set_buffer(mk_buf(s_exact), 7u);
+    stream.set_buffer(mk_buf(probe32), 7u);
     stream.set_bytes(&gtp, sizeof(gtp), 8u);
     stream.dispatch(MTLSizeMake(4u, H, 1u), MTLSizeMake(128u, 1u, 1u));
     stream.barrier();
@@ -509,8 +535,23 @@ float oxil_metal_m5_verify_hypic_gdp() {
     stream.set_buffer(mk_buf(s_hypic), 7u);
     stream.set_bytes(&gtp32, sizeof(gtp32), 8u);
     stream.dispatch(MTLSizeMake(4u, H, 1u), MTLSizeMake(128u, 1u, 1u));
-    stream.barrier();
+    stream.commit_and_wait();
 
+    // Verify inline probe32 BF16 snapshot matches s_hypic at t=32 bit-for-bit!
+    const auto* p32 = static_cast<const std::uint16_t*>(probe32.contents);
+    for (std::size_t i = 0u; i < H * 64u * 128u; ++i) {
+      const std::uint16_t exp_bf = f32_to_bf16_round(sh[i]);
+      if (p32[i] != exp_bf) {
+        throw std::runtime_error("oxil-metal m5 inline probe_at_t mismatch at idx=" + std::to_string(i));
+      }
+    }
+
+    stream.begin();
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) {
+      if (rset) stream.use_residency_set(rset);
+    }
+#endif
     const M5HypicAffineParamsHost hp_init{T, 32u, H, HH, 1u, 0u, 0u, 0u};
     stream.set_pipeline(hpsos.affine_init);
     stream.set_buffer(mk_buf(a_f32), 0u);

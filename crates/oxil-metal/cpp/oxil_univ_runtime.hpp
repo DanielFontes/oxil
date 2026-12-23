@@ -221,6 +221,11 @@ struct UnivEngineImpl {
   std::unique_ptr<OxilArena> arena;
   OxilBatchResidency res_cache;
   bool prefer_metal4 = false;
+  inline std::uint32_t layer_kv_mode(const UnivGpuLayer& ly) const {
+    const bool swa_bf16 = (kv_mode == 0u) ||
+        (OxilContext::instance().caps().recommended_working_set_bytes >= (26ULL << 30));
+    return (ly.is_sliding && swa_bf16) ? 0u : kv_mode;
+  }
 
   // Dynamic Split-K scratch buffers (grown on demand; 256B-aligned per row for batching):
   id<MTLBuffer> attn_partial_out = nil;
@@ -262,7 +267,8 @@ struct UnivEngineImpl {
       bool only_last_head,
       bool return_logits,
       float* out_logits,
-      std::uint32_t* out_argmax);
+      std::uint32_t* out_argmax,
+      bool inline_scatter_taps = false);
   void run_batch_forward(
       UnivSessionSlot* const* bslots,
       const std::uint32_t* tokens,

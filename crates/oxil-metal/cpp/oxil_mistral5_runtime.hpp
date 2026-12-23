@@ -246,6 +246,10 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> q4_gemm_m32_nax = nil;
   id<MTLComputePipelineState> q4_gemm_m16_nax = nil;
   id<MTLComputePipelineState> q4_gemm_m8_nax = nil;
+  id<MTLComputePipelineState> bf16_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> fp8_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> q8_gemm_tn128_nax = nil;
+  id<MTLComputePipelineState> q4_gemm_tn128_nax = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
@@ -350,7 +354,9 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> hypic_b_f16_buf = nil;
   id<MTLBuffer> hypic_a_scales_buf = nil;
   id<MTLBuffer> hypic_b_scales_buf = nil;
+  id<MTLBuffer> hypic_seam_probe_buf = nil;
   bool hypic_recording = false;
+  bool hypic_seam_probe_captured = false;
   std::uint32_t hypic_slot_id = 0;
   std::uint32_t hypic_seam_skip = 0;
   std::uint32_t hypic_skip_remaining = 0;
@@ -535,6 +541,17 @@ void m5_encode_gdp_and_fitq_moe_concurrent(
     const M5GdpLayerState& st,
     const M5ScratchLayout& L,
     std::uint32_t T,
+    bool save_snaps);
+
+void m5_encode_gdp_and_moe_batch_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    M5SessionSlot* const* bslots,
+    const M5ScratchLayout& L_sc,
+    std::uint32_t B,
+    std::uint32_t L,
     bool save_snaps);
 
 M5GpuLinear m5_resolve_linear(

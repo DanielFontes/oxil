@@ -51,8 +51,9 @@ inline std::uint32_t next_full_kv_cap(std::uint32_t req) {
 void UnivEngineImpl::ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t needed_pos) {
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t n_blks = head_dim >> 5u;
-  const std::size_t kv_head_bytes =
-      (kv_mode == 0u) ? (std::size_t(head_dim) * 2u) : ((head_dim >> 1u) + n_blks * 2u);
+  const std::size_t bf16_head_bytes = std::size_t(head_dim) * 2u;
+  const std::size_t full_head_bytes =
+      (kv_mode == 0u) ? bf16_head_bytes : ((head_dim >> 1u) + n_blks * 2u);
   bool any_grow = false;
   for (std::uint32_t li = 0u; li < num_layers; ++li) {
     const auto& kv = sl.kv_caches[li];
@@ -69,6 +70,9 @@ void UnivEngineImpl::ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t 
     const auto& ly = layers[li];
     const std::uint32_t req = ly.is_sliding ? (ly.sliding_window + sliding_slack) : needed_pos;
     if (kv.cap >= req && kv.k_buf != nil) continue;
+    // Keep sliding-window layers in lossless BF16 on >=36 GB Macs (eliminates 75% TQ4 ALU on Glimmer!),
+    // while keeping TQ4 on <=32 GB Macs to preserve tight KV RAM headroom.
+    const std::size_t kv_head_bytes = (layer_kv_mode(ly) == 0u) ? bf16_head_bytes : full_head_bytes;
     std::uint32_t new_cap = 0u;
     if (ly.is_sliding) {
       new_cap = 1024u;
@@ -408,6 +412,96 @@ bool oxil_metal_univ_slot_clone_prefix(
       eng.dflash.last_tap_tokens = 0u;
     }
     return true;
+  }
+}
+
+// Attention kernel mode: 0 = scalar split, 1 = vectorized GQA M=1, 2 = BQ=16 MMA, 3 = BQ=64/32 prefill MMA.
+std::uint32_t univ_choose_attn_splits(
+    std::uint32_t m, std::uint32_t n_q, std::uint32_t n_kv, std::uint32_t span, std::uint32_t mode) {
+  const auto& caps = OxilContext::instance().caps();
+  const std::uint32_t gpu_cores = std::max<std::uint32_t>(caps.gpu_cores, 8u);
+  const std::uint32_t gqa = std::max(1u, n_q / std::max(1u, n_kv));
+  if (mode == 0u) {
+    if (span <= 512u) return 1u;
+    const std::uint32_t target = std::clamp(gpu_cores * 4u, 32u, 320u);
+    const std::uint32_t base = std::max(1u, m * n_q);
+    if (base >= target) return 1u;
+    const std::uint32_t need = (target + base - 1u) / base;
+    const std::uint32_t cap_sp = (m > 16u) ? 4u : 32u;
+    return std::clamp(need, 1u, std::min<std::uint32_t>(cap_sp, std::max(1u, span / 256u)));
+  }
+  if (mode == 3u) {
+    const std::uint32_t bq = 64u;
+    const std::uint32_t base_tgs = ((m * gqa + bq - 1u) / bq) * n_kv;
+    const std::uint32_t target = std::clamp(gpu_cores * 2u, 16u, 160u);
+    if (base_tgs >= target || span <= 512u) return 1u;
+    const std::uint32_t need = (target + base_tgs - 1u) / base_tgs;
+    const std::uint32_t cap_sp = (span <= 4096u) ? 2u : 4u;
+    return std::clamp(need, 1u, std::min(cap_sp, std::max(1u, span / 512u)));
+  }
+  const std::uint32_t base_tgs = (mode == 2u)
+      ? (((m * gqa + 15u) / 16u) * n_kv)
+      : (m * ((gqa + 3u) / 4u) * n_kv);
+  const std::uint32_t min_keys = (mode == 2u) ? 512u : 256u;
+  if (span <= min_keys) return 1u;
+  // Wave-quantization-aware Split-K: avoid post-64K tail-wave cliffs across M1-M6.
+  if (mode == 1u && m == 1u) {
+    const std::uint32_t one_wave_keys =
+        (span * std::max(1u, base_tgs) + gpu_cores - 1u) / gpu_cores;
+    if (caps.apple_family < 10u) {
+      if (one_wave_keys > 4096u) {
+        const std::uint32_t want = (gpu_cores * 8u + base_tgs - 1u) / base_tgs;
+        return std::clamp(want, 1u, std::min<std::uint32_t>(64u, std::max(1u, span / 512u)));
+      }
+    } else if (gpu_cores >= 40u && span > 16384u) {
+      return std::clamp(span / 512u, 1u, 64u);
+    }
+  }
+  const std::uint32_t target = std::clamp(gpu_cores * 4u, 32u, 320u);
+  if (base_tgs >= target) return 1u;
+  const std::uint32_t need = (target + base_tgs - 1u) / base_tgs;
+  const std::uint32_t max_sp = (mode == 2u) ? 16u : 64u;
+  return std::clamp(need, 1u, std::min(max_sp, std::max(1u, span / min_keys)));
+}
+
+void warmup_univ_engine(UnivEngineImpl& eng) {
+  @autoreleasepool {
+    if (eng.num_layers == 0u) return;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> warmed;
+    auto maybe_warm = [&](const UnivGpuLinear& lin) {
+      if (!lin.present) return;
+      const auto key = std::make_pair(lin.bits, lin.gs);
+      if (std::find(warmed.begin(), warmed.end(), key) == warmed.end()) {
+        warmed.push_back(key);
+        warmup_qgemm_psos(lin.bits, lin.gs);
+      }
+    };
+    for (const auto& ly : eng.layers) {
+      maybe_warm(ly.q_proj); maybe_warm(ly.k_proj); maybe_warm(ly.v_proj); maybe_warm(ly.o_proj);
+      maybe_warm(ly.attn_gate_proj);
+      maybe_warm(ly.gate_proj); maybe_warm(ly.up_proj); maybe_warm(ly.down_proj);
+    }
+    maybe_warm(eng.lm_head);
+    if (eng.dflash.enabled) {
+      maybe_warm(eng.dflash.fc);
+      for (const auto& dly : eng.dflash.layers) {
+        maybe_warm(dly.q_proj); maybe_warm(dly.k_proj); maybe_warm(dly.v_proj); maybe_warm(dly.o_proj);
+        maybe_warm(dly.gate_proj); maybe_warm(dly.up_proj); maybe_warm(dly.down_proj);
+      }
+    }
+    OxilContext::instance().flush_binary_archive();
+
+    std::uint32_t tok4[4] = {0u, 0u, 0u, 0u};
+    std::uint32_t out0 = 0u;
+    eng.run_target_forward(tok4, 4u, eng.dflash.enabled, true, false, nullptr, &out0);
+    eng.run_target_forward(tok4, 1u, eng.dflash.enabled, true, false, nullptr, &out0);
+    if (eng.dflash.enabled) {
+      eng.scatter_dflash_taps(1u, 0);
+      std::uint32_t dummy_draft[16] = {};
+      const std::uint32_t b = std::min(eng.dflash.block_size, 8u);
+      eng.run_dflash_draft(0u, std::max(2u, b), dummy_draft);
+    }
+    eng.reset_slot_locked(eng.active_slot(), false);
   }
 }
 

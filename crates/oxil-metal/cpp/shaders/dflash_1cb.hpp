@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dflash_1cb_ops.hpp"
+#include "dflash_1cb_ring_q4.hpp"
 
 #include <string>
 
@@ -663,6 +664,7 @@ kernel void oxil_dflash_pair_scores(
   if (lane == 0u) out[idx] = acc;
 }
 )";
+  hdr += build_dflash_1cb_ring_q4_source();
   return hdr;
 }
 

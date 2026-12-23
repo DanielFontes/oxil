@@ -71,8 +71,8 @@ M5StepOut m5_forward_core(
       throw std::runtime_error("oxil-metal m5: mm_embeds_bf16 count mismatch vs img_token_id count");
     }
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
-    if (T == 0u || T > 1024u) {
-      throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=1024");
+    if (T == 0u || T > 2048u) {
+      throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=2048");
     }
     if (save_spec_snapshots && T > 4u) {
       throw std::runtime_error("oxil-metal m5: save_spec_snapshots requires T <= 4");
@@ -493,6 +493,10 @@ M5StepOut m5_forward_core(
       slot.last_spec_len = 0u;
       slot.mtp_step0_synced = false;
       if (eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id) {
+        if (eng->hypic_skip_remaining > 0u && T >= eng->hypic_skip_remaining &&
+            T >= 16u && eng->gdp_hh <= 3u) {
+          eng->hypic_seam_probe_captured = true;
+        }
         eng->hypic_skip_remaining =
             (eng->hypic_skip_remaining > T) ? (eng->hypic_skip_remaining - T) : 0u;
       }

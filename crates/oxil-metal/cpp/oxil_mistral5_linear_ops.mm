@@ -107,10 +107,14 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
     tbl.q4_gemm_m32_nax = get40("m5_q4_gemm_m32_nax_v3", "oxil_m5_q4_gemm_m32_nax");
     tbl.q4_gemm_m16_nax = get40("m5_q4_gemm_m16_nax_v3", "oxil_m5_q4_gemm_m16_nax");
     tbl.q4_gemm_m8_nax = get40("m5_q4_gemm_m8_nax_v3", "oxil_m5_q4_gemm_m8_nax");
-    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax_v3", "oxil_m5_moe_w1_mxfp4_grp_nax");
-    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax_v3", "oxil_m5_moe_w2_mxfp4_grp_nax");
-    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax_v3", "oxil_m5_moe_w1_q3_grp_nax");
-    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax_v3", "oxil_m5_moe_w2_q3_grp_nax");
+    tbl.bf16_gemm_tn128_nax = get40("m5_bf16_gemm_tn128_nax_v1", "oxil_m5_bf16_gemm_tn128_nax");
+    tbl.fp8_gemm_tn128_nax = get40("m5_fp8_gemm_tn128_nax_v1", "oxil_m5_fp8_gemm_tn128_nax");
+    tbl.q8_gemm_tn128_nax = get40("m5_q8_gemm_tn128_nax_v1", "oxil_m5_q8_gemm_tn128_nax");
+    tbl.q4_gemm_tn128_nax = get40("m5_q4_gemm_tn128_nax_v1", "oxil_m5_q4_gemm_tn128_nax");
+    tbl.moe_w1_mxfp4_grp_nax = get40("m5_moe_w1_mxfp4_grp_nax_v4", "oxil_m5_moe_w1_mxfp4_grp_nax");
+    tbl.moe_w2_mxfp4_grp_nax = get40("m5_moe_w2_mxfp4_grp_nax_v4", "oxil_m5_moe_w2_mxfp4_grp_nax");
+    tbl.moe_w1_q3_grp_nax = get40("m5_moe_w1_q3_grp_nax_v4", "oxil_m5_moe_w1_q3_grp_nax");
+    tbl.moe_w2_q3_grp_nax = get40("m5_moe_w2_q3_grp_nax_v4", "oxil_m5_moe_w2_q3_grp_nax");
   }
 }
 
@@ -251,6 +255,19 @@ void m5_encode_linear(
       T >= 5u && (lin.in_dim % 64u) == 0u && psos.bf16_gemm_nax != nil &&
       (lin.format != 0u || (lin.w_off % 16u) == 0u);
   if (use_nax) {
+    if (T >= 32u && lin.out_dim >= 1024u && (lin.out_dim % 128u) == 0u &&
+        psos.bf16_gemm_tn128_nax != nil) {
+      id<MTLComputePipelineState> pso = nil;
+      if (lin.format == 0u) pso = psos.bf16_gemm_tn128_nax;
+      else if (lin.format == 1u) pso = psos.fp8_gemm_tn128_nax;
+      else if (lin.format == 2u) pso = psos.q8_gemm_tn128_nax;
+      else pso = psos.q4_gemm_tn128_nax;
+      bind_linear(pso);
+      s.dispatch(
+          MTLSizeMake((lin.out_dim + 127u) / 128u, (T + 63u) / 64u, 1u),
+          MTLSizeMake(256u, 1u, 1u));
+      return;
+    }
     const std::uint32_t tm = (T <= 8u) ? 8u : ((T <= 16u) ? 16u : ((T <= 32u) ? 32u : 64u));
     auto pick = [&](id<MTLComputePipelineState> p8, id<MTLComputePipelineState> p16,
                     id<MTLComputePipelineState> p32, id<MTLComputePipelineState> p64) {

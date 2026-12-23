@@ -22,18 +22,9 @@ inline BufRef mk_buf(id<MTLBuffer> b, std::size_t off = 0u) {
 }
 
 struct M5FitqExpertPtrsHost {
-  std::uint64_t w1_words;
-  std::uint64_t w1_rscale;
-  std::uint64_t w1_isign;
-  std::uint64_t w1_osign;
-  std::uint64_t w2_words;
-  std::uint64_t w2_rscale;
-  std::uint64_t w2_isign;
-  std::uint64_t w2_osign;
-  std::uint32_t w1_code;
-  std::uint32_t w1_rot_in;
-  std::uint32_t w2_code;
-  std::uint32_t w2_rot_in;
+  std::uint64_t w1_words, w1_rscale, w1_isign, w1_osign;
+  std::uint64_t w2_words, w2_rscale, w2_isign, w2_osign;
+  std::uint32_t w1_code, w1_rot_in, w2_code, w2_rot_in;
 };
 
 struct M5MoeDedupParamsHost {
@@ -121,23 +112,30 @@ const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
     const std::string ctag = is_mixed ? "mix" : ("c" + std::to_string(code));
     if (m == 4) {
       const std::string src = build_mistral5_fitq_nax_source(is_mixed, code);
-      const std::string tag = ctag + "_nax_v4";
+      const std::string tag = ctag + "_nax_v5";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_nax", 40u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_nax", 40u);
     } else if (m == 1) {
       const std::string src = build_mistral5_fitq_mma_source(is_mixed, code);
-      const std::string tag = ctag + "_mma_v7";
+      const std::string tag = ctag + "_mma_v8";
       p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w1_mma", 31u);
       p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag).c_str(), src.c_str(), "oxil_m5_fitq_moe_w2_mma", 31u);
     } else if (m == 0 || m == 2) {
-      // Apple7/8 (M1/M2) static register file spills at ch=4 (20 accumulators); keep ch=2 (zero spill!),
-      // while Apple9/10+ (M3/M4/M5 dynamic register file) keeps ch=4 for 4-slot weight reuse.
-      const int ch = (m == 2) ? (ctx.caps().has_metal32_bfloat ? 4 : 2) : 1;
-      const std::string s1 = build_mistral5_fitq_moe_exec_source(is_mixed, code, ch, 1);
-      const std::string s2 = build_mistral5_fitq_moe_exec_source(is_mixed, code, ch, 0);
-      const std::string tag = ctag + "_d" + std::to_string(ch) + "_v11";
-      p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag + "_hw1").c_str(), s1.c_str(), "oxil_m5_fitq_moe_w1", 31u);
-      p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag + "_hw0").c_str(), s2.c_str(), "oxil_m5_fitq_moe_w2", 31u);
+      // Try ch=4 on ALL chips (half4 dual-issue dots cut reg pressure ~18 regs -> 2x less weight DRAM
+      // on L=4 MTP verify!), falling back to ch=2 only if Apple7/8 compiler reports <512 maxTG.
+      int ch = (m == 2) ? 4 : 1;
+      auto build_d = [&](int c_try) {
+        const std::string s1 = build_mistral5_fitq_moe_exec_source(is_mixed, code, c_try, 1);
+        const std::string s2 = build_mistral5_fitq_moe_exec_source(is_mixed, code, c_try, 0);
+        const std::string tag = ctag + "_d" + std::to_string(c_try) + "_v13";
+        p1 = ctx.get_pipeline(("m5_fitq_w1_" + tag + "_hw1").c_str(), s1.c_str(), "oxil_m5_fitq_moe_w1", 31u);
+        p2 = ctx.get_pipeline(("m5_fitq_w2_" + tag + "_hw0").c_str(), s2.c_str(), "oxil_m5_fitq_moe_w2", 31u);
+      };
+      build_d(ch);
+      if (ch == 4 && !ctx.caps().has_metal32_bfloat &&
+          (p1.maxTotalThreadsPerThreadgroup < 512u || p2.maxTotalThreadsPerThreadgroup < 512u)) {
+        build_d(2);
+      }
     } else {
       const std::string src = build_mistral5_fitq_moe_exec_source(is_mixed, code, 4, -1);
       const std::string tag = ctag + "_d4_gen_v9";

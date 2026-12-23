@@ -55,7 +55,7 @@ id<MTLComputePipelineState> get_df_pso(const char* fn_name) {
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16 ? 32u : 31u;
-  const std::string key = std::string("df2_") + fn_name + (bf16 ? "_a10" : "_a8");
+  const std::string key = std::string("df3_") + fn_name + (bf16 ? "_a10" : "_a8");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_dflash_1cb_source(bf16);
@@ -578,7 +578,8 @@ DFlashStepOut oxil_metal_dflash_step(
             NQ,
             attn_scale,
             ring_is_f16 ? 1u : 0u};
-        stream.set_pipeline(get_df_pso("oxil_dflash_ring_attn_p1"));
+        const bool use_q4_ring = (B >= 4u);
+        stream.set_pipeline(get_df_pso(use_q4_ring ? "oxil_dflash_ring_attn_q4_p1" : "oxil_dflash_ring_attn_p1"));
         stream.set_buffer(q_rot, 0);
         stream.set_buffer(rk, 1);
         stream.set_buffer(rv, 2);
@@ -589,7 +590,12 @@ DFlashStepOut oxil_metal_dflash_step(
         stream.set_buffer(part_m, 7);
         stream.set_buffer(part_l, 8);
         stream.set_bytes(&ap, sizeof(ap), 9);
-        stream.dispatch(MTLSizeMake(1, NKV, B * static_cast<std::uint32_t>(splits)), MTLSizeMake(64, 1, 1));
+        if (use_q4_ring) {
+          const std::uint32_t q_tiles = (B + 3u) / 4u;
+          stream.dispatch(MTLSizeMake(1, NKV, q_tiles * static_cast<std::uint32_t>(splits)), MTLSizeMake(256, 1, 1));
+        } else {
+          stream.dispatch(MTLSizeMake(1, NKV, B * static_cast<std::uint32_t>(splits)), MTLSizeMake(64, 1, 1));
+        }
         stream.barrier();
         if (splits > 1) {
           stream.set_pipeline(get_df_pso("oxil_dflash_ring_attn_p2"));

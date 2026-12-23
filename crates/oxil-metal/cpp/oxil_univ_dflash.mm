@@ -323,10 +323,24 @@ void encode_dflash_draft_body(
       mlp_in = x_conv;
     }
 
-    encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
-    encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
-    eng.stream->barrier();
-    {
+    bool df_fused_mlp = (ly.gate_proj.bits > 0u && ly.gate_proj.bits == ly.up_proj.bits &&
+        ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16) &&
+        encode_qgemm_swiglu_auto(
+            *eng.stream, *eng.arena, mlp_in,
+            ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
+            ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
+            mlp_gate, B, I, H, ly.gate_proj.bits, ly.gate_proj.gs,
+            ly.gate_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr);
+    if (df_fused_mlp) {
+      eng.stream->barrier();
+      if (fuse_prescale) {
+        encode_prescale_x(*eng.stream, mlp_gate, x_mma, x_unscale, B, I, false);
+        eng.stream->barrier();
+      }
+    } else {
+      encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
+      encode_univ_linear(*eng.stream, *eng.arena, mlp_in, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);
+      eng.stream->barrier();
       DfElemParamsHost ep{B, I, 1u, fuse_prescale ? 1u : 0u};
       eng.stream->set_pipeline(eng.psos.gated_elem);
       eng.stream->set_buffer(mlp_gate, 0);

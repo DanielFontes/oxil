@@ -11,6 +11,9 @@ namespace oxil::metal {
 // `head_dim = 128`, `sliding_window = 2048`), reusing `dflash_1cb_ops.hpp` directly!
 inline std::string build_univ_dflash_source(bool use_bf16_hw) {
   std::string src = "#include <metal_simdgroup_matrix>\n" + build_univ_common_header(use_bf16_hw);
+  src += use_bf16_hw
+      ? "using OxilAttnMmaT = bfloat;\nusing OxilAttnSgm = simdgroup_bfloat8x8;\n"
+      : "using OxilAttnMmaT = half;\nusing OxilAttnSgm = simdgroup_half8x8;\n";
   src += build_dflash_1cb_ops_source();
   src += R"(
 struct UnivDfCtxScatterParams {
@@ -261,9 +264,9 @@ kernel void univ_df_ring_attn_mma(
   const uint q_tile_base = q_tile * 16u;
   if (q_tile_base >= total_q) return;
 
-  alignas(16) threadgroup half KV_s[32 * KV_STRIDE];
+  alignas(16) threadgroup OxilAttnMmaT KV_s[32 * KV_STRIDE];
   alignas(16) threadgroup float S_s[4 * S_SG];
-  alignas(16) threadgroup half P_s[16 * 32];
+  alignas(16) threadgroup OxilAttnMmaT P_s[16 * 32];
   alignas(16) threadgroup float diag_m[2 * 64];
   threadgroup atomic_uint need_rescale_s[2];
 
@@ -272,6 +275,7 @@ kernel void univ_df_ring_attn_mma(
   const uint sg_d = sg & 1u;
   diag_m[tid] = 0.0f;
 
+  const float q_scale = p.attn_scale * 1.4426950408889634f;
   float q_unscale[4], m_i[4], l_i[4];
   bool q_ok_r[4];
   for (uint rr = 0u; rr < 4u; ++rr) {
@@ -284,24 +288,31 @@ kernel void univ_df_ring_attn_mma(
       const uint tok = q_idx / gqa;
       const uint qh = kvh * gqa + (q_idx % gqa);
       const device OxilBfT* qp = q_buf + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * 128u;
+#if OXIL_USE_BF16_HW
+      q_unscale[rr] = 1.0f;
+      for (uint b = 0u; b < 4u; ++b) {
+        KV_s[local_q * KV_STRIDE + b * 32u + lane] = bfloat(bf_ld(qp[b * 32u + lane]) * q_scale);
+      }
+#else
       float qv[4];
       float qmx = 0.0f;
       for (uint b = 0u; b < 4u; ++b) {
-        qv[b] = bf_ld(qp[b * 32u + lane]) * p.attn_scale;
+        qv[b] = bf_ld(qp[b * 32u + lane]) * q_scale;
         qmx = metal::max(qmx, metal::abs(qv[b]));
       }
       qmx = simd_max(qmx);
       const float qs = (qmx > 16.0f) ? (16.0f / qmx) : 1.0f;
       q_unscale[rr] = (qmx > 16.0f) ? (qmx / 16.0f) : 1.0f;
       for (uint b = 0u; b < 4u; ++b) KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(qv[b] * qs);
+#endif
     } else {
       q_unscale[rr] = 1.0f;
-      for (uint b = 0u; b < 4u; ++b) KV_s[local_q * KV_STRIDE + b * 32u + lane] = half(0.0h);
+      for (uint b = 0u; b < 4u; ++b) KV_s[local_q * KV_STRIDE + b * 32u + lane] = OxilAttnMmaT(0.0f);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  simdgroup_half8x8 q_mat_t[8];
+  OxilAttnSgm q_mat_t[8];
   simdgroup_float8x8 o_acc[8];
   for (uint c = 0u; c < 8u; ++c) {
     simdgroup_load(q_mat_t[c], KV_s + (sg_q * 8u) * KV_STRIDE + sg_d * 64u + c * 8u,
@@ -323,6 +334,25 @@ kernel void univ_df_ring_attn_mma(
   const uint s_pair0 = (sg_q_r * 2u) * S_SG;
   const uint s_pair1 = s_pair0 + S_SG;
 
+#if OXIL_USE_BF16_HW
+#define OXIL_DF_LOAD_KV(RING_BUF, BLK_BUF) \
+  for (uint pass = 0u; pass < 2u; ++pass) { \
+    const uint kr = pass * 16u + kr0; \
+    for (uint dh = 0u; dh < 2u; ++dh) { \
+      threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(KV_s + kr * KV_STRIDE + dh * 64u + kc8); \
+      if (kr < k_cnt) { \
+        const uint kidx = kb + kr; \
+        const device OxilBfT* src = (kidx < p.ctx_len) \
+            ? ((RING_BUF) + size_t(pow2_ring ? ((start_ring + kidx) & ring_mask) : ((start_ring + kidx) % p.max_ctx)) * 128u) \
+            : ((BLK_BUF) + (size_t(kidx - p.ctx_len) * size_t(p.n_kv) + size_t(kvh)) * 128u); \
+        const device bfloat4* sp = reinterpret_cast<const device bfloat4*>(src) + ((dh * 64u + kc8) >> 2u); \
+        dst[0] = sp[0]; dst[1] = sp[1]; \
+      } else { \
+        dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf); \
+      } \
+    } \
+  }
+#else
 #define OXIL_DF_LOAD_KV(RING_BUF, BLK_BUF) \
   for (uint pass = 0u; pass < 2u; ++pass) { \
     const uint kr = pass * 16u + kr0; \
@@ -347,6 +377,7 @@ kernel void univ_df_ring_attn_mma(
       } \
     } \
   }
+#endif
 
   for (uint kb = 0u; kb < total_k; kb += 32u) {
     const uint k_cnt = metal::min(32u, total_k - kb);
@@ -360,7 +391,7 @@ kernel void univ_df_ring_attn_mma(
     simdgroup_float8x8 s3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint c = 0u; c < 8u; ++c) {
       const uint d_off = sg_d * 64u + c * 8u;
-      simdgroup_half8x8 k0, k1, k2, k3;
+      OxilAttnSgm k0, k1, k2, k3;
       simdgroup_load(k0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(k2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -387,14 +418,19 @@ kernel void univ_df_ring_attn_mma(
       const float rmax = simd_max(sv);
       const float new_m = metal::max(m_i[rr], rmax);
       const float alp = (m_i[rr] <= -1e29f || new_m <= -1e29f) ? 0.0f
-          : ((new_m > m_i[rr]) ? metal::precise::exp(m_i[rr] - new_m) : 1.0f);
-      const float pv = (valid && new_m > -1e29f) ? metal::precise::exp(sv - new_m) : 0.0f;
+          : ((new_m > m_i[rr]) ? metal::fast::exp2(m_i[rr] - new_m) : 1.0f);
+      const float pv = (valid && new_m > -1e29f) ? metal::fast::exp2(sv - new_m) : 0.0f;
+#if OXIL_USE_BF16_HW
+      const float rsum = simd_sum(pv);
+      P_s[local_q * 32u + lane] = bfloat(pv);
+#else
       const half ph = half(pv * 1024.0f);
       const float rsum = simd_sum(float(ph));
+      P_s[local_q * 32u + lane] = ph;
+#endif
       const bool had_prev = (l_i[rr] > 0.0f);
       l_i[rr] = l_i[rr] * alp + rsum;
       m_i[rr] = new_m;
-      P_s[local_q * 32u + lane] = ph;
       if (lane == 0u) {
         diag_m[sg_q_r * 64u + r_loc * 8u + r_loc] = alp;
         if (had_prev && alp != 1.0f) {
@@ -414,14 +450,14 @@ kernel void univ_df_ring_attn_mma(
         o_acc[c] = scaled;
       }
     }
-    simdgroup_half8x8 pm0, pm1, pm2, pm3;
+    OxilAttnSgm pm0, pm1, pm2, pm3;
     simdgroup_load(pm0, P_s + (sg_q * 8u) * 32u +  0u, 32u);
     simdgroup_load(pm1, P_s + (sg_q * 8u) * 32u +  8u, 32u);
     simdgroup_load(pm2, P_s + (sg_q * 8u) * 32u + 16u, 32u);
     simdgroup_load(pm3, P_s + (sg_q * 8u) * 32u + 24u, 32u);
     for (uint c = 0u; c < 8u; ++c) {
       const uint d_off = sg_d * 64u + c * 8u;
-      simdgroup_half8x8 v0, v1, v2, v3;
+      OxilAttnSgm v0, v1, v2, v3;
       simdgroup_load(v0, KV_s +  0u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v1, KV_s +  8u * KV_STRIDE + d_off, KV_STRIDE);
       simdgroup_load(v2, KV_s + 16u * KV_STRIDE + d_off, KV_STRIDE);
@@ -490,15 +526,22 @@ kernel void univ_df_topk16_s1(
 #pragma unroll
   for (uint i = 0u; i < 16u; ++i) { vals[i] = -1e30f; ids[i] = 0xffffffffu; }
   uint fill = 0u;
+  float min_v = -1e30f;
+  uint min_k = 0u;
   for (uint j = start + tid; j < end; j += 256u) {
     const float v = bf_ld(x_row[j]);
     if (fill < 16u) {
       vals[fill] = v; ids[fill] = j; ++fill;
-    } else {
-      uint min_k = 0u; float min_v = vals[0];
+      if (fill == 16u) {
+        min_v = vals[0]; min_k = 0u;
+#pragma unroll
+        for (uint k = 1u; k < 16u; ++k) { if (vals[k] < min_v) { min_v = vals[k]; min_k = k; } }
+      }
+    } else if (v > min_v) {
+      vals[min_k] = v; ids[min_k] = j;
+      min_v = vals[0]; min_k = 0u;
 #pragma unroll
       for (uint k = 1u; k < 16u; ++k) { if (vals[k] < min_v) { min_v = vals[k]; min_k = k; } }
-      if (v > min_v) { vals[min_k] = v; ids[min_k] = j; }
     }
   }
 

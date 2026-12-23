@@ -6,6 +6,8 @@
 #include "shaders/mistral5_affine_linear.hpp"
 #include "shaders/mistral5_fitq_nax.hpp"
 #include "shaders/mistral5_nax.hpp"
+#include "shaders/qgemm_m4_nax.hpp"
+#include "shaders/qgemm_m4_nax_ext.hpp"
 #include "shaders/qwen4_moe_nax.hpp"
 
 #include <algorithm>
@@ -101,10 +103,10 @@ void verify_m5_nax_compile(id<MTLDevice> dev) {
   compile_and_check_v21(dev, kNaxProbeSource, "oxil_nax_probe_m4", 40u, {"oxil_nax_probe"});
   compile_and_check_v21(
       dev, kMistral5NaxSource, "mistral5_nax_m4", 40u,
-      {"oxil_m5_bf16_gemm_nax", "oxil_m5_bf16_gemm_m8_nax",
-       "oxil_m5_fp8_gemm_nax", "oxil_m5_fp8_gemm_m8_nax",
-       "oxil_m5_q8_gemm_nax", "oxil_m5_q8_gemm_m8_nax",
-       "oxil_m5_q4_gemm_nax", "oxil_m5_q4_gemm_m8_nax",
+      {"oxil_m5_bf16_gemm_nax", "oxil_m5_bf16_gemm_m8_nax", "oxil_m5_bf16_gemm_tn128_nax",
+       "oxil_m5_fp8_gemm_nax", "oxil_m5_fp8_gemm_m8_nax", "oxil_m5_fp8_gemm_tn128_nax",
+       "oxil_m5_q8_gemm_nax", "oxil_m5_q8_gemm_m8_nax", "oxil_m5_q8_gemm_tn128_nax",
+       "oxil_m5_q4_gemm_nax", "oxil_m5_q4_gemm_m8_nax", "oxil_m5_q4_gemm_tn128_nax",
        "oxil_m5_moe_w1_mxfp4_grp_nax", "oxil_m5_moe_w2_mxfp4_grp_nax",
        "oxil_m5_moe_w1_q3_grp_nax", "oxil_m5_moe_w2_q3_grp_nax"});
   compile_and_check_v21(
@@ -113,6 +115,16 @@ void verify_m5_nax_compile(id<MTLDevice> dev) {
   compile_and_check_v21(
       dev, build_mistral5_fitq_nax_source(true, 0), "mistral5_fitq_nax_mix", 40u,
       {"oxil_m5_fitq_moe_w1_nax", "oxil_m5_fitq_moe_w2_nax"});
+  compile_and_check_v21(
+      dev, kQgemmM4NaxSource, "qgemm_m4_nax", 40u,
+      {"oxil_qgemm_q4_nax_m4_l64", "oxil_qgemm_q8_nax_m4_l64", "oxil_dense_bf16_nax_m4_l64"});
+  compile_and_check_v21(
+      dev, kQgemmM4NaxExtSource, "qgemm_m4_nax_ext", 40u,
+      {"oxil_quantize_x_i8_blk64",
+       "oxil_qgemm_q4_nax_m4_l64_tn128", "oxil_qgemm_q8_nax_m4_l64_tn128",
+       "oxil_qgemm_q4_nax_m4_tn32_l16", "oxil_qgemm_q4_nax_m4_tn32_l64",
+       "oxil_qgemm_q4_nax_m4_swiglu_l16", "oxil_qgemm_q4_nax_m4_swiglu_l64",
+       "oxil_qgemm_q4_a8_nax_m4_l64", "oxil_qgemm_q6_a8_nax_m4_l64", "oxil_qgemm_q8_a8_nax_m4_l64"});
 }
 
 void verify_q4_moe_nax_compile(id<MTLDevice> dev) {
@@ -563,6 +575,145 @@ void verify_m5_affine_parity(id<MTLDevice> dev) {
   }
 }
 
+void verify_v024_qgemm_parity(id<MTLDevice> dev) {
+  auto& ctx = OxilContext::instance();
+  const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
+  OxilArena arena(dev, 4ULL << 20, 1ULL << 20);
+  RngV21 rng;
+  constexpr std::uint32_t N = 256u, K = 256u;
+  struct SwCfg { std::uint32_t M, bits, gs; bool is_f16, gelu; };
+  const SwCfg cases[] = {
+      {16u, 4u, 64u, false, false}, {16u, 4u, 128u, false, true}, {16u, 4u, 256u, false, false},
+      {16u, 4u, 64u, true, false}, {32u, 4u, 64u, false, false}, {32u, 8u, 64u, false, true},
+  };
+  for (const SwCfg& c : cases) {
+    const std::size_t rb = std::size_t(K) * c.bits / 8u, ng = std::size_t(K / c.gs);
+    id<MTLBuffer> xb = [dev newBufferWithLength:c.M * K * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> wgb = [dev newBufferWithLength:N * rb options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sgb = [dev newBufferWithLength:N * ng * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bgb = [dev newBufferWithLength:N * ng * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> wub = [dev newBufferWithLength:N * rb options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sub = [dev newBufferWithLength:N * ng * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bub = [dev newBufferWithLength:N * ng * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y1 = [dev newBufferWithLength:c.M * N * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y2 = [dev newBufferWithLength:c.M * N * 2u options:MTLResourceStorageModeShared];
+    auto fill_q = [&](id<MTLBuffer> wb, id<MTLBuffer> sb, id<MTLBuffer> bb, std::vector<std::uint8_t>& qv) {
+      auto* wp = static_cast<std::uint8_t*>(wb.contents);
+      auto* sp = static_cast<std::uint16_t*>(sb.contents);
+      auto* bp = static_cast<std::uint16_t*>(bb.contents);
+      std::memset(wp, 0, N * rb);
+      const std::uint32_t mask = (1u << c.bits) - 1u;
+      const float sc_b = 0.2f / float(mask);
+      qv.assign(N * K, 0u);
+      for (std::uint32_t r = 0u; r < N; ++r) {
+        std::uint8_t* rp = wp + std::size_t(r) * rb;
+        for (std::uint32_t k = 0u; k < K; ++k) {
+          const std::uint32_t q = rng.next_u8() & mask;
+          qv[std::size_t(r) * K + k] = static_cast<std::uint8_t>(q);
+          const std::uint32_t bit = k * c.bits, bi = bit >> 3u, sh = bit & 7u;
+          rp[bi] |= static_cast<std::uint8_t>(q << sh);
+          if (sh + c.bits > 8u) rp[bi + 1u] |= static_cast<std::uint8_t>(q >> (8u - sh));
+        }
+        for (std::size_t g = 0u; g < ng; ++g) {
+          const float sv = (0.3f + std::fabs(rng.next_f())) * sc_b, bv = rng.next_f() * 0.08f;
+          sp[r * ng + g] = c.is_f16 ? f32_to_f16_v21(sv) : f32_to_bf16_v21(sv);
+          bp[r * ng + g] = c.is_f16 ? f32_to_f16_v21(bv) : f32_to_bf16_v21(bv);
+        }
+      }
+    };
+    auto* xp = static_cast<std::uint16_t*>(xb.contents);
+    for (std::size_t i = 0u; i < std::size_t(c.M) * K; ++i) {
+      const float v = rng.next_f() * 0.45f;
+      xp[i] = c.is_f16 ? f32_to_f16_v21(v) : f32_to_bf16_v21(v);
+    }
+    std::vector<std::uint8_t> qg, qu;
+    fill_q(wgb, sgb, bgb, qg);
+    fill_q(wub, sub, bub, qu);
+
+    arena.reset_scratch();
+    const BufRef am_out = arena.shared_ref(0u, c.M * 4u);
+    OxilCommandStream stream(prefer_m4, false);
+    stream.begin();
+#if OXIL_HAS_METAL32_SDK
+    id<MTLResidencySet> rset = nil;
+    if (@available(macOS 15.0, *)) {
+      if (ctx.caps().has_residency_set) {
+        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.initialCapacity = 16;
+        NSError* rerr = nil;
+        rset = [dev newResidencySetWithDescriptor:desc error:&rerr];
+        if (rset) {
+          id<MTLBuffer> all[] = {xb, wgb, sgb, bgb, wub, sub, bub, y1, y2, arena.private_buf(), arena.shared_buf()};
+          for (id<MTLBuffer> b : all) [rset addAllocation:b];
+          stream.add_internal_residency(rset);
+          [rset commit];
+          stream.use_residency_set(rset);
+        }
+      }
+    }
+#endif
+    const std::uint32_t flags = c.is_f16 ? 7u : 0u;
+    encode_qgemm_auto(stream, arena, mk_buf_v21(xb), mk_buf_v21(wgb), mk_buf_v21(sgb), mk_buf_v21(bgb),
+                      mk_buf_v21(y1), c.M, N, K, c.bits, c.gs, 0u, 0u, nullptr, nullptr, flags);
+    stream.barrier();
+    const bool sw_ok = encode_qgemm_swiglu_auto(
+        stream, arena, mk_buf_v21(xb), mk_buf_v21(wgb), mk_buf_v21(sgb), mk_buf_v21(bgb),
+        mk_buf_v21(wub), mk_buf_v21(sub), mk_buf_v21(bub), mk_buf_v21(y2),
+        c.M, N, K, c.bits, c.gs, flags | (c.gelu ? 8u : 0u));
+    if (c.M == 16u && !sw_ok) throw std::runtime_error("v0.2.4 encode_qgemm_swiglu_auto(M=16) returned false");
+    stream.barrier();
+    encode_lm_head_argmax(stream, arena, mk_buf_v21(xb), mk_buf_v21(wgb), mk_buf_v21(sgb), mk_buf_v21(bgb),
+                          c.M, N, K, c.bits, c.gs, am_out, flags);
+    stream.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) { if (rset) { [rset removeAllAllocations]; [rset commit]; } }
+#endif
+    const auto* y1p = static_cast<const std::uint16_t*>(y1.contents);
+    const auto* y2p = static_cast<const std::uint16_t*>(y2.contents);
+    const auto* aop = static_cast<const std::uint32_t*>(arena.shared_ptr(0u));
+    const auto* sgp = static_cast<const std::uint16_t*>(sgb.contents);
+    const auto* bgp = static_cast<const std::uint16_t*>(bgb.contents);
+    const auto* sup = static_cast<const std::uint16_t*>(sub.contents);
+    const auto* bup = static_cast<const std::uint16_t*>(bub.contents);
+    float max_e1 = 0.0f, max_e2 = 0.0f;
+    for (std::uint32_t m = 0u; m < c.M; ++m) {
+      float bv = -1e38f; std::uint32_t bi = 0u;
+      for (std::uint32_t r = 0u; r < N; ++r) {
+        double ag = 0.0, au = 0.0;
+        for (std::uint32_t k = 0u; k < K; ++k) {
+          const std::size_t g = k / c.gs;
+          const float xv = c.is_f16 ? f16_to_f32_v21(xp[m * K + k]) : bf16_to_f32_v21(xp[m * K + k]);
+          const float sgv = c.is_f16 ? f16_to_f32_v21(sgp[r * ng + g]) : bf16_to_f32_v21(sgp[r * ng + g]);
+          const float bgv = c.is_f16 ? f16_to_f32_v21(bgp[r * ng + g]) : bf16_to_f32_v21(bgp[r * ng + g]);
+          const float suv = c.is_f16 ? f16_to_f32_v21(sup[r * ng + g]) : bf16_to_f32_v21(sup[r * ng + g]);
+          const float buv = c.is_f16 ? f16_to_f32_v21(bup[r * ng + g]) : bf16_to_f32_v21(bup[r * ng + g]);
+          ag += double(xv) * (double(qg[std::size_t(r) * K + k]) * double(sgv) + double(bgv));
+          au += double(xv) * (double(qu[std::size_t(r) * K + k]) * double(suv) + double(buv));
+        }
+        const float rg = float(ag), ru = float(au);
+        const float g1 = c.is_f16 ? f16_to_f32_v21(y1p[m * N + r]) : bf16_to_f32_v21(y1p[m * N + r]);
+        const float g2 = c.is_f16 ? f16_to_f32_v21(y2p[m * N + r]) : bf16_to_f32_v21(y2p[m * N + r]);
+        const float act = c.gelu
+            ? (0.5f * rg * (1.0f + std::tanh(0.7978845608f * (rg + 0.044715f * rg * rg * rg))))
+            : (rg / (1.0f + std::exp(-rg)));
+        max_e1 = std::max(max_e1, std::fabs(g1 - rg));
+        if (sw_ok) max_e2 = std::max(max_e2, std::fabs(g2 - act * ru));
+        if (rg > bv) { bv = rg; bi = r; }
+      }
+      if (aop[m] != bi) {
+        throw std::runtime_error("v0.2.4 lm_head_argmax m16 mismatch: M=" + std::to_string(c.M) +
+                                 " gs=" + std::to_string(c.gs) + " got=" + std::to_string(aop[m]) +
+                                 " exp=" + std::to_string(bi));
+      }
+    }
+    if (!(max_e1 < 4e-2f) || !(max_e2 < 6e-2f)) {
+      throw std::runtime_error("v0.2.4 qgemm/swiglu parity failed: M=" + std::to_string(c.M) +
+                               " bits=" + std::to_string(c.bits) + " gs=" + std::to_string(c.gs) +
+                               " e1=" + std::to_string(max_e1) + " e2=" + std::to_string(max_e2));
+    }
+  }
+}
+
 }  // namespace
 
 void oxil_metal_verify_v021_kernels() {
@@ -572,6 +723,7 @@ void oxil_metal_verify_v021_kernels() {
     verify_m5_affine_parity(dev);
     verify_q4_moe_nax_compile(dev);
     verify_qmv_m2_parity(dev);
+    verify_v024_qgemm_parity(dev);
   }
 }
 

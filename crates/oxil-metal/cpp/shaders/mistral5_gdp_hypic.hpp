@@ -67,6 +67,7 @@ kernel void oxil_m5_gdp_affine_init(
 }
 
 // Per-layer exact H=3 right-affine recurrence update for t in [start_t .. T).
+// Uses 4-token cooperative SRAM prefetch (3.1 KB SRAM -> 8 TGs/core, 4x fewer K DRAM fetches!).
 // Grid: {12, n_heads, 1}, TG: {128, 1, 1}.
 kernel void oxil_m5_gdp_affine_step(
     const device ushort* k_in [[buffer(0)]],       // [T, H, HH, 128] BF16
@@ -85,46 +86,68 @@ kernel void oxil_m5_gdp_affine_step(
   const uint H = p.n_heads;
   const uint HH = p.num_householder;
   const uint k_off = lane * 4u;
+  const bool is_b = (tile >= 8u);
+  const uint r0 = (is_b ? (tile - 8u) : tile) * 16u + sg * 4u;
+  device float* base = is_b
+      ? (b_layer + size_t(h) * size_t(64u * 128u))
+      : (a_layer + size_t(h) * size_t(128u * 128u));
 
-  if (tile < 8u) {
-    const uint r0 = tile * 16u + sg * 4u;
-    device float* a_base = a_layer + size_t(h) * size_t(128u * 128u);
-    float4 R0 = reinterpret_cast<const device float4*>(a_base + size_t(r0 + 0u) * 128u + k_off)[0];
-    float4 R1 = reinterpret_cast<const device float4*>(a_base + size_t(r0 + 1u) * 128u + k_off)[0];
-    float4 R2 = reinterpret_cast<const device float4*>(a_base + size_t(r0 + 2u) * 128u + k_off)[0];
-    float4 R3 = reinterpret_cast<const device float4*>(a_base + size_t(r0 + 3u) * 128u + k_off)[0];
+  float4 R0 = reinterpret_cast<const device float4*>(base + size_t(r0 + 0u) * 128u + k_off)[0];
+  float4 R1 = reinterpret_cast<const device float4*>(base + size_t(r0 + 1u) * 128u + k_off)[0];
+  float4 R2 = reinterpret_cast<const device float4*>(base + size_t(r0 + 2u) * 128u + k_off)[0];
+  float4 R3 = reinterpret_cast<const device float4*>(base + size_t(r0 + 3u) * 128u + k_off)[0];
 
-    for (uint t = p.start_t; t < p.T; ++t) {
-      const float decay = g_exp[size_t(t) * size_t(H) + size_t(h)];
-      R0 *= decay; R1 *= decay; R2 *= decay; R3 *= decay;
-      for (uint hh = 0u; hh < HH; ++hh) {
-        const size_t k_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 128u + k_off;
-        const ushort4 ku = reinterpret_cast<const device ushort4*>(k_in + k_base)[0];
-        const float4 k4 = float4(m5_bf16_ld(ku.x), m5_bf16_ld(ku.y), m5_bf16_ld(ku.z), m5_bf16_ld(ku.w));
-        const float b = beta_in[(size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)];
-        const float d0 = -b * simd_sum(metal::dot(R0, k4));
-        const float d1 = -b * simd_sum(metal::dot(R1, k4));
-        const float d2 = -b * simd_sum(metal::dot(R2, k4));
-        const float d3 = -b * simd_sum(metal::dot(R3, k4));
-        R0 = fma(float4(d0), k4, R0);
-        R1 = fma(float4(d1), k4, R1);
-        R2 = fma(float4(d2), k4, R2);
-        R3 = fma(float4(d3), k4, R3);
+  if (HH <= 3u && (p.T - p.start_t) >= 8u) {
+    threadgroup ushort4 k_s[4][3][32];
+    threadgroup float g_s[4];
+    threadgroup float b_s[4][3];
+    for (uint t0 = p.start_t; t0 < p.T; t0 += 4u) {
+      const uint nt = metal::min(4u, p.T - t0);
+      if (sg < nt) {
+        const uint tp = t0 + sg;
+        if (lane == 0u) {
+          g_s[sg] = g_exp[size_t(tp) * size_t(H) + size_t(h)];
+          for (uint hh = 0u; hh < HH; ++hh) {
+            b_s[sg][hh] = beta_in[(size_t(tp) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)];
+          }
+        }
+        for (uint hh = 0u; hh < HH; ++hh) {
+          const size_t k_base = ((size_t(tp) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 128u + k_off;
+          k_s[sg][hh][lane] = reinterpret_cast<const device ushort4*>(k_in + k_base)[0];
+        }
       }
-    }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    reinterpret_cast<device float4*>(a_base + size_t(r0 + 0u) * 128u + k_off)[0] = R0;
-    reinterpret_cast<device float4*>(a_base + size_t(r0 + 1u) * 128u + k_off)[0] = R1;
-    reinterpret_cast<device float4*>(a_base + size_t(r0 + 2u) * 128u + k_off)[0] = R2;
-    reinterpret_cast<device float4*>(a_base + size_t(r0 + 3u) * 128u + k_off)[0] = R3;
+      for (uint dt = 0u; dt < nt; ++dt) {
+        const uint t = t0 + dt;
+        const float decay = g_s[dt];
+        R0 *= decay; R1 *= decay; R2 *= decay; R3 *= decay;
+        for (uint hh = 0u; hh < HH; ++hh) {
+          const ushort4 ku = k_s[dt][hh][lane];
+          const float4 k4 = float4(m5_bf16_ld(ku.x), m5_bf16_ld(ku.y), m5_bf16_ld(ku.z), m5_bf16_ld(ku.w));
+          const float b = b_s[dt][hh];
+          if (is_b) {
+            const size_t v_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 64u + r0;
+            const ushort4 vu = reinterpret_cast<const device ushort4*>(v_in + v_base)[0];
+            const float d0 = b * (m5_bf16_ld(vu.x) - simd_sum(metal::dot(R0, k4)));
+            const float d1 = b * (m5_bf16_ld(vu.y) - simd_sum(metal::dot(R1, k4)));
+            const float d2 = b * (m5_bf16_ld(vu.z) - simd_sum(metal::dot(R2, k4)));
+            const float d3 = b * (m5_bf16_ld(vu.w) - simd_sum(metal::dot(R3, k4)));
+            R0 = fma(float4(d0), k4, R0); R1 = fma(float4(d1), k4, R1);
+            R2 = fma(float4(d2), k4, R2); R3 = fma(float4(d3), k4, R3);
+          } else {
+            const float d0 = -b * simd_sum(metal::dot(R0, k4));
+            const float d1 = -b * simd_sum(metal::dot(R1, k4));
+            const float d2 = -b * simd_sum(metal::dot(R2, k4));
+            const float d3 = -b * simd_sum(metal::dot(R3, k4));
+            R0 = fma(float4(d0), k4, R0); R1 = fma(float4(d1), k4, R1);
+            R2 = fma(float4(d2), k4, R2); R3 = fma(float4(d3), k4, R3);
+          }
+        }
+      }
+      if (t0 + 4u < p.T) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   } else {
-    const uint r0 = (tile - 8u) * 16u + sg * 4u;
-    device float* b_base = b_layer + size_t(h) * size_t(64u * 128u);
-    float4 R0 = reinterpret_cast<const device float4*>(b_base + size_t(r0 + 0u) * 128u + k_off)[0];
-    float4 R1 = reinterpret_cast<const device float4*>(b_base + size_t(r0 + 1u) * 128u + k_off)[0];
-    float4 R2 = reinterpret_cast<const device float4*>(b_base + size_t(r0 + 2u) * 128u + k_off)[0];
-    float4 R3 = reinterpret_cast<const device float4*>(b_base + size_t(r0 + 3u) * 128u + k_off)[0];
-
     for (uint t = p.start_t; t < p.T; ++t) {
       const float decay = g_exp[size_t(t) * size_t(H) + size_t(h)];
       R0 *= decay; R1 *= decay; R2 *= decay; R3 *= decay;
@@ -132,25 +155,32 @@ kernel void oxil_m5_gdp_affine_step(
         const size_t k_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 128u + k_off;
         const ushort4 ku = reinterpret_cast<const device ushort4*>(k_in + k_base)[0];
         const float4 k4 = float4(m5_bf16_ld(ku.x), m5_bf16_ld(ku.y), m5_bf16_ld(ku.z), m5_bf16_ld(ku.w));
-        const size_t v_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 64u + r0;
-        const ushort4 vu = reinterpret_cast<const device ushort4*>(v_in + v_base)[0];
         const float b = beta_in[(size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)];
-        const float d0 = b * (m5_bf16_ld(vu.x) - simd_sum(metal::dot(R0, k4)));
-        const float d1 = b * (m5_bf16_ld(vu.y) - simd_sum(metal::dot(R1, k4)));
-        const float d2 = b * (m5_bf16_ld(vu.z) - simd_sum(metal::dot(R2, k4)));
-        const float d3 = b * (m5_bf16_ld(vu.w) - simd_sum(metal::dot(R3, k4)));
-        R0 = fma(float4(d0), k4, R0);
-        R1 = fma(float4(d1), k4, R1);
-        R2 = fma(float4(d2), k4, R2);
-        R3 = fma(float4(d3), k4, R3);
+        if (is_b) {
+          const size_t v_base = ((size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh)) * 64u + r0;
+          const ushort4 vu = reinterpret_cast<const device ushort4*>(v_in + v_base)[0];
+          const float d0 = b * (m5_bf16_ld(vu.x) - simd_sum(metal::dot(R0, k4)));
+          const float d1 = b * (m5_bf16_ld(vu.y) - simd_sum(metal::dot(R1, k4)));
+          const float d2 = b * (m5_bf16_ld(vu.z) - simd_sum(metal::dot(R2, k4)));
+          const float d3 = b * (m5_bf16_ld(vu.w) - simd_sum(metal::dot(R3, k4)));
+          R0 = fma(float4(d0), k4, R0); R1 = fma(float4(d1), k4, R1);
+          R2 = fma(float4(d2), k4, R2); R3 = fma(float4(d3), k4, R3);
+        } else {
+          const float d0 = -b * simd_sum(metal::dot(R0, k4));
+          const float d1 = -b * simd_sum(metal::dot(R1, k4));
+          const float d2 = -b * simd_sum(metal::dot(R2, k4));
+          const float d3 = -b * simd_sum(metal::dot(R3, k4));
+          R0 = fma(float4(d0), k4, R0); R1 = fma(float4(d1), k4, R1);
+          R2 = fma(float4(d2), k4, R2); R3 = fma(float4(d3), k4, R3);
+        }
       }
     }
-
-    reinterpret_cast<device float4*>(b_base + size_t(r0 + 0u) * 128u + k_off)[0] = R0;
-    reinterpret_cast<device float4*>(b_base + size_t(r0 + 1u) * 128u + k_off)[0] = R1;
-    reinterpret_cast<device float4*>(b_base + size_t(r0 + 2u) * 128u + k_off)[0] = R2;
-    reinterpret_cast<device float4*>(b_base + size_t(r0 + 3u) * 128u + k_off)[0] = R3;
   }
+
+  reinterpret_cast<device float4*>(base + size_t(r0 + 0u) * 128u + k_off)[0] = R0;
+  reinterpret_cast<device float4*>(base + size_t(r0 + 1u) * 128u + k_off)[0] = R1;
+  reinterpret_cast<device float4*>(base + size_t(r0 + 2u) * 128u + k_off)[0] = R2;
+  reinterpret_cast<device float4*>(base + size_t(r0 + 3u) * 128u + k_off)[0] = R3;
 }
 
 // Per-head scaled FP16 quantization of A_all [L, H, 128, 128] and B_all [L, H, 64, 128].

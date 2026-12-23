@@ -604,7 +604,9 @@ void encode_q4_moe_block(
   oxil_stage_prof_mark(stream, kProfMoeGuS, 2);
 
   const bool nax_hw = stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
-  const auto nax_bits = [](std::uint32_t b) noexcept { return b == 0u || b == 4u || b == 6u || b == 8u; };
+  const auto nax_bits = [](std::uint32_t b) noexcept {
+    return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
+  };
   const bool gu_nax = nax_hw && ((H % 64u) == 0u) && nax_bits(br) && nax_bits(bs) &&
       (rt_gu_w.offset % 16u) == 0u && (sh_gu_w.offset % 16u) == 0u;
   if (L >= 3u) {

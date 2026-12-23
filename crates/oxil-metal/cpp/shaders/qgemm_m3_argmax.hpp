@@ -318,8 +318,8 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint W_STRIDE = 72u;
-  constexpr uint X_STRIDE = 12u;
+  constexpr uint W_STRIDE = 68u;
+  constexpr uint X_STRIDE = 8u;
   const uint m_base = tgp.x * 8u;
   if (m_base >= p.M) return;
   const uint m_lo = min(8u, p.M - m_base);
@@ -347,7 +347,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
 
   const bool x_f16 = ((p.flags & 1u) != 0u);
   const bool w_f16 = ((p.flags & 2u) != 0u);
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
 
   simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -377,7 +377,8 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
     if (ok) {
       const uint4 wv = oxil_ld_u4_a8(wp);
       const uint g = (k_base + c32 * 32u) >> G_SHIFT;
-      const float sf = oxil_ld16(sp[g], w_f16), bf = oxil_ld16(bp[g], w_f16);
+      const float sf = oxil_ld16(sp[g], w_f16);
+      const float bf = oxil_ld16(bp[g], w_f16);
       oxil_dequant16_q4_u2(wv.xy, sf, bf, wd);
       oxil_dequant16_q4_u2(wv.zw, sf, bf, wd + 4u);
       wp += 32u;
@@ -396,7 +397,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
       simdgroup_multiply_accumulate(acc0, wm0, xm, acc0);
       simdgroup_multiply_accumulate(acc1, wm1, xm, acc1);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_base + 64u < p.K) simdgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 

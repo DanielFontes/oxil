@@ -137,7 +137,7 @@ kernel void oxil_qmv_m2_fast(
   const device uint8_t* wp = w + sr * w_row_bytes + size_t(q_lane) * B32;
   const device OxilStorageT* sp = scales + sr * n_groups;
   const device OxilStorageT* bp = biases + sr * n_groups;
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
 
   threadgroup float4 xs[128];
   threadgroup float xsum_s[16];
@@ -204,7 +204,7 @@ kernel void oxil_lm_head_argmax_m2_stage1(
   const device uint8_t* wp = w + sr * w_row_bytes + size_t(q_lane) * B32;
   const device OxilStorageT* sp = scales + sr * n_groups;
   const device OxilStorageT* bp = biases + sr * n_groups;
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
 
   threadgroup float4 xs[128];
   threadgroup float xsum_s[16];

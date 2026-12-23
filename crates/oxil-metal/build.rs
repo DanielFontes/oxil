@@ -41,6 +41,8 @@ fn main() {
         "cpp/oxil_mistral5_hypic.mm",
         "cpp/oxil_mistral5_vision.mm",
         "cpp/oxil_mistral5_batch.mm",
+        "cpp/oxil_mistral5_batch_mtp.mm",
+        "cpp/oxil_mistral5_batch_conc.mm",
         "cpp/oxil_mistral5_residency.mm",
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_concurrent.mm",
@@ -71,12 +73,15 @@ fn main() {
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_fast_q4.hpp",
+        "cpp/shaders/qgemm_m3_fast_q4_ext.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
         "cpp/shaders/qgemm_m3_qmv_m2.hpp",
         "cpp/shaders/qgemm_m3_skinny.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
+        "cpp/shaders/qgemm_m4_nax_ext.hpp",
         "cpp/shaders/dflash_1cb.hpp",
         "cpp/shaders/dflash_1cb_ops.hpp",
+        "cpp/shaders/dflash_1cb_ring_q4.hpp",
         "cpp/shaders/qwen4_quant_helpers.hpp",
         "cpp/shaders/qwen4_quant_dot32.hpp",
         "cpp/shaders/qwen4_hc_ple.hpp",
@@ -142,6 +147,8 @@ fn main() {
     .file("cpp/oxil_mistral5_hypic.mm")
     .file("cpp/oxil_mistral5_vision.mm")
     .file("cpp/oxil_mistral5_batch.mm")
+    .file("cpp/oxil_mistral5_batch_mtp.mm")
+    .file("cpp/oxil_mistral5_batch_conc.mm")
     .file("cpp/oxil_mistral5_residency.mm")
     .file("cpp/oxil_mistral5_ops.mm")
     .file("cpp/oxil_mistral5_concurrent.mm")

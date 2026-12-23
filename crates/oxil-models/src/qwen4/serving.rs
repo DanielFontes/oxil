@@ -176,13 +176,9 @@ impl Qwen4MoeModel {
         // 4-chunk windows (~350 MB peak vs 8-18 GB at 500K!) and record new tail.
         let planned_tokens: usize = chunks.iter().map(|c| c.len()).sum();
         let mut cache = self.new_cache_reserved(backend, kv_mode, planned_tokens)?;
-        // When DFlash2 is active on >=64K prompts, skip eager MTP KV reserve & prefill (saves
-        // +335 MB..1.12 GB RAM and ~35s wasted prefill at 500K while DFlash2 serves decode).
-        let effective_mtp = if dflash.is_some() && planned_tokens >= 65_536 {
-            None
-        } else {
-            mtp
-        };
+        // When DFlash2 is active, skip eager MTP KV reserve & prefill at ALL lengths (saves
+        // 2 sync eval()s + 1 transformer layer per prefill substep; lazy HotMtpState still handles fallback).
+        let effective_mtp = if dflash.is_some() { None } else { mtp };
         let mut mtp_state = effective_mtp.map(|_| HotMtpState::new(kv_mode));
         if let Some(ms) = mtp_state.as_mut() {
             ms.reserve(backend, self, planned_tokens)?;
@@ -252,7 +248,7 @@ impl Qwen4MoeModel {
                     kv_mode,
                     chunk_start_global: running_tokens,
                 },
-                mtp.zip(mtp_state.as_mut()),
+                effective_mtp.zip(mtp_state.as_mut()),
                 dflash
                     .zip(dflash_ring.as_mut())
                     .map(|(df, ring)| (df, ring, dflash_tap_start)),

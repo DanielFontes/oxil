@@ -319,7 +319,13 @@ void encode_q4_qsa_branch(
   }
 
   const std::uint32_t eff_kv = has_sparse ? (qa.block_topk * qa.compress_ratio) : (lc.kv_offset + L);
-  const std::int32_t splits = (eff_kv >= 512u) ? 8 : ((eff_kv >= 128u) ? 4 : 1);
+  const std::uint32_t gpu_cores = std::max<std::uint32_t>(OxilContext::instance().caps().gpu_cores, 8u);
+  const std::uint32_t base_tgs = std::max(1u, qa.num_kv_heads * L);
+  const std::uint32_t max_sp = (eff_kv >= 512u) ? 8u : ((eff_kv >= 128u) ? 4u : 1u);
+  const std::uint32_t target_tgs = std::clamp(gpu_cores * 2u, 32u, 160u);
+  const std::int32_t splits = (eff_kv < 128u)
+      ? 1
+      : static_cast<std::int32_t>(std::clamp((target_tgs + base_tgs - 1u) / base_tgs, 1u, max_sp));
   const std::uint32_t fused_w =
       (2u * qa.num_heads + 2u * qa.num_kv_heads) * qa.head_dim + (qa.idx_heads + 1u) * qa.idx_dim;
   Q4QsaAttnParams ap{

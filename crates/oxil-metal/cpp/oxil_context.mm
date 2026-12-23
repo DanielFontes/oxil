@@ -186,7 +186,9 @@ OxilContext::OxilContext() {
 
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      queue_m4_ = [device_ newMTL4CommandQueue];
+      const char* no_m4 = std::getenv("OXIL_NO_METAL4");
+      const bool allow_m4 = (!no_m4 || no_m4[0] == '\0' || no_m4[0] == '0');
+      queue_m4_ = allow_m4 ? [device_ newMTL4CommandQueue] : nil;
       caps_.has_metal4_queue = (queue_m4_ != nil);
       const char* no_nax = std::getenv("OXIL_NO_METAL4_NAX");
       const bool allow_nax = (!no_nax || no_nax[0] == '\0' || no_nax[0] == '0');
@@ -237,7 +239,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v023r1_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v024r3_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -645,8 +647,12 @@ void OxilContext::ensure_weight_residency_m4() {
     const bool force_off = (pin_env != nullptr && pin_env[0] == '0');
     const bool force_on = (pin_env != nullptr && pin_env[0] == '1');
     const std::uint64_t auto_budget = std::min((ws_lim * 82ULL) / 100ULL, pin_budget);
+    // Avoid default requestResidency wiring on Apple7/8 (M1/M2) where macOS 27.2+ Metal 4
+    // residency pinning of large file-backed NoCopy buffers can stall/hang first dispatch (#44).
+    const bool auto_arch_ok = (caps_.apple_family >= 9u);
     const bool allow_pin = !force_off && weight_bytes_ > 0ULL &&
-                           (force_on ? (weight_bytes_ <= pin_budget) : (weight_bytes_ <= auto_budget));
+                           (force_on ? (weight_bytes_ <= pin_budget)
+                                     : (auto_arch_ok && weight_bytes_ <= auto_budget));
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;

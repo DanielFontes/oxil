@@ -48,12 +48,82 @@ inline void nax_unpack8_q4(uint32_t u, float sc, float bi, threadgroup vec<XT, 4
     dst[0] = half4(w04.x, w15.x, w26.x, w37.x);
     dst[1] = half4(w04.y, w15.y, w26.y, w37.y);
   } else {
-    const bfloat2 q04 = as_type<bfloat2>((u & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-    const bfloat2 q15 = as_type<bfloat2>(((u >> 4u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-    const bfloat2 q26 = as_type<bfloat2>(((u >> 8u)  & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-    const bfloat2 q37 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
-    dst[0] = vec<XT, 4>(fma(float4(q04.x, q15.x, q26.x, q37.x), sc, bi));
-    dst[1] = vec<XT, 4>(fma(float4(q04.y, q15.y, q26.y, q37.y), sc, bi));
+    const float sc24 = sc * 16777216.0f;
+    const half2 q04 = as_type<half2>(u & 0x000F000Fu);
+    const half2 q15 = as_type<half2>((u >> 4u)  & 0x000F000Fu);
+    const half2 q26 = as_type<half2>((u >> 8u)  & 0x000F000Fu);
+    const half2 q37 = as_type<half2>((u >> 12u) & 0x000F000Fu);
+    dst[0] = vec<XT, 4>(fma(float4(q04.x, q15.x, q26.x, q37.x), sc24, bi));
+    dst[1] = vec<XT, 4>(fma(float4(q04.y, q15.y, q26.y, q37.y), sc24, bi));
+  }
+}
+
+template <typename XT, uint BITS>
+inline void nax_dequant16_blk_q(
+    const device uint8_t* w_row, const device ushort* s_row, const device ushort* b_row,
+    uint k0, uint gs_shift, bool w_f16, bool ok, threadgroup vec<XT, 4>* dst) {
+  if (!ok) {
+    const vec<XT, 4> z = vec<XT, 4>(XT(0.0f));
+    dst[0] = z; dst[1] = z; dst[2] = z; dst[3] = z;
+    return;
+  }
+  const uint g = k0 >> gs_shift;
+  const float sc = nax_ld16(s_row[g], w_f16);
+  const float bi = nax_ld16(b_row[g], w_f16);
+  if constexpr (BITS == 4u) {
+    const uint2 wv = reinterpret_cast<const device uint2*>(w_row + (ulong(k0) >> 1u))[0];
+    nax_unpack8_q4<XT>(wv.x, sc, bi, dst + 0u);
+    nax_unpack8_q4<XT>(wv.y, sc, bi, dst + 2u);
+  } else if constexpr (BITS == 8u) {
+    const device uint2* wp = reinterpret_cast<const device uint2*>(w_row + ulong(k0));
+    const uint4 w0 = uint4(wp[0], wp[1]);
+    dst[0] = vec<XT, 4>(fma(float4(as_type<uchar4>(w0.x)), sc, bi));
+    dst[1] = vec<XT, 4>(fma(float4(as_type<uchar4>(w0.y)), sc, bi));
+    dst[2] = vec<XT, 4>(fma(float4(as_type<uchar4>(w0.z)), sc, bi));
+    dst[3] = vec<XT, 4>(fma(float4(as_type<uchar4>(w0.w)), sc, bi));
+  } else if constexpr (BITS == 6u) {
+    const device uint32_t* up =
+        reinterpret_cast<const device uint32_t*>(w_row + ulong(k0) * 3ULL / 4ULL);
+    const uint32_t a0w = up[0], a1w = up[1], a2w = up[2];
+    const uint32_t tv[4] = {
+        a0w, (a0w >> 24u) | (a1w << 8u), (a1w >> 16u) | (a2w << 16u), a2w >> 8u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t t = tv[i];
+      dst[i] = vec<XT, 4>(fma(float4(
+          float(t & 0x3Fu), float((t >> 6u) & 0x3Fu),
+          float((t >> 12u) & 0x3Fu), float((t >> 18u) & 0x3Fu)), sc, bi));
+    }
+  } else if constexpr (BITS == 3u) {
+    const device uint8_t* p = w_row + ulong(k0) * 3ULL / 8ULL;
+    const uint32_t u0 = uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u);
+    const uint32_t u1 = uint32_t(p[3]) | (uint32_t(p[4]) << 8u) | (uint32_t(p[5]) << 16u);
+    dst[0] = vec<XT, 4>(fma(float4(float(u0 & 7u), float((u0 >> 3u) & 7u), float((u0 >> 6u) & 7u), float((u0 >> 9u) & 7u)), sc, bi));
+    dst[1] = vec<XT, 4>(fma(float4(float((u0 >> 12u) & 7u), float((u0 >> 15u) & 7u), float((u0 >> 18u) & 7u), float((u0 >> 21u) & 7u)), sc, bi));
+    dst[2] = vec<XT, 4>(fma(float4(float(u1 & 7u), float((u1 >> 3u) & 7u), float((u1 >> 6u) & 7u), float((u1 >> 9u) & 7u)), sc, bi));
+    dst[3] = vec<XT, 4>(fma(float4(float((u1 >> 12u) & 7u), float((u1 >> 15u) & 7u), float((u1 >> 18u) & 7u), float((u1 >> 21u) & 7u)), sc, bi));
+  } else if constexpr (BITS == 2u) {
+    const uint32_t u = reinterpret_cast<const device uint32_t*>(w_row + (ulong(k0) >> 2u))[0];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t t = u >> (i * 8u);
+      dst[i] = vec<XT, 4>(fma(float4(
+          float(t & 3u), float((t >> 2u) & 3u), float((t >> 4u) & 3u), float((t >> 6u) & 3u)), sc, bi));
+    }
+  } else {
+    const device uint8_t* p = w_row + ulong(k0) * 5ULL / 8ULL;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const device uint8_t* q = p + h * 5;
+      const uint32_t lo = uint32_t(q[0]) | (uint32_t(q[1]) << 8u)
+          | (uint32_t(q[2]) << 16u) | (uint32_t(q[3]) << 24u);
+      const uint32_t hi = uint32_t(q[4]);
+      dst[h * 2 + 0] = vec<XT, 4>(fma(float4(
+          float(lo & 31u), float((lo >> 5u) & 31u), float((lo >> 10u) & 31u), float((lo >> 15u) & 31u)), sc, bi));
+      dst[h * 2 + 1] = vec<XT, 4>(fma(float4(
+          float((lo >> 20u) & 31u), float((lo >> 25u) & 31u),
+          float((lo >> 30u) | ((hi & 7u) << 2u)), float((hi >> 3u) & 31u)), sc, bi));
+    }
   }
 }
 
@@ -68,7 +138,7 @@ inline void nax_dequant32_blk(
     for (int i = 0; i < 8; ++i) dst[i] = z;
     return;
   }
-  const uint g = k0 / gs;
+  const uint g = k0 >> ctz(gs);
   const float sc = nax_ld16(s_row[g], w_f16);
   const float bi = nax_ld16(b_row[g], w_f16);
   if constexpr (BITS == 4u) {
@@ -166,8 +236,9 @@ inline void qgemm_q468_nax_impl(
     threadgroup XT* wb0,
     threadgroup XT* wb1) {
   constexpr ushort TN = 64;
-  constexpr ushort BK = 64;
-  constexpr ushort BK_PAD = 72;
+  constexpr ushort BK = (TM <= 16) ? 32 : 64;
+  constexpr ushort BK_PAD = (TM <= 16) ? 40 : 72;
+  constexpr uint C_STEP = (TM <= 16) ? 16u : 32u;
   uint tile_m = tgp.x;
   uint tile_n = tgp.y;
   if constexpr (TM >= 32) {
@@ -193,19 +264,20 @@ inline void qgemm_q468_nax_impl(
   const bool y_f16 = ((p.flags & 4u) != 0u);
 
   const uint r_loc = tid >> 1u;   // 0..63
-  const uint c32 = tid & 1u;      // 0..1 (each thread dequants 32 weights = 2x16)
+  const uint c_idx = tid & 1u;    // 0..1 (16 weights/thread for TM<=16 -> 3 TGs/core; 32 for TM>=32)
   const uint out_r = col0 + r_loc;
   const bool ok = (out_r < p.N);
   const uint src_r = ok
       ? ((p.prefix_rows == 0u || out_r < p.prefix_rows) ? out_r : (p.tail_start + (out_r - p.prefix_rows)))
       : 0u;
+  const uint gs_shift = ctz(p.group_size);
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
-  const ulong n_groups = ulong(p.K / p.group_size);
+  const ulong n_groups = ulong(p.K) >> gs_shift;
   const device uint8_t* w_row = w + ulong(src_r) * w_row_bytes;
   const device ushort* s_row = scales + ulong(src_r) * n_groups;
   const device ushort* b_row = biases + ulong(src_r) * n_groups;
-  threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c32 * 32u);
-  threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c32 * 32u);
+  threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c_idx * C_STEP);
+  threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c_idx * C_STEP);
 
   auto ta = tensor(x + ulong(row0) * p.K, dextents<int, 2>{int(p.K), m_rem}, array<int, 2>{1, int(p.K)});
   auto tb0 = tensor<threadgroup XT, dextents<int, 2>, tensor_inline>(
@@ -224,21 +296,50 @@ inline void qgemm_q468_nax_impl(
   }
 
   // Prologue: load K=0 into wb0.
-  nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, c32 * 32u, p.group_size, w_f16, ok, dst0);
+  if constexpr (TM <= 16) {
+    nax_dequant16_blk_q<XT, BITS>(w_row, s_row, b_row, c_idx * C_STEP, gs_shift, w_f16, ok, dst0);
+  } else {
+    nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, c_idx * C_STEP, p.group_size, w_f16, ok, dst0);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   uint cur = 0u;
   for (uint k = 0u; k < p.K; k += BK) {
     const bool has_next = (k + BK < p.K);
-    if constexpr (BITS == 4u) {
+    if constexpr (BITS == 4u && TM <= 16) {
+      uint2 nw = uint2(0u);
+      float nsc = 0.0f, nbi = 0.0f;
+      if (has_next && ok) {
+        const uint nk0 = k + BK + c_idx * C_STEP;
+        nw = reinterpret_cast<const device uint2*>(w_row + (ulong(nk0) >> 1u))[0];
+        const uint ng = nk0 >> gs_shift;
+        nsc = nax_ld16(s_row[ng], w_f16);
+        nbi = nax_ld16(b_row[ng], w_f16);
+      }
+      auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
+      if (cur == 0u) op.run(sa, tb0, acc);
+      else           op.run(sa, tb1, acc);
+      if (has_next) {
+        threadgroup vec<XT, 4>* nd = (cur == 0u) ? dst1 : dst0;
+        if (ok) {
+          nax_unpack8_q4<XT>(nw.x, nsc, nbi, nd + 0u);
+          nax_unpack8_q4<XT>(nw.y, nsc, nbi, nd + 2u);
+        } else {
+          const vec<XT, 4> z = vec<XT, 4>(XT(0.0f));
+          nd[0] = z; nd[1] = z; nd[2] = z; nd[3] = z;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cur ^= 1u;
+      }
+    } else if constexpr (BITS == 4u) {
       // Staged fetch -> op.run() -> dequant+store: DRAM fetch hides under NAX matmul2d!
       uint4 nw = uint4(0u);
       float nsc = 0.0f, nbi = 0.0f;
       if (has_next && ok) {
-        const uint nk0 = k + BK + c32 * 32u;
+        const uint nk0 = k + BK + c_idx * C_STEP;
         const device uint2* wp = reinterpret_cast<const device uint2*>(w_row + (ulong(nk0) >> 1u));
         nw = uint4(wp[0], wp[1]);
-        const uint ng = nk0 / p.group_size;
+        const uint ng = nk0 >> gs_shift;
         nsc = nax_ld16(s_row[ng], w_f16);
         nbi = nax_ld16(b_row[ng], w_f16);
       }
@@ -263,7 +364,11 @@ inline void qgemm_q468_nax_impl(
     } else {
       if (has_next) {
         threadgroup vec<XT, 4>* nd = (cur == 0u) ? dst1 : dst0;
-        nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, k + BK + c32 * 32u, p.group_size, w_f16, ok, nd);
+        if constexpr (TM <= 16) {
+          nax_dequant16_blk_q<XT, BITS>(w_row, s_row, b_row, k + BK + c_idx * C_STEP, gs_shift, w_f16, ok, nd);
+        } else {
+          nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, k + BK + c_idx * C_STEP, p.group_size, w_f16, ok, nd);
+        }
       }
       auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
       if (cur == 0u) op.run(sa, tb0, acc);
@@ -354,8 +459,8 @@ inline void qgemm_lm_head_argmax_nax_impl(
     threadgroup XT* wb0,
     threadgroup XT* wb1) {
   constexpr ushort TN = 64;
-  constexpr ushort BK = 64;
-  constexpr ushort BK_PAD = 72;
+  constexpr ushort BK = 32;
+  constexpr ushort BK_PAD = 40;
   const uint row0 = tgp.x * TM;
   const uint col0 = tgp.y * TN;
   if (row0 >= p.M || col0 >= p.N) return;
@@ -366,16 +471,17 @@ inline void qgemm_lm_head_argmax_nax_impl(
   const bool w_f16 = ((p.flags & 2u) != 0u);
 
   const uint r_loc = tid >> 1u;
-  const uint c32 = tid & 1u;
+  const uint c16 = tid & 1u;
   const uint out_r = col0 + r_loc;
   const bool ok = (out_r < p.N);
+  const uint gs_shift = ctz(p.group_size);
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
-  const ulong n_groups = ulong(p.K / p.group_size);
+  const ulong n_groups = ulong(p.K) >> gs_shift;
   const device uint8_t* w_row = w + ulong(ok ? out_r : 0u) * w_row_bytes;
   const device ushort* s_row = scales + ulong(ok ? out_r : 0u) * n_groups;
   const device ushort* b_row = biases + ulong(ok ? out_r : 0u) * n_groups;
-  threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c32 * 32u);
-  threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c32 * 32u);
+  threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c16 * 16u);
+  threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c16 * 16u);
 
   auto ta = tensor(x + ulong(row0) * p.K, dextents<int, 2>{int(p.K), m_rem}, array<int, 2>{1, int(p.K)});
   auto tb0 = tensor<threadgroup XT, dextents<int, 2>, tensor_inline>(
@@ -393,20 +499,19 @@ inline void qgemm_lm_head_argmax_nax_impl(
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }
 
-  nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, c32 * 32u, p.group_size, w_f16, ok, dst0);
+  nax_dequant16_blk_q<XT, BITS>(w_row, s_row, b_row, c16 * 16u, gs_shift, w_f16, ok, dst0);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   uint cur = 0u;
   for (uint k = 0u; k < p.K; k += BK) {
     const bool has_next = (k + BK < p.K);
     if constexpr (BITS == 4u) {
-      uint4 nw = uint4(0u);
+      uint2 nw = uint2(0u);
       float nsc = 0.0f, nbi = 0.0f;
       if (has_next && ok) {
-        const uint nk0 = k + BK + c32 * 32u;
-        const device uint2* wp = reinterpret_cast<const device uint2*>(w_row + (ulong(nk0) >> 1u));
-        nw = uint4(wp[0], wp[1]);
-        const uint ng = nk0 / p.group_size;
+        const uint nk0 = k + BK + c16 * 16u;
+        nw = reinterpret_cast<const device uint2*>(w_row + (ulong(nk0) >> 1u))[0];
+        const uint ng = nk0 >> gs_shift;
         nsc = nax_ld16(s_row[ng], w_f16);
         nbi = nax_ld16(b_row[ng], w_f16);
       }
@@ -418,12 +523,9 @@ inline void qgemm_lm_head_argmax_nax_impl(
         if (ok) {
           nax_unpack8_q4<XT>(nw.x, nsc, nbi, nd + 0u);
           nax_unpack8_q4<XT>(nw.y, nsc, nbi, nd + 2u);
-          nax_unpack8_q4<XT>(nw.z, nsc, nbi, nd + 4u);
-          nax_unpack8_q4<XT>(nw.w, nsc, nbi, nd + 6u);
         } else {
           const vec<XT, 4> z = vec<XT, 4>(XT(0.0f));
-#pragma unroll
-          for (int i = 0; i < 8; ++i) nd[i] = z;
+          nd[0] = z; nd[1] = z; nd[2] = z; nd[3] = z;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cur ^= 1u;
@@ -431,7 +533,7 @@ inline void qgemm_lm_head_argmax_nax_impl(
     } else {
       if (has_next) {
         threadgroup vec<XT, 4>* nd = (cur == 0u) ? dst1 : dst0;
-        nax_dequant32_blk<XT, BITS>(w_row, s_row, b_row, k + BK + c32 * 32u, p.group_size, w_f16, ok, nd);
+        nax_dequant16_blk_q<XT, BITS>(w_row, s_row, b_row, k + BK + c16 * 16u, gs_shift, w_f16, ok, nd);
       }
       auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
       if (cur == 0u) op.run(sa, tb0, acc);
@@ -485,8 +587,9 @@ kernel void NAME(                                                               
     const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],       \
     device ushort* y [[buffer(4)]], constant QgemmParams& p [[buffer(5)]],                      \
     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
-  alignas(16) threadgroup XT wb0[64 * 72];                                                      \
-  alignas(16) threadgroup XT wb1[64 * 72];                                                      \
+  constexpr uint WB_SZ = ((TM) <= 16) ? (64u * 40u) : (64u * 72u);                              \
+  alignas(16) threadgroup XT wb0[WB_SZ];                                                        \
+  alignas(16) threadgroup XT wb1[WB_SZ];                                                        \
   qgemm_q468_nax_impl<XT, BITS, TM>(x, w, scales, biases, y, p, tgp, tid, wb0, wb1);            \
 }
 
@@ -497,8 +600,8 @@ kernel void NAME(                                                               
     device float* tile_vals [[buffer(4)]], device uint* tile_ids [[buffer(5)]],                 \
     constant QgemmParams& p [[buffer(6)]], uint2 tgp [[threadgroup_position_in_grid]],          \
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {      \
-  alignas(16) threadgroup XT wb0[64 * 72];                                                      \
-  alignas(16) threadgroup XT wb1[64 * 72];                                                      \
+  alignas(16) threadgroup XT wb0[64 * 40];                                                      \
+  alignas(16) threadgroup XT wb1[64 * 40];                                                      \
   qgemm_lm_head_argmax_nax_impl<XT, BITS, TM>(x, w, scales, biases, tile_vals, tile_ids, p, tgp, sg, lane, wb0, wb1); \
 }
 

@@ -167,8 +167,8 @@ kernel void univ_flash_attn_split(
   }
 }
 
-// Stage 2: Exact log-sum-exp reduction across `num_splits > 1`.
-// Grid: {1, n_q, M}, TG: {32, 1, 1}.
+// Stage 2: Exact log-sum-exp reduction across `num_splits > 1` (4-SG parallel over splits!).
+// Grid: {1, n_q, M}, TG: {128, 1, 1}.
 kernel void univ_flash_attn_reduce(
     const device float* partial_out [[buffer(0)]],
     const device float* partial_m [[buffer(1)]],
@@ -176,6 +176,7 @@ kernel void univ_flash_attn_reduce(
     device OxilBfT* direct_out [[buffer(3)]],
     constant UnivAttnParams& p [[buffer(4)]],
     uint3 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint qh = tgp.y;
   const uint tok = tgp.z;
@@ -183,25 +184,45 @@ kernel void univ_flash_attn_reduce(
   const uint n_blks = D >> 5u;
   const size_t head_base = (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(p.num_splits);
 
-  float gm = -1e30f;
-  for (uint s = 0u; s < p.num_splits; ++s) {
-    if (partial_l[head_base + s] > 0.0f) gm = metal::max(gm, partial_m[head_base + s]);
+  float sm = -1e30f;
+  for (uint s = sg; s < p.num_splits; s += 4u) {
+    if (partial_l[head_base + s] > 0.0f) sm = metal::max(sm, partial_m[head_base + s]);
   }
-  float gl = 0.0f;
+  float sl = 0.0f;
   float acc[8];
   for (uint b = 0u; b < n_blks; ++b) acc[b] = 0.0f;
-
-  for (uint s = 0u; s < p.num_splits; ++s) {
-    const float ls = partial_l[head_base + s];
-    if (ls <= 0.0f) continue;
-    const float w = metal::precise::exp(partial_m[head_base + s] - gm);
-    gl += ls * w;
-    const device float* po = partial_out + (head_base + s) * size_t(D);
-    for (uint b = 0u; b < n_blks; ++b) acc[b] = fma(po[b * 32u + lane], w, acc[b]);
+  if (sm > -1e29f) {
+    for (uint s = sg; s < p.num_splits; s += 4u) {
+      const float ls = partial_l[head_base + s];
+      if (ls <= 0.0f) continue;
+      const float w = metal::precise::exp(partial_m[head_base + s] - sm);
+      sl += ls * w;
+      const device float* po = partial_out + (head_base + s) * size_t(D);
+      for (uint b = 0u; b < n_blks; ++b) acc[b] = fma(po[b * 32u + lane], w, acc[b]);
+    }
   }
-  const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-  device OxilBfT* dst = direct_out + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
-  for (uint b = 0u; b < n_blks; ++b) dst[b * 32u + lane] = bf_st(acc[b] * inv_l);
+  threadgroup float tg_m[4], tg_l[4];
+  threadgroup float tg_o[4 * 256];
+  if (lane == 0u) { tg_m[sg] = sm; tg_l[sg] = sl; }
+  for (uint b = 0u; b < n_blks; ++b) tg_o[sg * 256u + b * 32u + lane] = acc[b];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const float gm = metal::max(metal::max(tg_m[0], tg_m[1]), metal::max(tg_m[2], tg_m[3]));
+    float gl = 0.0f, w[4];
+    for (uint i = 0u; i < 4u; ++i) {
+      w[i] = (tg_l[i] > 0.0f && gm > -1e29f) ? metal::precise::exp(tg_m[i] - gm) : 0.0f;
+      gl += tg_l[i] * w[i];
+    }
+    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    device OxilBfT* dst = direct_out + (size_t(tok) * size_t(p.n_q) + size_t(qh)) * size_t(D);
+    for (uint b = 0u; b < n_blks; ++b) {
+      const uint d = b * 32u + lane;
+      const float sv = w[0] * tg_o[0u * 256u + d] + w[1] * tg_o[1u * 256u + d]
+                     + w[2] * tg_o[2u * 256u + d] + w[3] * tg_o[3u * 256u + d];
+      dst[d] = bf_st(sv * inv_l);
+    }
+  }
 }
 
 inline void load_kv_tile_8(
@@ -307,9 +328,9 @@ inline void univ_load_q16_d128(
   q3 = float4(bf_or_f16_ld(u3.x, false), bf_or_f16_ld(u3.y, false), bf_or_f16_ld(u3.z, false), bf_or_f16_ld(u3.w, false)) * q_scale;
 }
 
-// Stage 1b: 4-KB FP16-SRAM Shared BKV=16 GQA-4 FlashDecoding (`D == 128`, 8 TGs/core = 32 SGs/core!)
-// - 4 SGs cooperatively unpack K ONCE into 4 KB `half KV_s[16*128]` (2x smaller SRAM, 4x less TQ4 ALU!).
-// - Lossless block-level V-skip: skips V DRAM load + V unpack + 2 barriers when all 4 Q heads have p <= 1e-8!
+// Stage 1b: Bank-Conflict-Free BKV=32 GQA-4 FlashDecoding (`D == 128`, 8.5 KB SRAM, 3 TGs/core!)
+// - Padded `KV_STRIDE = 136` eliminates 4-way SRAM bank conflicts on every K/V load!
+// - BKV=32 with 2 barriers/tile (vs 4 barriers/16 tok before = 4x fewer barriers at 16K-256K!).
 // Grid: {num_splits, ((gqa + 3) / 4) * n_kv, M}, TG: {128, 1, 1}.
 kernel void univ_flash_attn_gqa_m1(
     const device OxilBfT* q_buf [[buffer(0)]],
@@ -325,6 +346,7 @@ kernel void univ_flash_attn_gqa_m1(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr float kLog2E = 1.4426950408889634f;
   constexpr float kLn2   = 0.6931471805599453f;
+  constexpr uint KV_STRIDE = 136u;
   const uint split_id = tgp.x;
   const uint tok = tgp.z;
   const uint gqa = p.n_q / p.n_kv;
@@ -344,7 +366,7 @@ kernel void univ_flash_attn_gqa_m1(
   const uint tid = sg * 32u + lane;
   const uint k_sub = lane >> 3u;
   const uint d_lane = lane & 7u;
-  const uint ld_kr = tid >> 3u;
+  const uint ld_kr0 = tid >> 3u;
   const uint ld_dl = tid & 7u;
   const uint ld_tqb = ld_dl >> 1u;
 
@@ -353,86 +375,101 @@ kernel void univ_flash_attn_gqa_m1(
   float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
   float mi = -1e30f, li = 0.0f;
 
-  alignas(16) threadgroup half KV_s[16 * 128];
-  threadgroup uint tg_any_v[4];
+  alignas(16) threadgroup half KV_s[32 * KV_STRIDE];
   const size_t kv_head_bytes = (p.kv_mode == 0u) ? size_t(256u) : size_t(72u);
   const device uint8_t* kc_h = k_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
   const device uint8_t* vc_h = v_cache + size_t(kvh) * size_t(p.kv_cap) * kv_head_bytes;
   const bool pow2_slide = (p.is_sliding != 0u) && ((p.kv_cap & (p.kv_cap - 1u)) == 0u);
   const uint kv_mask = p.kv_cap - 1u;
 
-  for (uint kb = s_begin; kb < s_end; kb += 16u) {
-    const uint k_cnt = metal::min(16u, s_end - kb);
-    const uint ld_kp = kb + ld_kr;
-    const bool ld_ok = (ld_kr < k_cnt);
-    uint ld_slot = 0u;
-    if (ld_ok) {
-      ld_slot = pow2_slide ? (ld_kp & kv_mask) : ((p.is_sliding != 0u) ? (ld_kp % p.kv_cap) : ld_kp);
+  for (uint kb = s_begin; kb < s_end; kb += 32u) {
+    const uint k_cnt = metal::min(32u, s_end - kb);
+    uint slot0 = 0u, slot1 = 0u;
+    const bool ok0 = (ld_kr0 < k_cnt);
+    const bool ok1 = (ld_kr0 + 16u < k_cnt);
+    if (ok0) {
+      const uint kp0 = kb + ld_kr0;
+      slot0 = pow2_slide ? (kp0 & kv_mask) : ((p.is_sliding != 0u) ? (kp0 % p.kv_cap) : kp0);
       half4 kv0, kv1, kv2, kv3;
-      univ_load_kv16_d128_reg(kc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, kv0, kv1, kv2, kv3);
-      threadgroup half4* kd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
+      univ_load_kv16_d128_reg(kc_h + size_t(slot0) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, kv0, kv1, kv2, kv3);
+      threadgroup half4* kd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr0 * KV_STRIDE) + ld_dl * 4u;
+      kd[0] = kv0; kd[1] = kv1; kd[2] = kv2; kd[3] = kv3;
+    }
+    if (ok1) {
+      const uint kp1 = kb + ld_kr0 + 16u;
+      slot1 = pow2_slide ? (kp1 & kv_mask) : ((p.is_sliding != 0u) ? (kp1 % p.kv_cap) : kp1);
+      half4 kv0, kv1, kv2, kv3;
+      univ_load_kv16_d128_reg(kc_h + size_t(slot1) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, kv0, kv1, kv2, kv3);
+      threadgroup half4* kd = reinterpret_cast<threadgroup half4*>(KV_s + (ld_kr0 + 16u) * KV_STRIDE) + ld_dl * 4u;
       kd[0] = kv0; kd[1] = kv1; kd[2] = kv2; kd[3] = kv3;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-    bool sg_v = false;
+    float sc[8];
     if (my_h_ok) {
-      float sc[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+      float t_max = -1e30f;
 #pragma unroll
-      for (uint g4 = 0u; g4 < 4u; ++g4) {
+      for (uint g4 = 0u; g4 < 8u; ++g4) {
         const uint kr = g4 * 4u + k_sub;
+        float d = -1e30f;
         if (kr < k_cnt) {
-          const threadgroup half4* ks = reinterpret_cast<const threadgroup half4*>(KV_s + kr * 128u) + d_lane * 4u;
-          float d = (dot(q0, float4(ks[0])) + dot(q1, float4(ks[1])))
-                  + (dot(q2, float4(ks[2])) + dot(q3, float4(ks[3])));
+          const threadgroup half4* ks = reinterpret_cast<const threadgroup half4*>(KV_s + kr * KV_STRIDE) + d_lane * 4u;
+          d = (dot(q0, float4(ks[0])) + dot(q1, float4(ks[1])))
+            + (dot(q2, float4(ks[2])) + dot(q3, float4(ks[3])));
           d += simd_shuffle_xor(d, 4u); d += simd_shuffle_xor(d, 2u); d += simd_shuffle_xor(d, 1u);
-          sc[g4] = d;
+          t_max = metal::max(t_max, d);
         }
+        sc[g4] = d;
       }
-      const float tile_max = simd_max(metal::max(metal::max(sc[0], sc[1]), metal::max(sc[2], sc[3])));
+      const float tile_max = simd_max(t_max);
       const float nm = metal::max(mi, tile_max);
       const float alp = (mi <= -1e29f || nm <= -1e29f)
           ? 0.0f : ((nm > mi) ? metal::exp2(mi - nm) : 1.0f);
       if (alp != 1.0f) { a0 *= alp; a1 *= alp; a2 *= alp; a3 *= alp; }
+      float ps = 0.0f;
       if (nm > -1e29f) {
-        p0 = (0u  + k_sub < k_cnt) ? metal::exp2(sc[0] - nm) : 0.0f;
-        p1 = (4u  + k_sub < k_cnt) ? metal::exp2(sc[1] - nm) : 0.0f;
-        p2 = (8u  + k_sub < k_cnt) ? metal::exp2(sc[2] - nm) : 0.0f;
-        p3 = (12u + k_sub < k_cnt) ? metal::exp2(sc[3] - nm) : 0.0f;
+#pragma unroll
+        for (uint g4 = 0u; g4 < 8u; ++g4) {
+          const float w = (g4 * 4u + k_sub < k_cnt) ? metal::exp2(sc[g4] - nm) : 0.0f;
+          sc[g4] = w;
+          ps += w;
+        }
+      } else {
+#pragma unroll
+        for (uint g4 = 0u; g4 < 8u; ++g4) sc[g4] = 0.0f;
       }
-      const float my_ps = (d_lane == 0u) ? ((p0 + p1) + (p2 + p3)) : 0.0f;
-      li = li * alp + simd_sum(my_ps);
+      li = li * alp + simd_sum((d_lane == 0u) ? ps : 0.0f);
       mi = nm;
-      sg_v = simd_any(p0 > 1e-12f || p1 > 1e-12f || p2 > 1e-12f || p3 > 1e-12f);
     }
-    if (lane == 0u) tg_any_v[sg] = sg_v ? 1u : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if ((tg_any_v[0] | tg_any_v[1] | tg_any_v[2] | tg_any_v[3]) != 0u) {
-      if (ld_ok) {
-        half4 vv0, vv1, vv2, vv3;
-        univ_load_kv16_d128_reg(vc_h + size_t(ld_slot) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, vv0, vv1, vv2, vv3);
-        threadgroup half4* vd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr * 128u) + ld_dl * 4u;
-        vd[0] = vv0; vd[1] = vv1; vd[2] = vv2; vd[3] = vv3;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ok0) {
+      half4 vv0, vv1, vv2, vv3;
+      univ_load_kv16_d128_reg(vc_h + size_t(slot0) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, vv0, vv1, vv2, vv3);
+      threadgroup half4* vd = reinterpret_cast<threadgroup half4*>(KV_s + ld_kr0 * KV_STRIDE) + ld_dl * 4u;
+      vd[0] = vv0; vd[1] = vv1; vd[2] = vv2; vd[3] = vv3;
+    }
+    if (ok1) {
+      half4 vv0, vv1, vv2, vv3;
+      univ_load_kv16_d128_reg(vc_h + size_t(slot1) * kv_head_bytes, ld_dl, p.kv_mode, ld_tqb, vv0, vv1, vv2, vv3);
+      threadgroup half4* vd = reinterpret_cast<threadgroup half4*>(KV_s + (ld_kr0 + 16u) * KV_STRIDE) + ld_dl * 4u;
+      vd[0] = vv0; vd[1] = vv1; vd[2] = vv2; vd[3] = vv3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      if (my_h_ok && sg_v) {
-        const float pv[4] = {p0, p1, p2, p3};
+    if (my_h_ok) {
 #pragma unroll
-        for (uint g4 = 0u; g4 < 4u; ++g4) {
+      for (uint g4 = 0u; g4 < 8u; ++g4) {
+        const float w = sc[g4];
+        if (w > 1e-12f) {
           const uint kr = g4 * 4u + k_sub;
-          if (kr < k_cnt && pv[g4] > 1e-12f) {
-            const float w = pv[g4];
-            const threadgroup half4* vs = reinterpret_cast<const threadgroup half4*>(KV_s + kr * 128u) + d_lane * 4u;
-            a0 = fma(w, float4(vs[0]), a0); a1 = fma(w, float4(vs[1]), a1);
-            a2 = fma(w, float4(vs[2]), a2); a3 = fma(w, float4(vs[3]), a3);
-          }
+          const threadgroup half4* vs = reinterpret_cast<const threadgroup half4*>(KV_s + kr * KV_STRIDE) + d_lane * 4u;
+          a0 = fma(w, float4(vs[0]), a0); a1 = fma(w, float4(vs[1]), a1);
+          a2 = fma(w, float4(vs[2]), a2); a3 = fma(w, float4(vs[3]), a3);
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (!my_h_ok) return;

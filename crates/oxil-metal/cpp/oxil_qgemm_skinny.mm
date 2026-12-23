@@ -1,9 +1,12 @@
 #import "oxil_qgemm.hpp"
+#import "oxil_arena.hpp"
 #import "oxil_context.hpp"
 #import "oxil_encoder.hpp"
 #import "shaders/qgemm_m3_skinny.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
+#import "shaders/qgemm_m4_nax_ext.hpp"
 
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 
@@ -77,7 +80,7 @@ bool qgemm_skinny_eligible(
     std::uint32_t m, std::uint32_t k, std::uint32_t bits, std::uint32_t gs) noexcept {
   return m >= 3u && m <= 8u && (k % 256u) == 0u
       && (bits == 3u || bits == 4u || bits == 5u || bits == 8u)
-      && (gs == 32u || gs == 64u || gs == 128u);
+      && (gs == 32u || gs == 64u || gs == 128u || gs == 256u);
 }
 
 bool dense_router_skinny_eligible(
@@ -179,7 +182,7 @@ std::uint32_t encode_lm_head_argmax_nax_stage1(
   if (!pso) {
     const std::string fn = std::string("oxil_lm_head_argmax_q") + std::to_string(params.bits)
         + (x_f16 ? "_f16_nax_m4" : "_nax_m4") + ((tm == 16u) ? "_l16" : "");
-    pso = ctx.get_pipeline(fn + "_v10", kQgemmM4NaxSource, fn.c_str(), 40u);
+    pso = ctx.get_pipeline(fn + "_v12", kQgemmM4NaxSource, fn.c_str(), 40u);
     s_nax_am_pso[b_i][x_f16 ? 1 : 0][tm_i] = pso;
   }
   const std::uint32_t n_tiles = (params.N + 63u) / 64u;
@@ -237,6 +240,211 @@ void encode_q4_m1_swiglu(
   stream.dispatch(MTLSizeMake(1, (n + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
 }
 
+void encode_qgemm_nax(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params) {
+  auto& ctx = OxilContext::instance();
+  const bool x_f16 = ((params.flags & 1u) != 0u);
+  const std::uint32_t bits = params.bits;
+  const std::uint32_t b_i = (bits == 2u) ? 0u : ((bits == 3u) ? 1u :
+      ((bits == 4u) ? 2u : ((bits == 5u) ? 3u : ((bits == 6u) ? 4u : 5u))));
+
+  // High-throughput prefill tile (`TM=64, TN=128, BK=32`, 8 SGs -> 2x A reuse on M5/M6!).
+  if (params.M >= 49u && params.N >= 2048u && (!x_f16 || bits == 4u || bits == 8u)) {
+    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_tn128[6][2] = {};
+    id<MTLComputePipelineState> pso = s_tn128[b_i][x_f16 ? 1 : 0];
+    if (!pso) {
+      const std::string fn = std::string("oxil_qgemm_q") + std::to_string(bits) +
+          (x_f16 ? "_f16_nax_m4_l64_tn128" : "_nax_m4_l64_tn128");
+      pso = ctx.get_pipeline(fn + "_v2", kQgemmM4NaxExtSource, fn.c_str(), 40u);
+      s_tn128[b_i][x_f16 ? 1 : 0] = pso;
+    }
+    stream.set_pipeline(pso);
+    stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
+    stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
+    stream.dispatch(MTLSizeMake((params.M + 63u) / 64u, (params.N + 127u) / 128u, 1), MTLSizeMake(256, 1, 1));
+    return;
+  }
+
+  // Small-N high-occupancy tile (`TN=32, BK=64`, 4 SGs -> 2x TGs on KV/router across 40-core M5 Max!).
+  if (!x_f16 && params.N <= 1024u && (bits == 4u || bits == 6u || bits == 8u) &&
+      (params.M <= 16u || (bits == 4u && params.M >= 49u))) {
+    const std::uint32_t ti = (params.M <= 8u) ? 0u : ((params.M <= 16u) ? 1u : 2u);
+    const std::uint32_t tm = (ti == 0u) ? 8u : ((ti == 1u) ? 16u : 64u);
+    const std::uint32_t sb = (bits == 4u) ? 0u : ((bits == 6u) ? 1u : 2u);
+    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_tn32[3][3] = {};
+    id<MTLComputePipelineState> pso = s_tn32[sb][ti];
+    if (!pso) {
+      const std::string fn = std::string("oxil_qgemm_q") + std::to_string(bits) +
+          "_nax_m4_tn32_l" + std::to_string(tm);
+      pso = ctx.get_pipeline(fn + "_v2", kQgemmM4NaxExtSource, fn.c_str(), 40u);
+      s_tn32[sb][ti] = pso;
+    }
+    stream.set_pipeline(pso);
+    stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
+    stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
+    stream.dispatch(MTLSizeMake((params.M + tm - 1u) / tm, (params.N + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    return;
+  }
+
+  const std::uint32_t tm_i = (params.M <= 8u) ? 0u : ((params.M <= 16u) ? 1u : ((params.M <= 32u) ? 2u : 3u));
+  const std::uint32_t tm = (tm_i == 0u) ? 8u : ((tm_i == 1u) ? 16u : ((tm_i == 2u) ? 32u : 64u));
+  static thread_local __unsafe_unretained id<MTLComputePipelineState> s_nax_q_pso[6][2][4] = {};
+  id<MTLComputePipelineState> pso = s_nax_q_pso[b_i][x_f16 ? 1 : 0][tm_i];
+  if (!pso) {
+    const std::string fn = std::string("oxil_qgemm_q") + std::to_string(bits) +
+        (x_f16 ? "_f16_nax_m4" : "_nax_m4") +
+        ((tm == 64u) ? "_l64" : ((tm == 32u) ? "_l32" : ((tm == 16u) ? "_l16" : "")));
+    pso = ctx.get_pipeline(fn + "_v12", kQgemmM4NaxSource, fn.c_str(), 40u);
+    s_nax_q_pso[b_i][x_f16 ? 1 : 0][tm_i] = pso;
+  }
+  stream.set_pipeline(pso);
+  stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
+  stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
+  stream.dispatch(MTLSizeMake((params.M + tm - 1u) / tm, (params.N + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
+}
+
+bool oxil_a8_nax_prefill_enabled(
+    std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t bits, std::uint32_t gs, std::uint64_t w_off) noexcept {
+  static const bool kEnabled = []() {
+    const char* no = std::getenv("OXIL_NO_A8_PREFILL");
+    if (no && (no[0] == '1' || no[0] == 't' || no[0] == 'T')) return false;
+    return true;
+  }();
+  if (!kEnabled) return false;
+  const auto& caps = OxilContext::instance().caps();
+  if (!caps.has_metal4_nax) return false;
+  const std::uint64_t align = (bits == 6u) ? 4u : 8u;
+  return m >= 48u && n >= 2048u && (k % 64u) == 0u &&
+      (bits == 4u || bits == 6u || bits == 8u) &&
+      (gs == 64u || gs == 128u || gs == 256u) &&
+      (w_off % align) == 0u;
+}
+
+void encode_quantize_x_i8_blk64(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& x_i8, const BufRef& x_sc, const BufRef& x_sum,
+    std::uint32_t m, std::uint32_t k, bool x_f16) {
+  static thread_local __unsafe_unretained id<MTLComputePipelineState> s_qx_pso = nil;
+  if (!s_qx_pso) {
+    s_qx_pso = OxilContext::instance().get_pipeline(
+        "oxil_quantize_x_i8_blk64_v1", kQgemmM4NaxExtSource, "oxil_quantize_x_i8_blk64", 40u);
+  }
+  const std::uint32_t mkf[4] = {m, k, x_f16 ? 1u : 0u, 0u};
+  stream.set_pipeline(s_qx_pso);
+  stream.set_buffer(x, 0); stream.set_buffer(x_i8, 1); stream.set_buffer(x_sc, 2);
+  stream.set_buffer(x_sum, 3); stream.set_bytes(mkf, sizeof(mkf), 4);
+  stream.dispatch(MTLSizeMake(k >> 6u, m, 1), MTLSizeMake(64, 1, 1));
+}
+
+void encode_qgemm_a8_nax(
+    OxilCommandStream& stream,
+    const BufRef& x_i8, const BufRef& x_sc, const BufRef& x_sum,
+    const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params) {
+  const std::uint32_t bi = (params.bits == 4u) ? 0u : ((params.bits == 6u) ? 1u : 2u);
+  static thread_local __unsafe_unretained id<MTLComputePipelineState> s_a8[3] = {};
+  id<MTLComputePipelineState> pso = s_a8[bi];
+  if (!pso) {
+    const std::string fn = "oxil_qgemm_q" + std::to_string(params.bits) + "_a8_nax_m4_l64";
+    pso = OxilContext::instance().get_pipeline(fn + "_v2", kQgemmM4NaxExtSource, fn.c_str(), 40u);
+    s_a8[bi] = pso;
+  }
+  stream.set_pipeline(pso);
+  stream.set_buffer(x_i8, 0); stream.set_buffer(x_sc, 1); stream.set_buffer(x_sum, 2);
+  stream.set_buffer(w, 3); stream.set_buffer(s, 4); stream.set_buffer(b, 5);
+  stream.set_buffer(y, 6); stream.set_bytes(&params, sizeof(params), 7);
+  stream.dispatch(MTLSizeMake((params.M + 63u) / 64u, (params.N + 127u) / 128u, 1), MTLSizeMake(256, 1, 1));
+}
+
+bool encode_qgemm_swiglu_auto(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    const BufRef& wg, const BufRef& sg, const BufRef& bg,
+    const BufRef& wu, const BufRef& su, const BufRef& bu,
+    const BufRef& y,
+    std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t bits, std::uint32_t gs,
+    std::uint32_t dtype_flags,
+    const BufRef* prescaled_x,
+    const BufRef* prescaled_unscale) {
+  auto& ctx = OxilContext::instance();
+  const bool gs_ok = (gs == 32u || gs == 64u || gs == 128u || gs == 256u);
+  if (!gs_ok || (k % 64u) != 0u) return false;
+  if (m == 1u) {
+    if (bits == 4u && (k & 255u) == 0u && (wg.offset % 8u) == 0u && (wu.offset % 8u) == 0u &&
+        (x.offset % 8u) == 0u) {
+      encode_q4_m1_swiglu(stream, x, wg, sg, bg, wu, su, bu, y, n, k, gs, dtype_flags);
+      return true;
+    }
+    return false;
+  }
+  if (m == 2u) return false;
+
+  const std::uint64_t w_al = (bits == 4u || bits == 8u || bits == 2u) ? 8u : 4u;
+  if ((wg.offset % w_al) != 0u || (wu.offset % w_al) != 0u) return false;
+  QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
+
+  // Tier 2 (M5/M6 Apple10+ NAX): fused gate+up+SwiGLU/GELU for M=3..24 (zero mlp_up write; M>=25
+  // uses double-buffered TN=128 / 42 TOP/s INT8-Act A8 NAX concurrently!).
+  if (stream.using_metal4() && ctx.caps().has_metal4_nax &&
+      (dtype_flags & 1u) == 0u && (bits == 4u || bits == 6u || bits == 8u) && m <= 24u) {
+    const std::uint32_t tm = 16u;
+    const std::uint32_t bi = (bits == 4u) ? 0u : ((bits == 6u) ? 1u : 2u);
+    static thread_local __unsafe_unretained id<MTLComputePipelineState> s_sw_nax[3] = {};
+    id<MTLComputePipelineState> pso = s_sw_nax[bi];
+    if (!pso) {
+      const std::string fn = "oxil_qgemm_q" + std::to_string(bits) + "_nax_m4_swiglu_l16";
+      pso = ctx.get_pipeline(fn + "_v2", kQgemmM4NaxExtSource, fn.c_str(), 40u);
+      s_sw_nax[bi] = pso;
+    }
+    stream.set_pipeline(pso);
+    stream.set_buffer(x, 0);
+    stream.set_buffer(wg, 1); stream.set_buffer(sg, 2); stream.set_buffer(bg, 3);
+    stream.set_buffer(wu, 4); stream.set_buffer(su, 5); stream.set_buffer(bu, 6);
+    stream.set_buffer(y, 7); stream.set_bytes(&params, sizeof(params), 8);
+    stream.dispatch(MTLSizeMake((m + tm - 1u) / tm, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    return true;
+  }
+
+  // Tier 0/1 (M1-M4 Apple7-Apple9): on Apple7/8 (`!raw_bf16`) with shared prescale active,
+  // concurrent BN=64 `yt_m8_n64`/`m64_4x4` + fused `gated_elem(emit_prescale=1)` beats BN=32
+  // single-buffered SwiGLU + separate prescale pass! On Apple9 (`raw_bf16`), `yt_m16_n32_swiglu`
+  // wins for M=9..16 (full BM=16 tile, zero prescale, zero mlp_up write).
+  const bool raw_bf16 = ctx.caps().has_metal32_bfloat;
+  if (!raw_bf16 && prescaled_x != nullptr) return false;
+  if (raw_bf16 && (m < 9u || m > 16u)) return false;
+  const bool use_yt16 = (m <= 16u && bits == 4u);
+  const bool use_m64 = (m >= 17u);
+  if (!use_yt16 && !use_m64) return false;
+  BufRef xm = x, xu = x;
+  if (!raw_bf16) {
+    if (prescaled_x != nullptr && prescaled_unscale != nullptr) {
+      xm = *prescaled_x;
+      xu = *prescaled_unscale;
+    } else {
+      const std::uint32_t m_pad = (m + 7u) & ~7u;
+      xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * k * 2ULL);
+      xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
+      encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
+      stream.barrier();
+    }
+  }
+  if ((xm.offset % 8u) != 0u) return false;
+  const char* fn = use_yt16 ? "oxil_qgemm_q4_yt_m16_n32_swiglu" : "oxil_qgemm_m64_swiglu";
+  const std::uint32_t bm = use_yt16 ? 16u : 64u;
+  stream.set_pipeline(get_qgemm_pso(fn, bits, gs));
+  stream.set_buffer(xm, 0); stream.set_buffer(xu, 1);
+  stream.set_buffer(wg, 2); stream.set_buffer(sg, 3); stream.set_buffer(bg, 4);
+  stream.set_buffer(wu, 5); stream.set_buffer(su, 6); stream.set_buffer(bu, 7);
+  stream.set_buffer(y, 8); stream.set_bytes(&params, sizeof(params), 9);
+  stream.dispatch(MTLSizeMake((m + bm - 1u) / bm, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+  return true;
+}
+
 void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   auto& ctx = OxilContext::instance();
   (void)get_qgemm_pso("oxil_prescale_x", 4, 64);
@@ -266,6 +474,7 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   (void)get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs);
   (void)get_qgemm_pso("oxil_qgemm_q4_m32_2x4", bits, gs);
   (void)get_qgemm_pso("oxil_qgemm_q4_m64_4x4", bits, gs);
+  (void)get_qgemm_pso("oxil_qgemm_m64_swiglu", bits, gs);
   (void)get_qgemm_pso("oxil_lm_head_argmax_f32_stage1", bits, gs);
   if (bits != 5u) (void)get_qgemm_pso("oxil_lm_head_argmax_m2_stage1", bits, gs);
   (void)get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs);
@@ -276,8 +485,10 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   }
   if (bits == 4u) {
     for (const char* fn : {"oxil_qmv_q4_m1_2rq", "oxil_qmv_q4_m1_32l2r", "oxil_qmv_q4_m1_swiglu",
-                           "oxil_qgemm_q4_yt_m8_n64", "oxil_qgemm_q4_m8_wk4",
-                           "oxil_lm_head_argmax_q4_yt_m8_n64"}) {
+                           "oxil_qgemm_q4_yt_m8_n32_wk2",
+                           "oxil_qgemm_q4_yt_m8_n64", "oxil_qgemm_q4_yt_m16_n64",
+                           "oxil_qgemm_q4_yt_m16_n32_swiglu", "oxil_qgemm_q4_m8_wk4",
+                           "oxil_lm_head_argmax_q4_yt_m8_n64", "oxil_lm_head_argmax_q4_yt_m16_n64"}) {
       (void)get_qgemm_pso(fn, 4, gs);
     }
   }
@@ -286,12 +497,27 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
     const std::string pfx = "oxil_qgemm_q" + std::to_string(bits) + "_nax_m4";
     for (const char* suf : {"", "_l16", "_l32", "_l64"}) {
       const std::string fn = pfx + suf;
-      (void)ctx.get_pipeline(fn + "_v10", kQgemmM4NaxSource, fn.c_str(), 40u);
+      (void)ctx.get_pipeline(fn + "_v12", kQgemmM4NaxSource, fn.c_str(), 40u);
+    }
+    const std::string fn128 = pfx + "_l64_tn128";
+    (void)ctx.get_pipeline(fn128 + "_v2", kQgemmM4NaxExtSource, fn128.c_str(), 40u);
+    if (bits == 4u || bits == 6u || bits == 8u) {
+      for (const char* suf : {"_tn32_l8", "_tn32_l16", "_swiglu_l16", "_swiglu_l64"}) {
+        const std::string fn = pfx + suf;
+        (void)ctx.get_pipeline(fn + "_v2", kQgemmM4NaxExtSource, fn.c_str(), 40u);
+      }
+      if (bits == 4u) {
+        const std::string fn32 = pfx + "_tn32_l64";
+        (void)ctx.get_pipeline(fn32 + "_v2", kQgemmM4NaxExtSource, fn32.c_str(), 40u);
+      }
+      const std::string a8 = "oxil_qgemm_q" + std::to_string(bits) + "_a8_nax_m4_l64";
+      (void)ctx.get_pipeline(a8 + "_v2", kQgemmM4NaxExtSource, a8.c_str(), 40u);
+      (void)ctx.get_pipeline("oxil_quantize_x_i8_blk64_v1", kQgemmM4NaxExtSource, "oxil_quantize_x_i8_blk64", 40u);
     }
     const std::string ap = "oxil_lm_head_argmax_q" + std::to_string(bits) + "_nax_m4";
     for (const char* suf : {"", "_l16"}) {
       const std::string fn = ap + suf;
-      (void)ctx.get_pipeline(fn + "_v10", kQgemmM4NaxSource, fn.c_str(), 40u);
+      (void)ctx.get_pipeline(fn + "_v12", kQgemmM4NaxSource, fn.c_str(), 40u);
     }
   }
 }

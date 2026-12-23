@@ -138,7 +138,7 @@ id<MTLComputePipelineState> get_q4_qsa_attn_pso(const char* fn, bool act_is_f16)
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4qa25_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  const std::string key = std::string("q4qa26_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
     std::string src = build_qwen4_qsa_attn_source(bf16, act_is_f16);
@@ -192,7 +192,7 @@ id<MTLComputePipelineState> get_q4_moe_nax_pso(
   auto it = tl_cache.find(h);
   if (it != tl_cache.end()) return it->second;
   auto& ctx = OxilContext::instance();
-  const std::string key = std::string("q4moenax2_") + fn + (act_is_f16 ? "_f16" : "_bf16")
+  const std::string key = std::string("q4moenax3_") + fn + (act_is_f16 ? "_f16" : "_bf16")
       + "_r" + std::to_string(br) + "_" + std::to_string(gr)
       + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);

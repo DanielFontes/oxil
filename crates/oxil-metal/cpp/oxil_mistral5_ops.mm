@@ -309,6 +309,30 @@ void m5_encode_gdp_core(
 
   M5GdpParamsHost gp_rec = gp;
   gp_rec.save_step_states = 0u;  // Speculative commit replays tiny (k,v,g,beta) on GPU!
+  BufRef probe_ref = mk_buf(st.ssm_state);
+  if (T >= 16u && e.gdp_hh <= 3u && !save_snaps &&
+      e.hypic_recording && e.active_slot_id == e.hypic_slot_id &&
+      e.hypic_seam_probe_buf && e.hypic_skip_remaining > 0u &&
+      e.hypic_skip_remaining <= T) {
+    const std::uint32_t nl = e.num_gdp_layers;
+    std::uint32_t plist[4] = {0u, 10u, 20u, 31u};
+    std::uint32_t pcnt = 4u;
+    if (nl != 32u) {
+      const std::uint32_t last = (nl > 0u) ? (nl - 1u) : 0u;
+      const std::uint32_t raw[4] = {0u, last / 3u, (last * 2u) / 3u, last};
+      pcnt = 0u;
+      for (std::uint32_t i = 0u; i < 4u; ++i) {
+        if (pcnt == 0u || raw[i] != plist[pcnt - 1u]) plist[pcnt++] = raw[i];
+      }
+    }
+    for (std::uint32_t pi = 0u; pi < pcnt; ++pi) {
+      if (plist[pi] == b.gdp_idx) {
+        gp_rec.pad0 = e.hypic_skip_remaining;
+        probe_ref = mk_buf(e.hypic_seam_probe_buf, std::size_t(pi) * e.gdp_heads * 64u * 128u * 2u);
+        break;
+      }
+    }
+  }
   s.set_pipeline(psos.gdp_recur_h3);
   s.set_buffer(mk_buf(sc, L.ws6), 0u);
   s.set_buffer(k_ref, 1u);
@@ -317,7 +341,7 @@ void m5_encode_gdp_core(
   s.set_buffer(b_ref, 4u);
   s.set_buffer(mk_buf(st.ssm_state), 5u);
   s.set_buffer(mk_buf(sc, L.ws11), 6u);
-  s.set_buffer(mk_buf(st.ssm_state), 7u);
+  s.set_buffer(probe_ref, 7u);
   s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
   s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
   if (use_parallel_prep) {

@@ -206,6 +206,8 @@ void UnivEngineImpl::run_batch_forward(
       stream->barrier();
 
       // 2b. Concurrent per-slot QK-norm + RoPE + KV write (0 inter-slot barriers!).
+      // Sliding-window layers stay lossless BF16 (`layer_kv_mode = 0`, eliminates 75% TQ4 ALU on Glimmer).
+      const std::uint32_t layer_kv_mode = this->layer_kv_mode(ly);
       {
         const float neg_log2_step = ly.has_rope
             ? static_cast<float>(-2.0 * std::log2(static_cast<double>(ly.rope_theta)) / double(head_dim))
@@ -220,7 +222,7 @@ void UnivEngineImpl::run_batch_forward(
               1u, num_heads, num_kv_heads, head_dim, sl.kv_pos, kv.cap,
               ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u,
               neg_log2_step, rms_norm_eps, qk_scale_factor,
-              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, kv_mode, 0u, 0u};
+              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, layer_kv_mode, 0u, 0u};
           const BufRef qr = slice_ref(q_buf, r * q_row_b, q_row_b);
           const BufRef kr = slice_ref(k_buf, r * kv_row_b, kv_row_b);
           const BufRef vr = slice_ref(v_buf, r * kv_row_b, kv_row_b);
@@ -254,7 +256,7 @@ void UnivEngineImpl::run_batch_forward(
           UnivBatchAttnParamsHost ap{
               1u, num_heads, num_kv_heads, head_dim, sl.kv_pos, kv.cap,
               ly.is_sliding ? ly.sliding_window : 0u,
-              ly.is_sliding ? 1u : 0u, kv_mode, sp, attn_scale, 0u};
+              ly.is_sliding ? 1u : 0u, layer_kv_mode, sp, attn_scale, 0u};
           const BufRef qr = slice_ref(q_buf, r * q_row_b, q_row_b);
           const BufRef aor = slice_ref(attn_out, r * q_row_b, q_row_b);
           const BufRef po = (sp > 1u) ? OxilArena::wrap(attn_partial_out, r * row_po_b, row_po_b) : aor;
@@ -286,14 +288,14 @@ void UnivEngineImpl::run_batch_forward(
             UnivBatchAttnParamsHost ap{
                 1u, num_heads, num_kv_heads, head_dim, sl.kv_pos, kv.cap,
                 ly.is_sliding ? ly.sliding_window : 0u,
-                ly.is_sliding ? 1u : 0u, kv_mode, sp, attn_scale, 0u};
+                ly.is_sliding ? 1u : 0u, layer_kv_mode, sp, attn_scale, 0u};
             const BufRef aor = slice_ref(attn_out, r * q_row_b, q_row_b);
             stream->set_buffer(OxilArena::wrap(attn_partial_out, r * row_po_b, row_po_b), 0);
             stream->set_buffer(OxilArena::wrap(attn_partial_m, r * row_ml_b, row_ml_b), 1);
             stream->set_buffer(OxilArena::wrap(attn_partial_l, r * row_ml_b, row_ml_b), 2);
             stream->set_buffer(aor, 3);
             stream->set_bytes(&ap, sizeof(ap), 4);
-            stream->dispatch(MTLSizeMake(1, num_heads, 1), MTLSizeMake(32, 1, 1));
+            stream->dispatch(MTLSizeMake(1, num_heads, 1), MTLSizeMake(128, 1, 1));
           }
           stream->barrier();
         }
@@ -346,19 +348,23 @@ void UnivEngineImpl::run_batch_forward(
       }
       std::swap(cur_h, tmp_h);
 
-      // 2f. Batched MLP (fused Q4 M=1 SwiGLU when B==1, hardware MMA when B>=2).
-      if (B == 1u && ly.gate_proj.bits == 4u && ly.up_proj.bits == 4u &&
-          ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
-          (ly.gate_proj.w.offset % 8u) == 0u && (ly.up_proj.w.offset % 8u) == 0u &&
-          (hidden_size & 255u) == 0u) {
-        const std::uint32_t f_flags =
-            (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
-        encode_q4_m1_swiglu(
-            *stream, x_norm,
-            ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
-            ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
-            mlp_gate, intermediate_size, hidden_size, ly.gate_proj.gs, f_flags);
+      // 2f. Batched MLP (1-kernel fused SwiGLU/GELU for B==1 and B>=3 across M1-M6, or 2-kernel MMA).
+      const std::uint32_t f_flags = (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
+      const bool fused_mlp = ly.gate_proj.bits > 0u &&
+          ly.gate_proj.bits == ly.up_proj.bits && ly.gate_proj.gs == ly.up_proj.gs &&
+          ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
+          encode_qgemm_swiglu_auto(
+              *stream, *arena, x_norm,
+              ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
+              ly.up_proj.w, ly.up_proj.s, ly.up_proj.b,
+              mlp_gate, B, intermediate_size, hidden_size,
+              ly.gate_proj.bits, ly.gate_proj.gs, f_flags, px_ptr, pu_ptr);
+      if (fused_mlp) {
         stream->barrier();
+        if (use_shared_prescale) {
+          encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, B, intermediate_size, false);
+          stream->barrier();
+        }
       } else {
         encode_univ_linear(*stream, *arena, x_norm, ly.gate_proj, mlp_gate, B, px_ptr, pu_ptr);
         encode_univ_linear(*stream, *arena, x_norm, ly.up_proj, mlp_up, B, px_ptr, pu_ptr);

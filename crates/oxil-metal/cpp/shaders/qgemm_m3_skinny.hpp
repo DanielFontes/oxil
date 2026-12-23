@@ -386,7 +386,7 @@ kernel void oxil_qgemm_skinny_m(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint ROWS_TG = (OXIL_TG / 8u) * OXIL_NR;
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
   constexpr size_t W_STEP = 256u * size_t(OXIL_BITS) / 8u;
   const uint tid = sg * 32u + lane;
   const uint q_id = lane >> 3u;
@@ -517,7 +517,7 @@ kernel void oxil_lm_head_argmax_skinny_stage1(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+  constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
   constexpr size_t W_STEP = 256u * size_t(OXIL_BITS) / 8u;
   const uint tid = sg * 32u + lane;
   const uint q_id = lane >> 3u;

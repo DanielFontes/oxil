@@ -5,6 +5,7 @@
 //! FP8 & TQ4 DSA KV caches (up to 1M tokens), and lossless `MTP depth=3` (`L=4`) decode.
 
 pub mod batch;
+mod batch_mtp;
 mod builder;
 mod builder_mlx;
 mod chat_template;

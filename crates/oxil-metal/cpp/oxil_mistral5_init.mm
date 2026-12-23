@@ -453,7 +453,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->next_slot_id = 1u;
     eng->mark_slot_bucket_dirty(0u);
 
-    eng->tok_id_buf = [dev newBufferWithLength:1024u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    eng->tok_id_buf = [dev newBufferWithLength:2048u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
         std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
@@ -493,12 +493,13 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         std::size_t(eng->vocab_size) * (eng->dim / 32u) * 3u * sizeof(std::uint32_t) +
         std::size_t(eng->vocab_size) * (eng->dim / 64u) * 4u;
     const char* no_q3_draft = std::getenv("OXIL_M5_NO_Q3_DRAFT_HEAD");
+    const std::uint64_t q3_budget_b = std::max(pin_b, (eff_ws > (1ULL << 30)) ? (eff_ws - (1ULL << 30)) : eff_ws);
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
-        ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= pin_b) : (avail_ram >= (40ULL << 30)));
+        ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));
     if (build_q3_draft) {
       const std::size_t n_groups = eng->dim / 64u;
       const std::size_t n_halves = eng->dim / 32u;
@@ -592,7 +593,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       m5_dedup_bufs(ubufs);
       std::uint64_t ubytes = 0u;
       for (id<MTLBuffer> b : ubufs) ubytes += static_cast<std::uint64_t>(b.length);
-      if (ubytes + emb_b + 2u * sb_b <= pin_b) {
+      const std::uint64_t emb_budget_b = pin_b;
+      if (ubytes + emb_b + 2u * sb_b <= emb_budget_b) {
         auto map_nc = [&](std::uint32_t sh_idx, std::size_t off, std::size_t len,
                           std::vector<id<MTLBuffer>>& dst) -> M5BufRef {
           auto& sh = eng->shards[sh_idx];
@@ -735,7 +737,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
   tbl.gdp_prep_prefill = get("m5_gdp_prep_prefill_v1", g_src, "oxil_m5_gdp_prep_prefill");
   tbl.gdp_conv_commit = get("m5_gdp_conv_commit_v1", g_src, "oxil_m5_gdp_conv_commit");
-  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v3", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v4", g_src, "oxil_m5_gdp_recur_h3");
   tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");

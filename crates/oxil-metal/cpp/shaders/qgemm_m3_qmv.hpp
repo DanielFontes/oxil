@@ -264,7 +264,7 @@ kernel void oxil_qmv_vec_l12(
       const device OxilStorageT* sp1 = scales + s1 * n_groups;
       const device OxilStorageT* bp1 = biases + s1 * n_groups;
       const device ushort4* xp = (const device ushort4*)(x + size_t(q_lane) * 32u);
-      constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+      constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
       float acc0 = 0.0f, acc1 = 0.0f;
       for (uint k_base = 0u; k_base < p.K; k_base += 256u) {
         const uint g = (k_base + q_lane * 32u) >> G_SHIFT;
@@ -425,7 +425,7 @@ kernel void oxil_lm_head_argmax_f32_stage1(
     const device OxilStorageT* sp1 = scales + s1 * n_groups;
     const device OxilStorageT* bp1 = biases + s1 * n_groups;
     const device ushort4* xp = (const device ushort4*)(x + size_t(q_lane) * 32u);
-    constexpr uint G_SHIFT = (OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u);
+    constexpr uint G_SHIFT = (OXIL_GS == 256) ? 8u : ((OXIL_GS == 128) ? 7u : ((OXIL_GS == 64) ? 6u : 5u));
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint k_base = 0u; k_base < p.K; k_base += 256u) {
       const uint g = (k_base + q_lane * 32u) >> G_SHIFT;

@@ -411,6 +411,12 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
+        if (!b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand && B >= 2u && B <= 4u) {
+          m5_encode_gdp_and_moe_batch_concurrent(s, psos, *eng, b, bslots, L, B, 1u, false);
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, B, bi, st);
+          continue;
+        }
         if (!b.is_dsa) {
           encode_gdp_batch_block(s, psos, *eng, b, L, B);
         } else {

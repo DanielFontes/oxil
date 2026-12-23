@@ -498,7 +498,6 @@ where
         st.slot_tokens.push(st.next_tok);
         st.verify_steps += 1;
         st.accepted_total += 1;
-
         let sampled = if fast_greedy {
             argmax[0]
         } else {
