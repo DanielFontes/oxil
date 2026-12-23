@@ -4,7 +4,6 @@
 
 namespace oxil::metal {
 
-// Clean-room ultra-high-bandwidth Apple Silicon Q4 kernels (100% lossless vs FP32 oracle):
 // - `oxil_qmv_q4_m1_2rq`     : M=1 Q4 QMV, 8 lanes/row (128B uint4 burst), TG=32 (8 rows/TG -> +20% on q/gate!).
 // - `oxil_qmv_q4_m1_32l2r`   : M=1 Q4 QMV, 32 lanes/row (256B uint2 burst), TG=32 (2 rows/TG -> +22% on k/v!).
 // - `oxil_qgemm_q4_yt_m8_n64`: Apple7/8 M=3..16 N>=16384 (`Y^T = W * X^T`, 100% transpose=false -> -11% on gate/up!).
@@ -219,7 +218,6 @@ inline void oxil_yt_tile(
     threadgroup OxilMmaT* x_s, threadgroup OxilMmaT* sg_w);
 
 // Apple7/8/9 M=3..8 N>=16384: `BN=64, BK=64` (`Y^T = W * X^T`, 100% `transpose=false`, 2 accs/SG!).
-// Proven 129.3 GB/s (775us) on Glimmer g/u & 145.1 GB/s (3397us) on Glimmer lm_head.
 kernel void oxil_qgemm_q4_yt_m8_n64(
     const device OxilMmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],
@@ -234,7 +232,7 @@ kernel void oxil_qgemm_q4_yt_m8_n64(
   alignas(16) threadgroup OxilMmaT xs[2 * 64 * 12], ws[4 * 16 * 72];
   oxil_yt_tile<false>(x_in, x_unscale, w, scales, biases, y, p, tgp, sg, lane, xs, ws);
 }
-
+#endif
 template <bool SwiGLU, bool Wide>
 inline void oxil_yt_tile(
     const device OxilMmaT* x_in, const device float* x_unscale,
@@ -258,9 +256,9 @@ inline void oxil_yt_tile(
   const uint out_r = n_sg0 + r_loc;
   const bool ok = (out_r < p.N);
   const size_t src_r = ok ? size_t(oxil_map_row(out_r, p)) : 0u;
-  const size_t w_row_bytes = size_t(p.K) >> 1u;
+  const size_t w_row_bytes = size_t(p.K) * OXIL_BITS / 8u;
   const size_t n_groups = size_t(p.K / uint(OXIL_GS));
-  const device uint8_t* wp = w + src_r * w_row_bytes + size_t(c32) * 16u;
+  const device uint8_t* wp = w + src_r * w_row_bytes + size_t(c32) * (4u * OXIL_BITS);
   const device OxilStorageT* sp = scales + src_r * n_groups;
   const device OxilStorageT* bp = biases + src_r * n_groups;
   threadgroup vec<OxilMmaT, 4>* wd =
@@ -305,11 +303,16 @@ inline void oxil_yt_tile(
 
     if (ok) {
       const uint g = (k_base + c32 * 32u) >> G_SHIFT;
-      const uint4 wv = oxil_ld_u4_a8(wp);
       const float sf = oxil_ld16(sp[g], w_f16), bf = oxil_ld16(bp[g], w_f16);
+#if OXIL_BITS == 4
+      const uint4 wv = oxil_ld_u4_a8(wp);
       oxil_dequant16_q4_u2(wv.xy, sf, bf, wd);
       oxil_dequant16_q4_u2(wv.zw, sf, bf, wd + 4u);
-      wp += 32u;
+#else
+      oxil_dequant16_fast(wp, sf, bf, wd);
+      oxil_dequant16_fast(wp + 2u * OXIL_BITS, sf, bf, wd + 4u);
+#endif
+      wp += 8u * OXIL_BITS;
     } else {
 #pragma unroll
       for (int i = 0; i < 8; ++i) wd[i] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
@@ -383,7 +386,7 @@ inline void oxil_yt_tile(
   }
 }
 
-// Apple7/8 M=3..16 N=4096..5119 K<=6656: `WK=4, BN=32, BK_TG=128`, 4 accs/SG, 64B coalesced uint4, 0 shuffles!
+#if OXIL_BITS == 4
 kernel void oxil_qgemm_q4_m8_wk4(
     const device OxilMmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],

@@ -439,9 +439,9 @@ where
     if engine.has_dflash() {
         let block_size = engine.optimal_dflash_block().clamp(2, 16);
         let adaptive = config.family == UnivFamily::MuseGlimmer && engine.adaptive_dflash_block();
-        let enabled = |key| {
-            config.family == UnivFamily::MuseGlimmer && std::env::var(key).as_deref() == Ok("1")
-        };
+        let switch = |key| std::env::var_os(key).is_none_or(|value| value == "1");
+        let glimmer = config.family == UnivFamily::MuseGlimmer && switch("OXIL_UNIV_GLIMMER_OPTS");
+        let enabled = |key| glimmer && switch(key);
         let tree = enabled("OXIL_UNIV_DFLASH_TREE");
         let sparse_temp = if !has_penalty && enabled("OXIL_UNIV_DFLASH_SPARSE") {
             params.temperature

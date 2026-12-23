@@ -2,40 +2,45 @@
 
 These are independent Oxil adaptations of the [oMLX experiments at
 4d5ce10](https://github.com/markovnikov314/omlx-muse-glimmer-optimized-kernels/tree/4d5ce10).
-All switches default to off. Set them in the **Oxil server environment**
-before launch. Unset them or set them to `0` and restart to revert.
-No checkpoint conversion is required. Performance and parity are unverified.
+This fork enables all compatible optimizations by default. Diagnostic replay
+stays off. Set a switch to `0` in the **Oxil server environment** before
+launch to disable a path. Unset it to restore the default. A value of `1`
+allows a path but never bypasses hardware or shape checks. No checkpoint
+conversion is required. End-to-end performance and parity are unverified.
 
-## Trying one change
+## Comparing against the baseline
 
-Build the fork with `cargo build --release --bin oxil-server`. Stop any
-running model server before starting the new binary. For example, in the
-shell that launches `./target/release/oxil-server` with your usual arguments:
+Build with `MACOSX_DEPLOYMENT_TARGET=15.0 make release`. Stop the previous
+server before switching builds. Run these commands separately with the same
+model and launch options, finishing each measurement before the next restart:
 
 ```sh
-export OXIL_UNIV_DFLASH_TREE=1
-export OXIL_UNIV_DFLASH_CHECK=1
+OXIL_UNIV_GLIMMER_OPTS=0 ./target/release/oxil restart  # baseline
+./target/release/oxil restart                           # fork defaults
+OXIL_UNIV_GROUP=0 ./target/release/oxil restart         # isolate grouping
+OXIL_UNIV_DFLASH_CHECK=1 ./target/release/oxil restart  # diagnostic only
 ```
 
 Use the same Glimmer target, DFlash2 companion, KV format, prompt and sampling
 settings for the baseline and the experiment. Start a fresh session after
-each restart. To restore the baseline for this example, run
-`unset OXIL_UNIV_DFLASH_TREE OXIL_UNIV_DFLASH_CHECK` and restart the server.
+each restart. These examples assume no exported overrides from earlier tests.
 An already running server cannot inherit changes from your shell.
 
 ## Switches
 
-| Variable (`=1`) | Scope |
+| Variable | Scope |
 |---|---|
+| `OXIL_UNIV_GLIMMER_OPTS` | Master switch. `0` disables every optimization below, even when individually enabled. Diagnostic replay is independent. |
 | `OXIL_UNIV_DFLASH_ADAPTIVE` | Solo Glimmer requests. Start at the native ceiling, count accepted proposals excluding the anchor over eight full steps, shrink below 40%, grow at 75%. A valid `OXIL_UNIV_DFLASH_BLOCK` wins. |
 | `OXIL_UNIV_DFLASH_TREE` | Build and verify a GPU tree with 4–16 rows including the anchor. Requires the 16-candidate selector, head dimension 128, 16 query heads per KV head and windows at least as large as the block. Includes GPU compaction of accepted paths. |
 | `OXIL_UNIV_DFLASH_PREDRAFT` | Overlap the next GPU draft with CPU token decoding, routing and stream delivery in solo generation. |
 | `OXIL_UNIV_DFLASH_JOIN_KV` | Project the committed context and next draft together per layer for aligned affine 4/6/8-bit K/V weights. Only committed rows enter the ring. |
 | `OXIL_UNIV_LONG_ATTN` | From 8,192 prefix tokens, use 32/64-query tiles for compatible verification blocks of at least four rows (GQA 16, head dimension 128). Size long attention splits by GPU core count and KV span. |
 | `OXIL_UNIV_DFLASH_SPARSE` | For sampled verification without presence penalty, collect candidate IDs on GPU. Restore vocabulary order before applying Rust's usual filters. Fall back to dense logits on empty or overflowing rows (capacity 1,023 per row). |
-| `OXIL_UNIV_Q4_GROUP` | Group target Q/K/V/attention gate, draft Q/K/V and draft context K/V in one dispatch per group. |
-| `OXIL_UNIV_Q4_SWIGLU` | Pair gate and up inside one tile, round each projection to BF16, apply SiLU and multiply before writing the result. |
-| `OXIL_UNIV_DFLASH_CHECK` | Expensive diagnostic replay of each solo verification block. Compare FP32 logits against unfused linear target execution on the same prefix; abort on greedy mismatch, nonfinite KL, absolute KL above `1e-6`, or missing sampling candidates. |
+| `OXIL_UNIV_GROUP` | Group target Q/K/V/attention gate, draft Q/K/V and draft context K/V in one dispatch per compatible group. |
+| `OXIL_UNIV_SWIGLU` | Pair gate and up inside one tile, round each projection to BF16, apply SiLU and multiply before writing the result. |
+| `OXIL_UNIV_Q4_GROUP`, `OXIL_UNIV_Q4_SWIGLU` | Legacy Q4-only controls. Setting either to `0` disables that Q4 path, including in a Q4 drafter paired with a Q6 or Q8 target. |
+| `OXIL_UNIV_DFLASH_CHECK` | Off by default. Set to `1` for expensive diagnostic replay of each solo verification block. Compare FP32 logits against unfused linear target execution on the same prefix; abort on greedy mismatch, nonfinite KL, absolute KL above `1e-6`, or missing sampling candidates. |
 
 ## Device selection
 
@@ -45,12 +50,13 @@ steps use 4, 8 and the device/model ceiling. The window belongs to the request
 and survives a pause for continuous batching. The reported width is the
 current policy setting before clipping to the remaining token budget.
 
-The two Q4 switches cover compatible gated layers in solo and batch execution
-and the companion drafter. They require aligned affine Q4 matrices with
-matching scales format, group size 32/64/128 and widths divisible by 64.
+Grouping and SwiGLU select Q4, Q6 or Q8 from the actual weights in each layer
+of the target and drafter independently. All matrices in one fused operation
+must agree on bit width, scale format and group size (32/64/128), with aligned
+weights and dimensions divisible by 64. Mixed groups use separate projections.
 Apple7/8 uses prescaled MMA for 5–8 rows, preserving the existing skinny
 kernel for 3–4. Native BF16 MMA covers 3–16 rows. Metal 4 NAX covers 2–16
-rows when available. Other shapes and 6/8-bit layers keep their usual kernels.
+rows when available. Other shapes keep their usual kernels.
 The existing backend already caps wide prefill chunks at 512, combines
 normalization with residuals and RoPE with KV writes, and batches tap commit
 with the next draft. Its memory-mapped layout and four-SIMD-group NAX
@@ -76,7 +82,7 @@ No second model instance is loaded. Joined projection also works in synchronous
 mode. Its shared input has at most 32 rows; Apple7/8 uses a 32-row tile above
 eight rows. Actual memory traffic and overlap depend on the device and workload.
 
-For validation, use one switch at a time with `OXIL_UNIV_DFLASH_CHECK=1`.
+For validation, vary one switch at a time with `OXIL_UNIV_DFLASH_CHECK=1`.
 The diagnostic replays each divergent path as a linear chain. It checks local
 target rows and candidate coverage; it does not compare drafter logits or
 establish whole-session parity. Separately compare greedy output and KV reuse
@@ -96,8 +102,17 @@ passes bounded tree metadata, greedy IDs or sparse row offsets to the sampler.
 | Target verification | `oxil-metal/cpp/oxil_univ_{exec,verify}.mm`, `shaders/univ_{ops,attn_prefill}.hpp` | Compare all paths with replay. Check both sides of the 8,192-token threshold and candidate overflow. |
 | Projections | `oxil-metal/cpp/oxil_univ_{dflash,fusion,batch}.mm`, `shaders/{univ_fusion,qgemm_m3_fast_q4,qgemm_m4_nax}.hpp` | Compare joined and separate drafts, then grouped projections and SwiGLU individually. Record device and block width. |
 
-Shader paths in this table are relative to `oxil-metal/cpp/`. The initial
-development machine compiled Metal 3.1 and 3.2 sources. Metal 4/NAX compilation
+Shader paths in this table are relative to `oxil-metal/cpp/`. From the repository
+root, compare grouped and SwiGLU output bytes against independent projections
+and a separate activation using synthetic tensors:
+
+```sh
+clang++ -std=c++20 -fobjc-arc -framework Metal -framework Foundation \
+  scripts/check_glimmer_fusion.mm -o target/check-glimmer-fusion
+target/check-glimmer-fusion
+```
+
+The M1 Max executed Metal 3.1 and compiled Metal 3.2. Metal 4/NAX compilation
 and end-to-end model validation remain open. No speedup is claimed.
 
 ## References

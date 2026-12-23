@@ -1,7 +1,9 @@
 #pragma once
+#include "qgemm_m3.hpp"
+#include "qgemm_m4_nax.hpp"
 
 namespace oxil::metal {
-// Appended only to the opt-in Q4 shader library. Each projection keeps its own
+// Appended to the Q4/Q6/Q8 shader library. Each projection keeps its own
 // mmap-backed weights, scales and biases. No packed copy of the model.
 inline constexpr const char* kUnivFusion = R"(
 #if OXIL_FUSION_NAX
@@ -9,7 +11,7 @@ using FusionT = bfloat;
 #else
 using FusionT = OxilMmaT;
 #endif
-kernel void univ_fused_q4(
+kernel void univ_fused_affine(
     device FusionT* x [[buffer(0)]], const device float* scale [[buffer(1)]],
     constant QgemmParams* params [[buffer(2)]],
     const device uchar* w0 [[buffer(3)]], const device ushort* s0 [[buffer(4)]],
@@ -39,7 +41,7 @@ kernel void univ_fused_q4(
   constant QgemmParams& p = params[OXIL_FUSION_GLU ? 0u : slot];
 #if OXIL_FUSION_NAX
   alignas(16) threadgroup bfloat wb0[64 * 72], wb1[64 * 72];
-  qgemm_q468_nax_impl<bfloat, 4u, OXIL_FUSION_TM, OXIL_FUSION_GLU>(
+  qgemm_q468_nax_impl<bfloat, OXIL_FUSION_BITS, OXIL_FUSION_TM, OXIL_FUSION_GLU>(
       x, w, s, b, y, p, tile, tid, wb0, wb1);
 #else
   alignas(16) threadgroup OxilMmaT xs[2 * 64 * (OXIL_FUSION_TM + 4)], ws[4 * 16 * 72];
@@ -47,4 +49,14 @@ kernel void univ_fused_q4(
 #endif
 }
 )";
+
+inline std::string build_univ_fusion_source(bool nax, bool bf, bool glu, unsigned tm,
+                                            unsigned gs, unsigned bits) {
+  std::string src = nax ? kQgemmM4NaxSource : build_qgemm_m3_source(bf, int(bits), int(gs));
+  src += "\n#define OXIL_FUSION_NAX " + std::to_string(nax) +
+         "\n#define OXIL_FUSION_BITS " + std::to_string(bits) +
+         "\n#define OXIL_FUSION_GLU " + std::to_string(glu) +
+         "\n#define OXIL_FUSION_TM " + std::to_string(tm) + "\n";
+  return src + kUnivFusion;
+}
 }  // namespace oxil::metal

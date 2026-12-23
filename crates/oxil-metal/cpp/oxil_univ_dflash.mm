@@ -753,8 +753,7 @@ static std::uint32_t manual_block(std::uint32_t max_b) {
 
 bool oxil_metal_univ_adaptive_block(std::uint64_t handle) {
   const auto& df = require_univ_engine(handle).dflash;
-  const char* flag = std::getenv("OXIL_UNIV_DFLASH_ADAPTIVE");
-  return flag && flag[0] == '1' && !flag[1] && df.enabled && df.block_size >= 8u &&
+  return glimmer_enabled("OXIL_UNIV_DFLASH_ADAPTIVE") && df.enabled && df.block_size >= 8u &&
          !manual_block(std::min(df.block_size, 16u));
 }
 

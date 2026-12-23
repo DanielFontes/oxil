@@ -27,11 +27,9 @@ unsigned min_chain(unsigned width) {
 }
 
 bool eligible(const UnivEngineImpl& eng, unsigned width) {
-  static const bool enabled = [] {
-    const char* flag = std::getenv("OXIL_UNIV_DFLASH_TREE");
-    return flag && std::strcmp(flag, "1") == 0;
-  }();
-  return enabled && width >= 4 && width <= 16 && eng.head_dim == 128 &&
+  static const bool enabled = glimmer_enabled("OXIL_UNIV_DFLASH_TREE");
+  return enabled && !eng.layers.empty() && eng.layers.front().attn_gate_proj.present &&
+         width >= 4 && width <= 16 && eng.head_dim == 128 &&
          eng.num_heads == 16 * eng.num_kv_heads && min_chain(width) < width - 1 &&
          eng.arena->shared_capacity() >= tree_offset + tree_bytes &&
          std::all_of(eng.layers.begin(), eng.layers.end(), [width](const auto& layer) {

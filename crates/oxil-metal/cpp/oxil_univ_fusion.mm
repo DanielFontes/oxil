@@ -1,46 +1,35 @@
 #include "oxil_univ_fusion.hpp"
-#include "shaders/qgemm_m3.hpp"
-#include "shaders/qgemm_m4_nax.hpp"
 #include "shaders/univ_fusion.hpp"
 
-#include <cstdlib>
-#include <cstring>
 #include <algorithm>
 
 namespace oxil::metal {
 namespace {
-bool enabled(const char* key) {
-  const char* val = std::getenv(key);
-  return val && std::strcmp(val, "1") == 0;
-}
-
-id<MTLComputePipelineState> fusion_pso(bool nax, bool glu, unsigned tm, unsigned gs) {
+id<MTLComputePipelineState> fusion_pso(bool nax, bool glu, unsigned tm, unsigned gs, unsigned bits) {
   // OxilContext owns these pipelines for the process lifetime.
-  static thread_local __unsafe_unretained id<MTLComputePipelineState> cache[2][2][2][3] = {};
-  auto& cached = cache[nax][glu][tm == 16][gs == 32 ? 0 : (gs == 64 ? 1 : 2)];
+  static thread_local __unsafe_unretained id<MTLComputePipelineState> cache[2][2][2][3][3] = {};
+  auto& cached = cache[nax][glu][tm == 16][gs == 32 ? 0 : (gs == 64 ? 1 : 2)][bits / 2 - 2];
   if (cached) return cached;
   auto& ctx = OxilContext::instance();
   const bool bf = ctx.caps().has_metal32_bfloat;
-  const std::string key = std::string("univ_q4_") + (nax ? "nax" : "mma") +
+  const std::string key = "univ_q" + std::to_string(bits) + (nax ? "_nax" : "_mma") +
       (glu ? "_glu" : "_group") + std::to_string(tm) + "_" + std::to_string(gs);
   if (auto pso = ctx.find_pipeline(key)) {
     cached = pso;
     return pso;
   }
-  std::string src = nax ? kQgemmM4NaxSource : build_qgemm_m3_source(bf, 4, int(gs));
-  src += "\n#define OXIL_FUSION_NAX " + std::to_string(nax) +
-         "\n#define OXIL_FUSION_GLU " + std::to_string(glu) +
-         "\n#define OXIL_FUSION_TM " + std::to_string(tm) + "\n";
-  src += kUnivFusion;
-  auto pso = ctx.get_pipeline(key, src.c_str(), "univ_fused_q4", nax ? 40u : (bf ? 32u : 31u));
+  const auto src = build_univ_fusion_source(nax, bf, glu, tm, gs, bits);
+  auto pso = ctx.get_pipeline(key, src.c_str(), "univ_fused_affine", nax ? 40u : (bf ? 32u : 31u));
   cached = pso;
   return pso;
 }
 
 bool try_fuse(UnivEngineImpl& eng, const BufRef& input, unsigned m, const BufRef* px,
               const BufRef* pu, std::initializer_list<UnivProjection> ops, bool glu) {
-  static const bool groups = enabled("OXIL_UNIV_Q4_GROUP");
-  static const bool swiglu = enabled("OXIL_UNIV_Q4_SWIGLU");
+  static const bool groups = glimmer_enabled("OXIL_UNIV_GROUP");
+  static const bool swiglu = glimmer_enabled("OXIL_UNIV_SWIGLU");
+  static const bool q4_groups = glimmer_enabled("OXIL_UNIV_Q4_GROUP");
+  static const bool q4_glu = glimmer_enabled("OXIL_UNIV_Q4_SWIGLU");
   if (!(glu ? swiglu : groups) || eng.reference_forward || ops.size() < 2 || ops.size() > 4 || m < 2 || m > 16 ||
       eng.layers.empty() || !eng.layers.front().attn_gate_proj.present) return false;
   const auto& caps = OxilContext::instance().caps();
@@ -50,20 +39,22 @@ bool try_fuse(UnivEngineImpl& eng, const BufRef& input, unsigned m, const BufRef
   if (!nax && (m < 3 || (!caps.has_metal32_bfloat && (m <= 4 || m > 8)))) return false;
   if (!caps.has_metal32_bfloat && (!px || !pu)) return false;
   const auto& first = ops.begin()->linear;
+  if (first.bits != 4 && first.bits != 6 && first.bits != 8) return false;
+  if (first.bits == 4 && !(glu ? q4_glu : q4_groups)) return false;
   if ((first.gs != 32 && first.gs != 64 && first.gs != 128) || first.cols % first.gs ||
       first.cols % 64 || (px ? px->offset : input.offset) % 8) return false;
   QgemmParams params[4]{};
   unsigned i = 0, tiles = 0;
   for (const auto& op : ops) {
     const auto& l = op.linear;
-    if (!l.present || l.bits != 4 || l.gs != first.gs || l.is_f16 != first.is_f16 ||
+    if (!l.present || l.bits != first.bits || l.gs != first.gs || l.is_f16 != first.is_f16 ||
         l.w.offset % 8 || l.cols != first.cols || !l.rows || l.rows % 64 ||
         (glu && l.rows != first.rows)) return false;
-    params[i++] = {m, l.rows, l.cols, l.gs, 4u, 0u, 0u, l.is_f16 ? 2u : 0u, 0u, 0u, 0u, 0u};
+    params[i++] = {m, l.rows, l.cols, l.gs, l.bits, 0u, 0u, l.is_f16 ? 2u : 0u, 0u, 0u, 0u, 0u};
     tiles += l.rows / 64;
   }
   const unsigned tm = m > 8 ? 16 : 8;
-  stream.set_pipeline(fusion_pso(nax, glu, tm, first.gs));
+  stream.set_pipeline(fusion_pso(nax, glu, tm, first.gs, first.bits));
   stream.set_buffer(px ? *px : input, 0);
   stream.set_buffer(pu ? *pu : input, 1);
   stream.set_bytes(params, sizeof(params), 2);
@@ -80,7 +71,7 @@ bool try_fuse(UnivEngineImpl& eng, const BufRef& input, unsigned m, const BufRef
 }  // namespace
 
 bool can_join_draft_kv(const UnivEngineImpl& eng, unsigned count, unsigned width) {
-  static const bool join = enabled("OXIL_UNIV_DFLASH_JOIN_KV");
+  static const bool join = glimmer_enabled("OXIL_UNIV_DFLASH_JOIN_KV");
   if (!join || count == 0 || count > 16 || width < 2 || width > 16 ||
       eng.dflash.max_ctx < count || eng.dflash.hidden_size % 64 ||
       eng.layers.empty() || !eng.layers.front().attn_gate_proj.present) return false;

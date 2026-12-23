@@ -7,6 +7,8 @@
 #include "oxil_types.hpp"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,6 +24,13 @@ namespace oxil::metal {
 #ifdef __OBJC__
 
 constexpr std::uint32_t kUnivMaxBatchSlots = 32u;
+inline bool glimmer_enabled(const char* key) {
+  const auto on = [](const char* name) {
+    const char* value = std::getenv(name);
+    return !value || std::strcmp(value, "1") == 0;
+  };
+  return on("OXIL_UNIV_GLIMMER_OPTS") && on(key);
+}
 constexpr std::uint32_t kCandidateStride = 1024u;
 id<MTLComputePipelineState> get_univ_candidates();
 

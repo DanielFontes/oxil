@@ -192,11 +192,9 @@ void UnivEngineImpl::run_target_forward(
     // Mode 3 (BQ=64 TG=512 prefill MMA) for prefill chunks (`m >= 16 && m*gqa >= 64`, 4x fewer KV reads!);
     // Mode 2 (BQ=16 TG=128 MMA) for speculative verify (`m > 1 && m*gqa >= 8`);
     // Mode 1 (vectorized GQA-4) for `m == 1` decode (4x less KV traffic + coalesced loads!).
-    static const bool long_enabled = [] {
-      const char* flag = std::getenv("OXIL_UNIV_LONG_ATTN");
-      return flag && std::strcmp(flag, "1") == 0;
-    }();
-    const bool wide = long_enabled && !reference_forward && !only_last_head && pos_base >= 8192u &&
+    static const bool long_enabled = glimmer_enabled("OXIL_UNIV_LONG_ATTN");
+    const bool wide = long_enabled && !layers.empty() && layers.front().attn_gate_proj.present &&
+                      !reference_forward && !only_last_head && pos_base >= 8192u &&
                       gqa == 16u && m >= 4u && head_dim == 128u;
     const std::uint32_t attn_mode = !d_ok ? 0u
         : ((tree || wide || (m >= 16u && m * gqa >= 64u))
