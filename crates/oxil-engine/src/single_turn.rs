@@ -238,7 +238,11 @@ pub(crate) fn run_single_turn(
     if keep_going && remaining > 0 && has_pending_now() {
         oxil_backend::oxil_metal::clear_transient_residency();
         drop(prefill.mtp_state);
-        drop(prefill.dflash_ring);
+        let dflash_ring = crate::batch_spec::sync_or_init_dflash_ring(
+            rt.dflash.as_ref(),
+            prefill.dflash_ring,
+            committed_tokens.len(),
+        );
         drop(prefill_snap);
         drop(prefill.prior_checkpoints);
         let stream_id = rt.next_stream_id;
@@ -272,6 +276,9 @@ pub(crate) fn run_single_turn(
             batch_steps: 0,
             did_empty_eos_recovery: false,
             exclude_eos_next_step: false,
+            dflash_ring,
+            accept_ema: 3.0,
+            pending_draft: Vec::new(),
         })));
     }
 
@@ -521,7 +528,17 @@ pub(crate) fn run_single_turn(
     if let Some(next_tok) = promoted_next_tok {
         oxil_backend::oxil_metal::clear_transient_residency();
         drop(prefill.mtp_state);
-        drop(prefill.dflash_ring);
+        let keep_ring = if constrained_steps == 0 && !recovery_desynced {
+            prefill.dflash_ring
+        } else {
+            drop(prefill.dflash_ring);
+            None
+        };
+        let dflash_ring = crate::batch_spec::sync_or_init_dflash_ring(
+            rt.dflash.as_ref(),
+            keep_ring,
+            committed_tokens.len(),
+        );
         drop(prefill_snap);
         drop(prefill.prior_checkpoints);
         let stream_id = rt.next_stream_id;
@@ -555,6 +572,9 @@ pub(crate) fn run_single_turn(
             batch_steps: 0,
             did_empty_eos_recovery: recovery_desynced,
             exclude_eos_next_step: false,
+            dflash_ring,
+            accept_ema: 3.0,
+            pending_draft: Vec::new(),
         })));
     }
 

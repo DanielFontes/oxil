@@ -415,16 +415,6 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     eng->final_norm_zero_centered = desc.final_norm_zero_centered;
     eng->qk_norm_mode = desc.qk_norm_mode; eng->use_gelu_tanh = desc.use_gelu_tanh;
 
-    // Default `kv_tq4 == true` (`desc.kv_mode >= 1`) upgrades to asymmetric `q4_gs32_zpf16` (`2`).
-    std::uint32_t resolved_kv = (desc.kv_mode == 0u) ? 0u : 2u;
-    if (const char* env_kv = std::getenv("OXIL_UNIV_KV_MODE")) {
-      if (std::strcmp(env_kv, "bf16") == 0 || std::strcmp(env_kv, "0") == 0) resolved_kv = 0u;
-      else if (std::strcmp(env_kv, "tq4") == 0 || std::strcmp(env_kv, "1") == 0) resolved_kv = 1u;
-      else if (std::strcmp(env_kv, "q4_asym") == 0 || std::strcmp(env_kv, "q4") == 0 ||
-               std::strcmp(env_kv, "2") == 0) resolved_kv = 2u;
-    }
-    eng->kv_mode = resolved_kv;
-
     const std::vector<std::uint64_t> ref_bytes = compute_shard_ref_bytes(desc);
     const std::size_t n_shards = desc.shard_paths.size();
     UnivAlignedSlabAlloc slab;
@@ -442,6 +432,25 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     const std::uint64_t avail_ram = OxilContext::avail_ram_bytes();
     const std::uint64_t ram_cap =
         (avail_ram > 0ULL) ? avail_ram : ctx.caps().recommended_working_set_bytes;
+    bool has_sliding = false;
+    for (const auto& ld : desc.layers) { if (ld.is_sliding) { has_sliding = true; break; } }
+    // Default `kv_tq4 == true` (`desc.kv_mode >= 1`):
+    // - Small all-full-attention models (256 MiB..8 GiB weights, e.g. Qwen3-4B/8B) with >= 8 GiB
+    //   headroom keep lossless BF16 KV (`0`): avoids unrotated 4-bit KV drift on 36-layer dense
+    //   models while using < 1 GiB KV and running faster on decode & HotSession TTFT.
+    // - Larger or hybrid SWA models (e.g. Muse-Glimmer-30B) use asymmetric `q4_gs32_zpf16` (`2`).
+    // Explicit `OXIL_UNIV_KV_MODE=bf16|tq4|q4_asym` always overrides.
+    const bool small_dense_bf16_ok = !has_sliding &&
+        (total_shard_bytes >= (256ULL << 20)) && (total_shard_bytes <= (8ULL << 30)) &&
+        (ram_cap >= total_shard_bytes + (8ULL << 30));
+    std::uint32_t resolved_kv = (desc.kv_mode == 0u || small_dense_bf16_ok) ? 0u : 2u;
+    if (const char* env_kv = std::getenv("OXIL_UNIV_KV_MODE")) {
+      if (std::strcmp(env_kv, "bf16") == 0 || std::strcmp(env_kv, "0") == 0) resolved_kv = 0u;
+      else if (std::strcmp(env_kv, "tq4") == 0 || std::strcmp(env_kv, "1") == 0) resolved_kv = 1u;
+      else if (std::strcmp(env_kv, "q4_asym") == 0 || std::strcmp(env_kv, "q4") == 0 ||
+               std::strcmp(env_kv, "2") == 0) resolved_kv = 2u;
+    }
+    eng->kv_mode = resolved_kv;
     const bool advise_willneed =
         (ram_cap > (2ULL << 30)) && (total_shard_bytes + (2ULL << 30) <= ram_cap);
 

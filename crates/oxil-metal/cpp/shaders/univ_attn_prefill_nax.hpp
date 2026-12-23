@@ -58,11 +58,11 @@ inline void univ_prefill_nax_chunk_step(
   const bool sg_active = (kb_sg < s_end);
   const uint k_cnt_sg = sg_active ? metal::min(32u, s_end - kb_sg) : 0u;
 
+  auto q_dummy = tensor(const_cast<device bfloat*>(q_buf), dextents<int, 2>{32, 32}, array<int, 2>{1, int(D)});
+  auto k_dummy = tensor(const_cast<device bfloat*>(reinterpret_cast<const device bfloat*>(kc_h)),
+                        dextents<int, 2>{32, 32}, array<int, 2>{1, int(D)});
+  auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_dummy), decltype(k_dummy), float>();
   if (sg_active) {
-    auto q_dummy = tensor(const_cast<device bfloat*>(q_buf), dextents<int, 2>{32, 32}, array<int, 2>{1, int(D)});
-    auto k_dummy = tensor(const_cast<device bfloat*>(reinterpret_cast<const device bfloat*>(kc_h)),
-                          dextents<int, 2>{32, 32}, array<int, 2>{1, int(D)});
-    auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_dummy), decltype(k_dummy), float>();
 #pragma unroll
     for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
       if (s_ct.is_valid_element(ushort(e))) s_ct[ushort(e)] = 0.0f;
@@ -138,12 +138,9 @@ inline void univ_prefill_nax_chunk_step(
         s_ct[ushort(e)] = vis ? (s_ct[ushort(e)] * q_scale) : kNegSentinel;
       }
     }
-    oxil_nax_page_softmax<32u, NSG, QMatOp, decltype(q_dummy), decltype(k_dummy)>(
-        op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch);
-  } else {
-    scratch.ref[sg][lane] = kNegSentinel;
-    scratch.lsum[sg][lane] = 0.0f;
   }
+  oxil_nax_page_softmax<32u, NSG, QMatOp, decltype(q_dummy), decltype(k_dummy)>(
+      op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch, sg_active);
 
   // BARRIER #1 (unconditional; macOS 26.5 Apple10 barrier rule)
   threadgroup_barrier(mem_flags::mem_threadgroup);

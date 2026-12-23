@@ -24,7 +24,7 @@ inline float oxil_ld16(ushort v, bool f16) {
   return f16 ? float(as_type<half>(v)) : float(as_type<bfloat>(v));
 }
 inline ushort oxil_st16(float v, bool f16) {
-  return f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
+  return f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v));
 }
 
 inline void oxil_a9_fine_deq16(
@@ -175,24 +175,27 @@ inline void oxil_a9_fine_impl(
   const size_t ys = size_t((p.y_stride != 0u) ? p.y_stride : p.N), y_co = size_t(p.y_col_off);
 #pragma unroll
   for (uint im = 0u; im < T0; ++im) {
-    if (im >= my_t8) break;
     const uint m_rb = m_sg + im * 8u;
-    if (m_rb >= p.M) break;
-    const uint m_cnt = min(8u, p.M - m_rb);
-    simdgroup_store(acc[im][0], out_s + 0u,   8u); simdgroup_store(acc[im][1], out_s + 64u,  8u);
-    simdgroup_store(acc[im][2], out_s + 128u, 8u); simdgroup_store(acc[im][3], out_s + 192u, 8u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64u; e += 32u) {
-      const uint r = e >> 3u, c = e & 7u;
-      if (r < m_cnt) {
-        const size_t ro = size_t(m_rb + r) * ys + y_co;
-        if (n_sg + 0u  + c < p.N) y[ro + size_t(n_sg + 0u  + c)] = oxil_st16(out_s[0u   + e], y_f16);
-        if (n_sg + 8u  + c < p.N) y[ro + size_t(n_sg + 8u  + c)] = oxil_st16(out_s[64u  + e], y_f16);
-        if (n_sg + 16u + c < p.N) y[ro + size_t(n_sg + 16u + c)] = oxil_st16(out_s[128u + e], y_f16);
-        if (n_sg + 24u + c < p.N) y[ro + size_t(n_sg + 24u + c)] = oxil_st16(out_s[192u + e], y_f16);
+    const bool sg_ok = (im < my_t8) && (m_rb < p.M);
+    if (sg_ok) {
+      simdgroup_store(acc[im][0], out_s + 0u,   8u); simdgroup_store(acc[im][1], out_s + 64u,  8u);
+      simdgroup_store(acc[im][2], out_s + 128u, 8u); simdgroup_store(acc[im][3], out_s + 192u, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_ok) {
+      const uint m_cnt = min(8u, p.M - m_rb);
+      for (uint e = lane; e < 64u; e += 32u) {
+        const uint r = e >> 3u, c = e & 7u;
+        if (r < m_cnt) {
+          const size_t ro = size_t(m_rb + r) * ys + y_co;
+          if (n_sg + 0u  + c < p.N) y[ro + size_t(n_sg + 0u  + c)] = oxil_st16(out_s[0u   + e], y_f16);
+          if (n_sg + 8u  + c < p.N) y[ro + size_t(n_sg + 8u  + c)] = oxil_st16(out_s[64u  + e], y_f16);
+          if (n_sg + 16u + c < p.N) y[ro + size_t(n_sg + 16u + c)] = oxil_st16(out_s[128u + e], y_f16);
+          if (n_sg + 24u + c < p.N) y[ro + size_t(n_sg + 24u + c)] = oxil_st16(out_s[192u + e], y_f16);
+        }
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

@@ -5,9 +5,33 @@ use crate::ffi_sampling::GpuSampleRowDescFfi;
 use crate::ffi_univ::raw_univ;
 
 pub use crate::ffi_univ::raw_univ::{
-    UnivBufDesc, UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc,
-    UnivLayerDesc, UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut,
+    UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
+    UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,
+    UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut,
 };
+
+fn convert_sample_rows(rows: &[GpuSampleRowDescFfi]) -> Vec<UnivSampleRowDesc> {
+    rows.iter()
+        .map(|r| UnivSampleRowDesc {
+            temperature: r.temperature,
+            top_p: r.top_p,
+            min_p: r.min_p,
+            top_k: r.top_k,
+            repetition_penalty: r.repetition_penalty,
+            frequency_penalty: r.frequency_penalty,
+            presence_penalty: r.presence_penalty,
+            u_draw: r.u_draw,
+            u_accept: r.u_accept,
+            draft_child_id: r.draft_child_id,
+            row_flags: r.row_flags,
+            lane_id: r.lane_id,
+            lane_row_first: r.lane_row_first,
+            ancestors_mask: r.ancestors_mask,
+            mask_row_idx: r.mask_row_idx,
+            exclude_eos: r.exclude_eos,
+        })
+        .collect()
+}
 
 /// Pure Direct Metal 3.1/3.2/4.0 execution engine for any standard/hybrid Transformer family
 /// (`Muse Glimmer`, `Llama`, `Qwen2`, `Qwen3`, `Gemma2`, `Gemma3`, `Mistral`) with optional
@@ -193,27 +217,7 @@ impl DirectUnivEngine {
         constraint_mask: &[u32],
         mask_words_per_row: u32,
     ) -> Result<UnivSampleOut, MetalError> {
-        let converted: Vec<UnivSampleRowDesc> = rows
-            .iter()
-            .map(|r| UnivSampleRowDesc {
-                temperature: r.temperature,
-                top_p: r.top_p,
-                min_p: r.min_p,
-                top_k: r.top_k,
-                repetition_penalty: r.repetition_penalty,
-                frequency_penalty: r.frequency_penalty,
-                presence_penalty: r.presence_penalty,
-                u_draw: r.u_draw,
-                u_accept: r.u_accept,
-                draft_child_id: r.draft_child_id,
-                row_flags: r.row_flags,
-                lane_id: r.lane_id,
-                lane_row_first: r.lane_row_first,
-                ancestors_mask: r.ancestors_mask,
-                mask_row_idx: r.mask_row_idx,
-                exclude_eos: r.exclude_eos,
-            })
-            .collect();
+        let converted = convert_sample_rows(rows);
         raw_univ::oxil_metal_univ_decode_step_sampled(
             self.handle,
             token_ids,
@@ -402,6 +406,72 @@ impl DirectUnivEngine {
             )
             .map_err(MetalError::from)
         }
+    }
+
+    /// Executes ONE lockstep Direct Metal 4 batch decode step with zero-readback GPU exact sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch_sampled(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+    ) -> Result<UnivSampleOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_decode_batch_sampled(
+            self.handle,
+            slot_ids,
+            tokens,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Executes ragged `B=1..32` packed speculative target verify (`sum(L_b) <= 64`) with
+    /// fused zero-readback GPU exact sampling + Leviathan acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_spec(
+        &self,
+        lanes: &[UnivBatchSpecLaneDesc],
+        tokens: &[u32],
+        parents: &[i8],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+        capture_taps: bool,
+    ) -> Result<UnivSampleOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_forward_batch_spec(
+            self.handle,
+            lanes,
+            tokens,
+            parents,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+            capture_taps,
+        )
+        .map_err(MetalError::from)
+    }
+
+    /// Executes 1-CB Universal batched KV path commit + DFlash2 tap scatter + batched 5L draft.
+    pub fn dflash_batch_commit_draft(
+        &self,
+        lanes: &[UnivBatchDFlashLaneDesc],
+    ) -> Result<UnivBatchDFlashOut, MetalError> {
+        raw_univ::oxil_metal_univ_dflash_batch_commit_draft(self.handle, lanes)
+            .map_err(MetalError::from)
     }
 
     /// Hardware-optimal default `DFlash2` draft block size (`8` on Apple7/8, `16` on Apple9/10+).

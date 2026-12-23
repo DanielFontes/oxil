@@ -3,6 +3,7 @@
 mod adaptive_policy;
 mod adaptive_spec;
 mod attention;
+mod batch_spec;
 mod cache;
 mod cache_tq4;
 mod decode;
@@ -18,6 +19,7 @@ mod dflash_taps;
 mod direct_batch;
 mod direct_inspect;
 mod direct_plan;
+mod direct_prefill;
 mod direct_scratch;
 mod direct_spec_ops;
 mod direct_target;
@@ -73,6 +75,12 @@ use moe::SparseMoeLayer;
 use ple::PleLayer;
 
 pub use adaptive_spec::{decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable};
+pub use batch_spec::{
+    BATCH_SPEC_MIN_ACCEPT_EMA, BatchSpecLaneBudgetInput, DFlashBatchLaneRequest,
+    QWEN4_BATCH_SPEC_MAX_ROWS, Qwen4BatchCommitLaneInput, Qwen4BatchCommitResult,
+    Qwen4BatchDraftBlock, Qwen4BatchSpecLaneInput, Qwen4BatchSpecVerifyState,
+    plan_qwen4_batch_spec_lens,
+};
 pub use cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
 pub use cache_tq4::KvQuantMode;
 pub use dflash::DFlash2DraftModel;
@@ -478,6 +486,13 @@ impl Qwen4MoeModel {
                 Vec::new(),
             ));
         }
+        if tokens.len() > 1
+            && probe_layers == 0
+            && let Some(logits) =
+                self.try_forward_prefill_logits_direct(backend, tokens, cache, false)?
+        {
+            return Ok((logits, Vec::new()));
+        }
         let (hidden, probes) = self.forward_hidden(backend, tokens, cache, probe_layers)?;
         Ok((self.logits_for_last_token(backend, &hidden)?, probes))
     }
@@ -611,3 +626,7 @@ mod direct_dense_moe_tests;
 #[cfg(test)]
 #[path = "direct_batch_tests.rs"]
 mod direct_batch_tests;
+
+#[cfg(test)]
+#[path = "direct_prefill_tests.rs"]
+mod direct_prefill_tests;

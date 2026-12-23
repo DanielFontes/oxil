@@ -218,7 +218,7 @@ impl Qwen4MoeModel {
                 || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
                 || (is_last && chunk_tokens.len() <= cfg.seam_tokens * 2);
 
-            let (hidden, qsa_layers, gdn_layers) = self.record_chunk_streamed(
+            let (hidden, qsa_layers, gdn_layers) = self.record_chunk_streamed_with_hints(
                 backend,
                 chunk_tokens,
                 &mut cache,
@@ -235,6 +235,8 @@ impl Qwen4MoeModel {
                     .zip(dflash_ring.as_mut())
                     .map(|(df, ring)| (df, ring, dflash_tap_start)),
                 &mut prof,
+                effective_mtp.is_none(),
+                is_last,
             )?;
             running_tokens += chunk_tokens.len();
             report.recomputed_tokens += chunk_tokens.len();
@@ -392,7 +394,7 @@ impl Qwen4MoeModel {
                 for idx in prefix_count..first_stitched {
                     let c_toks = chunks[idx];
                     let is_prefix_only = idx == 0 || c_toks.len() < MIN_AFFINE_CHUNK_TOKENS;
-                    let (_h, qsa_layers, gdn_layers) = self.record_chunk_streamed(
+                    let (_h, qsa_layers, gdn_layers) = self.record_chunk_streamed_with_hints(
                         backend,
                         c_toks,
                         &mut lead_cache,
@@ -407,6 +409,8 @@ impl Qwen4MoeModel {
                         None,
                         None,
                         &mut prof,
+                        true,
+                        false,
                     )?;
                     running += c_toks.len();
                     let (ple_conv_state_end, ple_token_history_end) =

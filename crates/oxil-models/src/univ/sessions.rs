@@ -611,43 +611,10 @@ impl UnivSessionManager {
         let init_cap = u32::try_from(prompt_ids.len() + 256)
             .unwrap_or(1_048_576)
             .clamp(512, 1_048_576);
-        let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, false)?;
-
-        // Search BOTH persistent hot_slots AND active batch slots for the longest safe prefix.
-        let (fork_candidate, is_parked_side) = {
-            let st = self.pool.lock().map_err(|_| lock_err())?;
-            let has_protected = st
-                .hot_slots
-                .iter()
-                .any(|s| s.tokens.len() >= PROTECTED_HOT_MIN_TOKENS)
-                || active_prefixes
-                    .iter()
-                    .any(|(_, t)| t.len() >= PROTECTED_HOT_MIN_TOKENS);
-            let parked = has_protected && prompt_ids.len() <= EPHEMERAL_SIDE_MAX_TOKENS;
-
-            let mut best: Option<(u32, usize)> = None;
-            for s in &st.hot_slots {
-                let lcp = longest_common_prefix(&s.tokens, prompt_ids)
-                    .min(prompt_ids.len().saturating_sub(1));
-                if lcp >= FORK_MIN_SHARED_PREFIX
-                    && is_sliding_rewind_safe(s.tokens.len(), lcp, self.sliding_rewind_limit)
-                    && best.is_none_or(|(_, b)| lcp > b)
-                {
-                    best = Some((s.slot_id, lcp));
-                }
-            }
-            for &(sid, toks) in active_prefixes {
-                let lcp =
-                    longest_common_prefix(toks, prompt_ids).min(prompt_ids.len().saturating_sub(1));
-                if lcp >= FORK_MIN_SHARED_PREFIX
-                    && is_sliding_rewind_safe(toks.len(), lcp, self.sliding_rewind_limit)
-                    && best.is_none_or(|(_, b)| lcp > b)
-                {
-                    best = Some((sid, lcp));
-                }
-            }
-            (best, parked)
-        };
+        let with_dflash = self.model.engine().has_dflash() && active_prefixes.len() < 16;
+        let guard = UnivBatchSlotGuard::create(Arc::clone(&self.model), init_cap, with_dflash)?;
+        let (fork_candidate, is_parked_side) =
+            self.find_best_fork_prefix(prompt_ids, active_prefixes)?;
 
         let mut reused_tokens = 0usize;
         if let Some((src_slot_id, matched_len)) = fork_candidate {
@@ -669,7 +636,7 @@ impl UnivSessionManager {
             guard.slot_id(),
             prompt_ids,
             reused_tokens,
-            false,
+            with_dflash,
             need_logits,
             &is_cancelled,
         )?
@@ -688,6 +655,40 @@ impl UnivSessionManager {
             prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
             is_parked_side,
         }))
+    }
+
+    /// Searches persistent `HotSlot`s and `active_prefixes` for the longest safe `HotFork` prefix.
+    pub fn find_best_fork_prefix(
+        &self,
+        prompt_ids: &[u32],
+        active_prefixes: &[(u32, &[u32])],
+    ) -> Result<(Option<(u32, usize)>, bool), ModelError> {
+        let st = self.pool.lock().map_err(|_| lock_err())?;
+        let has_protected = st
+            .hot_slots
+            .iter()
+            .any(|s| s.tokens.len() >= PROTECTED_HOT_MIN_TOKENS)
+            || active_prefixes
+                .iter()
+                .any(|(_, t)| t.len() >= PROTECTED_HOT_MIN_TOKENS);
+        let parked = has_protected && prompt_ids.len() <= EPHEMERAL_SIDE_MAX_TOKENS;
+        let mut best: Option<(u32, usize)> = None;
+        for (sid, toks) in st
+            .hot_slots
+            .iter()
+            .map(|s| (s.slot_id, s.tokens.as_slice()))
+            .chain(active_prefixes.iter().copied())
+        {
+            let lcp =
+                longest_common_prefix(toks, prompt_ids).min(prompt_ids.len().saturating_sub(1));
+            if lcp >= FORK_MIN_SHARED_PREFIX
+                && is_sliding_rewind_safe(toks.len(), lcp, self.sliding_rewind_limit)
+                && best.is_none_or(|(_, b)| lcp > b)
+            {
+                best = Some((sid, lcp));
+            }
+        }
+        Ok((best, parked))
     }
 
     /// Commits a finished batch slot back into `HotSessionPool` if valuable (so Turn 2 of every

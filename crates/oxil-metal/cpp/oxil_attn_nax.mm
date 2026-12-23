@@ -60,11 +60,91 @@ inline float sigmoid_f(float x) noexcept {
 
 struct RngNax {
   std::uint64_t s = 0x25C2A7719E3779B9ULL;
-  float next_f() noexcept {
+  std::uint32_t next_u32() noexcept {
     s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-    return (static_cast<float>((s >> 40) & 0xFFFFFFu) / float(1u << 24)) * 2.0f - 1.0f;
+    return static_cast<std::uint32_t>(s >> 32u);
+  }
+  float next_f() noexcept {
+    return (static_cast<float>((next_u32() >> 8u) & 0xFFFFFFu) / float(1u << 24)) * 2.0f - 1.0f;
   }
 };
+
+static constexpr float kQ4Tq4LutCpu[16] = {
+    -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f, -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+     0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,  1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f,
+};
+
+inline float q4_sign_cpu(std::uint32_t idx) noexcept {
+  std::uint32_t h = idx * 0x9E3779B9u + 0x7F4A7C15u;
+  h ^= h >> 16u; h *= 0x85EBCA6Bu; h ^= h >> 13u;
+  return ((h & 1u) != 0u) ? 1.0f : -1.0f;
+}
+
+void fwht64_inv_sign_cpu(float* x, std::uint32_t d_base) noexcept {
+  for (std::uint32_t step = 1u; step < 64u; step <<= 1u) {
+    for (std::uint32_t i = 0u; i < 64u; i += step * 2u) {
+      for (std::uint32_t j = 0u; j < step; ++j) {
+        const float u = x[i + j], v = x[i + j + step];
+        x[i + j] = u + v; x[i + j + step] = u - v;
+      }
+    }
+  }
+  for (std::uint32_t i = 0u; i < 64u; ++i) x[i] = x[i] * 0.125f * q4_sign_cpu(d_base + i);
+}
+
+void fill_q4_tq4_kv(RngNax& rng, std::uint8_t* main_b, std::uint16_t* sc_b, float* deq, std::uint32_t cap) {
+  for (std::uint32_t p = 0u; p < cap; ++p) {
+    std::uint8_t* row = main_b + std::size_t(p) * 128u;
+    std::uint16_t* sp = sc_b + std::size_t(p) * 4u;
+    float* dp = deq + std::size_t(p) * 256u;
+    for (std::uint32_t b = 0u; b < 4u; ++b) {
+      sp[b] = f32_to_f16(0.14f + 0.08f * std::fabs(rng.next_f()));
+      const float sc = f16_to_f32(sp[b]);
+      for (std::uint32_t i = 0u; i < 64u; i += 2u) {
+        const std::uint32_t n0 = rng.next_u32() & 15u, n1 = rng.next_u32() & 15u;
+        row[b * 32u + (i >> 1u)] = static_cast<std::uint8_t>(n0 | (n1 << 4u));
+        dp[b * 64u + i] = bf16_to_f32(f32_to_bf16(f16_to_f32(f32_to_f16(kQ4Tq4LutCpu[n0])) * sc));
+        dp[b * 64u + i + 1u] = bf16_to_f32(f32_to_bf16(f16_to_f32(f32_to_f16(kQ4Tq4LutCpu[n1])) * sc));
+      }
+      fwht64_inv_sign_cpu(dp + b * 64u, b * 64u);
+    }
+  }
+}
+
+void fill_m5_kv(RngNax& rng, std::uint8_t* dst, float* kd, float* vd, std::uint32_t cap, std::uint32_t kvm) {
+  for (std::uint32_t p = 0u; p < cap; ++p) {
+    if (kvm == 0u) {
+      std::uint8_t* row = dst + std::size_t(p) * 528u;
+      auto* scs = reinterpret_cast<float*>(row + 512u);
+      for (std::uint32_t iv = 0u; iv < 2u; ++iv) {
+        scs[iv * 2u] = 0.0625f; scs[iv * 2u + 1u] = 0.0625f;
+        float* out = (iv == 0u ? kd : vd) + std::size_t(p) * 256u;
+        for (std::uint32_t d = 0u; d < 256u; ++d) {
+          const std::uint32_t u = rng.next_u32(), s = u & 1u, e = 4u + ((u >> 1u) % 6u), m = (u >> 4u) & 7u;
+          row[iv * 256u + d] = static_cast<std::uint8_t>((s << 7u) | (e << 3u) | m);
+          out[d] = (s ? -1.0f : 1.0f) * std::ldexp(1.0f + float(m) * 0.125f, int(e) - 7) * 0.0625f;
+        }
+      }
+    } else {
+      std::uint8_t* row = dst + std::size_t(p) * 288u;
+      std::memset(row, 0, 288u);
+      auto* meta = reinterpret_cast<std::uint16_t*>(row + 256u);
+      for (std::uint32_t iv = 0u; iv < 2u; ++iv) {
+        float* out = (iv == 0u ? kd : vd) + std::size_t(p) * 256u;
+        for (std::uint32_t g = 0u; g < 4u; ++g) {
+          const std::uint16_t sh = f32_to_f16(0.06f), bh = f32_to_f16(-0.45f);
+          meta[(iv * 4u + g) * 2u] = sh; meta[(iv * 4u + g) * 2u + 1u] = bh;
+          const float sc = f16_to_f32(sh), lo = f16_to_f32(bh);
+          for (std::uint32_t i = 0u; i < 64u; ++i) {
+            const std::uint32_t d = g * 64u + i, nib = rng.next_u32() & 15u;
+            row[iv * 128u + (d >> 1u)] |= static_cast<std::uint8_t>((d & 1u) ? (nib << 4u) : nib);
+            out[d] = float(nib) * sc + lo;
+          }
+        }
+      }
+    }
+  }
+}
 
 void encode_kv_row(const float* src, std::uint8_t* dst, float* deq, std::uint32_t D, std::uint32_t kvm) {
   std::memset(dst, 0, univ_kv_head_bytes(D, kvm));
@@ -201,7 +281,7 @@ void drop_temp_rset(id<MTLResidencySet> rs) {
 }
 #endif
 
-// Crash-proof < 2 ms M5+ NAX self-test: Prefill D=128 2-pass +18 spike BF16/TQ4, D=256, Decode M=32/64 Q4, Indirect.
+// Crash-proof < 2 ms M5+ NAX self-test: Prefill D=128/256 BF16/TQ4/Q4A, QSA/M5 DSA NAX, Decode Q4/Indirect.
 void run_selftest_impl() noexcept {
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
@@ -211,6 +291,7 @@ void run_selftest_impl() noexcept {
       g_selftest_done.store(true, std::memory_order_release);
       return;
     }
+    @try {
     try {
       const auto t0 = std::chrono::steady_clock::now();
       id<MTLDevice> dev = ctx.device();
@@ -225,9 +306,9 @@ void run_selftest_impl() noexcept {
       };
       auto wr = [](id<MTLBuffer> b, std::size_t off = 0u) -> BufRef { return OxilArena::wrap(b, off, b.length - off); };
 
-      // 1. Prefill D=128 2-pass L2 multi-pass (BF16 + TQ4) with +18.0 spike forcing guarded raise!
+      // 1. Prefill D=128 2-pass L2 multi-pass (BF16 + TQ4 + q4_asym) with +18.0 spike forcing guarded raise!
       bool pre_ok = true;
-      for (std::uint32_t kvm : {0u, 1u}) {
+      for (std::uint32_t kvm : {0u, 1u, 2u}) {
         constexpr std::uint32_t M = 32u, NQ = 4u, NKV = 2u, D = 128u, POS = 128u, CAP = 160u;
         const float sc = 1.0f / std::sqrt(float(D));
         id<MTLBuffer> qb = mk(M * NQ * D * 2u), gb = mk(M * NQ * D * 2u), ob = mk(M * NQ * D * 2u);
@@ -251,15 +332,16 @@ void run_selftest_impl() noexcept {
         if (!ok || !check_bf16_parity(static_cast<const std::uint16_t*>(ob.contents), ref.data(), ref.size(), kTol)) pre_ok = false;
       }
 
-      // 2. Prefill D=256 (TQ4 + fused gate)
-      if (pre_ok) {
+      // 2. Prefill D=256 (TQ4 + q4_asym + fused gate)
+      for (std::uint32_t kvm : {1u, 2u}) {
+        if (!pre_ok) break;
         constexpr std::uint32_t M = 16u, NQ = 4u, NKV = 2u, D = 256u, POS = 64u, CAP = 80u;
         const float sc = 1.0f / std::sqrt(float(D));
         id<MTLBuffer> qb = mk(M * NQ * D * 2u), gb = mk(M * NQ * D * 2u), ob = mk(M * NQ * D * 2u);
-        id<MTLBuffer> kb = mk(NKV * CAP * univ_kv_head_bytes(D, 1u)), vb = mk(NKV * CAP * univ_kv_head_bytes(D, 1u));
+        id<MTLBuffer> kb = mk(NKV * CAP * univ_kv_head_bytes(D, kvm)), vb = mk(NKV * CAP * univ_kv_head_bytes(D, kvm));
         std::vector<float> ref;
-        fill_qkv_and_oracle(rng, qb, gb, kb, vb, ref, M, NQ, NKV, D, POS, CAP, 1u, sc);
-        UnivAttnNaxParams ap{M, NQ, NKV, D, POS, CAP, 0u, 0u, 1u, 1u, sc, 0u, 1u, 0u, 0u, kUnivAttnFlagGrid1DKvh};
+        fill_qkv_and_oracle(rng, qb, gb, kb, vb, ref, M, NQ, NKV, D, POS, CAP, kvm, sc);
+        UnivAttnNaxParams ap{M, NQ, NKV, D, POS, CAP, 0u, 0u, kvm, 1u, sc, 0u, 1u, 0u, 0u, kUnivAttnFlagGrid1DKvh};
         OxilCommandStream st(use_m4, false); st.begin();
 #if OXIL_HAS_METAL32_SDK
         id<MTLResidencySet> rs = make_temp_rset(dev, st, {qb, gb, ob, kb, vb});
@@ -272,7 +354,74 @@ void run_selftest_impl() noexcept {
         if (!ok || !check_bf16_parity(static_cast<const std::uint16_t*>(ob.contents), ref.data(), ref.size(), kTol)) pre_ok = false;
       }
 
-      // 3. Decode M=32 (q4_asym) & M=64 (TQ4 + splits=2) + 4. Dynamic Split-K Indirect Decode (B=3)
+      // 3. Qwen4 QSA NAX smoke (L=16, NQ=8, NKV=1, D=256, past=64, cap=80, BF16 + TQ4 + fused sigmoid gate)
+      for (std::uint32_t tq : {0u, 1u}) {
+        if (!pre_ok) break;
+        constexpr std::uint32_t L = 16u, NQ = 8u, NKV = 1u, D = 256u, PAST = 64u, CAP = 80u, FW = NQ * 512u;
+        const float sc = 1.0f / std::sqrt(float(D));
+        id<MTLBuffer> qb = mk(NQ * L * D * 2u), fb = mk(L * FW * 2u), ob = mk(L * NQ * D * 2u);
+        id<MTLBuffer> km = mk(CAP * (tq ? 128u : 512u)), vm = mk(CAP * (tq ? 128u : 512u));
+        id<MTLBuffer> ks = mk(CAP * 4u * 2u), vs = mk(CAP * 4u * 2u);
+        std::vector<float> qf(L * NQ * D), gf(L * NQ * D), kd(CAP * D), vd(CAP * D), ref(L * NQ * D);
+        auto* q16 = static_cast<std::uint16_t*>(qb.contents), *f16p = static_cast<std::uint16_t*>(fb.contents);
+        for (std::uint32_t t = 0u; t < L; ++t) {
+          for (std::uint32_t h = 0u; h < NQ; ++h) {
+            for (std::uint32_t d = 0u; d < D; ++d) {
+              const std::uint16_t qv = f32_to_bf16(rng.next_f() * 0.45f), gv = f32_to_bf16(rng.next_f() * 0.6f);
+              q16[(h * L + t) * D + d] = qv; qf[(t * NQ + h) * D + d] = bf16_to_f32(qv);
+              f16p[t * FW + h * 512u + 256u + d] = gv; gf[(t * NQ + h) * D + d] = bf16_to_f32(gv);
+            }
+          }
+        }
+        if (tq == 0u) {
+          auto* k16 = static_cast<std::uint16_t*>(km.contents), *v16 = static_cast<std::uint16_t*>(vm.contents);
+          for (std::size_t i = 0u; i < CAP * D; ++i) {
+            k16[i] = f32_to_bf16(rng.next_f() * 0.45f); kd[i] = bf16_to_f32(k16[i]);
+            v16[i] = f32_to_bf16(rng.next_f() * 0.45f); vd[i] = bf16_to_f32(v16[i]);
+          }
+        } else {
+          fill_q4_tq4_kv(rng, static_cast<std::uint8_t*>(km.contents), static_cast<std::uint16_t*>(ks.contents), kd.data(), CAP);
+          fill_q4_tq4_kv(rng, static_cast<std::uint8_t*>(vm.contents), static_cast<std::uint16_t*>(vs.contents), vd.data(), CAP);
+        }
+        cpu_attn_oracle(qf.data(), kd.data(), vd.data(), gf.data(), ref.data(), L, NQ, NKV, D, PAST, CAP, sc);
+        Q4QsaNaxParams qp{L, NQ, NKV, D, CAP, std::int32_t(PAST), 0u, 4, 512, 0, 1, sc, tq, FW, 0u, 0u, {}};
+        OxilCommandStream st(use_m4, false); st.begin();
+#if OXIL_HAS_METAL32_SDK
+        id<MTLResidencySet> rs = make_temp_rset(dev, st, {qb, fb, ob, km, vm, ks, vs});
+#endif
+        bool ok = encode_qwen4_qsa_attn_nax(st, wr(qb), wr(km), wr(ks), wr(vm), wr(vs), wr(ob), wr(ob), wr(ob), wr(ob), wr(ob), wr(fb), qp, false);
+        st.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+        drop_temp_rset(rs);
+#endif
+        if (!ok || !check_bf16_parity(static_cast<const std::uint16_t*>(ob.contents), ref.data(), ref.size(), tq ? 1.5e-2f : 3e-3f)) pre_ok = false;
+      }
+
+      // 4. Mistral 5 DSA NAX prefill smoke (T=16, NQ=16, D=256, kv_len=64, split_k=1, FP8 + TQ4)
+      for (std::uint32_t kvm : {0u, 1u}) {
+        if (!pre_ok) break;
+        constexpr std::uint32_t T = 16u, NQ = 16u, D = 256u, CAP = 64u, POS = CAP - T;
+        const float sc = 1.0f / std::sqrt(float(D));
+        id<MTLBuffer> qb = mk(T * NQ * D * 2u), ob = mk(T * NQ * D * 2u), kvb = mk(CAP * (kvm ? 288u : 528u));
+        std::vector<float> qf(T * NQ * D), kd(CAP * D), vd(CAP * D), ref(T * NQ * D);
+        auto* q16 = static_cast<std::uint16_t*>(qb.contents);
+        for (std::size_t i = 0u; i < qf.size(); ++i) { q16[i] = f32_to_bf16(rng.next_f() * 0.45f); qf[i] = bf16_to_f32(q16[i]); }
+        fill_m5_kv(rng, static_cast<std::uint8_t*>(kvb.contents), kd.data(), vd.data(), CAP, kvm);
+        cpu_attn_oracle(qf.data(), kd.data(), vd.data(), nullptr, ref.data(), T, NQ, 1u, D, POS, CAP, sc);
+        M5DsaNaxParams mp{T, POS, CAP, NQ, D, 4u, 128u, 2048u, kvm, 0u, sc, 0.04419417f, 1e-6f, 1u, 0u, 0u};
+        OxilCommandStream st(use_m4, false); st.begin();
+#if OXIL_HAS_METAL32_SDK
+        id<MTLResidencySet> rs = make_temp_rset(dev, st, {qb, ob, kvb});
+#endif
+        bool ok = encode_m5_dsa_attn_nax(st, wr(qb), wr(kvb), wr(ob), wr(ob), wr(ob), wr(ob), wr(ob), mp);
+        st.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+        drop_temp_rset(rs);
+#endif
+        if (!ok || !check_bf16_parity(static_cast<const std::uint16_t*>(ob.contents), ref.data(), ref.size(), 3e-3f)) pre_ok = false;
+      }
+
+      // 5. Decode M=32 (q4_asym) & M=64 (TQ4 + splits=2) + 6. Dynamic Split-K Indirect Decode (B=3)
       bool dec_ok = true;
       const std::string univ_src = build_univ_attn_source(true);
       id<MTLComputePipelineState> red_pso = ctx.get_pipeline("univ_attn_reduce_nax_st", univ_src.c_str(), "univ_flash_attn_reduce", 32u);
@@ -349,6 +498,50 @@ void run_selftest_impl() noexcept {
         if (!ok || !check_bf16_parity(static_cast<const std::uint16_t*>(ob.contents), ref.data(), ref.size(), kTol)) dec_ok = false;
       }
 
+      // 7. Mistral 5 DSA NAX decode Split-K smoke (T=1, NQ=16, D=256, kv_len=64, split_k=2, FP8 + TQ4)
+      for (std::uint32_t kvm : {0u, 1u}) {
+        if (!dec_ok) break;
+        constexpr std::uint32_t T = 1u, NQ = 16u, D = 256u, CAP = 64u, POS = CAP - 1u, SP = 2u;
+        const float sc = 1.0f / std::sqrt(float(D));
+        id<MTLBuffer> qb = mk(NQ * D * 2u), ob = mk(NQ * D * 2u), kvb = mk(CAP * (kvm ? 288u : 528u));
+        id<MTLBuffer> po = mk(NQ * SP * D * 4u), pm = mk(NQ * SP * 4u), pl = mk(NQ * SP * 4u);
+        std::vector<float> qf(NQ * D), kd(CAP * D), vd(CAP * D), ref(NQ * D);
+        auto* q16 = static_cast<std::uint16_t*>(qb.contents);
+        for (std::size_t i = 0u; i < qf.size(); ++i) { q16[i] = f32_to_bf16(rng.next_f() * 0.45f); qf[i] = bf16_to_f32(q16[i]); }
+        fill_m5_kv(rng, static_cast<std::uint8_t*>(kvb.contents), kd.data(), vd.data(), CAP, kvm);
+        cpu_attn_oracle(qf.data(), kd.data(), vd.data(), nullptr, ref.data(), T, NQ, 1u, D, POS, CAP, sc);
+        M5DsaNaxParams mp{T, POS, CAP, NQ, D, 4u, 128u, 2048u, kvm, 0u, sc, 0.04419417f, 1e-6f, SP, 0u, 0u};
+        OxilCommandStream st(use_m4, false); st.begin();
+#if OXIL_HAS_METAL32_SDK
+        id<MTLResidencySet> rs = make_temp_rset(dev, st, {qb, ob, kvb, po, pm, pl});
+#endif
+        bool ok = encode_m5_dsa_attn_nax(st, wr(qb), wr(kvb), wr(ob), wr(ob), wr(po), wr(pm), wr(pl), mp);
+        st.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+        drop_temp_rset(rs);
+#endif
+        if (!ok) { dec_ok = false; break; }
+        const auto* pop = static_cast<const float*>(po.contents);
+        const auto* pmp = static_cast<const float*>(pm.contents);
+        const auto* plp = static_cast<const float*>(pl.contents);
+        std::vector<std::uint16_t> red(NQ * D);
+        for (std::uint32_t h = 0u; h < NQ; ++h) {
+          float mm = -1e30f;
+          for (std::uint32_t s = 0u; s < SP; ++s) if (plp[h * SP + s] > 0.0f) mm = std::max(mm, pmp[h * SP + s]);
+          float lt = 0.0f;
+          for (std::uint32_t s = 0u; s < SP; ++s) if (plp[h * SP + s] > 0.0f) lt += plp[h * SP + s] * std::exp(pmp[h * SP + s] - mm);
+          if (!(lt > 0.0f) || !std::isfinite(lt)) { dec_ok = false; break; }
+          for (std::uint32_t d = 0u; d < D; ++d) {
+            float acc = 0.0f;
+            for (std::uint32_t s = 0u; s < SP; ++s) {
+              if (plp[h * SP + s] > 0.0f) acc += pop[(h * SP + s) * D + d] * std::exp(pmp[h * SP + s] - mm);
+            }
+            red[h * D + d] = f32_to_bf16(acc / lt);
+          }
+        }
+        if (dec_ok && !check_bf16_parity(red.data(), ref.data(), ref.size(), 3e-3f)) dec_ok = false;
+      }
+
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       g_prefill_ok.store(pre_ok, std::memory_order_release);
       g_decode_ok.store(dec_ok, std::memory_order_release);
@@ -360,6 +553,12 @@ void run_selftest_impl() noexcept {
       g_prefill_ok.store(false, std::memory_order_release);
       g_decode_ok.store(false, std::memory_order_release);
     } catch (...) {
+      g_prefill_ok.store(false, std::memory_order_release);
+      g_decode_ok.store(false, std::memory_order_release);
+    }
+    } @catch (NSException* ex) {
+      std::fprintf(stderr, "[oxil-metal] attn NAX selftest NSException: %s\n",
+                   ex.reason ? ex.reason.UTF8String : "unknown");
       g_prefill_ok.store(false, std::memory_order_release);
       g_decode_ok.store(false, std::memory_order_release);
     }

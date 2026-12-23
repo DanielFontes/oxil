@@ -60,6 +60,38 @@ impl Qwen4MoeModel {
                 "tokens slice must not be empty".into(),
             ));
         }
+        if tokens.len() > 1
+            && probe_layers == 0
+            && let Some((h, t)) = self.try_forward_prefill_direct(
+                backend,
+                tokens,
+                cache,
+                tap_layers,
+                tap_mode,
+                crate::qwen4::direct_prefill::DirectPrefillHints::default(),
+            )?
+        {
+            return Ok((h, Vec::new(), t));
+        }
+        self.forward_hidden_tapped_mlx(backend, tokens, cache, probe_layers, tap_layers, tap_mode)
+    }
+
+    /// Runs the legacy `libmlx` prefill/hidden path directly (used as fallback & parity oracle).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn forward_hidden_tapped_mlx(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        cache: &mut Qwen4Cache,
+        probe_layers: usize,
+        tap_layers: &[usize],
+        tap_mode: DFlashTapMode,
+    ) -> Result<(Tensor, Vec<Vec<f32>>, Option<Tensor>), ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidShape(
+                "tokens slice must not be empty".into(),
+            ));
+        }
         let ids: Vec<i32> = tokens
             .iter()
             .map(|t| {

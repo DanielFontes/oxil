@@ -330,7 +330,7 @@ kernel void oxil_q4_moe_gu_big(
           simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
           simdgroup_multiply_accumulate(acc, xm, wm, acc);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1u;
       }
     }
@@ -388,7 +388,7 @@ kernel void oxil_q4_moe_gu_big(
       simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(acc, xm, wm, acc);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

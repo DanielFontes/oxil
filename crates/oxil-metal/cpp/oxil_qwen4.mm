@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_qgemm.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
@@ -151,6 +152,17 @@ void encode_q4_embed_tokens(
   stream.set_bytes(&ep, sizeof(ep), 4);
   stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(256, 1, 1));
   stream.barrier();
+}
+
+void encode_q4_lm_head_for_gpu_sample(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L,
+    const BufRef& logits_dst) {
+  const bool f16 = plan.act_is_f16;
+  encode_q4_linear(stream, arena, plan.lm_head, sc.mixed_in, logits_dst, L, sc, f16, f16);
 }
 
 void encode_q4_lm_head_and_argmax(
@@ -545,6 +557,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     }
 
     rt.snap.gen = 0ULL;
+    oxil_qwen4_batch_spec_invalidate();
     rt.snap.L = L;
     for (std::uint32_t i = 0; i < 16u; ++i) {
       rt.snap.parents[i] = (i < L) ? parents[i] : std::int8_t{-1};

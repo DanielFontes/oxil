@@ -13,10 +13,15 @@ inline std::string build_qgemm_m3_fast_q4_ext_source() {
   return R"(
 inline float oxil_swiglu_act(float g, float u, bool use_gelu) {
   if (use_gelu) {
-    const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+    if (g > 10.0f) return g * u;
+    if (g < -10.0f) return 0.0f;
+    const float gc = metal::clamp(g, -10.0f, 10.0f);
+    const float inner = metal::clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -20.0f, 20.0f);
     return 0.5f * g * (1.0f + metal::precise::tanh(inner)) * u;
   }
-  return (g / (1.0f + metal::precise::exp(-g))) * u;
+  const float e = metal::precise::exp(-metal::abs(g));
+  const float sig = (g >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+  return g * sig * u;
 }
 
 #if OXIL_BITS == 4
@@ -258,7 +263,7 @@ kernel void oxil_qgemm_q4_yt_m16_n64(
       simdgroup_multiply_accumulate(acc10, wm1, xm0, acc10);
       simdgroup_multiply_accumulate(acc11, wm1, xm1, acc11);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -267,7 +272,7 @@ kernel void oxil_qgemm_q4_yt_m16_n64(
   simdgroup_store(acc01, out_s +  64u, 8u);
   simdgroup_store(acc10, out_s + 128u, 8u);
   simdgroup_store(acc11, out_s + 192u, 8u);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
   const size_t y_col_off = size_t(p.y_col_off);
   for (uint e = lane; e < 64u; e += 32u) {
@@ -397,7 +402,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m16_n64(
       simdgroup_multiply_accumulate(acc10, wm1, xm0, acc10);
       simdgroup_multiply_accumulate(acc11, wm1, xm1, acc11);
     }
-    if (k_base + 64u < p.K) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_base + 64u < p.K) threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -553,7 +558,7 @@ kernel void oxil_qgemm_q4_yt_m16_n32_swiglu(
         simdgroup_multiply_accumulate(acc_u1, wu, xm1, acc_u1);
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -562,7 +567,7 @@ kernel void oxil_qgemm_q4_yt_m16_n32_swiglu(
   simdgroup_store(acc_g1, out_s +  64u, 8u);
   simdgroup_store(acc_u0, out_s + 128u, 8u);
   simdgroup_store(acc_u1, out_s + 192u, 8u);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
   const size_t y_col_off = size_t(p.y_col_off);
   for (uint e = lane; e < 64u; e += 32u) {
@@ -725,33 +730,37 @@ kernel void oxil_qgemm_m64_swiglu(
   const size_t y_col_off = size_t(p.y_col_off);
   for (uint im = 0u; im < 4u; ++im) {
     const uint m_row_base = m_sg + im * 8u;
-    if (m_row_base >= p.M) break;
-    const uint m_cnt = min(8u, p.M - m_row_base);
-    simdgroup_store(acc_g[im][0], out_s +   0u, 8u);
-    simdgroup_store(acc_g[im][1], out_s +  64u, 8u);
-    simdgroup_store(acc_u[im][0], out_s + 128u, 8u);
-    simdgroup_store(acc_u[im][1], out_s + 192u, 8u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64u; e += 32u) {
-      const uint r = e >> 3u, c = e & 7u;
-      if (r < m_cnt) {
+    const bool sg_ok = (m_row_base < p.M);
+    if (sg_ok) {
+      simdgroup_store(acc_g[im][0], out_s +   0u, 8u);
+      simdgroup_store(acc_g[im][1], out_s +  64u, 8u);
+      simdgroup_store(acc_u[im][0], out_s + 128u, 8u);
+      simdgroup_store(acc_u[im][1], out_s + 192u, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_ok) {
+      const uint m_cnt = min(8u, p.M - m_row_base);
+      for (uint e = lane; e < 64u; e += 32u) {
+        const uint r = e >> 3u, c = e & 7u;
+        if (r < m_cnt) {
 #if OXIL_USE_BF16_HW
-        const float u0 = 1.0f;
+          const float u0 = 1.0f;
 #else
-        const float u0 = x_unscale[m_row_base + r];
+          const float u0 = x_unscale[m_row_base + r];
 #endif
-        const size_t row_off = size_t(m_row_base + r) * y_stride + y_col_off;
-        if (n_sg + 0u + c < p.N) {
-          y[row_off + size_t(n_sg + 0u + c)] =
-              oxil_st16(oxil_swiglu_act(out_s[0u + e] * u0, out_s[128u + e] * u0, use_gelu), y_f16);
-        }
-        if (n_sg + 8u + c < p.N) {
-          y[row_off + size_t(n_sg + 8u + c)] =
-              oxil_st16(oxil_swiglu_act(out_s[64u + e] * u0, out_s[192u + e] * u0, use_gelu), y_f16);
+          const size_t row_off = size_t(m_row_base + r) * y_stride + y_col_off;
+          if (n_sg + 0u + c < p.N) {
+            y[row_off + size_t(n_sg + 0u + c)] =
+                oxil_st16(oxil_swiglu_act(out_s[0u + e] * u0, out_s[128u + e] * u0, use_gelu), y_f16);
+          }
+          if (n_sg + 8u + c < p.N) {
+            y[row_off + size_t(n_sg + 8u + c)] =
+                oxil_st16(oxil_swiglu_act(out_s[64u + e] * u0, out_s[192u + e] * u0, use_gelu), y_f16);
+          }
         }
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 )";

@@ -29,8 +29,12 @@ inline std::string build_qwen4_moe_nax_source(
   src += R"(
 #if OXIL_Q4N_ACT_F16
 using Q4NaxT = half;
+inline half q4n_st(float v) { return half(metal::clamp(v, -65504.0f, 65504.0f)); }
+inline half4 q4n_st4(float4 v) { return half4(metal::clamp(v, -65504.0f, 65504.0f)); }
 #else
 using Q4NaxT = bfloat;
+inline bfloat q4n_st(float v) { return bfloat(v); }
+inline bfloat4 q4n_st4(float4 v) { return bfloat4(v); }
 #endif
 
 struct Q4MoeParams {
@@ -53,10 +57,11 @@ inline float q4n_ld16(ushort v, bool is_f16) {
 }
 
 inline Q4NaxT q4n_swiglu(float g_s, float u_s) {
-  const float gv = float(Q4NaxT(g_s));
-  const float uv = float(Q4NaxT(u_s));
-  const float sig = float(Q4NaxT(1.0f / (1.0f + metal::precise::exp(-gv))));
-  return Q4NaxT(float(Q4NaxT(gv * sig)) * uv);
+  const float gv = float(q4n_st(g_s));
+  const float uv = float(q4n_st(u_s));
+  const float e = metal::precise::exp(-metal::abs(gv));
+  const float sig = float(q4n_st((gv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e))));
+  return q4n_st(float(q4n_st(gv * sig)) * uv);
 }
 
 template <int BITS, int GS>
@@ -72,7 +77,7 @@ inline void q4n_dequant16_wb(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float4 fv = wf16 ? float4(as_type<half4>(wp[i])) : float4(as_type<bfloat4>(wp[i]));
-      dst[i] = vec<Q4NaxT, 4>(fv);
+      dst[i] = q4n_st4(fv);
     }
   } else {
     const ulong rb = ulong(K) * ulong(BITS) / 8ULL;
@@ -374,7 +379,7 @@ inline void q4_moe_down_nax_impl(
     const uint m = uint(idx[1]);
     const uint c = col0 + uint(idx[0]);
     if (m < count && c < p.H) {
-      out_slots[ulong(start + m) * ulong(p.H) + ulong(c)] = Q4NaxT(acc[i]);
+      out_slots[ulong(start + m) * ulong(p.H) + ulong(c)] = q4n_st(acc[i]);
     }
   }
 }

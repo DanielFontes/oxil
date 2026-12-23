@@ -222,9 +222,11 @@ inline void m5_aff_unpack16_rowmajor64(
   const uint i8 = (g << 3u) + (q << 1u);
   float4 lo, hi;
   m5_aff_row8(m, gn, i8, lo, hi);
-  dst[0] = half4(lo); dst[1] = half4(hi);
+  dst[0] = half4(metal::clamp(lo, -65504.0f, 65504.0f));
+  dst[1] = half4(metal::clamp(hi, -65504.0f, 65504.0f));
   m5_aff_row8(m, gn, i8 + 1u, lo, hi);
-  dst[2] = half4(lo); dst[3] = half4(hi);
+  dst[2] = half4(metal::clamp(lo, -65504.0f, 65504.0f));
+  dst[3] = half4(metal::clamp(hi, -65504.0f, 65504.0f));
 }
 
 // Grouped M-tile W1/W2 (BM=32, BN=64, BK=64); same indirect layout as the MXFP4 `_grp` kernels.

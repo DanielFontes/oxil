@@ -545,7 +545,7 @@ kernel void oxil_q4_hc_down_splitk_mma(
       simdgroup_multiply_accumulate(acc1, xm1, wm, acc1);
 #endif
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -554,7 +554,7 @@ kernel void oxil_q4_hc_down_splitk_mma(
 #if OXIL_HC_L16
   simdgroup_store(acc1, sg_out + 64u, 8u);
 #endif
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint r = e >> 3u, gr0 = m_base + r;
     const uint col = row_base + (e & 7u);
@@ -699,7 +699,7 @@ kernel void oxil_q4_hc_up_mix_mma(
       const uint gg = k0 / uint(OXIL_HC_GU);
       q4_dequant16_sram<OXIL_HC_BU>(
           wp + size_t(k0) * size_t(OXIL_HC_BU) / 8u, w16_ld(sp_p[gg], uf16), w16_ld(bp_p[gg], uf16), wd);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
       for (int c = 0; c < 8; ++c) {
         OxilQ4Sgm xm, wm;
@@ -712,13 +712,13 @@ kernel void oxil_q4_hc_up_mix_mma(
         simdgroup_multiply_accumulate(acc1, xm1, wm, acc1);
 #endif
       }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     simdgroup_store(acc, my_os, 8u);
 #if OXIL_HC_L16
     simdgroup_store(acc1, my_os + 64u, 8u);
 #endif
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 #define OXIL_HC_MIX_ELEM(TK, COL, RAW_V, US, DST)                                              \
   if ((TK) < p.L && (COL) < p.H) {                                                             \
     const float u = act_ld(act_st((RAW_V) * (US)));                                            \
@@ -742,7 +742,7 @@ kernel void oxil_q4_hc_up_mix_mma(
 #endif
 #endif
 #undef OXIL_HC_MIX_ELEM
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   constexpr uint N_IT = OXIL_HC_L16 ? 4u : 2u;

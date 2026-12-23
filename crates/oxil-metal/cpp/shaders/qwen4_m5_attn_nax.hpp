@@ -227,13 +227,15 @@ inline void q4_qsa_attn_nax_impl(
       }
     }
     pg_pos[sg][lane] = tpos_l;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_ct0), decltype(k_ct0), float>();
     if (sg_act) {
-      auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_ct0), decltype(k_ct0), float>();
 #pragma unroll
       for (ushort e = 0; e < s_ct.get_capacity(); ++e) if (s_ct.is_valid_element(ushort(e))) s_ct[ushort(e)] = 0.0f;
-      if constexpr (!IS_TQ4) {
+    }
+    if constexpr (!IS_TQ4) {
+      if (sg_act) {
         for (uint db = 0u; db < 8u; ++db) {
           const uint d_off = db * 32u;
 #pragma unroll
@@ -249,11 +251,13 @@ inline void q4_qsa_attn_nax_impl(
           qm5_fill_kv_ct<0u>(k_ct0, kc_h, ks_h, pg_pos[sg], 0u, d_off);
           op_qk.run(q_ct0, k_ct0, s_ct);
         }
-      } else {
-        auto q_ct1 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-        for (uint b64 = 0u; b64 < 4u; ++b64) {
-          const uint d64 = b64 * 64u;
-          for (uint r = 0u; r < M_TILE; ++r) {
+      }
+    } else {
+      auto q_ct1 = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+      for (uint b64 = 0u; b64 < 4u; ++b64) {
+        const uint d64 = b64 * 64u;
+        for (uint r = 0u; r < M_TILE; ++r) {
+          if (sg_act) {
             float qa = 0.0f, qb = 0.0f;
             if (q_tile_base + r < total_q) {
               const uint qi = IS_SPARSE ? sp_q_idx : ((q_tile_base + r) / gqa), qh = kv_h * gqa + (IS_SPARSE ? r : ((q_tile_base + r) % gqa));
@@ -263,21 +267,25 @@ inline void q4_qsa_attn_nax_impl(
               q4_nax_fwht64(qa, qb, lane);
             }
             q_tmp[sg][lane * 2u] = bfloat(qa); q_tmp[sg][lane * 2u + 1u] = bfloat(qb);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if ((my_q_rmask & (1u << r)) != 0u) {
-#pragma unroll
-              for (ushort e = 0; e < q_ct0.get_capacity(); ++e) {
-                if (!q_ct0.is_valid_element(ushort(e))) continue;
-                const auto idx = q_ct0.get_multidimensional_index(ushort(e));
-                if (uint(idx[1]) == r) { q_ct0[ushort(e)] = q_tmp[sg][uint(idx[0])]; q_ct1[ushort(e)] = q_tmp[sg][32u + uint(idx[0])]; }
-              }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
           }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sg_act && ((my_q_rmask & (1u << r)) != 0u)) {
+#pragma unroll
+            for (ushort e = 0; e < q_ct0.get_capacity(); ++e) {
+              if (!q_ct0.is_valid_element(ushort(e))) continue;
+              const auto idx = q_ct0.get_multidimensional_index(ushort(e));
+              if (uint(idx[1]) == r) { q_ct0[ushort(e)] = q_tmp[sg][uint(idx[0])]; q_ct1[ushort(e)] = q_tmp[sg][32u + uint(idx[0])]; }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (sg_act) {
           qm5_fill_kv_ct<1u>(k_ct0, kc_h, ks_h, pg_pos[sg], 0u, d64);       op_qk.run(q_ct0, k_ct0, s_ct);
           qm5_fill_kv_ct<1u>(k_ct0, kc_h, ks_h, pg_pos[sg], 0u, d64 + 32u); op_qk.run(q_ct1, k_ct0, s_ct);
         }
       }
+    }
+    if (sg_act) {
 #pragma unroll
       for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
         const bool ve = s_ct.is_valid_element(ushort(e));
@@ -292,8 +300,8 @@ inline void q4_qsa_attn_nax_impl(
           s_ct[ushort(e)] = vis ? (s_ct[ushort(e)] * q_scale) : kNegSentinel;
         }
       }
-      oxil_nax_page_softmax<M_TILE, 8u, decltype(op_qk), decltype(q_ct0), decltype(k_ct0)>(op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch);
-    } else if (lane < M_TILE) { scratch.ref[sg][lane] = kNegSentinel; scratch.lsum[sg][lane] = 0.0f; }
+    }
+    oxil_nax_page_softmax<M_TILE, 8u, decltype(op_qk), decltype(q_ct0), decltype(k_ct0)>(op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch, sg_act);
     threadgroup_barrier(mem_flags::mem_threadgroup);  // Barrier #1
     qm5_phase2_pv_step<M_TILE, KIND>(vc_h, vs_h, step_t, total_step_toks, sg, lane, op_pv, v_ct,
                                      o_acc, o_tmp, m_ref_r, l_tot_r, P_s, scratch, pg_pos);
@@ -422,11 +430,11 @@ inline void m5_dsa_attn_nax_page_impl(
     int pos_l = -1;
     if (sg_act && (sg_k0 + lane < k_end)) { const int c = IS_SPARSE ? t_idx[sg_k0 + lane] : int(sg_k0 + lane); if (c >= 0 && uint(c) < causal_max) pos_l = c; }
     pg_pos[sg][lane] = pos_l;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto q_sl0 = q_t_full.template slice<32, dynamic_extent>(0, 0);
+    auto k_ct = op_qk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_sl0), decltype(k_ct), float>();
     if (sg_act) {
-      auto q_sl0 = q_t_full.template slice<32, dynamic_extent>(0, 0);
-      auto k_ct = op_qk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-      auto s_ct = op_qk.template get_destination_cooperative_tensor<decltype(q_sl0), decltype(k_ct), float>();
 #pragma unroll
       for (ushort e = 0; e < s_ct.get_capacity(); ++e) if (s_ct.is_valid_element(ushort(e))) s_ct[ushort(e)] = 0.0f;
       for (uint db = 0u; db < 8u; ++db) {
@@ -441,8 +449,8 @@ inline void m5_dsa_attn_nax_page_impl(
         const uint r = uint(idx[1]), rc = simd_shuffle(my_causal, ushort(r));
         if (ve) { const int kp = pg_pos[sg][uint(idx[0])]; s_ct[ushort(e)] = ((r < n_rows) && (kp >= 0) && (uint(kp) < rc)) ? (s_ct[ushort(e)] * q_scale) : kNegSentinel; }
       }
-      oxil_nax_page_softmax<M_TILE, 8u, decltype(op_qk), decltype(q_sl0), decltype(k_ct)>(op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch);
-    } else if (lane < M_TILE) { scratch.ref[sg][lane] = kNegSentinel; scratch.lsum[sg][lane] = 0.0f; }
+    }
+    oxil_nax_page_softmax<M_TILE, 8u, decltype(op_qk), decltype(q_sl0), decltype(k_ct)>(op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch, sg_act);
     threadgroup_barrier(mem_flags::mem_threadgroup);  // Barrier #1
     qm5_phase2_pv_step<M_TILE, KIND>(kv_cache, nullptr, step_k, k_end, sg, lane, op_pv, v_ct,
                                      o_acc, o_tmp, m_ref_r, l_tot_r, P_s, scratch, pg_pos);

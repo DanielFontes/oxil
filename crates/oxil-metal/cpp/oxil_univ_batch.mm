@@ -50,6 +50,21 @@ inline BufRef slice_ref(const BufRef& base, std::uint64_t byte_off, std::uint64_
   return BufRef{base.mtl_buf, base.offset + byte_off, byte_len};
 }
 
+id<MTLBuffer> ensure_batch_u32_buf(
+    __strong id<MTLBuffer>& slot, const std::uint32_t* data, std::size_t n, bool& grew) {
+  if (n == 0u || data == nullptr) return nil;
+  const std::size_t bytes = n * sizeof(std::uint32_t);
+  if (slot == nil || slot.length < bytes) {
+    slot = [OxilContext::instance().device()
+        newBufferWithLength:((bytes + 4095u) & ~std::size_t(4095u))
+                    options:MTLResourceStorageModeShared];
+    if (slot == nil) throw std::runtime_error("oxil-metal univ: failed to alloc batch sample buffer");
+    grew = true;
+  }
+  std::memcpy(slot.contents, data, bytes);
+  return slot;
+}
+
 }  // namespace
 
 void UnivEngineImpl::run_batch_forward(
@@ -58,12 +73,15 @@ void UnivEngineImpl::run_batch_forward(
     std::uint32_t B,
     bool return_logits,
     float* out_logits,
-    std::uint32_t* out_argmax) {
+    std::uint32_t* out_argmax,
+    const UnivSampleCfg* sample_cfg) {
   @autoreleasepool {
     if (B == 0u || B > kUnivMaxBatchSlots) {
       throw std::runtime_error("oxil-metal univ: invalid batch size");
     }
+    const bool want_sample = (sample_cfg != nullptr);
     drain_draft_ahead_locked();
+    dflash.batch_taps_valid = false;
 
     const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
     const bool use_indirect_attn = (head_dim == 128u && gqa >= 2u);
@@ -92,7 +110,7 @@ void UnivEngineImpl::run_batch_forward(
     } else {
       ensure_attn_partials(B, max_splits);
     }
-    if (return_logits || lm_head.bits == 0u) ensure_logits_buf(B);
+    if (want_sample || return_logits || lm_head.bits == 0u) ensure_logits_buf(B);
 
     std::memcpy(tok_ids_buf.contents, tokens, std::size_t(B) * sizeof(std::uint32_t));
 
@@ -467,8 +485,21 @@ void UnivEngineImpl::run_batch_forward(
       }
     }
 
-    // 3. Batched lm_head (fused GPU argmax or full [B, V] FP32 logits).
-    if (!return_logits && lm_head.bits > 0u) {
+    // 3. Batched lm_head (zero-readback GPU exact sampling, fused GPU argmax, or FP32 logits).
+    if (want_sample) {
+      const BufRef l_bf = OxilArena::wrap(logits_bf16_buf, 0, std::uint64_t(B) * vocab_size * 2ULL);
+      encode_univ_linear(*stream, *arena, x_norm, lm_head, l_bf, B, px_ptr, pu_ptr);
+      stream->barrier();
+      arena->reset_scratch();
+      GpuSampleInputs gs_in{
+          l_bf, B, vocab_size, vocab_size, kGpuSampleDtypeBf16, output_multiplier, final_logit_softcap,
+          sample_cfg->rows, sample_cfg->penalty_words, sample_cfg->penalty_stride,
+          tokens, B, sample_cfg->constraint_mask, sample_cfg->mask_words_per_row};
+      GpuSampleOutputs gs_out{
+          arena->shared_ref(0u, std::uint64_t(B) * 4ULL),
+          arena->shared_ref(256u, std::uint64_t(B) * 4ULL)};
+      (void)encode_gpu_sampling(*stream, *arena, 512u, gs_in, gs_out);
+    } else if (!return_logits && lm_head.bits > 0u) {
       encode_lm_head_argmax(
           *stream, *arena, x_norm, lm_head.w, lm_head.s, lm_head.b,
           B, vocab_size, hidden_size, lm_head.bits, lm_head.gs,
@@ -492,7 +523,15 @@ void UnivEngineImpl::run_batch_forward(
       bslots[r]->vocab_win.observe(tokens[r]);
     }
 
-    if (!return_logits && lm_head.bits > 0u) {
+    if (want_sample) {
+      const auto* toks = static_cast<const std::uint32_t*>(arena->shared_ptr(0u));
+      const auto* accs = static_cast<const std::uint32_t*>(arena->shared_ptr(256u));
+      sample_cfg->out->tokens.clear(); sample_cfg->out->accepted.clear();
+      sample_cfg->out->tokens.reserve(B); sample_cfg->out->accepted.reserve(B);
+      for (std::uint32_t r = 0u; r < B; ++r) {
+        sample_cfg->out->tokens.push_back(toks[r]); sample_cfg->out->accepted.push_back(accs[r]);
+      }
+    } else if (!return_logits && lm_head.bits > 0u) {
       const auto* ids = static_cast<const std::uint32_t*>(arena->shared_ptr(0u));
       for (std::uint32_t r = 0u; r < B; ++r) out_argmax[r] = ids[r];
     } else {
@@ -546,6 +585,46 @@ rust::Vec<std::uint32_t> oxil_metal_univ_forward_batch(
       bslots, tokens.data(), B, return_logits,
       return_logits ? out_logits.data() : nullptr, argmax.data());
   return argmax;
+}
+
+UnivSampleOut oxil_metal_univ_decode_batch_sampled(
+    std::uint64_t handle, rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens, rust::Slice<const UnivSampleRowDesc> rows,
+    rust::Slice<const std::uint32_t> penalty_words, std::uint32_t penalty_stride,
+    rust::Slice<const std::uint32_t> constraint_mask, std::uint32_t mask_words_per_row) {
+  auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
+  const std::uint32_t B = static_cast<std::uint32_t>(slot_ids.size());
+  if (B == 0u || B > kUnivMaxBatchSlots || tokens.size() != B || rows.size() != B) {
+    throw std::runtime_error("oxil-metal univ: decode_batch_sampled invalid dimensions");
+  }
+  UnivSessionSlot* bslots[kUnivMaxBatchSlots];
+  GpuSampleRowDesc host_rows[kUnivMaxBatchSlots] = {};
+  for (std::uint32_t r = 0u; r < B; ++r) {
+    for (std::uint32_t p = 0u; p < r; ++p) {
+      if (slot_ids[p] == slot_ids[r]) throw std::runtime_error("oxil-metal univ: duplicate slot_id");
+    }
+    bslots[r] = &eng.require_slot(slot_ids[r]);
+    const auto& s = rows[r]; auto& d = host_rows[r];
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask; d.mask_row_idx = s.mask_row_idx;
+    for (int e = 0; e < 4; ++e) d.exclude_eos[e] = s.exclude_eos[e];
+  }
+  bool grew = false;
+  id<MTLBuffer> pen_b = ensure_batch_u32_buf(eng.sample_pen_buf, penalty_words.data(), penalty_words.size(), grew);
+  id<MTLBuffer> msk_b = ensure_batch_u32_buf(eng.sample_mask_buf, constraint_mask.data(), constraint_mask.size(), grew);
+  if (grew) eng.res_cache.clear();
+  UnivSampleOut out{};
+  UnivSampleCfg cfg{
+      host_rows, B,
+      pen_b ? OxilArena::wrap(pen_b, 0u, pen_b.length) : BufRef{}, pen_b ? penalty_stride : 0u,
+      msk_b ? OxilArena::wrap(msk_b, 0u, msk_b.length) : BufRef{}, msk_b ? mask_words_per_row : 0u,
+      &out};
+  eng.run_batch_forward(bslots, tokens.data(), B, false, nullptr, nullptr, &cfg);
+  return out;
 }
 
 }  // namespace oxil::metal

@@ -239,13 +239,27 @@ pub(crate) fn run_batch_until_drained(
         if active.is_empty() {
             continue;
         }
-        if let Err(err) = step_active_batch(rt, &mut active) {
+        let step_res = if rt.dflash.is_some() && active.len() >= 2 {
+            match crate::batch_spec::try_step_batch_speculative(rt, &mut active) {
+                Ok(true) => Ok(()),
+                Ok(false) => step_active_batch(rt, &mut active),
+                Err(err) => Err(err),
+            }
+        } else {
+            match crate::batch_spec::try_step_batch_sampled_zero_readback(rt, &mut active) {
+                Ok(true) => Ok(()),
+                Ok(false) => step_active_batch(rt, &mut active),
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = step_res {
             tracing::error!(batch_size = active.len(), error = %err, "batched decode failed");
+            let _ = oxil_backend::oxil_metal::qwen4_sync();
             Qwen4MoeModel::clear_direct_batch_residency();
             let msg = err.to_string();
             for slot in active.drain(..) {
                 let tx = slot.job.events_tx;
-                drop(slot.cache);
+                drop((slot.cache, slot.dflash_ring));
                 drop(slot.active_guard);
                 drop(slot.inflight_guard);
                 let _ = tx.send(GenerationEvent::Error(EngineError::Model(
@@ -646,8 +660,12 @@ fn can_demote_to_dflash(rt: &WorkerRuntime, slot: &ActiveSlot) -> bool {
 
 fn run_demoted_dflash_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot) -> Option<ActiveSlot> {
     let df = rt.dflash.as_ref()?;
-    let mut ring = df.new_ring();
-    ring.advance_skipped_prefix(slot.committed_tokens.len());
+    let mut ring = crate::batch_spec::take_synced_dflash_ring(
+        df,
+        slot.dflash_ring.take(),
+        slot.committed_tokens.len(),
+    );
+    slot.pending_draft.clear();
     let mut sampling = slot.job.req.sampling.clone();
     sampling.seed = Some(slot.sampler.rng_state());
     let (rem, can_batch, cancel) = (
@@ -674,7 +692,6 @@ fn run_demoted_dflash_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot) -> Opti
         || can_batch && rt.pending_chats.load(Ordering::Acquire) > 0,
     );
     oxil_backend::oxil_metal::clear_transient_residency();
-    drop(ring);
     match res {
         Ok(out) => {
             if let Some(s) = out.prng_state {
@@ -689,12 +706,15 @@ fn run_demoted_dflash_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot) -> Opti
                 && slot.emitter.finish_reason.is_none()
             {
                 slot.next_input_token = out.next_input_token;
+                slot.dflash_ring = Some(ring);
                 return Some(slot);
             }
+            drop(ring);
             finalize_slot(rt, slot, false);
             None
         }
         Err(err) => {
+            drop(ring);
             let tx = slot.job.events_tx;
             drop(slot.cache);
             drop(slot.active_guard);

@@ -145,7 +145,7 @@ kernel void oxil_lm_head_argmax_stage1(
           }
 #endif
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1u;
       }
     }
@@ -208,7 +208,7 @@ kernel void oxil_lm_head_argmax_stage1(
       }
 #endif
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     wp += W_STEP;
     buf ^= 1u;
   }
@@ -399,7 +399,7 @@ kernel void oxil_lm_head_argmax_q4_yt_m8_n64(
       simdgroup_multiply_accumulate(acc0, wm0, xm, acc0);
       simdgroup_multiply_accumulate(acc1, wm1, xm, acc1);
     }
-    if (k_base + 64u < p.K) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_base + 64u < p.K) threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 

@@ -7,6 +7,7 @@ fn main() {
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
         "src/ffi_sampling.rs",
+        "src/ffi_qwen4_prefill.rs",
         "cpp/oxil_types.hpp",
         "cpp/oxil_residency_heartbeat.hpp",
         "cpp/oxil_context.hpp",
@@ -28,15 +29,23 @@ fn main() {
         "cpp/oxil_v025_a9_verify.mm",
         "cpp/oxil_dflash.hpp",
         "cpp/oxil_dflash.mm",
+        "cpp/oxil_dflash_batch.mm",
         "cpp/oxil_qwen4.hpp",
         "cpp/oxil_qwen4.mm",
         "cpp/oxil_qwen4_batch.mm",
         "cpp/oxil_qwen4_batch_waves.mm",
+        "cpp/oxil_qwen4_batch_spec.hpp",
+        "cpp/oxil_qwen4_batch_spec.mm",
+        "cpp/oxil_qwen4_batch_spec_waves.mm",
         "cpp/oxil_qwen4_pso.mm",
         "cpp/oxil_qwen4_encode.mm",
         "cpp/oxil_qwen4_attn.mm",
         "cpp/oxil_qwen4_commit.mm",
         "cpp/oxil_qwen4_fitq.mm",
+        "cpp/oxil_qwen4_prefill.hpp",
+        "cpp/oxil_qwen4_prefill.mm",
+        "cpp/oxil_qwen4_prefill_branches.mm",
+        "cpp/oxil_qwen4_prefill_verify.mm",
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
         "cpp/oxil_v019_qsa_verify.mm",
@@ -122,6 +131,9 @@ fn main() {
         "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
         "cpp/shaders/qwen4_moe_nax.hpp",
+        "cpp/shaders/qwen4_gdn_prefill.hpp",
+        "cpp/shaders/qwen4_qsa_prefill.hpp",
+        "cpp/shaders/qwen4_moe_prefill.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
         "cpp/shaders/qwen4_fitq_linear.hpp",
         "cpp/shaders/qwen4_fitq_moe.hpp",
@@ -135,6 +147,8 @@ fn main() {
         "cpp/oxil_univ_dflash_async.mm",
         "cpp/oxil_univ_slots.mm",
         "cpp/oxil_univ_batch.mm",
+        "cpp/oxil_univ_batch_spec.mm",
+        "cpp/oxil_univ_dflash_batch.mm",
         "cpp/shaders/univ_ops.hpp",
         "cpp/shaders/univ_kv_q4.hpp",
         "cpp/shaders/univ_attn.hpp",
@@ -161,6 +175,7 @@ fn main() {
         "src/ffi_univ.rs",
         "src/ffi_asr.rs",
         "src/ffi_sampling.rs",
+        "src/ffi_qwen4_prefill.rs",
     ])
     .file("cpp/oxil_context.mm")
     .file("cpp/oxil_encoder.mm")
@@ -173,14 +188,20 @@ fn main() {
     .file("cpp/oxil_qgemm_a9_reg.mm")
     .file("cpp/oxil_v025_a9_verify.mm")
     .file("cpp/oxil_dflash.mm")
+    .file("cpp/oxil_dflash_batch.mm")
     .file("cpp/oxil_qwen4.mm")
     .file("cpp/oxil_qwen4_batch.mm")
     .file("cpp/oxil_qwen4_batch_waves.mm")
+    .file("cpp/oxil_qwen4_batch_spec.mm")
+    .file("cpp/oxil_qwen4_batch_spec_waves.mm")
     .file("cpp/oxil_qwen4_pso.mm")
     .file("cpp/oxil_qwen4_encode.mm")
     .file("cpp/oxil_qwen4_attn.mm")
     .file("cpp/oxil_qwen4_commit.mm")
     .file("cpp/oxil_qwen4_fitq.mm")
+    .file("cpp/oxil_qwen4_prefill.mm")
+    .file("cpp/oxil_qwen4_prefill_branches.mm")
+    .file("cpp/oxil_qwen4_prefill_verify.mm")
     .file("cpp/oxil_v018_verify.mm")
     .file("cpp/oxil_v019_verify.mm")
     .file("cpp/oxil_v019_qsa_verify.mm")
@@ -211,6 +232,8 @@ fn main() {
     .file("cpp/oxil_univ_dflash_async.mm")
     .file("cpp/oxil_univ_slots.mm")
     .file("cpp/oxil_univ_batch.mm")
+    .file("cpp/oxil_univ_batch_spec.mm")
+    .file("cpp/oxil_univ_dflash_batch.mm")
     .file("cpp/oxil_cohere_asr.mm")
     .file("cpp/oxil_gpu_sampling.mm")
     .include("cpp")

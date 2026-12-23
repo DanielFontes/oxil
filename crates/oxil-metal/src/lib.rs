@@ -5,6 +5,8 @@ pub mod cohere_asr;
 mod ffi;
 mod ffi_asr;
 mod ffi_m5;
+/// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
+pub mod ffi_qwen4_prefill;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
@@ -19,6 +21,9 @@ pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
     Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,
     Qwen4PlanDesc, Qwen4PleDesc, Qwen4QsaDesc, Qwen4StepOut,
+};
+pub use ffi_qwen4_prefill::{
+    Qwen4PrefillCapDesc, Qwen4PrefillOpts, qwen4_prefill_chunk, verify_track_e_prefill,
 };
 
 use thiserror::Error;
@@ -629,94 +634,17 @@ mod tests {
                 4u32,
                 64u32,
             ),
-            (
-                "GDN in_proj_all Q4 L=12",
-                12u32,
-                12352u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "GDN in_proj_all Q4 L=16",
-                16u32,
-                12352u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "GDN in_proj_all Q3 L=8",
-                8u32,
-                12352u32,
-                2048u32,
-                3u32,
-                64u32,
-            ),
-            (
-                "QSA qkv_idx     Q4 L=8",
-                8u32,
-                9856u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "GDN out_proj    Q4 L=8",
-                8u32,
-                2048u32,
-                4096u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "lm_head argmax  Q4 L=8",
-                8u32,
-                151_936_u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "lm_head argmax  Q4 L=12",
-                12u32,
-                151_936_u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "lm_head argmax  Q4 L=16",
-                16u32,
-                151_936_u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "lm_head argmax  Q3 L=8",
-                8u32,
-                151_936_u32,
-                2048u32,
-                3u32,
-                64u32,
-            ),
-            (
-                "lm_head         Q4 L=1",
-                1u32,
-                151_936_u32,
-                2048u32,
-                4u32,
-                64u32,
-            ),
-            (
-                "lm_head         Q3 L=1",
-                1u32,
-                151_936_u32,
-                2048u32,
-                3u32,
-                64u32,
-            ),
+            ("GDN in_proj_all Q4 L=12", 12, 12352, 2048, 4, 64),
+            ("GDN in_proj_all Q4 L=16", 16, 12352, 2048, 4, 64),
+            ("GDN in_proj_all Q3 L=8", 8, 12352, 2048, 3, 64),
+            ("QSA qkv_idx     Q4 L=8", 8, 9856, 2048, 4, 64),
+            ("GDN out_proj    Q4 L=8", 8, 2048, 4096, 4, 64),
+            ("lm_head argmax  Q4 L=8", 8, 151_936, 2048, 4, 64),
+            ("lm_head argmax  Q4 L=12", 12, 151_936, 2048, 4, 64),
+            ("lm_head argmax  Q4 L=16", 16, 151_936, 2048, 4, 64),
+            ("lm_head argmax  Q3 L=8", 8, 151_936, 2048, 3, 64),
+            ("lm_head         Q4 L=1", 1, 151_936, 2048, 4, 64),
+            ("lm_head         Q3 L=1", 1, 151_936, 2048, 3, 64),
         ];
         for (label, m, n, k, bits, gs) in shapes {
             let var = if label.contains("argmax") { 2u32 } else { 0u32 };

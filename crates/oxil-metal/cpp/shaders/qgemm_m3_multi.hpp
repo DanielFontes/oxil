@@ -15,7 +15,7 @@ inline std::string build_qgemm_m3_multi_source(bool use_bf16_mma, int gs) {
 #define OXIL_USE_BF16_HW 1
 using OxilStorageT = ushort; using OxilMmaT = bfloat; using OxilSgmMat = simdgroup_bfloat8x8;
 inline float oxil_ld16(ushort v, bool f16) { return f16 ? float(as_type<half>(v)) : float(as_type<bfloat>(v)); }
-inline ushort oxil_st16(float v, bool f16) { return f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v)); }
+inline ushort oxil_st16(float v, bool f16) { return f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v)); }
 )";
   } else {
     src += R"(
@@ -23,7 +23,7 @@ inline ushort oxil_st16(float v, bool f16) { return f16 ? as_type<ushort>(half(v
 using OxilStorageT = ushort; using OxilMmaT = half; using OxilSgmMat = simdgroup_half8x8;
 inline float oxil_ld16(ushort v, bool f16) { return f16 ? float(as_type<half>(v)) : as_type<float>(uint32_t(v) << 16u); }
 inline ushort oxil_st16(float v, bool f16) {
-  if (f16) return as_type<ushort>(half(v));
+  if (f16) return as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f)));
   if (((as_type<uint32_t>(v) & 0x7FFFFFFFu) > 0x7F800000u)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v); u += 0x7FFFu + ((u >> 16u) & 1u); return ushort(u >> 16u);
 }
@@ -94,15 +94,20 @@ inline void oxil_m3m_deq32(
 
 inline float oxil_swiglu_act(float g, float u, bool use_gelu) {
   if (use_gelu) {
-    const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+    if (g > 10.0f) return g * u;
+    if (g < -10.0f) return 0.0f;
+    const float gc = metal::clamp(g, -10.0f, 10.0f);
+    const float inner = metal::clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -20.0f, 20.0f);
     return 0.5f * g * (1.0f + metal::precise::tanh(inner)) * u;
   }
-  return (g / (1.0f + metal::precise::exp(-g))) * u;
+  const float e = metal::precise::exp(-metal::abs(g));
+  const float sig = (g >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+  return g * sig * u;
 }
 
 // N-partitioned single-dispatch for 4 uniform Q4 projections (`Q|AttnGate|K|V`, 19 buffer slots).
 // Exact 3-TG/core (`W_STRIDE=68, X_STRIDE=BM`) `Y^T = W * X^T` body with unconditional
-// `simdgroup_barrier` before `my_ws` reuse!
+// `threadgroup_barrier` before `my_ws` reuse!
 template <uint BM>
 inline void oxil_qgemm_q4_multi4_yt_impl(
     const device OxilMmaT* x_in, const device float* x_unscale,
@@ -165,7 +170,7 @@ inline void oxil_qgemm_q4_multi4_yt_impl(
         simdgroup_multiply_accumulate(acc1[mp], wm1, xm, acc1[mp]);
       }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
@@ -175,7 +180,7 @@ inline void oxil_qgemm_q4_multi4_yt_impl(
     simdgroup_store(acc0[mp], out_s + mp * 64u, 8u);
     simdgroup_store(acc1[mp], out_s + (MT + mp) * 64u, 8u);
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint ni = e >> 3u, mj = e & 7u;
 #pragma unroll
@@ -285,14 +290,14 @@ kernel void oxil_qgemm_q4_yt_m8_n32_swiglu(
       simdgroup_multiply_accumulate(acc_g, wg, xm, acc_g);
       simdgroup_multiply_accumulate(acc_u, wu, xm, acc_u);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     buf ^= 1u;
   }
 
   threadgroup float* out_s = reinterpret_cast<threadgroup float*>(my_ws);
   simdgroup_store(acc_g, out_s + 0u, 8u);
   simdgroup_store(acc_u, out_s + 64u, 8u);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N), y_col_off = size_t(p.y_col_off);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint ni = e >> 3u, mj = e & 7u;

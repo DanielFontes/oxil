@@ -342,7 +342,7 @@ where
             }
             let (cn, stop, _) = ctx.emit(cfg, tok, p, st, &tree, cidx, k.next_anchor_id, on_ev);
             if cn < keep {
-                pending = NextDraft::None;
+                cancel_ahead(eng, &mut pending)?;
                 eng.truncate(u32_sat(pos_base + cn)).map_err(metal_err)?;
             }
             let done =

@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, TokenId};
 use oxil_models::{
-    BatchDecodeOut, ChunkedPrefillDone, ChunkedPrefillDriver, MtpDecodeStats, Qwen4Cache,
-    Qwen4Tokenizer, apply_preserve_thinking, collect_message_media,
+    BatchDecodeOut, ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing, MtpDecodeStats,
+    Qwen4Cache, Qwen4Tokenizer, apply_preserve_thinking, collect_message_media,
 };
 
 use crate::emitter::StreamEmitter;
@@ -55,6 +55,9 @@ pub(crate) struct ActiveSlot {
     pub(crate) batch_steps: usize,
     pub(crate) did_empty_eos_recovery: bool,
     pub(crate) exclude_eos_next_step: bool,
+    pub(crate) dflash_ring: Option<DFlashKvRing>,
+    pub(crate) accept_ema: f32,
+    pub(crate) pending_draft: Vec<TokenId>,
 }
 
 impl ActiveSlot {
@@ -409,6 +412,11 @@ pub(crate) fn finish_prefill_to_slot(
     let stream_id = rt.next_stream_id;
     rt.next_stream_id = rt.next_stream_id.wrapping_add(1).max(1);
 
+    let dflash_ring = rt.dflash.as_ref().map(|df| {
+        let mut r = df.new_ring();
+        r.advance_skipped_prefix(prompt_tokens);
+        r
+    });
     let slot = ActiveSlot {
         stream_id,
         job: prefill.job,
@@ -438,6 +446,9 @@ pub(crate) fn finish_prefill_to_slot(
         batch_steps: 0,
         did_empty_eos_recovery: false,
         exclude_eos_next_step: false,
+        dflash_ring,
+        accept_ema: 3.0,
+        pending_draft: Vec::new(),
     };
 
     if !keep_going || slot.remaining_tokens() == 0 {
@@ -690,7 +701,7 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     // Release per-stream Metal 4 residency before dropping `slot.cache` so MLX never recycles a
     // freed KV/GDN MTLBuffer while it is still committed in `OxilBatchResidency`.
     oxil_models::Qwen4MoeModel::clear_direct_batch_residency();
-    drop(slot.cache);
+    drop((slot.cache, slot.dflash_ring));
 
     let finish_reason = slot
         .emitter

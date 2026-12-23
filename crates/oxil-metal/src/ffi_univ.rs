@@ -190,8 +190,36 @@ pub(crate) mod raw_univ {
         accepted: Vec<u32>,
     }
 
+    /// Per-lane descriptor for ragged `B=1..32` Universal speculative verify (`sum(len) <= 64`).
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivBatchSpecLaneDesc {
+        slot_id: u32,
+        row_off: u32,
+        len: u32,
+    }
+
+    /// Per-lane descriptor for 1-CB Universal batched KV path commit + DFlash2 scatter + draft.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivBatchDFlashLaneDesc {
+        slot_id: u32,
+        keep: u32,
+        commit_idx: [u32; 16],
+        anchor_id: u32,
+        draft_block_size: u32,
+        scatter_taps: bool,
+    }
+
+    /// Packed per-lane draft blocks returned by `oxil_metal_univ_dflash_batch_commit_draft`.
+    #[derive(Debug, Clone, Default)]
+    struct UnivBatchDFlashOut {
+        draft_ids: Vec<u32>,
+        lane_off: Vec<u32>,
+        lane_len: Vec<u32>,
+    }
+
     unsafe extern "C++" {
         include!("oxil_univ.hpp");
+        include!("oxil_univ_runtime.hpp");
 
         fn oxil_metal_univ_create(desc: &UnivInitDesc) -> Result<u64>;
         fn oxil_metal_univ_destroy(handle: u64);
@@ -301,6 +329,32 @@ pub(crate) mod raw_univ {
             return_logits: bool,
             out_logits: &mut [f32],
         ) -> Result<Vec<u32>>;
+        fn oxil_metal_univ_decode_batch_sampled(
+            handle: u64,
+            slot_ids: &[u32],
+            tokens: &[u32],
+            rows: &[UnivSampleRowDesc],
+            penalty_words: &[u32],
+            penalty_stride: u32,
+            constraint_mask: &[u32],
+            mask_words_per_row: u32,
+        ) -> Result<UnivSampleOut>;
+        fn oxil_metal_univ_forward_batch_spec(
+            handle: u64,
+            lanes: &[UnivBatchSpecLaneDesc],
+            tokens: &[u32],
+            parents: &[i8],
+            rows: &[UnivSampleRowDesc],
+            penalty_words: &[u32],
+            penalty_stride: u32,
+            constraint_mask: &[u32],
+            mask_words_per_row: u32,
+            capture_taps: bool,
+        ) -> Result<UnivSampleOut>;
+        fn oxil_metal_univ_dflash_batch_commit_draft(
+            handle: u64,
+            lanes: &[UnivBatchDFlashLaneDesc],
+        ) -> Result<UnivBatchDFlashOut>;
         fn oxil_metal_univ_selftest() -> bool;
     }
 }

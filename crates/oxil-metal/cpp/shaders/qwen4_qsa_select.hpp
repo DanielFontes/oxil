@@ -184,7 +184,7 @@ kernel void oxil_q4_qsa_score_blocks_mma(
       }
     }
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint q0 = 0u; q0 < p.L; q0 += 8u) {
     const uint q_cnt = metal::min(8u, p.L - q0);
@@ -221,11 +221,11 @@ kernel void oxil_q4_qsa_score_blocks_mma(
           simdgroup_multiply_accumulate(dmat, qm, km, dmat);
         }
         simdgroup_store(dmat, my_tmp, 8u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        const float v0 = my_tmp[lane];
-        const float v1 = my_tmp[lane + 32u];
-        if (v0 > 0.0f) my_acc[lane] += v0;
-        if (v1 > 0.0f) my_acc[lane + 32u] += v1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (any_v) {
+        const float v0 = my_tmp[lane], v1 = my_tmp[lane + 32u];
+        if (v0 > 0.0f) my_acc[lane] += v0; if (v1 > 0.0f) my_acc[lane + 32u] += v1;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }

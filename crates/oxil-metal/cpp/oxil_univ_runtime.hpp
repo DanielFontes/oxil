@@ -27,6 +27,24 @@ struct UnivDraftLatticeOut;
 struct UnivTreeKickOut;
 struct UnivSampleRowDesc;
 struct UnivSampleOut;
+struct UnivBatchSpecLaneDesc;
+struct UnivBatchDFlashLaneDesc;
+struct UnivBatchDFlashOut;
+
+// Track F2: Zero-readback GPU-sampled batch decode + ragged multi-lane speculative decode (`B=1..32`).
+UnivSampleOut oxil_metal_univ_decode_batch_sampled(
+    std::uint64_t handle, rust::Slice<const std::uint32_t> slot_ids, rust::Slice<const std::uint32_t> tokens,
+    rust::Slice<const UnivSampleRowDesc> rows, rust::Slice<const std::uint32_t> penalty_words,
+    std::uint32_t penalty_stride, rust::Slice<const std::uint32_t> constraint_mask, std::uint32_t mask_words_per_row);
+
+UnivSampleOut oxil_metal_univ_forward_batch_spec(
+    std::uint64_t handle, rust::Slice<const UnivBatchSpecLaneDesc> lanes, rust::Slice<const std::uint32_t> tokens,
+    rust::Slice<const std::int8_t> parents, rust::Slice<const UnivSampleRowDesc> rows,
+    rust::Slice<const std::uint32_t> penalty_words, std::uint32_t penalty_stride,
+    rust::Slice<const std::uint32_t> constraint_mask, std::uint32_t mask_words_per_row, bool capture_taps);
+
+UnivBatchDFlashOut oxil_metal_univ_dflash_batch_commit_draft(
+    std::uint64_t handle, rust::Slice<const UnivBatchDFlashLaneDesc> lanes);
 
 #ifdef __OBJC__
 
@@ -215,6 +233,13 @@ struct UnivDFlashState {
   id<MTLBuffer> accept_res_buf = nil;
   bool ahead_pending = false;
   std::uint32_t ahead_slot_id = 0, ahead_anchor = 0, ahead_kv_pos = 0, ahead_block = 0;
+  // Batched speculative verify tap metadata (`B <= 32`, `M_tot <= 64`):
+  bool batch_taps_valid = false;
+  std::uint32_t batch_tap_B = 0u;
+  std::uint32_t batch_tap_slot_id[kUnivMaxBatchSlots] = {};
+  std::uint32_t batch_tap_row_off[kUnivMaxBatchSlots] = {};
+  std::uint32_t batch_tap_lens[kUnivMaxBatchSlots] = {};
+  std::uint32_t batch_tap_pos_base[kUnivMaxBatchSlots] = {};
 };
 
 struct UnivPsos {
@@ -339,7 +364,14 @@ struct UnivEngineImpl {
       const UnivTreeKickCfg* kick_cfg = nullptr, const UnivSampleCfg* sample_cfg = nullptr);
   void run_batch_forward(
       UnivSessionSlot* const* bslots, const std::uint32_t* tokens, std::uint32_t B,
-      bool return_logits, float* out_logits, std::uint32_t* out_argmax);
+      bool return_logits, float* out_logits, std::uint32_t* out_argmax,
+      const UnivSampleCfg* sample_cfg = nullptr);
+  void run_batch_spec_verify(
+      UnivSessionSlot* const* bslots, const UnivBatchSpecLaneDesc* lanes, std::uint32_t B,
+      const std::uint32_t* tokens, const std::int8_t* parents, std::uint32_t M_tot,
+      bool capture_taps, const UnivSampleCfg& sample_cfg);
+  UnivBatchDFlashOut run_batch_dflash_commit_and_draft(
+      const UnivBatchDFlashLaneDesc* lanes, std::uint32_t B);
   void scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
   void encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
   void encode_scatter_dflash_taps_ex(

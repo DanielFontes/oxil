@@ -98,34 +98,44 @@ inline float oxil_quad_sum(float v, thread const OxilMatmulLaneQuads& q) {
 template <uint NSG> struct OxilChunkScratch { float ref[NSG][32]; float lsum[NSG][32]; };
 
 // Shared Page-per-SG lazy-ref FP16 exp2 softmax finalizing `s_ct` -> `P_sg[M_TILE * 32]` + `scratch`.
+// Must be called TG-uniformly across all SGs with per-SG `sg_act` so TG barriers never deadlock!
 template <uint M_TILE, uint NSG, typename QMatOp, typename QLType, typename KRType, typename SCT>
 inline void oxil_nax_page_softmax(
     thread const QMatOp& op_qk, thread SCT& s_ct, float m_ref_r, uint sg, uint lane,
-    threadgroup bfloat* P_sg, threadgroup OxilChunkScratch<NSG>& scratch) {
-  auto rmax_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
-  reduce_rows(s_ct, rmax_ct, reduction_operation::max, kNegSentinel);
-  rmax_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(scratch.ref[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}));
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < M_TILE) {
-    const float pmax = scratch.ref[sg][lane];
-    const bool ph = (pmax > kNegCheck);
-    const bool sh = ph && ((m_ref_r <= kNegCheck) || ((pmax - m_ref_r) > kEGuard));
-    scratch.ref[sg][lane] = ph ? (sh ? (pmax - kLazyHead) : m_ref_r) : kNegSentinel;
+    threadgroup bfloat* P_sg, threadgroup OxilChunkScratch<NSG>& scratch, bool sg_act = true) {
+  if (sg_act) {
+    auto rmax_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
+    reduce_rows(s_ct, rmax_ct, reduction_operation::max, kNegSentinel);
+    rmax_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(scratch.ref[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}));
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg_act) {
+    if (lane < M_TILE) {
+      const float pmax = scratch.ref[sg][lane];
+      const bool ph = (pmax > kNegCheck);
+      const bool sh = ph && ((m_ref_r <= kNegCheck) || ((pmax - m_ref_r) > kEGuard));
+      scratch.ref[sg][lane] = ph ? (sh ? (pmax - kLazyHead) : m_ref_r) : kNegSentinel;
+    }
+  } else if (lane < M_TILE) {
+    scratch.ref[sg][lane] = kNegSentinel;
+    scratch.lsum[sg][lane] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg_act) {
 #pragma unroll
-  for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
-    if (!s_ct.is_valid_element(ushort(e))) continue;
-    const auto idx = s_ct.get_multidimensional_index(ushort(e));
-    const uint r = uint(idx[1]), c = uint(idx[0]);
-    const float pref = scratch.ref[sg][r];
-    const half ph = (pref > kNegCheck) ? oxil_nax_exp2_h(s_ct[ushort(e)] - pref) : half(0.0h);
-    s_ct[ushort(e)] = float(ph);
-    P_sg[r * 32u + c] = bfloat(ph);
+    for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+      if (!s_ct.is_valid_element(ushort(e))) continue;
+      const auto idx = s_ct.get_multidimensional_index(ushort(e));
+      const uint r = uint(idx[1]), c = uint(idx[0]);
+      const float pref = scratch.ref[sg][r];
+      const half ph = (pref > kNegCheck) ? oxil_nax_exp2_h(s_ct[ushort(e)] - pref) : half(0.0h);
+      s_ct[ushort(e)] = float(ph);
+      P_sg[r * 32u + c] = bfloat(ph);
+    }
+    auto rsum_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
+    reduce_rows(s_ct, rsum_ct, reduction_operation::sum, 0.0f);
+    rsum_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(scratch.lsum[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}));
   }
-  auto rsum_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
-  reduce_rows(s_ct, rsum_ct, reduction_operation::sum, 0.0f);
-  rsum_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(scratch.lsum[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}));
 }
 
 // Normal-range unpack of 8 signed TQ4 nibbles [-8..+7] from 1 uint32 (zero FP16 subnormals!).

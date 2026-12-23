@@ -33,7 +33,7 @@ inline float nax_ld16(ushort v, bool is_f16) {
 }
 
 inline ushort nax_st16(float v, bool is_f16) {
-  return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
+  return is_f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v));
 }
 
 inline uint nax_map_row(uint r, constant QgemmParams& p) {

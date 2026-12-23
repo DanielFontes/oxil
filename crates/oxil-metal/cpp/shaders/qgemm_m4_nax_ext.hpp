@@ -37,15 +37,20 @@ inline float nax_ld16(ushort v, bool is_f16) {
 }
 
 inline ushort nax_st16(float v, bool is_f16) {
-  return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
+  return is_f16 ? as_type<ushort>(half(metal::clamp(v, -65504.0f, 65504.0f))) : as_type<ushort>(bfloat(v));
 }
 
 inline float nax_swiglu(float g, float u, bool use_gelu) {
   if (use_gelu) {
-    const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+    if (g > 10.0f) return g * u;
+    if (g < -10.0f) return 0.0f;
+    const float gc = metal::clamp(g, -10.0f, 10.0f);
+    const float inner = metal::clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -20.0f, 20.0f);
     return 0.5f * g * (1.0f + metal::precise::tanh(inner)) * u;
   }
-  return (g / (1.0f + metal::precise::exp(-g))) * u;
+  const float e = metal::precise::exp(-metal::abs(g));
+  const float sig = (g >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+  return g * sig * u;
 }
 
 template <typename XT>

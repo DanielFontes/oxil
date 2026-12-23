@@ -25,8 +25,10 @@ inline std::string build_qwen4_moe_chained_nax_source(
   src += R"(
 #if OXIL_Q4C_ACT_F16
 using Q4ChT = half;
+inline half q4c_st(float v) { return half(metal::clamp(v, -65504.0f, 65504.0f)); }
 #else
 using Q4ChT = bfloat;
+inline bfloat q4c_st(float v) { return bfloat(v); }
 #endif
 constant constexpr uint kQ4ChMaxUnits = 288u, kQ4ChSpinBudget = 256u;
 
@@ -36,9 +38,10 @@ struct Q4MoeChainedParams {
 union Q4ChSmem { Q4ChT xs[2][8 * 32]; float red[512]; };  // 2048 B shared across phases
 
 inline Q4ChT q4c_swiglu(float g_s, float u_s) {
-  const float gv = float(Q4ChT(g_s)), uv = float(Q4ChT(u_s));
-  const float sig = float(Q4ChT(1.0f / (1.0f + metal::precise::exp(-gv))));
-  return Q4ChT(float(Q4ChT(gv * sig)) * uv);
+  const float gv = float(q4c_st(g_s)), uv = float(q4c_st(u_s));
+  const float e = metal::precise::exp(-metal::abs(gv));
+  const float sig = float(q4c_st((gv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e))));
+  return q4c_st(float(q4c_st(gv * sig)) * uv);
 }
 
 template <int BITS, int GS>
@@ -47,7 +50,8 @@ inline half4 q4c_decode4(
     ulong row, uint k0, uint K, bool wf16) {
   if constexpr (BITS == 0) {
     const device ushort* p = reinterpret_cast<const device ushort*>(w_base + (row * ulong(K) + ulong(k0)) * 2ULL);
-    return half4(nax_reg_ld16(p[0], wf16), nax_reg_ld16(p[1], wf16), nax_reg_ld16(p[2], wf16), nax_reg_ld16(p[3], wf16));
+    const float4 fv = float4(nax_reg_ld16(p[0], wf16), nax_reg_ld16(p[1], wf16), nax_reg_ld16(p[2], wf16), nax_reg_ld16(p[3], wf16));
+    return half4(metal::clamp(fv, -65504.0f, 65504.0f));
   } else {
     constexpr uint G_SHIFT = (GS == 256) ? 8u : ((GS == 128) ? 7u : ((GS == 64) ? 6u : 5u));
     const ulong rb = ulong(K) * ulong(BITS) / 8ULL, ng = ulong(K) >> G_SHIFT;
@@ -201,17 +205,21 @@ inline void q4c_gu_nax_m8(
 #pragma unroll
   for (ushort e = 0; e < acc0.get_capacity(); ++e) if (acc0.is_valid_element(e)) acc0[e] = 0.0f;
   const uint xr = lane >> 2u, xc = (lane & 3u) << 3u;
-  for (uint k = sg * 32u; k < H; k += 64u) {
-    threadgroup vec<Q4ChT, 4>* dst = reinterpret_cast<threadgroup vec<Q4ChT, 4>*>(xs + xr * 32u + xc);
-    if (xr < count) {
-      const device Q4ChT* xp = x_in + ulong(tg_toks[xr]) * ulong(H) + ulong(k + xc);
-      dst[0] = *reinterpret_cast<const device vec<Q4ChT, 4>*>(xp);
-      dst[1] = *reinterpret_cast<const device vec<Q4ChT, 4>*>(xp + 4u);
-    } else { dst[0] = vec<Q4ChT, 4>(Q4ChT(0.0f)); dst[1] = vec<Q4ChT, 4>(Q4ChT(0.0f)); }
-    q4c_load_gu_b(ct_b, lq, w, s, b, is_shared, wf16, exp_row_base, pair_base, k, H, NI);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    op.run(sa, ct_b, acc0);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint k0 = 0u; k0 < H; k0 += 64u) {
+    const uint k = k0 + sg * 32u;
+    const bool k_ok = (k < H);
+    if (k_ok) {
+      threadgroup vec<Q4ChT, 4>* dst = reinterpret_cast<threadgroup vec<Q4ChT, 4>*>(xs + xr * 32u + xc);
+      if (xr < count) {
+        const device Q4ChT* xp = x_in + ulong(tg_toks[xr]) * ulong(H) + ulong(k + xc);
+        dst[0] = *reinterpret_cast<const device vec<Q4ChT, 4>*>(xp);
+        dst[1] = *reinterpret_cast<const device vec<Q4ChT, 4>*>(xp + 4u);
+      } else { dst[0] = vec<Q4ChT, 4>(Q4ChT(0.0f)); dst[1] = vec<Q4ChT, 4>(Q4ChT(0.0f)); }
+      q4c_load_gu_b(ct_b, lq, w, s, b, is_shared, wf16, exp_row_base, pair_base, k, H, NI);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_ok) op.run(sa, ct_b, acc0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   q4c_sg2_reduce<8u>(acc0, lq, sg, smem.red);
@@ -315,7 +323,7 @@ inline void q4c_dn_nax16(
     if (mh == 0u) q4c_sg2_reduce<16u>(acc0, lq, sg, sg_red); else q4c_sg2_reduce<16u>(acc1, lq, sg, sg_red);
     for (uint i = tid; i < m_cnt * 32u; i += 64u) {
       const uint m = i >> 5u, c = i & 31u, col = col0 + c;
-      if (col < H) out_slots[ulong(start + m_off + m) * ulong(H) + ulong(col)] = Q4ChT(sg_red[i]);
+      if (col < H) out_slots[ulong(start + m_off + m) * ulong(H) + ulong(col)] = q4c_st(sg_red[i]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -411,8 +419,8 @@ kernel void oxil_q4_moe_chained_nax(
         }
         a0 += simd_shuffle_xor(a0, 1u); a0 += simd_shuffle_xor(a0, 2u); a1 += simd_shuffle_xor(a1, 1u); a1 += simd_shuffle_xor(a1, 2u);
         if (sub == 0u && col < p.H) {
-          out_slots[ulong(start) * ulong(p.H) + ulong(col)] = Q4ChT(a0);
-          if (count > 1u) out_slots[ulong(start + 1u) * ulong(p.H) + ulong(col)] = Q4ChT(a1);
+          out_slots[ulong(start) * ulong(p.H) + ulong(col)] = q4c_st(a0);
+          if (count > 1u) out_slots[ulong(start + 1u) * ulong(p.H) + ulong(col)] = q4c_st(a1);
         }
       }
     } else if (count <= 16u) {

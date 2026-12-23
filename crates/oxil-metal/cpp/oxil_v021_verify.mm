@@ -4,6 +4,7 @@
 #include "oxil_mistral5_runtime.hpp"
 #include "oxil_nax_reg.hpp"
 #include "oxil_qgemm.hpp"
+#include "oxil_qwen4_prefill.hpp"
 
 #include "shaders/mistral5_affine_linear.hpp"
 #include "shaders/mistral5_fitq_nax.hpp"
@@ -730,6 +731,7 @@ void oxil_metal_verify_v021_kernels() {
     if (!oxil_metal_verify_track_c_attn()) {
       throw std::runtime_error("v0.2.4 Track C NAX/M1-M4 attention verification failed");
     }
+    oxil_metal_verify_track_e_prefill();
   }
 }
 
