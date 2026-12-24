@@ -162,11 +162,13 @@ pub fn build_univ_init_desc(
 
     let prefix = if base.contains("language_model.model.embed_tokens.weight") {
         "language_model.model"
+    } else if base.contains("model.language_model.embed_tokens.weight") {
+        "model.language_model"
     } else if base.contains("model.embed_tokens.weight") {
         "model"
     } else {
         return Err(ModelError::MissingWeight(
-            "embed_tokens.weight (tried language_model.model.* and model.*)".into(),
+            "embed_tokens.weight (tried language_model.model.*, model.language_model.* and model.*)".into(),
         ));
     };
 
@@ -462,6 +464,32 @@ fn build_dflash_desc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_local_speedd3_mixed_weights_if_present() -> Result<(), ModelError> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Ok(());
+        };
+        let dir = std::path::PathBuf::from(home)
+            .join("models/Muse-Glimmer-1.5-30B-Uncensored-SpeedD3-Balanced-VL-MLX");
+        if dir.is_dir() {
+            let desc = build_univ_init_desc(&dir, &UniversalConfig::from_dir(&dir)?, None, 1)?;
+            assert_eq!(desc.layers.len(), 52);
+            assert_eq!((desc.embed_tokens.bits, desc.lm_head.bits), (6, 6));
+            assert_ne!(
+                (desc.embed_tokens.w_shard, desc.embed_tokens.w_off),
+                (desc.lm_head.w_shard, desc.lm_head.w_off)
+            );
+            assert!(
+                desc.layers
+                    .iter()
+                    .all(|l| l.k_proj.bits == 8 && l.v_proj.bits == 8)
+            );
+            assert!(desc.layers.iter().any(|l| l.gate_proj.bits == 4));
+            assert_eq!(desc.shard_paths.len(), 4);
+        }
+        Ok(())
+    }
 
     #[test]
     fn builds_univ_init_desc_for_local_glimmer_dflash_and_qwen3_if_present()
