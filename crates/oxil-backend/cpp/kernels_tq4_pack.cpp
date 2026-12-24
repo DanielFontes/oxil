@@ -28,7 +28,7 @@ const std::string kTq4PackSrc = R"(
   float b = float(x[base + 1u]);
   const float ss = simd_sum(a * a + b * b);
   const float sigma = metal::sqrt(ss / 64.0f) + 1e-8f;
-  const half s_f16 = half(sigma);
+  const half s_f16 = half(metal::min(sigma, 65504.0f));
   const float inv_s = 1.0f / metal::max(float(s_f16), 1e-6f);
 
   const uint local_blk = (blk_id % blks_per_vec) + blk_offset;
@@ -101,7 +101,7 @@ const std::string kTq4RerotateAssembleSrc = R"(
   float b = (lane < 16u) ? b0 : b1;
   const float ss = simd_sum(a * a + b * b);
   const float sigma = metal::sqrt(ss / 64.0f) + 1e-8f;
-  const half s_f16 = half(sigma);
+  const half s_f16 = half(metal::min(sigma, 65504.0f));
   const float inv_s = 1.0f / metal::max(float(s_f16), 1e-6f);
   a = a * inv_s * oxil_tq4_sign(lane * 2u);
   b = b * inv_s * oxil_tq4_sign(lane * 2u + 1u);

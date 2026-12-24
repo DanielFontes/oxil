@@ -487,6 +487,8 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         "max_batch_size": batch.max_batch_size,
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
+        "prefill_tokens_done": pool.prefill_tokens_done,
+        "prefill_tokens_total": pool.prefill_tokens_total,
         "memory_pressure": vm_pressure,
     }))
 }

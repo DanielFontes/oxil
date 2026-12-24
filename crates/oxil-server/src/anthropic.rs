@@ -1,5 +1,6 @@
 //! Anthropic Messages API-compatible `POST /v1/messages` handler (JSON + SSE + `tool_use`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -33,18 +34,23 @@ pub(crate) async fn messages_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let messages = crate::openai::enrich_messages_async(
-        messages,
-        AudioEnrichOptions::qwen4(state.allow_local_media),
-    )
-    .await?;
-    let (tools, constraint) = resolve_anthropic_constraint(
+    let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
+    let tool_split = split_anthropic_tools(all_tools, req.tool_choice.as_ref());
+    let messages = convert_anthropic_messages_with_tools(
+        req.system.as_ref(),
+        &req.messages,
+        &tool_split.deferred_schemas,
+    )?;
+    let messages = crate::openai::enrich_messages_async(
+        messages,
+        AudioEnrichOptions::qwen4(state.allow_local_media),
+    )
+    .await?;
     let engine = state
         .engine
         .as_ref()
@@ -77,7 +83,7 @@ pub(crate) async fn messages_handler(
         .submit_chat_async(ChatInferenceRequest {
             id: req_id,
             messages,
-            tools,
+            tools: tool_split.prompt_tools,
             reasoning_effort: effort,
             preserve_thinking: true,
             max_tokens: req.max_tokens,
@@ -102,7 +108,12 @@ pub(crate) async fn messages_handler(
 pub(crate) async fn count_tokens_handler(
     CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let tool_split = split_anthropic_tools(req.tools, req.tool_choice.as_ref());
+    let messages = convert_anthropic_messages_with_tools(
+        req.system.as_ref(),
+        &req.messages,
+        &tool_split.deferred_schemas,
+    )?;
     let mut bytes = 0usize;
     for msg in &messages {
         bytes = bytes.saturating_add(msg.content.len() + 16);
@@ -116,7 +127,7 @@ pub(crate) async fn count_tokens_handler(
             bytes = bytes.saturating_add(tc.name.len() + tc.arguments.len() + 16);
         }
     }
-    for tool in &req.tools {
+    for tool in &tool_split.prompt_tools {
         if let Ok(s) = serde_json::to_string(tool) {
             bytes = bytes.saturating_add(s.len());
         }
@@ -125,9 +136,90 @@ pub(crate) async fn count_tokens_handler(
     Ok(Json(serde_json::json!({ "input_tokens": input_tokens })).into_response())
 }
 
+/// Split view of Anthropic `tools` supporting `defer_loading: true` and `tool_reference` expansion.
+pub(crate) struct AnthropicToolsSplit {
+    /// Non-deferred tools serialized into the initial prompt (`[AVAILABLE_TOOLS]`).
+    pub(crate) prompt_tools: Vec<serde_json::Value>,
+    /// Full declared tool list retained for output tool-call parsing (eager + deferred).
+    pub(crate) parser_tools: Vec<serde_json::Value>,
+    /// Compact schemas keyed by tool name for expanding `type: "tool_reference"` in `tool_result`s.
+    pub(crate) deferred_schemas: HashMap<String, serde_json::Value>,
+}
+
+/// Separates `defer_loading: true` tools from the upfront prompt while indexing their compact
+/// schemas for inline `<functions>` expansion when Claude Code `ToolSearch` returns `tool_reference`.
+pub(crate) fn split_anthropic_tools(
+    tools: Vec<serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+) -> AnthropicToolsSplit {
+    let forced_name = tool_choice
+        .and_then(|tc| tc.as_object())
+        .filter(|obj| obj.get("type").and_then(serde_json::Value::as_str) == Some("tool"))
+        .and_then(|obj| obj.get("name").and_then(serde_json::Value::as_str));
+
+    let mut prompt_tools = Vec::with_capacity(tools.len());
+    let mut deferred_schemas = HashMap::new();
+    for tool in &tools {
+        let is_deferred = tool
+            .get("defer_loading")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let name = tool
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(serde_json::Value::as_str)
+            });
+        if is_deferred && forced_name.is_none_or(|f| Some(f) != name) {
+            if let Some(n) = name {
+                let mut func = serde_json::Map::new();
+                func.insert("name".to_owned(), serde_json::Value::String(n.to_owned()));
+                if let Some(desc) = tool
+                    .get("description")
+                    .or_else(|| tool.get("function").and_then(|f| f.get("description")))
+                {
+                    func.insert("description".to_owned(), desc.clone());
+                }
+                if let Some(schema) = tool
+                    .get("input_schema")
+                    .or_else(|| tool.get("parameters"))
+                    .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
+                {
+                    func.insert("parameters".to_owned(), schema.clone());
+                }
+                deferred_schemas.insert(
+                    n.to_owned(),
+                    serde_json::json!({
+                        "type": "function",
+                        "function": serde_json::Value::Object(func),
+                    }),
+                );
+            }
+        } else {
+            prompt_tools.push(tool.clone());
+        }
+    }
+    AnthropicToolsSplit {
+        prompt_tools,
+        parser_tools: tools,
+        deferred_schemas,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn convert_anthropic_messages(
     system: Option<&AnthropicSystem>,
     messages: &[AnthropicMessage],
+) -> Result<Vec<ChatMessage>, ApiError> {
+    convert_anthropic_messages_with_tools(system, messages, &HashMap::new())
+}
+
+pub(crate) fn convert_anthropic_messages_with_tools(
+    system: Option<&AnthropicSystem>,
+    messages: &[AnthropicMessage],
+    deferred_schemas: &HashMap<String, serde_json::Value>,
 ) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(messages.len() + 2);
     if let Some(sys) = system {
@@ -150,7 +242,7 @@ pub(crate) fn convert_anthropic_messages(
 
     for m in messages {
         match m.role.as_str() {
-            "user" => push_anthropic_user(&mut out, &m.content),
+            "user" => push_anthropic_user(&mut out, &m.content, deferred_schemas),
             "assistant" => push_anthropic_assistant(&mut out, &m.content),
             "system" | "developer" => push_anthropic_system_msg(&mut out, &m.content),
             other => {
@@ -245,7 +337,11 @@ fn extract_anthropic_media(
     })
 }
 
-fn push_anthropic_user(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
+fn push_anthropic_user(
+    out: &mut Vec<ChatMessage>,
+    content: &AnthropicContent,
+    deferred_schemas: &HashMap<String, serde_json::Value>,
+) {
     match content {
         AnthropicContent::Text(s) => out.push(ChatMessage::text(ChatRole::User, s.clone())),
         AnthropicContent::Blocks(blocks) => {
@@ -260,6 +356,7 @@ fn push_anthropic_user(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
                             let mut tr_structured = Vec::new();
                             let mut tr_texts = Vec::new();
                             let mut tr_has_media = false;
+                            let mut expanded_funcs = Vec::new();
                             for p in parts {
                                 if let Some(src) = p.source.as_ref()
                                     && let Some(media) = extract_anthropic_media(&p.kind, src)
@@ -270,10 +367,24 @@ fn push_anthropic_user(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {
                                     tr_texts.push(tx.to_owned());
                                     tr_structured.push(ContentPart::Text(tx.to_owned()));
                                 } else if let Some(name) = p.tool_name.as_deref() {
-                                    let line = format!("Loaded tool: {name}");
-                                    tr_texts.push(line.clone());
-                                    tr_structured.push(ContentPart::Text(line));
+                                    if let Some(schema) = deferred_schemas.get(name)
+                                        && let Ok(raw) = serde_json::to_string(schema)
+                                    {
+                                        expanded_funcs.push(raw);
+                                    } else {
+                                        let line = format!("Loaded tool: {name}");
+                                        tr_texts.push(line.clone());
+                                        tr_structured.push(ContentPart::Text(line));
+                                    }
                                 }
+                            }
+                            if !expanded_funcs.is_empty() {
+                                let block = format!(
+                                    "The following tools are now loaded and available to call directly (do not call ToolSearch again for them):\n<functions>\n[{}]\n</functions>",
+                                    expanded_funcs.join(",")
+                                );
+                                tr_texts.push(block.clone());
+                                tr_structured.push(ContentPart::Text(block));
                             }
                             if tr_has_media {
                                 (String::new(), tr_structured)
@@ -424,4 +535,100 @@ pub(crate) async fn collect_anthropic_json(
         x_oxil: OxilMetricsJson::from(metrics),
     };
     Ok(Json(body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{convert_anthropic_messages_with_tools, split_anthropic_tools};
+    use crate::schema::{AnthropicContent, AnthropicMessage, AnthropicToolResultBody};
+    use crate::schema_anthropic::{AnthropicContentBlock, AnthropicToolTextPart};
+
+    #[test]
+    fn defer_loading_filters_prompt_tools_and_expands_tool_reference() {
+        let tools = vec![
+            json!({
+                "name": "ToolSearch",
+                "description": "Search deferred tools",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+            }),
+            json!({
+                "name": "mcp__acemyexam__list_issues",
+                "description": "List AceMyExam issues",
+                "input_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}},
+                "defer_loading": true
+            }),
+            json!({
+                "name": "DeferredToolPlaceholder",
+                "description": "Reserved placeholder",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": true
+            }),
+        ];
+
+        let split = split_anthropic_tools(tools.clone(), None);
+        assert_eq!(split.prompt_tools.len(), 1);
+        assert_eq!(split.prompt_tools[0]["name"], "ToolSearch");
+        assert_eq!(split.parser_tools.len(), 3);
+        assert!(
+            split
+                .deferred_schemas
+                .contains_key("mcp__acemyexam__list_issues")
+        );
+        assert!(
+            split.deferred_schemas["mcp__acemyexam__list_issues"]
+                .get("defer_loading")
+                .is_none()
+        );
+
+        // Forced `tool_choice` keeps a deferred tool in `prompt_tools`.
+        let forced = split_anthropic_tools(
+            tools,
+            Some(&json!({"type": "tool", "name": "mcp__acemyexam__list_issues"})),
+        );
+        assert_eq!(forced.prompt_tools.len(), 2);
+
+        // `tool_reference` inside a `tool_result` expands into `<functions>` with the JSON schema.
+        let msgs = vec![AnthropicMessage {
+            role: "user".to_owned(),
+            content: AnthropicContent::Blocks(vec![AnthropicContentBlock {
+                kind: "tool_result".to_owned(),
+                text: None,
+                thinking: None,
+                source: None,
+                id: None,
+                name: None,
+                input: None,
+                tool_use_id: Some("toolu_search_1".to_owned()),
+                content: Some(AnthropicToolResultBody::Blocks(vec![
+                    AnthropicToolTextPart {
+                        kind: "tool_reference".to_owned(),
+                        text: None,
+                        source: None,
+                        tool_name: Some("mcp__acemyexam__list_issues".to_owned()),
+                    },
+                    AnthropicToolTextPart {
+                        kind: "tool_reference".to_owned(),
+                        text: None,
+                        source: None,
+                        tool_name: Some("unknown_fallback_tool".to_owned()),
+                    },
+                ])),
+            }]),
+        }];
+        let converted = convert_anthropic_messages_with_tools(None, &msgs, &split.deferred_schemas)
+            .unwrap_or_default();
+        assert_eq!(converted.len(), 1);
+        assert!(converted[0].content.contains("<functions>"));
+        assert!(converted[0].content.contains("\"type\":\"function\""));
+        assert!(converted[0].content.contains("\"parameters\""));
+        assert!(converted[0].content.contains("mcp__acemyexam__list_issues"));
+        assert!(converted[0].content.contains("List AceMyExam issues"));
+        assert!(
+            converted[0]
+                .content
+                .contains("Loaded tool: unknown_fallback_tool")
+        );
+    }
 }

@@ -46,6 +46,7 @@ pub fn build_launch_plan(
             push_claude_env(ep, &mut env_set, &mut env_remove);
             args.extend(rest.iter().cloned());
         }
+        AgentKind::Vibe => push_vibe_plan(rest, &mut args, &mut env_set, &mut env_remove),
         AgentKind::Copilot => push_copilot_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Aider => push_aider_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Cline => {
@@ -140,11 +141,58 @@ fn push_claude_env(
             ep.context_length.to_string(),
         ),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()),
-        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".to_owned()),
         ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_owned()),
         ("API_TIMEOUT_MS", "3600000".to_owned()),
     ] {
         env_set.push((k.to_owned(), v));
+    }
+    // Intentionally leave `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` unset: setting it to `1`
+    // strips the `advanced-tool-use-2025-11-20` beta header and silently disables `ToolSearch`
+    // / `defer_loading`, causing Claude Code to dump every MCP tool schema (~100K+ tokens) into
+    // every turn. `oxil-server` natively handles `defer_loading`, `tool_reference`, and ignores
+    // unknown Anthropic beta fields (`context_management`, `safeguards`, `thinking.display`).
+    if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+        env_set.push(("ENABLE_TOOL_SEARCH".to_owned(), "true".to_owned()));
+    }
+}
+
+/// Pure-local `Mistral Vibe` launch plan (`vibe` CLI).
+///
+/// Strips `MISTRAL_API_KEY` from the child process so Vibe's background utility helper never leaks
+/// title/worktree side-calls to Mistral Cloud, disables background title generation (which defaults
+/// to `true` in Vibe 3.x), and translates a leading directory path (e.g. `oxil vibe ~/proj`) into
+/// `--workdir <dir>` since Vibe's positional argument is an initial prompt.
+///
+/// Intentionally does NOT force `VIBE_ACTIVE_MODEL=oxil` in the child environment: `setup_vibe`
+/// already sets `active_model = "oxil"` in `config.toml`, and pinning the env var (which has
+/// higher priority than `user_layer`) would block interactive `/model` switching between `oxil`,
+/// `oxil-fast`, and `oxil-max`.
+fn push_vibe_plan(
+    rest: &[String],
+    args: &mut Vec<String>,
+    env_set: &mut Vec<(String, String)>,
+    env_remove: &mut Vec<String>,
+) {
+    env_remove.push("MISTRAL_API_KEY".to_owned());
+    if std::env::var_os("VIBE_SESSION_LOGGING__GENERATE_TITLES").is_none() {
+        env_set.push((
+            "VIBE_SESSION_LOGGING__GENERATE_TITLES".to_owned(),
+            "false".to_owned(),
+        ));
+    }
+    let has_workdir = rest
+        .iter()
+        .any(|a| a == "--workdir" || a.starts_with("--workdir="));
+    if !has_workdir
+        && let Some(first) = rest.first()
+        && !first.starts_with('-')
+        && Path::new(first).is_dir()
+    {
+        args.push("--workdir".to_owned());
+        args.push(first.clone());
+        args.extend(rest[1..].iter().cloned());
+    } else {
+        args.extend(rest.iter().cloned());
     }
 }
 

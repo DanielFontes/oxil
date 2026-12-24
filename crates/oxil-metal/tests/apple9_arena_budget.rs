@@ -41,7 +41,8 @@ fn qwen4_and_dflash_reusable_x_mma_buffers_fit_apple9_table16_and_sums32() {
     for max_m in [1u32, 3, 7, 8, 16, 24, 32, 48, 64] {
         let m_pad = u64::from((max_m + 7) & !7);
         let capped = max_m.min(32);
-        let x_mma_b = (m_pad * u64::from(max_k_dflash) * 2).max(table16_bytes(capped, max_k_dflash));
+        let x_mma_b =
+            (m_pad * u64::from(max_k_dflash) * 2).max(table16_bytes(capped, max_k_dflash));
         let x_un_b = (m_pad * 4 + 128).max(sums32_bytes(capped, max_k_dflash));
         for sub_m in 3..=capped {
             assert!(

@@ -63,15 +63,18 @@ void m5_encode_affine_qgemm(
     OxilCommandStream& s, const Mistral5PsoTable& psos, const BufRef& x, const M5GpuLinear& lin,
     const BufRef& y, std::uint32_t T, bool apply_relu2, const void* relu2_params,
     std::size_t relu2_params_len) {
-  // M3+ never touches the prescale scratch arena; it only satisfies the signature.
+  // M3+ raw-BF16 paths (`qmv` for T<=2, `mma_wn4` for T=3..32, NAX/M64/A9-fine for T>=33) never
+  // allocate from `arena`. Pinning `variant=1` on T=3..32 avoids `a9_reg` table16 and `nax_reg`
+  // split-K scratch allocations against this non-resident dummy arena (prevents Apple9/M5 overflow).
   static OxilArena arena(OxilContext::instance().device(), 256u, 256u);
   auto ref = [](id<MTLBuffer> b, std::size_t off) {
     return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
   };
+  const std::uint32_t variant = (T >= 3u && T <= 32u) ? 1u : 0u;
   encode_qgemm_auto(
       s, arena, x, ref(lin.w_buf, lin.w_off), ref(lin.s_buf, lin.s_off),
       ref(lin.b_buf, lin.b_off), y, T, lin.out_dim, lin.in_dim, lin.meta & 15u,
-      1u << ((lin.meta >> 4u) & 15u), 0u, 0u, nullptr, nullptr, lin.sb_is_f16 ? 2u : 0u);
+      1u << ((lin.meta >> 4u) & 15u), 0u, variant, nullptr, nullptr, lin.sb_is_f16 ? 2u : 0u);
   if (apply_relu2) {
     s.barrier();
     s.set_pipeline(psos.aff.relu2);

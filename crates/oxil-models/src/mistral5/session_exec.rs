@@ -472,6 +472,7 @@ impl Mistral5SessionManager {
         let eng = self.model.engine();
         let mut hypic_guard = HypicRecordGuard { eng, active: false };
         let gdp_heads = self.model.config.gdp_n_qk_heads;
+        let mut progress = self.begin_prefill_progress(pos, total);
         let mut cancelled = false;
 
         while pos < total {
@@ -651,6 +652,7 @@ impl Mistral5SessionManager {
             }
             last_tok = step_last;
             pos = end;
+            progress.advance(pos);
 
             if let Some(ci) = recording_chunk
                 && let Some(ch) = chunks.get(ci)

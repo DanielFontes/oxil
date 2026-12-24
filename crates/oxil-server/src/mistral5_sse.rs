@@ -43,20 +43,120 @@ enum M5SsePhase {
 
 pub(crate) type SseTextDelta = (Option<String>, Option<String>);
 
-/// Incremental `O(1)`-per-token SSE parser for `[THINK]`/`[/THINK]` and `[TOOL_CALLS]`.
+/// Incremental `O(1)`-per-token SSE parser for `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`,
+/// and bare `<DeclaredTool>[ARGS]{...}` recovery.
 pub(crate) struct Mistral5SseParser {
     phase: M5SsePhase,
     has_tools: bool,
+    tool_names: Vec<String>,
     buf: String,
 }
 
+fn extract_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect()
+}
+
+fn is_tool_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
 impl Mistral5SseParser {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn new(has_tools: bool) -> Self {
         Self {
             phase: M5SsePhase::Start,
             has_tools,
+            tool_names: Vec::new(),
             buf: String::new(),
         }
+    }
+
+    pub(crate) fn with_tools(tools: &[serde_json::Value]) -> Self {
+        Self {
+            phase: M5SsePhase::Start,
+            has_tools: !tools.is_empty(),
+            tool_names: extract_tool_names(tools),
+            buf: String::new(),
+        }
+    }
+
+    fn matches_declared_tool(&self, cand: &str) -> bool {
+        !cand.is_empty() && self.tool_names.iter().any(|n| n == cand)
+    }
+
+    /// Finds the earliest `<DeclaredTool>[ARGS]` occurrence in `self.buf` (if `tool_names` is non-empty).
+    fn find_bare_args_call(&self) -> Option<usize> {
+        if self.tool_names.is_empty() {
+            return None;
+        }
+        let mut off = 0usize;
+        while off < self.buf.len() {
+            let rel = self.buf[off..].find("[ARGS]")?;
+            let args_pos = off + rel;
+            let bytes = self.buf.as_bytes();
+            let mut start = args_pos;
+            while start > 0 && is_tool_name_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            if self.matches_declared_tool(&self.buf[start..args_pos]) {
+                return Some(start);
+            }
+            off = args_pos + "[ARGS]".len();
+        }
+        None
+    }
+
+    /// Safe flush prefix in `Content` that never splits `[THINK]`, `[TOOL_CALLS]`, `[ARGS]`,
+    /// or a trailing `<DeclaredTool>` (or `<DeclaredTool>` + partial `[ARGS]`) waiting for `[ARGS]`.
+    fn safe_content_prefix(&self) -> usize {
+        let mut safe = safe_prefix_before_tag(&self.buf, "[THINK]");
+        if !self.has_tools {
+            return safe;
+        }
+        safe = safe
+            .min(safe_prefix_before_tag(&self.buf, "[TOOL_CALLS]"))
+            .min(safe_prefix_before_tag(&self.buf, "[ARGS]"));
+        if self.tool_names.is_empty() {
+            return safe;
+        }
+        // Check whether the suffix immediately before a trailing partial `[ARGS]` (or end-of-buf)
+        // is a declared tool name or prefix thereof so bare `Read[ARGS]` never leaks `Read`.
+        let args_safe = safe_prefix_before_tag(&self.buf, "[ARGS]");
+        let check_end = if args_safe < self.buf.len() {
+            args_safe
+        } else {
+            self.buf.len()
+        };
+        let bytes = self.buf.as_bytes();
+        let mut ident_start = check_end;
+        while ident_start > 0 && is_tool_name_byte(bytes[ident_start - 1]) {
+            ident_start -= 1;
+        }
+        let tail_ident = &self.buf[ident_start..check_end];
+        if !tail_ident.is_empty() {
+            let hold = if args_safe < self.buf.len() {
+                self.matches_declared_tool(tail_ident)
+            } else {
+                self.tool_names.iter().any(|n| n.starts_with(tail_ident))
+            };
+            if hold {
+                safe = safe.min(ident_start);
+            }
+        }
+        safe
     }
 
     pub(crate) fn push_text(&mut self, piece: &str) -> Vec<SseTextDelta> {
@@ -92,25 +192,52 @@ impl Mistral5SseParser {
                     }
                 }
                 M5SsePhase::Content => {
-                    if self.has_tools {
-                        if let Some(tc_idx) = self.buf.find("[TOOL_CALLS]") {
-                            if tc_idx > 0 {
-                                out.push((Some(self.buf[..tc_idx].to_owned()), None));
-                                self.buf.drain(..tc_idx);
+                    let think_idx = self.buf.find("[THINK]");
+                    let tool_idx = if self.has_tools {
+                        let explicit = self.buf.find("[TOOL_CALLS]");
+                        let bare = self.find_bare_args_call();
+                        match (explicit, bare) {
+                            (Some(e), Some(b)) => Some(e.min(b)),
+                            (Some(e), None) => Some(e),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match (think_idx, tool_idx) {
+                        (Some(th), Some(tc)) if th < tc => {
+                            if th > 0 {
+                                out.push((Some(self.buf[..th].to_owned()), None));
+                            }
+                            self.buf.drain(..th + "[THINK]".len());
+                            self.phase = M5SsePhase::InThink;
+                        }
+                        (Some(th), None) => {
+                            if th > 0 {
+                                out.push((Some(self.buf[..th].to_owned()), None));
+                            }
+                            self.buf.drain(..th + "[THINK]".len());
+                            self.phase = M5SsePhase::InThink;
+                        }
+                        (_, Some(tc)) => {
+                            if tc > 0 {
+                                out.push((Some(self.buf[..tc].to_owned()), None));
+                                self.buf.drain(..tc);
                             }
                             self.phase = M5SsePhase::BufferingTools;
                             break;
                         }
-                        let safe = safe_prefix_before_tag(&self.buf, "[TOOL_CALLS]");
-                        if safe > 0 {
-                            let chunk = self.buf[..safe].to_owned();
-                            self.buf.drain(..safe);
-                            out.push((Some(chunk), None));
+                        (None, None) => {
+                            let safe = self.safe_content_prefix();
+                            if safe > 0 {
+                                let chunk = self.buf[..safe].to_owned();
+                                self.buf.drain(..safe);
+                                out.push((Some(chunk), None));
+                            }
+                            break;
                         }
-                    } else if !self.buf.is_empty() {
-                        out.push((Some(std::mem::take(&mut self.buf)), None));
                     }
-                    break;
                 }
                 M5SsePhase::BufferingTools => break,
             }
@@ -157,7 +284,7 @@ pub(crate) fn build_m5_openai_sse(
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let cancel_bg = cancel.clone();
     tokio::spawn(async move {
-        let mut stream_state = Mistral5SseParser::new(!tools.is_empty());
+        let mut stream_state = Mistral5SseParser::with_tools(&tools);
         let mut stop_filter = StopSequenceFilter::new(stop_sequences);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let mut sent_role = false;
@@ -348,6 +475,8 @@ pub(crate) fn build_m5_openai_sse(
         }
         let finish = if hit_stop_seq {
             "stop"
+        } else if cancel_bg.is_cancelled() || prefill_rep.cancelled_in_prefill {
+            "cancelled"
         } else if emitted_tool_calls {
             "tool_calls"
         } else if non_eos_tokens >= max_tokens {
@@ -482,5 +611,95 @@ mod tests {
         let (flushed, raw_tc) = parser.finish();
         assert!(raw_tc.is_none());
         assert_eq!(flushed, vec![(Some("[THI".to_owned()), None)]);
+    }
+
+    #[test]
+    fn sse_parser_recovers_bare_tool_args_and_mid_turn_think() {
+        let tools = vec![
+            json!({"name": "Read", "input_schema": {"type": "object"}}),
+            json!({"name": "Skill", "input_schema": {"type": "object"}}),
+        ];
+
+        // Case 1: bare `Read[ARGS]{...}` followed by `[TOOL_CALLS]Read[ARGS]{...}` (2-byte chunks).
+        let mut p1 = Mistral5SseParser::with_tools(&tools);
+        let mut c1 = String::new();
+        let mut t1 = String::new();
+        let raw1 = r#"[THINK]Check files[/THINK]Read[ARGS]{"file_path":"/tmp/rails.md"}[TOOL_CALLS]Read[ARGS]{"file_path":"/tmp/general.md"}"#;
+        for chunk in raw1.as_bytes().chunks(2) {
+            for (c, r) in p1.push_text(std::str::from_utf8(chunk).unwrap_or("")) {
+                if let Some(cs) = c {
+                    c1.push_str(&cs);
+                }
+                if let Some(rs) = r {
+                    t1.push_str(&rs);
+                }
+            }
+        }
+        let (flushed1, raw_tc1) = p1.finish();
+        for (c, r) in flushed1 {
+            if let Some(cs) = c {
+                c1.push_str(&cs);
+            }
+            if let Some(rs) = r {
+                t1.push_str(&rs);
+            }
+        }
+        assert_eq!(t1, "Check files");
+        assert_eq!(c1, "");
+        let (_, extra1, calls1) = parse_mistral5_completion(&raw_tc1.unwrap_or_default(), &tools);
+        assert_eq!(extra1, "");
+        assert_eq!(calls1.len(), 2);
+        assert_eq!(calls1[0].name, "Read");
+        assert_eq!(calls1[1].name, "Read");
+
+        // Case 2: mid-turn `[THINK]` routes to reasoning instead of leaking into visible content.
+        let mut p2 = Mistral5SseParser::with_tools(&tools);
+        let mut c2 = String::new();
+        let mut t2 = String::new();
+        let raw2 = r#"Note.[THINK]Fix call[/THINK][TOOL_CALLS]Skill[ARGS]{"skill":"use-railway"}"#;
+        for chunk in raw2.as_bytes().chunks(3) {
+            for (c, r) in p2.push_text(std::str::from_utf8(chunk).unwrap_or("")) {
+                if let Some(cs) = c {
+                    c2.push_str(&cs);
+                }
+                if let Some(rs) = r {
+                    t2.push_str(&rs);
+                }
+            }
+        }
+        let (flushed2, raw_tc2) = p2.finish();
+        for (c, r) in flushed2 {
+            if let Some(cs) = c {
+                c2.push_str(&cs);
+            }
+            if let Some(rs) = r {
+                t2.push_str(&rs);
+            }
+        }
+        assert_eq!(c2, "Note.");
+        assert_eq!(t2, "Fix call");
+        let (_, extra2, calls2) = parse_mistral5_completion(&raw_tc2.unwrap_or_default(), &tools);
+        assert_eq!(extra2, "");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "Skill");
+
+        // Case 3: normal prose starting with a declared tool name flushes cleanly.
+        let mut p3 = Mistral5SseParser::with_tools(&tools);
+        let mut c3 = String::new();
+        for tok in ["Read", " the", " Skill", " docs."] {
+            for (c, _) in p3.push_text(tok) {
+                if let Some(cs) = c {
+                    c3.push_str(&cs);
+                }
+            }
+        }
+        let (flushed3, raw_tc3) = p3.finish();
+        for (c, _) in flushed3 {
+            if let Some(cs) = c {
+                c3.push_str(&cs);
+            }
+        }
+        assert!(raw_tc3.is_none());
+        assert_eq!(c3, "Read the Skill docs.");
     }
 }

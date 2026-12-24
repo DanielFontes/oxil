@@ -58,11 +58,61 @@ fn claude_plan_strips_cloud_keys_and_sets_anthropic_vars() {
             .contains(&("CLAUDE_CODE_ATTRIBUTION_HEADER".to_owned(), "0".to_owned()))
     );
     assert!(
+        !plan
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"),
+        "disabling experimental betas suppresses advanced-tool-use and turns off ToolSearch"
+    );
+    if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+        assert!(
+            plan.env_set
+                .contains(&("ENABLE_TOOL_SEARCH".to_owned(), "true".to_owned()))
+        );
+    }
+    assert!(
         plan.env_set
             .iter()
             .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1") && v.contains("localhost"))
     );
     assert_eq!(plan.args, vec!["-p", "hello"]);
+}
+
+#[test]
+fn vibe_plan_strips_mistral_cloud_key_and_maps_leading_dir_to_workdir() {
+    let ep = sample_ep();
+    let dir = std::env::temp_dir().to_string_lossy().into_owned();
+    let plan_dir = build_launch_plan(
+        AgentKind::Vibe,
+        Path::new("/Users/test/.local/bin/vibe"),
+        &ep,
+        &[dir.clone(), "--auto-approve".to_owned()],
+        None,
+    );
+    assert!(plan_dir.env_remove.contains(&"MISTRAL_API_KEY".to_owned()));
+    assert!(
+        !plan_dir
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "VIBE_ACTIVE_MODEL"),
+        "VIBE_ACTIVE_MODEL must not be pinned so interactive /model switching stays unblocked"
+    );
+    if std::env::var_os("VIBE_SESSION_LOGGING__GENERATE_TITLES").is_none() {
+        assert!(plan_dir.env_set.contains(&(
+            "VIBE_SESSION_LOGGING__GENERATE_TITLES".to_owned(),
+            "false".to_owned()
+        )));
+    }
+    assert_eq!(plan_dir.args, vec!["--workdir", &dir, "--auto-approve"]);
+
+    let plan_prompt = build_launch_plan(
+        AgentKind::Vibe,
+        Path::new("/Users/test/.local/bin/vibe"),
+        &ep,
+        &["-p".to_owned(), "Explain this repo".to_owned()],
+        None,
+    );
+    assert_eq!(plan_prompt.args, vec!["-p", "Explain this repo"]);
 }
 
 #[test]
@@ -336,6 +386,19 @@ fn opencode_connect_and_disconnect_restores_original_user_config() {
     assert!(m5_raw.contains("\"max\""));
     assert!(m5_raw.contains("\"enable_thinking\": false"));
     assert!(m5_raw.contains("\"attachment\": false"));
+
+    let m5_lite_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Mistral-5-OXIL-Lite".to_owned(),
+        context_length: 1_048_576,
+        vision_loaded: true,
+    };
+    let m5_lite_raw =
+        fs::read_to_string(setup_kilo(&m5_lite_ep).unwrap_or_default()).unwrap_or_default();
+    assert!(m5_lite_raw.contains("\"reasoning\": true"));
+    assert!(m5_lite_raw.contains("\"max\""));
+    assert!(m5_lite_raw.contains("\"min_p\": 0.005"));
+    assert!(m5_lite_raw.contains("\"attachment\": true"));
 
     let glimmer_ep = ServerEndpoint {
         base_url: "http://127.0.0.1:8080".to_owned(),

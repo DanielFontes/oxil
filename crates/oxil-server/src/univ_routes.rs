@@ -33,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::anthropic::{
-    collect_anthropic_json, convert_anthropic_messages, count_tokens_handler,
-    resolve_anthropic_effort,
+    collect_anthropic_json, convert_anthropic_messages_with_tools, count_tokens_handler,
+    resolve_anthropic_effort, split_anthropic_tools,
 };
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::{CompatJson, cors_middleware};
@@ -614,18 +614,24 @@ async fn univ_anthropic_messages(
     State(state): State<Arc<UniversalAppState>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let messages = enrich_messages_async(
-        messages,
-        AudioEnrichOptions::text_only(state.allow_local_media),
-    )
-    .await?;
-    let (tools, _constraint) = resolve_anthropic_constraint(
+    let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
+    let tool_split = split_anthropic_tools(all_tools, req.tool_choice.as_ref());
+    let messages = convert_anthropic_messages_with_tools(
+        req.system.as_ref(),
+        &req.messages,
+        &tool_split.deferred_schemas,
+    )?;
+    let messages = enrich_messages_async(
+        messages,
+        AudioEnrichOptions::text_only(state.allow_local_media),
+    )
+    .await?;
+    let tools = tool_split.prompt_tools;
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),

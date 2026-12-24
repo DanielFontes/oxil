@@ -286,27 +286,29 @@ pub fn parse_mistral5_completion(
     let mut text_out = String::new();
     let mut calls = Vec::new();
     let mut cursor = visible;
-    while let Some(tc_pos) = cursor.find("[TOOL_CALLS]") {
-        text_out.push_str(&cursor[..tc_pos]);
-        let after_tc = &cursor[tc_pos + "[TOOL_CALLS]".len()..];
-        let Some(args_pos) = after_tc.find("[ARGS]") else {
-            text_out.push_str(&cursor[tc_pos..]);
+    while let Some((call_start, name_start, explicit_tc)) =
+        find_next_m5_tool_call(cursor, declared_tools)
+    {
+        text_out.push_str(&cursor[..call_start]);
+        let after_marker = &cursor[name_start..];
+        let Some(args_pos) = after_marker.find("[ARGS]") else {
+            text_out.push_str(&cursor[call_start..]);
             cursor = "";
             break;
         };
-        if let Some(earlier_tc) = after_tc[..args_pos].find("[TOOL_CALLS]") {
-            let cut = tc_pos + "[TOOL_CALLS]".len() + earlier_tc;
-            text_out.push_str(&cursor[tc_pos..cut]);
+        if explicit_tc && let Some(earlier_tc) = after_marker[..args_pos].find("[TOOL_CALLS]") {
+            let cut = name_start + earlier_tc;
+            text_out.push_str(&cursor[call_start..cut]);
             cursor = &cursor[cut..];
             continue;
         }
-        let raw_name = after_tc[..args_pos].trim();
+        let raw_name = after_marker[..args_pos].trim();
         let name = raw_name
             .split("[CALL_ID]")
             .next()
             .unwrap_or(raw_name)
             .trim();
-        let after_args = &after_tc[args_pos + "[ARGS]".len()..];
+        let after_args = &after_marker[args_pos + "[ARGS]".len()..];
         let trimmed_lead = after_args.len() - after_args.trim_start().len();
         let json_slice = &after_args[trimmed_lead..];
         let valid_name = !name.is_empty() && has_declared_tool(declared_tools, name);
@@ -328,10 +330,8 @@ pub fn parse_mistral5_completion(
             cursor = &after_args[consumed..];
         } else {
             let next_tc = after_args.find("[TOOL_CALLS]").unwrap_or(after_args.len());
-            text_out.push_str(
-                &cursor
-                    [tc_pos..tc_pos + "[TOOL_CALLS]".len() + args_pos + "[ARGS]".len() + next_tc],
-            );
+            text_out
+                .push_str(&cursor[call_start..name_start + args_pos + "[ARGS]".len() + next_tc]);
             cursor = &after_args[next_tc..];
         }
     }
@@ -343,6 +343,57 @@ pub fn parse_mistral5_completion(
         Some(reasoning_parts.join("\n"))
     };
     (reasoning, text_out, calls)
+}
+
+fn is_m5_tool_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+/// Finds the earliest canonical `[TOOL_CALLS]name[ARGS]{...}` OR bare `DeclaredTool[ARGS]{json}`
+/// invocation in `cursor`. Bare `[ARGS]` recovery requires BOTH an exact declared tool name at a
+/// word boundary AND a valid JSON object immediately following `[ARGS]` so prose is never mangled.
+fn find_next_m5_tool_call(
+    cursor: &str,
+    declared_tools: &[serde_json::Value],
+) -> Option<(usize, usize, bool)> {
+    let explicit = cursor
+        .find("[TOOL_CALLS]")
+        .map(|pos| (pos, pos + "[TOOL_CALLS]".len(), true));
+
+    let mut bare: Option<(usize, usize, bool)> = None;
+    let search_limit = explicit.map_or(cursor.len(), |(p, _, _)| p);
+    let mut off = 0usize;
+    while off < search_limit {
+        let Some(rel_args) = cursor[off..search_limit].find("[ARGS]") else {
+            break;
+        };
+        let args_pos = off + rel_args;
+        let bytes = cursor.as_bytes();
+        let mut name_start = args_pos;
+        while name_start > 0 && is_m5_tool_name_byte(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        let cand_name = &cursor[name_start..args_pos];
+        if !cand_name.is_empty() && has_declared_tool(declared_tools, cand_name) {
+            let after_args = cursor[args_pos + "[ARGS]".len()..].trim_start();
+            let mut stream =
+                serde_json::Deserializer::from_str(after_args).into_iter::<serde_json::Value>();
+            if let Some(Ok(val)) = stream.next()
+                && val.is_object()
+            {
+                bare = Some((name_start, name_start, false));
+                break;
+            }
+        }
+        off = args_pos + "[ARGS]".len();
+    }
+
+    match (explicit, bare) {
+        (Some(e), Some(b)) => Some(if b.0 < e.0 { b } else { e }),
+        (Some(e), None) => Some(e),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -506,5 +557,29 @@ mod tests {
         assert!(turn2.starts_with(&turn1));
         assert!(turn2.ends_with(&[TokenId(34), TokenId(35)]));
         Ok(())
+    }
+
+    #[test]
+    fn recovers_bare_declared_tool_args_without_affecting_prose() {
+        let tools = vec![serde_json::json!({
+            "name": "Read",
+            "description": "Read file",
+            "input_schema": {"type": "object"}
+        })];
+        let raw = r#"[THINK]Inspect both files[/THINK]Read[ARGS]{"file_path":"/tmp/rails.md"}[TOOL_CALLS]Read[ARGS]{"file_path":"/tmp/general.md"}"#;
+        let (think, text, calls) = parse_mistral5_completion(raw, &tools);
+        assert_eq!(think.as_deref(), Some("Inspect both files"));
+        assert_eq!(text, "");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].arguments["file_path"], "/tmp/rails.md");
+        assert_eq!(calls[1].name, "Read");
+        assert_eq!(calls[1].arguments["file_path"], "/tmp/general.md");
+
+        // Prose with undeclared tool or invalid JSON after `[ARGS]` remains untouched text.
+        let prose = r#"UnknownTool[ARGS]{"a":1} and Read[ARGS]not-json stays text."#;
+        let (_, prose_text, prose_calls) = parse_mistral5_completion(prose, &tools);
+        assert_eq!(prose_calls.len(), 0);
+        assert_eq!(prose_text, prose);
     }
 }

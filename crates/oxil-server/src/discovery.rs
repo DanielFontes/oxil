@@ -145,6 +145,7 @@ fn is_valid_dflash_checkpoint(
     dir: &Path,
     expected_hidden: Option<usize>,
     expected_vocab: Option<usize>,
+    max_block_size: Option<usize>,
 ) -> bool {
     let cfg_path = dir.join("config.json");
     if !cfg_path.is_file() || !has_safetensors_file(dir) {
@@ -156,8 +157,19 @@ fn is_valid_dflash_checkpoint(
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
-    if val.get("dflash_config").is_none() {
+    let Some(df_cfg) = val.get("dflash_config") else {
         return false;
+    };
+    if let Some(max_b) = max_block_size {
+        let block_size = df_cfg
+            .get("block_size")
+            .or_else(|| val.get("block_size"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(8);
+        if !(2..=max_b).contains(&block_size) {
+            return false;
+        }
     }
     if let (Some(exp_h), Some(got_h)) = (
         expected_hidden,
@@ -185,9 +197,10 @@ fn scan_dflash_dirs(
     depth: usize,
     expected_hidden: Option<usize>,
     expected_vocab: Option<usize>,
+    max_block_size: Option<usize>,
     out: &mut Vec<PathBuf>,
 ) {
-    if is_valid_dflash_checkpoint(dir, expected_hidden, expected_vocab) {
+    if is_valid_dflash_checkpoint(dir, expected_hidden, expected_vocab, max_block_size) {
         out.push(dir.to_path_buf());
         return;
     }
@@ -200,7 +213,14 @@ fn scan_dflash_dirs(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_dflash_dirs(&path, depth - 1, expected_hidden, expected_vocab, out);
+            scan_dflash_dirs(
+                &path,
+                depth - 1,
+                expected_hidden,
+                expected_vocab,
+                max_block_size,
+                out,
+            );
         }
     }
 }
@@ -214,6 +234,7 @@ pub fn resolve_dflash_dir(
     model_ckpt: &Path,
     expected_hidden: Option<usize>,
     expected_vocab: Option<usize>,
+    max_block_size: Option<usize>,
     home: Option<&Path>,
 ) -> Option<(PathBuf, bool)> {
     if no_dflash {
@@ -268,7 +289,14 @@ pub fn resolve_dflash_dir(
         }
         scanned_depth.push((canon.clone(), depth));
         let mut found = Vec::new();
-        scan_dflash_dirs(&canon, depth, expected_hidden, expected_vocab, &mut found);
+        scan_dflash_dirs(
+            &canon,
+            depth,
+            expected_hidden,
+            expected_vocab,
+            max_block_size,
+            &mut found,
+        );
         found.sort();
         if let Some(first) = found.into_iter().next() {
             return Some((first, true));

@@ -9,6 +9,8 @@ pub enum AgentKind {
     OpencodeDesktop,
     /// `Claude Code` via `oxil-server`'s native Anthropic `/v1/messages` API.
     Claude,
+    /// `Mistral Vibe` CLI (`~/.vibe/config.toml`) via native `OpenAI` + `reasoning_content`.
+    Vibe,
     /// `GitHub Copilot CLI` via BYOK `COPILOT_PROVIDER_*` environment variables.
     Copilot,
     /// `Aider` AI pair programmer via `OpenAI` `/v1`.
@@ -42,6 +44,7 @@ impl AgentKind {
             "opencode" => Some(Self::Opencode),
             "opencode-desktop" | "opencode-app" => Some(Self::OpencodeDesktop),
             "claude" | "claude-code" => Some(Self::Claude),
+            "vibe" | "mistral-vibe" | "mistralvibe" => Some(Self::Vibe),
             "copilot" | "copilot-cli" | "gh-copilot" => Some(Self::Copilot),
             "aider" => Some(Self::Aider),
             "cline" => Some(Self::Cline),
@@ -64,6 +67,7 @@ impl AgentKind {
             Self::Opencode => "opencode",
             Self::OpencodeDesktop => "opencode-desktop",
             Self::Claude => "claude",
+            Self::Vibe => "vibe",
             Self::Copilot => "copilot",
             Self::Aider => "aider",
             Self::Cline => "cline",
@@ -85,6 +89,7 @@ impl AgentKind {
             Self::Opencode => "OpenCode",
             Self::OpencodeDesktop => "OpenCode Desktop",
             Self::Claude => "Claude Code",
+            Self::Vibe => "Mistral Vibe",
             Self::Copilot => "GitHub Copilot CLI",
             Self::Aider => "Aider",
             Self::Cline => "Cline",
@@ -105,6 +110,7 @@ impl AgentKind {
         match self {
             Self::Opencode => Some("opencode"),
             Self::Claude => Some("claude"),
+            Self::Vibe => Some("vibe"),
             Self::Copilot => Some("copilot"),
             Self::Aider => Some("aider"),
             Self::Cline => Some("cline"),
@@ -138,6 +144,7 @@ impl AgentKind {
             Self::Opencode => Some("OPENCODE_BIN"),
             Self::OpencodeDesktop => Some("OPENCODE_DESKTOP_APP"),
             Self::Claude => Some("CLAUDE_BIN"),
+            Self::Vibe => Some("VIBE_BIN"),
             Self::Copilot => Some("COPILOT_BIN"),
             Self::Aider => Some("AIDER_BIN"),
             Self::Cline => Some("CLINE_BIN"),
@@ -159,6 +166,9 @@ impl AgentKind {
             Self::Opencode => "https://opencode.ai (brew install anomalyco/tap/opencode)",
             Self::OpencodeDesktop => "https://opencode.ai/download (macOS Desktop app)",
             Self::Claude => "https://docs.anthropic.com/en/docs/claude-code",
+            Self::Vibe => {
+                "https://github.com/mistralai/mistral-vibe (uv tool install mistral-vibe)"
+            }
             Self::Copilot => {
                 "https://docs.github.com/en/copilot/how-tos/copilot-cli (brew install --cask copilot-cli or npm i -g @github/copilot)"
             }
@@ -177,10 +187,11 @@ impl AgentKind {
     }
 
     /// All launchable agents and apps in display order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Opencode,
         Self::OpencodeDesktop,
         Self::Claude,
+        Self::Vibe,
         Self::Copilot,
         Self::Aider,
         Self::Cline,
@@ -213,5 +224,13 @@ mod tests {
         assert_eq!(AgentKind::parse("COPILOT"), Some(AgentKind::Copilot));
         assert_eq!(AgentKind::parse("copilot-cli"), Some(AgentKind::Copilot));
         assert_eq!(AgentKind::parse("gh-copilot"), Some(AgentKind::Copilot));
+    }
+
+    #[test]
+    fn parses_mistral_vibe_aliases_case_insensitively() {
+        assert_eq!(AgentKind::parse("vibe"), Some(AgentKind::Vibe));
+        assert_eq!(AgentKind::parse("VIBE"), Some(AgentKind::Vibe));
+        assert_eq!(AgentKind::parse("mistral-vibe"), Some(AgentKind::Vibe));
+        assert_eq!(AgentKind::parse("mistralvibe"), Some(AgentKind::Vibe));
     }
 }

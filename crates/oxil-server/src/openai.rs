@@ -122,6 +122,7 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
                 ))));
             }
         };
+        let mut thinking_acc = String::new();
         let (content, parts) = match m.content.as_ref() {
             Some(OpenAiContent::Text(s)) => (s.clone(), Vec::new()),
             Some(OpenAiContent::Parts(raw_parts)) => {
@@ -129,7 +130,13 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
                 let mut has_media = false;
                 let mut text_acc = String::new();
                 for p in raw_parts {
-                    if let Some(url) = p
+                    if p.kind == "thinking" || p.thinking.is_some() {
+                        if let Some(th) = p.thinking.as_ref() {
+                            extract_mistral_thinking_value(th, &mut thinking_acc);
+                        } else if let Some(tx) = p.text.as_deref() {
+                            thinking_acc.push_str(tx);
+                        }
+                    } else if let Some(url) = p
                         .image_url
                         .as_ref()
                         .map(super::schema::OpenAiMediaUrl::as_str)
@@ -216,12 +223,43 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
             role,
             content,
             parts,
-            reasoning_content: m.reasoning_content.clone().or_else(|| m.reasoning.clone()),
+            reasoning_content: m
+                .reasoning_content
+                .clone()
+                .or_else(|| m.reasoning.clone())
+                .or_else(|| (!thinking_acc.is_empty()).then_some(thinking_acc)),
             tool_calls,
             tool_call_id: m.tool_call_id.clone(),
         });
     }
     Ok(out)
+}
+
+/// Extracts plain reasoning text from Mistral SDK / Mistral Vibe `{"type":"thinking","thinking":...}`
+/// blocks (supporting both nested `[{"type":"text","text":"..."}]` arrays and flat strings).
+fn extract_mistral_thinking_value(val: &serde_json::Value, out: &mut String) {
+    match val {
+        serde_json::Value::String(s) => out.push_str(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => out.push_str(s),
+                    serde_json::Value::Object(obj) => {
+                        if let Some(t) = obj.get("text").and_then(serde_json::Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(t) = obj.get("text").and_then(serde_json::Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Runs local video audio-demux/ASR and optional keyframe expansion on a blocking worker when any
@@ -467,4 +505,41 @@ fn build_sse_response(
     Sse::new(CancelOnDropSseStream::new(sse_rx, cancel))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::convert_messages;
+    use crate::schema::OpenAiMessage;
+
+    #[test]
+    fn converts_mistral_vibe_thinking_content_blocks_to_reasoning_content() {
+        let raw = json!([
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": [
+                            {"type": "text", "text": "Inspect Cargo.toml first."}
+                        ]
+                    },
+                    {
+                        "type": "text",
+                        "text": "Checking workspace manifest."
+                    }
+                ]
+            }
+        ]);
+        let msgs: Vec<OpenAiMessage> = serde_json::from_value(raw).unwrap_or_default();
+        let converted = convert_messages(&msgs).unwrap_or_default();
+        assert_eq!(converted.len(), 1);
+        assert_eq!(
+            converted[0].reasoning_content.as_deref(),
+            Some("Inspect Cargo.toml first.")
+        );
+        assert_eq!(converted[0].content, "Checking workspace manifest.");
+    }
 }

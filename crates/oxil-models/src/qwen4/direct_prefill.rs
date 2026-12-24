@@ -137,6 +137,19 @@ fn prefill_opts(
     }
 }
 
+/// Minimum recommended GPU working set (20 GiB -> 32 GB+ Macs) above which `PrefillBackendMode::Auto`
+/// selects `libmlx` prefill (`1024..=2048`-token chunks with `mlx::gather_qmm` + NAX Flash Attention)
+/// over 512-token Direct Metal prefill. On `< 20 GiB` working sets (24 GB Macs), MLX is already
+/// clamped to 256-token steps and risks swap spikes, so Direct Metal's bounded 74 MiB scratch wins.
+const AUTO_DIRECT_PREFILL_MAX_WORKING_SET: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Returns `true` when `PrefillBackendMode::Auto` should prefer Direct Metal prefill for the given
+/// `recommended_working_set_bytes` (`0` = unknown working set -> stay on `libmlx`).
+#[must_use]
+pub(super) const fn direct_prefill_auto_eligible_for_ws(working_set_bytes: u64) -> bool {
+    working_set_bytes > 0 && working_set_bytes < AUTO_DIRECT_PREFILL_MAX_WORKING_SET
+}
+
 impl Qwen4MoeModel {
     /// Returns the preferred Direct Metal micro-chunk cap (`512`, or `256` on `< 20 GiB` Macs,
     /// honoring `OXIL_PREFILL_STEP_TOKENS` clamped to `1..=512`).
@@ -150,19 +163,33 @@ impl Qwen4MoeModel {
             return v.clamp(1, DIRECT_PREFILL_MAX_CHUNK);
         }
         let ws = backend.recommended_working_set_bytes().as_bytes();
-        if ws > 0 && ws < 20 * 1024 * 1024 * 1024 {
+        if ws > 0 && ws < AUTO_DIRECT_PREFILL_MAX_WORKING_SET {
             256
         } else {
             DIRECT_PREFILL_MAX_CHUNK
         }
     }
 
-    /// Returns `true` when Direct Metal prefill is enabled and this model's weights are eligible.
+    /// Returns `true` when Direct Metal prefill is selected by policy (`OXIL_QWEN4_PREFILL_BACKEND`)
+    /// and this model's weights are eligible.
+    ///
+    /// In `Auto` mode, only `< 20 GiB` working-set Macs (24 GB) use Direct Metal prefill; 32 GB+
+    /// Macs stay on `libmlx` (`1024..=2048`-token steps) to avoid 4x MoE DRAM re-reads on `M <= 512`.
     pub(super) fn direct_prefill_active(&self, backend: &MlxBackend) -> bool {
-        self.resolve_direct_prefill_plan(backend)
-            .ok()
-            .flatten()
-            .is_some()
+        let mode = prefill_backend_mode();
+        let allowed = match mode {
+            PrefillBackendMode::Mlx => false,
+            PrefillBackendMode::Direct => true,
+            PrefillBackendMode::Auto => direct_prefill_auto_eligible_for_ws(
+                backend.recommended_working_set_bytes().as_bytes(),
+            ),
+        };
+        allowed
+            && self
+                .resolve_direct_prefill_plan(backend)
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     fn resolve_direct_prefill_plan(
@@ -544,5 +571,21 @@ impl Qwen4MoeModel {
             None => alloc_zeros_act(backend, &[1, 1, 1], plan.act_is_f16)?,
         };
         Ok(Some((hidden, qsa_captures, gdn_captures, taps_t)))
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::direct_prefill_auto_eligible_for_ws;
+
+    #[test]
+    fn auto_direct_prefill_targets_only_tight_working_sets() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(!direct_prefill_auto_eligible_for_ws(0));
+        assert!(direct_prefill_auto_eligible_for_ws(16 * GIB));
+        assert!(direct_prefill_auto_eligible_for_ws(18 * GIB));
+        assert!(!direct_prefill_auto_eligible_for_ws(20 * GIB));
+        assert!(!direct_prefill_auto_eligible_for_ws(48 * GIB));
+        assert!(!direct_prefill_auto_eligible_for_ws(96 * GIB));
     }
 }
