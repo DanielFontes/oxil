@@ -10,7 +10,7 @@ if [ -z "$VERSION" ]; then
 fi
 VERSION="${VERSION#v}"
 TAG="v${VERSION}"
-ASSET="oxil-${TAG}-aarch64-apple-darwin.tar.gz"
+ASSET="oxil-${TAG}-macos-arm64.tar.gz"
 URL="https://github.com/zach0028/oxil/releases/download/${TAG}/${ASSET}"
 
 TMP_TAR="$(mktemp "/tmp/oxil-${VERSION}-XXXXXX.tar.gz")"
