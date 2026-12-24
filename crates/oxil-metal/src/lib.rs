@@ -5,6 +5,7 @@ pub mod cohere_asr;
 mod ffi;
 mod ffi_asr;
 mod ffi_m5;
+mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
 pub mod ffi_qwen4_prefill;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
@@ -14,6 +15,8 @@ mod ffi_univ;
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
 pub mod mistral5_vision;
+/// Capability surface for the direct packed-weight NAX QGEMM route.
+pub mod qgemm;
 /// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
 pub mod univ;
 

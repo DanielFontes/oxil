@@ -46,6 +46,10 @@ jobs:
           brew list --versions mlx
 
       - name: Build release binaries
+        env:
+          # Reserve Mach-O header slack so post-build `install_name_tool`
+          # rpath patches fit without a relink (see #52).
+          RUSTFLAGS: -C link-arg=-Wl,-headerpad_max_install_names
         run: cargo build --release --bin oxil --bin oxil-server
 
       - name: Relocate libmlx rpath and ad-hoc sign binaries
@@ -59,6 +63,11 @@ jobs:
           fi
           for rp in /opt/homebrew/opt/mlx/lib /opt/homebrew/lib /usr/local/opt/mlx/lib @loader_path/../lib; do
             install_name_tool -add_rpath "$rp" "$BIN" 2>/dev/null || true
+          done
+          # `|| true` above tolerates duplicate rpaths but would also swallow
+          # a "no space for load commands" failure; verify each landed.
+          for rp in /opt/homebrew/opt/mlx/lib /opt/homebrew/lib /usr/local/opt/mlx/lib @loader_path/../lib; do
+            otool -l "$BIN" | grep -qF "$rp" || { echo "missing expected rpath: $rp" >&2; exit 1; }
           done
           codesign --force --sign - target/release/oxil
           codesign --force --sign - "$BIN"

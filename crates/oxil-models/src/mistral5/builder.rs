@@ -422,7 +422,7 @@ pub fn build_engine_init_desc(
             bd.gdp_wo = linear_desc(
                 shards,
                 &format!("{mp}.attention.wo"),
-                bd.gdp_wv.out_dim as usize,
+                bd.gdp_wo_gate.out_dim as usize,
             )?;
             bd.gdp_q_conv = tref(shards, &format!("{mp}.attention.q_conv1d.weight"))?;
             bd.gdp_k_conv = tref(shards, &format!("{mp}.attention.k_conv1d.weight"))?;

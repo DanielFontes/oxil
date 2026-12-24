@@ -315,7 +315,7 @@ void encode_dflash_head_and_select(
     encode_lm_head_argmax(
         stream, arena, normed_tail, eng.lm_head.w, eng.lm_head.s, eng.lm_head.b,
         S, v_sub, H, eng.lm_head.bits, eng.lm_head.gs,
-        argmax_shared, eng.lm_head.is_f16 ? 2u : 0u, prescaled_x, prescaled_unscale, eff_pre, eff_tail);
+        argmax_shared, eng.lm_head.is_f16 ? 2u : 0u, prescaled_x, prescaled_unscale, nullptr, eff_pre, eff_tail);
   } else {
     const BufRef l_bf = OxilArena::wrap(eng.logits_bf16_buf, 0, std::uint64_t(S) * eng.vocab_size * 2ULL);
     const BufRef l_f32 = OxilArena::wrap(eng.logits_f32_buf, 0, std::uint64_t(S) * eng.vocab_size * 4ULL);

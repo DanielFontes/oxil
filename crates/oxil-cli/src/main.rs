@@ -15,6 +15,7 @@ mod configs;
 mod configs_extra;
 mod discover;
 mod doctor;
+mod mlx;
 mod models;
 mod plan;
 mod profiles;

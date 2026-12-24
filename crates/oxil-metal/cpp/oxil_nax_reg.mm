@@ -332,9 +332,14 @@ void nax_reg_ensure_split_buf_pinned(id<MTLDevice> dev) {
   }
 }
 
+bool nax_reg_opt_in_enabled() noexcept {
+  const char* en = std::getenv("OXIL_ENABLE_NAX_REG");
+  return en && en[0] != '\0' && en[0] != '0';
+}
+
 bool oxil_nax_reg_available() noexcept {
   auto& ctx = OxilContext::instance();
-  if (!ctx.caps().has_metal4_nax) return false;
+  if (!ctx.caps().has_metal4_nax || !nax_reg_opt_in_enabled()) return false;
   static std::once_flag once;
   std::call_once(once, [&]() { (void)run_nax_reg_boot_selftest(ctx.device()); });
   return g_boot_status.stage1_layout_ok && g_boot_status.stage2_parity_ok;
@@ -355,7 +360,10 @@ void encode_qgemm_nax_reg(OxilCommandStream& stream, OxilArena& arena, const Buf
                           const BufRef& b, const BufRef& y, const QgemmParams& params, std::uint32_t splits, const BufRef* split_counters) {
   auto& ctx = OxilContext::instance();
   const std::uint32_t tm = (params.M <= 8u) ? 8u : ((params.M <= 16u) ? 16u : 32u), mt = (params.M + tm - 1u) / tm, nt = (params.N + 31u) / 32u;
-  const bool allow_sp = (split_counters != nullptr) || (oxil_nax_splitk_available() && stream.attaches_weights());
+  // Check `stream.attaches_weights()` before `oxil_nax_splitk_available()` so the boot selftest
+  // (which runs inside `oxil_nax_reg_available()`'s `std::call_once` with `attach_weights=false`)
+  // can never re-enter `std::call_once` and deadlock (Issue #51).
+  const bool allow_sp = (split_counters != nullptr) || (splits != 1u && stream.attaches_weights() && oxil_nax_splitk_available());
   const std::uint32_t sp = allow_sp ? (splits ? splits : choose_nax_reg_splits(params.M, params.N, params.K, ctx.caps().gpu_cores, tm)) : 1u;
   const std::uint32_t eff_sp = (mt * nt <= kSplitTilesPerSlot) ? std::max(1u, sp) : 1u;
   QgemmParams lp = params; lp.pad0 = eff_sp;
@@ -373,7 +381,7 @@ void encode_qgemm_a8_nax_reg(OxilCommandStream& stream, OxilArena& arena, const 
   if (params.group_size < 64u) throw std::runtime_error("encode_qgemm_a8_nax_reg requires group_size >= 64");
   auto& ctx = OxilContext::instance();
   const std::uint32_t tm = (params.M <= 16u) ? 16u : 32u, mt = (params.M + tm - 1u) / tm, nt = (params.N + 31u) / 32u;
-  const bool allow_sp = (split_counters != nullptr) || (oxil_nax_splitk_available() && stream.attaches_weights());
+  const bool allow_sp = (split_counters != nullptr) || (splits != 1u && stream.attaches_weights() && oxil_nax_splitk_available());
   const std::uint32_t sp = allow_sp ? (splits ? splits : choose_nax_reg_splits(params.M, params.N, params.K / 2u, ctx.caps().gpu_cores, tm)) : 1u;
   const std::uint32_t eff_sp = (mt * nt <= kSplitTilesPerSlot) ? std::max(1u, sp) : 1u;
   QgemmParams lp = params; lp.pad0 = eff_sp;
@@ -390,7 +398,7 @@ void encode_m5_linear_nax_reg(OxilCommandStream& stream, OxilArena* arena, const
                               std::uint32_t T, bool apply_relu2, bool out_f32, float clamp_scale, std::uint32_t splits, const BufRef* split_counters) {
   auto& ctx = OxilContext::instance();
   const std::uint32_t tm = (T <= 8u) ? 8u : ((T <= 16u) ? 16u : 32u), mt = (T + tm - 1u) / tm, nt = (lin.out_dim + 31u) / 32u;
-  const bool allow_sp = (arena != nullptr) && ((split_counters != nullptr) || (oxil_nax_splitk_available() && stream.attaches_weights()));
+  const bool allow_sp = (arena != nullptr) && ((split_counters != nullptr) || (splits != 1u && stream.attaches_weights() && oxil_nax_splitk_available()));
   const std::uint32_t sp = allow_sp ? (splits ? splits : choose_nax_reg_splits(T, lin.out_dim, lin.in_dim, ctx.caps().gpu_cores, tm)) : 1u;
   const std::uint32_t eff_sp = (mt * nt <= kSplitTilesPerSlot) ? std::max(1u, sp) : 1u;
   const M5LinRegP lp{T, lin.out_dim, lin.in_dim, apply_relu2 ? 1u : 0u, out_f32 ? 1u : 0u, (lin.format >= 2u && lin.sb_is_f16) ? 2u : 0u,
@@ -515,6 +523,9 @@ void verify_v024_nax_reg_suite(id<MTLDevice> dev) {
                         {"oxil_m5_moe_bucket_chained", "oxil_m5_moe_mxfp4_chained_nax", "oxil_m5_moe_q3_chained_nax", "oxil_m5_moe_w1_mxfp4_chained_nax", "oxil_m5_moe_w2_mxfp4_chained_nax", "oxil_m5_moe_w1_q3_chained_nax", "oxil_m5_moe_w2_q3_chained_nax"});
   verify_cpu_oracles();
   if (!OxilContext::instance().caps().has_metal4_nax) return;
+  // Experimental `MatmulLaneQuads` register-direct NAX stays opt-in (`OXIL_ENABLE_NAX_REG=1`)
+  // because Apple10 uses official MPP `uint4b_format` direct packed QGEMM (`oxil_qgemm_direct`).
+  if (!nax_reg_opt_in_enabled()) return;
   const NaxRegBootStatus bs = run_nax_reg_boot_selftest(dev);
   if (!bs.passed) throw std::runtime_error("v0.2.4 NAX reg boot selftest failed: " + bs.detail);
   OxilArena arena(dev, 8ULL << 20, 4096ULL); RngNR rng;

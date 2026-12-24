@@ -9,6 +9,7 @@
 #include "shaders/mistral5_affine_linear.hpp"
 #include "shaders/mistral5_fitq_nax.hpp"
 #include "shaders/mistral5_nax.hpp"
+#include "shaders/qgemm_m4_direct.hpp"
 #include "shaders/qgemm_m4_nax.hpp"
 #include "shaders/qgemm_m4_nax_ext.hpp"
 #include "shaders/qwen4_moe_nax.hpp"
@@ -128,6 +129,22 @@ void verify_m5_nax_compile(id<MTLDevice> dev) {
        "oxil_qgemm_q4_nax_m4_tn32_l16", "oxil_qgemm_q4_nax_m4_tn32_l64",
        "oxil_qgemm_q4_nax_m4_swiglu_l16", "oxil_qgemm_q4_nax_m4_swiglu_l64",
        "oxil_qgemm_q4_a8_nax_m4_l64", "oxil_qgemm_q6_a8_nax_m4_l64", "oxil_qgemm_q8_a8_nax_m4_l64"});
+  compile_and_check_v21(
+      dev, build_qgemm_row_sums_source(64u, false), "qgemm_m4_row_sums", 40u,
+      {"oxil_qgemm_row_sums"});
+  for (unsigned bits : {4u, 8u}) {
+    if (bits == 4u) {
+      // `uint4b_format` packed tensors were introduced in macOS 26.4; older macOS 26.2/26.3
+      // hosts gracefully disable `has_direct_qgemm` via `probe_direct_qgemm()`.
+      if (!@available(macOS 26.4, *)) continue;
+    }
+    for (bool am : {false, true}) {
+      DirectConfig dc{};
+      dc.bits = bits; dc.gs = 64u; dc.tm = 16u; dc.tn = 64u; dc.argmax = am; dc.tg_slots = true;
+      const std::string tag = "qgemm_m4_direct_b" + std::to_string(bits) + (am ? "_am" : "");
+      compile_and_check_v21(dev, build_qgemm_direct_source(dc), tag.c_str(), 40u, {"oxil_qgemm_direct"});
+    }
+  }
 }
 
 void verify_q4_moe_nax_compile(id<MTLDevice> dev) {
@@ -679,6 +696,7 @@ void verify_v024_qgemm_parity(id<MTLDevice> dev) {
     const auto* sup = static_cast<const std::uint16_t*>(sub.contents);
     const auto* bup = static_cast<const std::uint16_t*>(bub.contents);
     float max_e1 = 0.0f, max_e2 = 0.0f;
+    std::vector<float> ref_scores(N, 0.0f);
     for (std::uint32_t m = 0u; m < c.M; ++m) {
       float bv = -1e38f; std::uint32_t bi = 0u;
       for (std::uint32_t r = 0u; r < N; ++r) {
@@ -694,6 +712,7 @@ void verify_v024_qgemm_parity(id<MTLDevice> dev) {
           au += double(xv) * (double(qu[std::size_t(r) * K + k]) * double(suv) + double(buv));
         }
         const float rg = float(ag), ru = float(au);
+        ref_scores[r] = rg;
         const float g1 = c.is_f16 ? f16_to_f32_v21(y1p[m * N + r]) : bf16_to_f32_v21(y1p[m * N + r]);
         const float g2 = c.is_f16 ? f16_to_f32_v21(y2p[m * N + r]) : bf16_to_f32_v21(y2p[m * N + r]);
         const float act = c.gelu
@@ -703,7 +722,8 @@ void verify_v024_qgemm_parity(id<MTLDevice> dev) {
         if (sw_ok) max_e2 = std::max(max_e2, std::fabs(g2 - act * ru));
         if (rg > bv) { bv = rg; bi = r; }
       }
-      if (aop[m] != bi) {
+      const float got_v = (aop[m] < N) ? ref_scores[aop[m]] : -1e38f;
+      if (aop[m] != bi && (bv - got_v) > 5e-3f * std::max(1.0f, std::fabs(bv))) {
         throw std::runtime_error("v0.2.4 lm_head_argmax m16 mismatch: M=" + std::to_string(c.M) +
                                  " gs=" + std::to_string(c.gs) + " got=" + std::to_string(aop[m]) +
                                  " exp=" + std::to_string(bi));

@@ -672,6 +672,14 @@ bool encode_qgemm_swiglu_auto(
 void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   auto& ctx = OxilContext::instance();
   (void)get_qgemm_pso("oxil_prescale_x", 4, 64);
+  warmup_qgemm_direct_psos(bits, gs);
+  // Routed skinny shapes (`M = 3..4`; `M = 5..8` for 8-bit and small-`N` 4-bit): compile ahead of first decode.
+  if (ctx.caps().has_metal4_nax && (bits == 4u || bits == 8u)) {
+    for (std::uint32_t tg : {64u, 128u}) {
+      (void)get_skinny_qgemm_pso("oxil_qgemm_skinny_m", bits, gs, 4u, tg, 2u);
+      (void)get_skinny_qgemm_pso("oxil_qgemm_skinny_m", bits, gs, 8u, tg, 2u);
+    }
+  }
   if (bits == 0u) {
     (void)get_dense_router_pso(1u);
     (void)get_dense_router_pso(2u);
