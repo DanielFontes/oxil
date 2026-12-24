@@ -302,6 +302,7 @@ fn model_looks_high_precision(name: &str) -> bool {
 /// Inspects live server health before running `oxil bench` and flags sub-optimal settings
 /// (missing `DFlash2`, swap-prone PLE RAM on `<= 52 GB` Macs or 6/8-bit on `<= 80 GB`,
 /// disabled Direct Metal, or memory pressure) so users never unknowingly publish a degraded card.
+#[allow(clippy::cast_precision_loss)]
 pub(crate) fn collect_bench_warnings(
     h: &HealthInfo,
     ram_gb: u64,
@@ -385,6 +386,48 @@ pub(crate) fn collect_bench_warnings(
             "close heavy apps or run `oxil config set ple_offload mmap && oxil restart`"
         };
         warnings.push(format!("Memory pressure is `{p}`; {hint}."));
+    }
+    if let Some(ref d) = h.diag {
+        if d.low_power_mode {
+            warnings.push(
+                "[BOTTLENECK] macOS Low Power Mode is ON (severely throttles GPU clocks). Disable it in System Settings > Battery."
+                    .to_owned(),
+            );
+        }
+        if matches!(d.thermal_state.as_str(), "serious" | "critical") {
+            warnings.push(format!(
+                "[BOTTLENECK] macOS thermal throttling active (`{}`). Let the Mac cool before benchmarking.",
+                d.thermal_state
+            ));
+        }
+        if d.cb_commits >= 20 && d.cb_overhead_ms > 5.0 {
+            warnings.push(format!(
+                "[BOTTLENECK] Metal commit/driver overhead is {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`.",
+                d.cb_overhead_ms, d.cb_mean_gpu_ms, d.cb_mean_wait_ms, d.cb_commits
+            ));
+        }
+        if !d.metal4_fallback_reason.is_empty() && d.metal4_fallback_reason != "none" {
+            let weights_gib = d.weight_residency_bytes as f64 / 1_073_741_824.0;
+            let budget_gib = d.working_set_bytes as f64 / 1_073_741_824.0;
+            warnings.push(format!(
+                "[INFO] Metal 4 -> Metal 3 fallback (`{}`): weights {weights_gib:.2} GiB vs working set {budget_gib:.2} GiB.",
+                d.metal4_fallback_reason
+            ));
+        }
+        if let Some(al) = d.spec_mean_accept_len
+            && al > 0.0
+            && al < 1.5
+        {
+            warnings.push(format!(
+                "[BOTTLENECK] Low speculative acceptance ({al:.2} tok/step) — drafter overhead may outweigh gain."
+            ));
+        }
+        if !d.active_oxil_envs.is_empty() {
+            warnings.push(format!(
+                "[INFO] Active OXIL_* env overrides: {}",
+                d.active_oxil_envs.join(", ")
+            ));
+        }
     }
     warnings
 }

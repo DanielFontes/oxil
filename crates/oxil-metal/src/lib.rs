@@ -2,6 +2,8 @@
 
 /// Native lazy Direct Metal 4 ASR engine for `Cohere Transcribe 2.0 Nano` (`0 MiB` idle RAM).
 pub mod cohere_asr;
+/// Lock-free Metal performance flight recorder and offset-8 parity verification probes.
+pub mod diag;
 mod ffi;
 mod ffi_asr;
 mod ffi_m5;
@@ -20,6 +22,7 @@ pub mod qgemm;
 /// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
 pub mod univ;
 
+pub use diag::{PerfDiagSnapshot, perf_diag_snapshot, verify_offset8_parity};
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
     Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,

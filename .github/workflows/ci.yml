@@ -40,3 +40,20 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+  sanitizers:
+    name: Native sanitizers (${{ matrix.mode }}) & ABBA math
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan-ubsan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run C++ control-plane sanitizer suite (${{ matrix.mode }})
+        run: ./scripts/run_sanitizers.sh "${{ matrix.mode }}"
+
+      - name: Run ABBA release-gate math tests
+        if: matrix.mode == 'asan-ubsan'
+        run: python3 -m unittest scripts/test_abba.py

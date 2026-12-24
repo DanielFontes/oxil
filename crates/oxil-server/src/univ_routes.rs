@@ -60,6 +60,10 @@ pub struct UniversalAppState {
     pub max_context_tokens: usize,
     /// Active Metal backend label (`"direct-metal4"` or `"direct-metal3"`).
     pub decode_backend: String,
+    /// Why Metal 4 fell back to Metal 3 (`"none"` when running on Metal 4).
+    pub metal4_fallback_reason: String,
+    /// Active zero-copy mmap alignment (`8` on tight RAM, `16` otherwise).
+    pub min_nocopy_align: u32,
     /// Active KV mode (`"tq4"` or `"bf16"`).
     pub kv_mode: String,
     /// Whether companion `DFlash2` drafter is loaded.
@@ -113,7 +117,9 @@ pub async fn serve_universal(
     let model_id = model.config.model_id.clone();
     let architecture = model.config.family.as_str().to_owned();
     let max_context_tokens = model.config.max_position_embeddings;
-    let decode_backend = UniversalModel::decode_backend_tag().to_owned();
+    let decode_backend = model.decode_backend_tag().to_owned();
+    let metal4_fallback_reason = model.metal4_fallback_reason();
+    let min_nocopy_align = model.min_nocopy_align();
     let kv_mode = model.kv_mode_label().to_owned();
     let dflash_loaded = model.dflash_loaded();
     let load_secs = model.load_secs();
@@ -139,6 +145,8 @@ pub async fn serve_universal(
         architecture,
         max_context_tokens,
         decode_backend,
+        metal4_fallback_reason,
+        min_nocopy_align,
         kv_mode,
         dflash_loaded,
         sessions,
@@ -175,6 +183,11 @@ fn log_univ_telemetry(
 ) {
     let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
     let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
+    crate::health_diag::record_request_diag(
+        (out.block_size > 1).then_some(out.mean_accept_len),
+        out.prompt_tokens,
+        out.cached_tokens,
+    );
     info!(
         endpoint,
         arch,
@@ -227,6 +240,11 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
         "memory_pressure": vm_pressure,
+        "diag": crate::health_diag::snapshot(
+            &state.decode_backend,
+            &state.metal4_fallback_reason,
+            Some(state.min_nocopy_align),
+        ),
     }))
 }
 

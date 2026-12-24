@@ -25,6 +25,26 @@ pub(crate) mod raw {
         tier: u32,
     }
 
+    struct PerfDiagRaw {
+        apple_family: u32,
+        gpu_cores: u32,
+        working_set_bytes: u64,
+        hw_working_set_bytes: u64,
+        weight_residency_bytes: u64,
+        max_residency_bytes: u64,
+        residency_capped: bool,
+        residency_pinned: bool,
+        m4_feedback_enabled: bool,
+        thermal_state: String,
+        low_power_mode: bool,
+        cb_commits: u64,
+        cb_gpu_timed_commits: u64,
+        cb_mean_wait_ms: f64,
+        cb_mean_gpu_ms: f64,
+        cb_overhead_ms: f64,
+        cb_max_wait_ms: f64,
+    }
+
     struct QgemmBenchOut {
         median_us: f64,
         achieved_gb_s: f64,
@@ -525,6 +545,14 @@ pub(crate) mod raw {
         include!("oxil_fitq_encode.hpp");
 
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
+        fn oxil_metal_perf_diag_snapshot() -> PerfDiagRaw;
+        fn oxil_metal_verify_offset8_parity(
+            m: u32,
+            n: u32,
+            k: u32,
+            bits: u32,
+            gs: u32,
+        ) -> Result<f64>;
         fn oxil_metal_free_ram_headroom_bytes() -> u64;
         fn oxil_metal_selftest() -> bool;
         fn oxil_metal_qwen4_selftest() -> bool;

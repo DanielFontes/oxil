@@ -1,4 +1,5 @@
 #include "oxil_univ.hpp"
+#include "oxil_memory_policy.hpp"
 #include "oxil_univ_runtime.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
@@ -430,8 +431,14 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       }
     }
     const std::uint64_t avail_ram = OxilContext::avail_ram_bytes();
-    const std::uint64_t ram_cap =
-        (avail_ram > 0ULL) ? avail_ram : ctx.caps().recommended_working_set_bytes;
+    const std::uint64_t eff_ws = ctx.caps().recommended_working_set_bytes;
+    std::uint64_t ram_cap = (avail_ram > 0ULL) ? avail_ram : eff_ws;
+    // When simulating a smaller Mac via OXIL_MAX_WORKING_SET_MB (e.g. 16 GiB = 24 GB Mac),
+    // bound `ram_cap` to ~1.125x `eff_ws` (~18 GiB available RAM after macOS wired memory on 24G)
+    // so `min_nocopy_align` faithfully exercises 8B zero-copy mode!
+    if (read_working_set_cap_mb_env() > 0ULL && eff_ws > 0ULL) {
+      ram_cap = std::min(ram_cap, (eff_ws * 9ULL) / 8ULL);
+    }
     bool has_sliding = false;
     for (const auto& ld : desc.layers) { if (ld.is_sliding) { has_sliding = true; break; } }
     // Default `kv_tq4 == true` (`desc.kv_mode >= 1`):
@@ -466,7 +473,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       slab.meta[i].skip_nocopy = (file_len > 0u) && (ref_bytes[i] * 100ULL < std::uint64_t(file_len) * 60ULL);
     }
 
-    if (!advise_willneed || total_shard_bytes * 5ULL > ram_cap * 4ULL) slab.min_nocopy_align = 8u;
+    slab.min_nocopy_align = compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap);
+    eng->min_nocopy_align = slab.min_nocopy_align;
     eng->embed_tokens = map_linear(eng->shards, slab, dev, desc.embed_tokens);
     eng->final_norm = map_norm(eng->shards, slab, dev, desc.final_norm, desc.hidden_size);
     eng->lm_head = map_linear(eng->shards, slab, dev, desc.lm_head);
@@ -549,16 +557,33 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     }
 
     ctx.commit_weight_residency();
-    eng->prefer_metal4 = ctx.caps().has_metal4_queue && !ctx.weight_residency_capped();
-    if (ctx.caps().has_metal4_queue && ctx.weight_residency_capped()) {
+    const std::uint64_t arena_bytes =
+        (ctx.caps().recommended_working_set_bytes <= (14ULL << 30)) ? (128ULL << 20) : (256ULL << 20);
+    OxilMemoryPolicyInput adm_in{};
+    adm_in.hw_working_set_bytes = ctx.hw_working_set_bytes();
+    adm_in.total_ram_bytes = ram_cap;
+    adm_in.cap_working_set_mb = read_working_set_cap_mb_env();
+    adm_in.apple_family = ctx.caps().apple_family;
+    adm_in.has_metal4_nax = ctx.caps().has_metal4_nax;
+    adm_in.allow_over_ws = read_allow_over_ws_env();
+    const Metal4AdmissionResult adm = decide_universal_metal4(
+        ctx.caps().has_metal4_queue,
+        ctx.caps().has_residency_set,
+        ctx.weight_residency_capped(),
+        ctx.resident_weight_bytes(),
+        arena_bytes,
+        adm_in);
+    eng->prefer_metal4 = adm.use_metal4;
+    eng->metal4_fallback_reason = adm.fallback_reason;
+    if (ctx.caps().has_metal4_queue && !eng->prefer_metal4) {
       std::fprintf(stderr,
-          "[oxil-metal] warn: Universal weight residency capped (%.2f GiB pinned); falling back to Metal 3\n",
-          double(ctx.resident_weight_bytes()) / double(1ULL << 30));
+          "[oxil-metal] warn: Universal Metal 4 -> Metal 3 fallback (%s: %.2f GiB required > %.2f GiB working set)\n",
+          adm.fallback_reason,
+          double(adm.required_bytes) / double(1ULL << 30),
+          double(adm.budget_bytes) / double(1ULL << 30));
     }
     eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
 
-    const std::uint64_t arena_bytes =
-        (ctx.caps().recommended_working_set_bytes <= (14ULL << 30)) ? (128ULL << 20) : (256ULL << 20);
     eng->arena = std::make_unique<OxilArena>(dev, arena_bytes, 64ULL << 10);
     if (eng->dflash.enabled) {
       eng->stream_tail = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
@@ -625,6 +650,18 @@ std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle) {
 std::uint32_t oxil_metal_univ_kv_mode(std::uint64_t handle) {
   auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
   return eng.kv_mode;
+}
+bool oxil_metal_univ_using_metal4(std::uint64_t handle) {
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
+  return eng.stream && eng.stream->using_metal4();
+}
+rust::String oxil_metal_univ_m4_fallback_reason(std::uint64_t handle) {
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
+  return rust::String(eng.metal4_fallback_reason);
+}
+std::uint32_t oxil_metal_univ_min_nocopy_align(std::uint64_t handle) {
+  auto& eng = require_univ_engine(handle); std::lock_guard<std::mutex> lk(eng.mu);
+  return eng.min_nocopy_align;
 }
 void oxil_metal_univ_vocab_observe(
     std::uint64_t handle, rust::Slice<const std::uint32_t> token_ids) {

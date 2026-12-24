@@ -43,6 +43,10 @@ pub(crate) struct OxilMetricsJson {
 
 impl From<InferenceMetrics> for OxilMetricsJson {
     fn from(m: InferenceMetrics) -> Self {
+        let prompt =
+            m.hypic_prefix_reused_tokens + m.hypic_stitched_tokens + m.hypic_recomputed_tokens;
+        let cached = m.hypic_prefix_reused_tokens + m.hypic_stitched_tokens;
+        crate::health_diag::record_request_diag(None, prompt, cached);
         Self {
             ttft_ms: (m.ttft_ms * 100.0).round() / 100.0,
             decode_tok_s: (m.decode_tok_s * 100.0).round() / 100.0,

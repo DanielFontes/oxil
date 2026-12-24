@@ -86,8 +86,11 @@ class OxilContext {
   void clear_weight_residency();
   std::uint64_t resident_weight_count() const;
   std::uint64_t resident_weight_bytes() const;
+  std::uint64_t max_residency_bytes() const;
   std::uint64_t weight_residency_epoch() const;
   bool weight_residency_capped() const;
+  bool residency_pinned() const noexcept { return heartbeat_.is_pinned(); }
+  std::uint64_t hw_working_set_bytes() const noexcept { return hw_working_set_bytes_; }
 
   // Commits dirty weight shards, computes Issue #44-safe pin policy, and arms/touches
   // the detached heartbeat (zero queue attachment on Metal 3 & Metal 4).
@@ -140,6 +143,7 @@ class OxilContext {
   std::vector<WeightResShard> weight_shards_;
   std::unordered_map<const void*, std::uint64_t> weight_allocs_;
   std::uint64_t weight_bytes_ = 0;
+  std::uint64_t hw_working_set_bytes_ = 0;
   std::uint64_t max_residency_bytes_ = 0;
   std::uint64_t shard_cap_bytes_ = 0;
   std::uint64_t res_epoch_ = 1;

@@ -482,6 +482,25 @@ impl DirectUnivEngine {
             .filter(|&b| b >= 2)
             .map_or(self.dflash_block_size, |b| b as usize)
     }
+
+    /// Returns whether this engine actually runs on Metal 4 (vs Metal 3 working-set fallback).
+    #[must_use]
+    pub fn using_metal4(&self) -> bool {
+        raw_univ::oxil_metal_univ_using_metal4(self.handle).unwrap_or(false)
+    }
+
+    /// Returns the Metal 4 -> Metal 3 fallback reason (`"none"` when running on Metal 4).
+    #[must_use]
+    pub fn metal4_fallback_reason(&self) -> String {
+        raw_univ::oxil_metal_univ_m4_fallback_reason(self.handle)
+            .unwrap_or_else(|_| "unknown".to_owned())
+    }
+
+    /// Returns the active zero-copy mmap weight buffer alignment (`8` on tight RAM, `16` otherwise).
+    #[must_use]
+    pub fn min_nocopy_align(&self) -> u32 {
+        raw_univ::oxil_metal_univ_min_nocopy_align(self.handle).unwrap_or(16)
+    }
 }
 
 impl Drop for DirectUnivEngine {

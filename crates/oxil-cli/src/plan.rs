@@ -180,6 +180,14 @@ fn push_vibe_plan(
             "false".to_owned(),
         ));
     }
+    // Disable Vibe 3.x forced Mistral OIDC login migration modal when a legacy `~/.vibe/.env`
+    // API key exists — OXIL runs 100% locally and never needs Mistral Cloud sign-in.
+    if std::env::var_os("VIBE_CLI_OIDC_MIGRATION_MODE").is_none() {
+        env_set.push(("VIBE_CLI_OIDC_MIGRATION_MODE".to_owned(), "off".to_owned()));
+    }
+    if std::env::var_os("VIBE_CLI_OIDC_MIGRATION_ENABLED").is_none() {
+        env_set.push(("VIBE_CLI_OIDC_MIGRATION_ENABLED".to_owned(), "0".to_owned()));
+    }
     let has_workdir = rest
         .iter()
         .any(|a| a == "--workdir" || a.starts_with("--workdir="));

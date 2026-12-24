@@ -13,6 +13,7 @@
 namespace oxil::metal {
 
 struct MetalCapsRaw;
+struct PerfDiagRaw;
 struct QgemmBenchOut;
 struct QgemmCase;
 class OxilCommandStream;
@@ -272,6 +273,9 @@ double oxil_metal_qgemm_case_bench(
     const QgemmCase& c, std::uint32_t concurrency, std::uint32_t iters);
 
 MetalCapsRaw oxil_metal_probe_caps();
+PerfDiagRaw oxil_metal_perf_diag_snapshot();
+double oxil_metal_verify_offset8_parity(
+    std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs);
 std::uint64_t oxil_metal_free_ram_headroom_bytes();
 bool oxil_metal_selftest();
 /// Whether the direct packed-weight QGEMM route passed its startup probe on this host.
