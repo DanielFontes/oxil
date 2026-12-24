@@ -513,12 +513,15 @@ pub enum OpenAiContent {
 /// Single entry inside an `OpenAI` content-parts array (`text`, `image_url`, `video_url`, `input_audio`, `audio_url`, `image`, `video`, `audio`).
 #[derive(Debug, Deserialize)]
 pub struct OpenAiContentPart {
-    /// Part type (`"text"`, `"image_url"`, `"video_url"`, `"input_audio"`, `"audio_url"`, `"image"`, `"video"`, `"audio"`).
+    /// Part type (`"text"`, `"thinking"`, `"image_url"`, `"video_url"`, `"input_audio"`, `"audio_url"`, `"image"`, `"video"`, `"audio"`).
     #[serde(rename = "type", default)]
     pub kind: String,
     /// Part text body.
     #[serde(default)]
     pub text: Option<String>,
+    /// Optional Mistral / Vibe native thinking payload (`{"type":"thinking","thinking":[{"type":"text","text":"..."}]}` or string).
+    #[serde(default)]
+    pub thinking: Option<serde_json::Value>,
     /// `OpenAI` image URL descriptor (`{"url": "data:image/...;base64,..."}` or bare string).
     #[serde(default)]
     pub image_url: Option<OpenAiMediaUrl>,

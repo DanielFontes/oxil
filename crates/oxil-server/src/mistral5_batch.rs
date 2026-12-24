@@ -28,12 +28,12 @@ use crate::mistral5_constrained::run_constrained_job;
 use crate::mistral5_routes::M5PreparedPrompt;
 
 /// Short ephemeral side-calls (e.g. OpenCode title, Claude Code Haiku summary) below this prompt
-/// length get a brief finish grace window so they never stall behind a huge `> 2K` cold prefill.
-const SHORT_SIDE_CALL_MAX_TOKENS: usize = 1_024;
+/// length get a finish grace window so they never stall minutes behind a huge `> 4K` cold prefill.
+const SHORT_SIDE_CALL_MAX_TOKENS: usize = 2_048;
 /// Prompt length threshold used to distinguish normal short swarm prompts from huge cold prefills.
-const SHORT_QUEUED_MAX_TOKENS: usize = 2_048;
+const SHORT_QUEUED_MAX_TOKENS: usize = 4_096;
 /// Maximum tokens a solo short side-call may finish before yielding to a waiting huge prefill.
-const SHORT_SIDE_FINISH_GRACE_TOKENS: usize = 128;
+const SHORT_SIDE_FINISH_GRACE_TOKENS: usize = 1_024;
 
 /// Incremental token or completion event emitted by [`Mistral5BatchWorker`].
 pub(crate) enum M5StreamEvent {
@@ -490,6 +490,7 @@ fn run_worker_loop(
             let need_logits = job.sample.temperature > 0.0;
             let cancel_ref = &job.cancel;
             let tx_ref = &job.event_tx;
+            let admit_t0 = Instant::now();
             let prep_res = sessions.prepare_batch_slot(
                 &job.prepared.prompt_ids,
                 job.prepared.as_multimodal(),
@@ -497,6 +498,13 @@ fn run_worker_loop(
                 need_logits,
                 || cancel_ref.is_cancelled() || tx_ref.is_closed(),
             );
+            if !active.is_empty() {
+                let admit_dt = admit_t0.elapsed();
+                let now = Instant::now();
+                for s in &mut active {
+                    s.decode_start = s.decode_start.checked_add(admit_dt).unwrap_or(now);
+                }
+            }
             match prep_res {
                 Ok(Some(prep)) => {
                     let mut rng = SplitMix64::new(job.sample.seed);

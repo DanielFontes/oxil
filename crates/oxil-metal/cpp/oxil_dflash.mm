@@ -1,8 +1,10 @@
 #import "oxil_dflash.hpp"
+#import "oxil_dflash_runtime.hpp"
 #import "oxil_arena.hpp"
 #import "oxil_context.hpp"
 #import "oxil_encoder.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #import "oxil_qwen4.hpp"
 #import "shaders/dflash_1cb.hpp"
 #include "oxil-metal/src/ffi.rs.h"
@@ -12,7 +14,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 
 namespace oxil::metal {
 
@@ -162,143 +163,27 @@ void encode_linear_reused(
     return;
   }
   const std::uint32_t df = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u);
-  if (qgemm_needs_prescale(
-          stream.using_metal4(), m, lin.out_features, lin.in_features,
-          lin.bits, lin.group_size, 0u, df, lin.w_off)) {
+  const bool need_pre = qgemm_needs_prescale(
+      stream.using_metal4(), m, lin.out_features, lin.in_features,
+      lin.bits, lin.group_size, 0u, df, lin.w_off);
+  const bool use_t16 = !need_pre && lin.bits > 0u &&
+      qgemm_wants_a9_table16(m) &&
+      qgemm_a9_reg_eligible(m, lin.in_features, lin.bits, lin.group_size, lin.w_off);
+  if (need_pre) {
     if (!already_prescaled) {
       encode_prescale_x(stream, x, x_mma, x_unscale, m, lin.in_features, x_is_f16);
+      stream.barrier();
+    }
+    encode_linear(stream, arena, lin, x, y, m, 0u, 0u, 0u, &x_mma, &x_unscale, x_is_f16);
+  } else if (use_t16) {
+    if (!already_prescaled) {
+      encode_table16_x(stream, x, x_mma, x_unscale, m, lin.in_features, x_is_f16);
       stream.barrier();
     }
     encode_linear(stream, arena, lin, x, y, m, 0u, 0u, 0u, &x_mma, &x_unscale, x_is_f16);
   } else {
     encode_linear(stream, arena, lin, x, y, m, 0u, 0u, 0u, nullptr, nullptr, x_is_f16);
   }
-}
-
-void collect_raw_buf(
-    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, std::uint64_t raw) {
-  if (raw != 0ULL && seen.insert(raw).second) dst.push_back(raw);
-}
-void collect_linear(
-    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, const DFlashLinearDesc& lin) {
-  collect_raw_buf(dst, seen, lin.w_buf);
-  if (lin.kind == 1u && lin.bits > 0u) { collect_raw_buf(dst, seen, lin.s_buf); collect_raw_buf(dst, seen, lin.b_buf); }
-  else if (lin.kind >= 2u) {
-    collect_raw_buf(dst, seen, lin.rscale_buf); collect_raw_buf(dst, seen, lin.isign_buf);
-    collect_raw_buf(dst, seen, lin.osign_buf); collect_raw_buf(dst, seen, lin.expert_codes_buf);
-    collect_raw_buf(dst, seen, lin.word_offsets_buf);
-  }
-}
-void collect_conv(
-    std::vector<std::uint64_t>& dst, std::unordered_set<std::uint64_t>& seen, const DFlashConvDesc& conv) {
-  if (!conv.present) return;
-  collect_raw_buf(dst, seen, conv.base_s0_buf); collect_raw_buf(dst, seen, conv.base_s1_buf);
-  collect_linear(dst, seen, conv.kernel_proj);
-}
-
-// Persistent reusable arena + Metal 3/4 streams + self-contained transient residency set (zero per-step alloc!).
-struct DFlashRuntime {
-  std::mutex mu;
-  std::unique_ptr<OxilArena> arena;
-  std::unique_ptr<OxilCommandStream> stream_m3;
-  std::unique_ptr<OxilCommandStream> stream_m4;
-  std::uint64_t pinned_embed = 0;
-  std::uint64_t pinned_lm = 0;
-  std::uint64_t pinned_norm = 0;
-  std::uint64_t pinned_epoch = 0;
-  std::uint64_t pinned_ctx_buf = 0;
-  std::vector<std::uint64_t> dflash_weight_bufs;
-  OxilTransientResidency transient_res;
-
-  OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need) {
-    if (!arena || arena->private_capacity() < private_need ||
-        arena->shared_capacity() < shared_need) {
-      const std::uint64_t cur_p = arena ? arena->private_capacity() : 0ULL;
-      const std::uint64_t cur_s = arena ? arena->shared_capacity() : 0ULL;
-      const std::uint64_t alloc_p =
-          ((std::max(private_need, cur_p * 2ULL) + (4ULL << 20) - 1ULL) & ~((4ULL << 20) - 1ULL));
-      const std::uint64_t alloc_s = std::max(shared_need, cur_s * 2ULL);
-      if (arena) {
-        transient_res.clear();
-        pinned_ctx_buf = 0ULL;
-      }
-      arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
-    }
-    arena->reset_scratch();
-    return *arena;
-  }
-
-  OxilCommandStream& ensure_stream(bool prefer_metal4) {
-    auto& ctx = OxilContext::instance();
-    if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
-      if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true, false);
-      return *stream_m4;
-    }
-    if (!stream_m3) stream_m3 = std::make_unique<OxilCommandStream>(false);
-    return *stream_m3;
-  }
-
-  void ensure_plan_pinned(const DFlashPlanDesc& plan) {
-    const std::uint64_t cur_epoch = OxilContext::instance().weight_residency_epoch();
-    if (pinned_epoch == cur_epoch && !dflash_weight_bufs.empty() &&
-        pinned_embed == plan.embed_tokens.w_buf &&
-        pinned_lm == plan.lm_head.w_buf && pinned_norm == plan.norm_buf) {
-      return;
-    }
-    dflash_weight_bufs.clear();
-    std::unordered_set<std::uint64_t> seen;
-    seen.reserve(plan.layers.size() * 24u + 32u);
-    collect_linear(dflash_weight_bufs, seen, plan.embed_tokens);
-    collect_linear(dflash_weight_bufs, seen, plan.lm_head);
-    collect_linear(dflash_weight_bufs, seen, plan.fc);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.hidden_norm_buf);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.norm_buf);
-    collect_linear(dflash_weight_bufs, seen, plan.sel_hidden_proj);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_pred_cb_buf);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_succ_cb_buf);
-    for (const auto& layer : plan.layers) {
-      collect_raw_buf(dflash_weight_bufs, seen, layer.input_ln_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.post_attn_ln_buf);
-      collect_raw_buf(dflash_weight_bufs, seen, layer.q_norm_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.k_norm_buf);
-      collect_conv(dflash_weight_bufs, seen, layer.attn_conv); collect_conv(dflash_weight_bufs, seen, layer.mlp_conv);
-      collect_linear(dflash_weight_bufs, seen, layer.qkv_proj); collect_linear(dflash_weight_bufs, seen, layer.kv_proj);
-      collect_linear(dflash_weight_bufs, seen, layer.o_proj); collect_linear(dflash_weight_bufs, seen, layer.gate_up_proj);
-      collect_linear(dflash_weight_bufs, seen, layer.down_proj);
-    }
-    pinned_embed = plan.embed_tokens.w_buf;
-    pinned_lm = plan.lm_head.w_buf;
-    pinned_norm = plan.norm_buf;
-    pinned_epoch = cur_epoch;
-  }
-
-  void attach_transient_residency(
-      OxilCommandStream& stream,
-      std::uint64_t ctx_hidden_buf,
-      rust::Slice<const std::uint64_t> ring_k_bufs,
-      rust::Slice<const std::uint64_t> ring_v_bufs) {
-    if (!stream.using_metal4()) return;
-    std::vector<id<MTLBuffer>> stable;
-    std::vector<id<MTLBuffer>> step;
-    stable.reserve(dflash_weight_bufs.size() + ring_k_bufs.size() + ring_v_bufs.size() + 6u);
-    auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
-      if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
-    };
-    if (arena) {
-      if (arena->private_buf()) stable.push_back(arena->private_buf());
-      if (arena->shared_buf()) stable.push_back(arena->shared_buf());
-    }
-    stream.collect_internal_buffers(stable);
-    for (std::uint64_t raw : dflash_weight_bufs) push_raw(stable, raw);
-    for (std::uint64_t raw : ring_k_bufs) push_raw(stable, raw);
-    for (std::uint64_t raw : ring_v_bufs) push_raw(stable, raw);
-    push_raw(stable, pinned_ctx_buf);
-    if (ctx_hidden_buf != 0ULL && ctx_hidden_buf != pinned_ctx_buf) push_raw(step, ctx_hidden_buf);
-    transient_res.attach(stream, nullptr, stable, step, "oxil.metal.dflash");
-  }
-};
-
-DFlashRuntime& df_runtime() {
-  static auto* rt = new DFlashRuntime();
-  return *rt;
 }
 
 }  // namespace
@@ -350,7 +235,7 @@ DFlashStepOut oxil_metal_dflash_step(
 
   @autoreleasepool {
     @try {
-    auto& rt = df_runtime();
+    auto& rt = dflash::df_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
 
     const std::uint32_t B = plan.block_size;
@@ -403,7 +288,24 @@ DFlashStepOut oxil_metal_dflash_step(
         ? std::max<std::uint64_t>(256ULL, static_cast<std::uint64_t>(std::max(B, n_ctx)) * fitq_part_elems * 4ULL)
         : 0ULL;
     const std::int32_t splits = (new_ctx_len >= 1024u) ? 8 : ((new_ctx_len >= 256u) ? 4 : 1);
-    const std::uint64_t priv_need = logits_bytes + fitq_xrot_bytes + fitq_part_bytes + 6ULL * 1024ULL * 1024ULL;
+    const std::uint32_t max_bm = std::max(B, n_ctx);
+    const std::uint64_t sp_u64 = static_cast<std::uint64_t>(splits);
+    const std::uint64_t ctx_kv_stride =
+        (static_cast<std::uint64_t>(std::max(n_ctx, 1u)) * 2u * NKV * 128ULL * 2ULL + 255ULL) & ~255ULL;
+    const std::uint64_t x_mma_bytes = std::max<std::uint64_t>(
+        8ULL * max_k_df * 2ULL,
+        oxil_table16_bytes(max_bm, static_cast<std::uint32_t>(max_k_df)));
+    const std::uint64_t x_unscale_bytes = std::max<std::uint64_t>(
+        128ULL,
+        oxil_sums32_bytes(max_bm, static_cast<std::uint32_t>(max_k_df)));
+    const std::uint64_t act_bytes =
+        static_cast<std::uint64_t>(max_bm) * (7ULL * H + 3ULL * I + 4ULL * (NQ + 2u * NKV) * 128ULL) * 2ULL +
+        static_cast<std::uint64_t>(NQ) * B * sp_u64 * 130ULL * 4ULL +
+        static_cast<std::uint64_t>(S) * (R * 2ULL + 2ULL * 64ULL * 16ULL * 4ULL) +
+        static_cast<std::uint64_t>(n_layers) * ctx_kv_stride +
+        x_mma_bytes + x_unscale_bytes;
+    const std::uint64_t priv_need =
+        logits_bytes + fitq_xrot_bytes + fitq_part_bytes + act_bytes + 4ULL * 1024ULL * 1024ULL;
     OxilArena& arena = rt.ensure_arena(priv_need, 32ULL * 1024ULL);
     rt.ensure_plan_pinned(plan);
 
@@ -419,7 +321,6 @@ DFlashStepOut oxil_metal_dflash_step(
     const BufRef out_pair = arena.shared_ref(off_pair, pair_bytes);
 
     // Scratch buffers in private VRAM (reused across all 5 layers; size ctx alias to max(B, n_ctx)!).
-    const std::uint32_t max_bm = std::max(B, n_ctx);
     const BufRef hidden_a = arena.alloc_scratch(static_cast<std::uint64_t>(B) * H * 2ULL);
     const BufRef hidden_b = arena.alloc_scratch(static_cast<std::uint64_t>(max_bm) * H * 2ULL);
     const BufRef x_norm = arena.alloc_scratch(static_cast<std::uint64_t>(max_bm) * H * 2ULL);
@@ -434,7 +335,6 @@ DFlashStepOut oxil_metal_dflash_step(
     const BufRef after_attn = arena.alloc_scratch(static_cast<std::uint64_t>(B) * H * 2ULL);
     const BufRef gu = arena.alloc_scratch(static_cast<std::uint64_t>(B) * 2ULL * I * 2ULL);
     const BufRef act = arena.alloc_scratch(static_cast<std::uint64_t>(B) * I * 2ULL);
-    const std::uint64_t sp_u64 = static_cast<std::uint64_t>(splits);
     const BufRef part_o = arena.alloc_scratch(static_cast<std::uint64_t>(NQ) * B * sp_u64 * 128ULL * 4ULL);
     const BufRef part_m = arena.alloc_scratch(static_cast<std::uint64_t>(NQ) * B * sp_u64 * 4ULL);
     const BufRef part_l = arena.alloc_scratch(static_cast<std::uint64_t>(NQ) * B * sp_u64 * 4ULL);
@@ -442,8 +342,8 @@ DFlashStepOut oxil_metal_dflash_step(
     const BufRef h_proj = arena.alloc_scratch(static_cast<std::uint64_t>(S) * R * 2ULL);
     const BufRef tile_vals = arena.alloc_scratch(static_cast<std::uint64_t>(S) * 64ULL * 16ULL * 4ULL);
     const BufRef tile_ids = arena.alloc_scratch(static_cast<std::uint64_t>(S) * 64ULL * 16ULL * 4ULL);
-    const BufRef x_mma_big = arena.alloc_scratch(8ULL * max_k_df * 2ULL);
-    const BufRef x_unscale = arena.alloc_scratch(128ULL);
+    const BufRef x_mma_big = arena.alloc_scratch(x_mma_bytes);
+    const BufRef x_unscale = arena.alloc_scratch(x_unscale_bytes);
     const BufRef fitq_x_rot = has_fitq ? arena.alloc_scratch(fitq_xrot_bytes) : x_mma_big;
     const BufRef fitq_partial = has_fitq ? arena.alloc_scratch(fitq_part_bytes) : x_unscale;
 
@@ -458,7 +358,6 @@ DFlashStepOut oxil_metal_dflash_step(
     rt.attach_transient_residency(stream, n_ctx > 0u ? ctx_hidden_buf : 0ULL, ring_k_bufs, ring_v_bufs);
 
     // 1. Optional Context KV Scatter + Embed block (parallelized across all 5 layers -> 3 barriers total!).
-    const std::uint64_t ctx_kv_stride = (static_cast<std::uint64_t>(std::max(n_ctx, 1u)) * 2u * NKV * 128ULL * 2ULL + 255ULL) & ~255ULL;
     const BufRef ctx_kv_all = arena.alloc_scratch(static_cast<std::uint64_t>(n_layers) * ctx_kv_stride);
     if (n_ctx > 0u) {
       const BufRef ctx_in{ctx_hidden_buf, ctx_hidden_off, 0};
@@ -477,14 +376,33 @@ DFlashStepOut oxil_metal_dflash_step(
           stream, ctx_proj, BufRef{plan.hidden_norm_buf, plan.hidden_norm_off, 0},
           ctx_h, n_ctx, H, plan.rms_norm_eps, nf16, x_mma_big, x_unscale, prescale_ctx);
       stream.barrier();
+      bool any_kv_t16 = false;
+      if (!prescale_ctx && qgemm_wants_a9_table16(n_ctx) && (H % 64u) == 0u) {
+        for (const auto& ly : plan.layers) {
+          if (ly.kv_proj.kind == 1u && ly.kv_proj.bits > 0u &&
+              qgemm_a9_reg_eligible(n_ctx, ly.kv_proj.in_features, ly.kv_proj.bits,
+                                    ly.kv_proj.group_size, ly.kv_proj.w_off)) {
+            any_kv_t16 = true;
+            break;
+          }
+        }
+      }
+      const bool t16_ctx = any_kv_t16;
+      if (t16_ctx) {
+        encode_table16_x(stream, ctx_h, x_mma_big, x_unscale, n_ctx, H, false);
+        stream.barrier();
+      }
       // Dispatch ALL 5 layer kv_proj concurrently (1 barrier instead of 5!).
       for (std::uint32_t li = 0; li < n_layers; ++li) {
+        const auto& kvp = plan.layers[li].kv_proj;
         const BufRef layer_kv{ctx_kv_all.mtl_buf, ctx_kv_all.offset + li * ctx_kv_stride, ctx_kv_stride};
+        const bool pass_pre = prescale_ctx || (t16_ctx && kvp.kind == 1u && kvp.bits > 0u &&
+            qgemm_a9_reg_eligible(n_ctx, kvp.in_features, kvp.bits, kvp.group_size, kvp.w_off));
         encode_linear(
-            stream, arena, plan.layers[li].kv_proj, ctx_h, layer_kv, n_ctx, 0u, 0u, 0u,
-            prescale_ctx ? &x_mma_big : nullptr, prescale_ctx ? &x_unscale : nullptr,
+            stream, arena, kvp, ctx_h, layer_kv, n_ctx, 0u, 0u, 0u,
+            pass_pre ? &x_mma_big : nullptr, pass_pre ? &x_unscale : nullptr,
             false, &fitq_x_rot, &fitq_partial);
-        if (plan.layers[li].kv_proj.kind >= 2u && li + 1u < n_layers) stream.barrier();
+        if (kvp.kind >= 2u && li + 1u < n_layers) stream.barrier();
       }
       stream.barrier();
       // Dispatch ALL 5 layer ctx_kv_scatter concurrently WITH embed_block!
@@ -690,15 +608,29 @@ DFlashStepOut oxil_metal_dflash_step(
         x_norm.mtl_buf, x_norm.offset + static_cast<std::uint64_t>(H) * 2ULL,
         static_cast<std::uint64_t>(S) * H * 2ULL};
 
+    const bool sel_t16 = !prescale_prop && qgemm_wants_a9_table16(S) && (H % 64u) == 0u &&
+        plan.sel_hidden_proj.kind == 1u && plan.sel_hidden_proj.bits > 0u &&
+        qgemm_a9_reg_eligible(S, plan.sel_hidden_proj.in_features, plan.sel_hidden_proj.bits,
+                              plan.sel_hidden_proj.group_size, plan.sel_hidden_proj.w_off);
+    const bool lm_t16 = !prescale_prop && qgemm_wants_a9_table16(S) && (H % 64u) == 0u &&
+        plan.lm_head.kind == 1u && plan.lm_head.bits > 0u &&
+        qgemm_a9_reg_eligible(S, plan.lm_head.in_features, plan.lm_head.bits,
+                              plan.lm_head.group_size, plan.lm_head.w_off);
+    if (sel_t16 || lm_t16) {
+      encode_table16_x(stream, proposal_hs, x_mma_big, x_unscale, S, H, false);
+      stream.barrier();
+    }
+    const bool sel_pre = prescale_prop || sel_t16;
+    const bool lm_pre = prescale_prop || lm_t16;
     encode_linear(
         stream, arena, plan.sel_hidden_proj, proposal_hs, h_proj, S,
-        0u, 0u, 0u, prescale_prop ? &x_mma_big : nullptr, prescale_prop ? &x_unscale : nullptr,
+        0u, 0u, 0u, sel_pre ? &x_mma_big : nullptr, sel_pre ? &x_unscale : nullptr,
         false, &fitq_x_rot, &fitq_partial);
     if (plan.sel_hidden_proj.kind >= 2u) stream.barrier();
     encode_linear(
         stream, arena, plan.lm_head, proposal_hs, logits, S,
         V_sub, eff_vocab_prefix, eff_vocab_tail,
-        prescale_prop ? &x_mma_big : nullptr, prescale_prop ? &x_unscale : nullptr,
+        lm_pre ? &x_mma_big : nullptr, lm_pre ? &x_unscale : nullptr,
         false, &fitq_x_rot, &fitq_partial);
     stream.barrier();
 
@@ -762,7 +694,7 @@ DFlashStepOut oxil_metal_dflash_step(
 
 void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_epoch) {
   @autoreleasepool {
-    auto& rt = df_runtime();
+    auto& rt = dflash::df_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.pinned_ctx_buf = 0ULL;
     rt.transient_res.clear();

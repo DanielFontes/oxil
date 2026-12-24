@@ -1,6 +1,7 @@
 #import "oxil_qwen4.hpp"
 #import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <algorithm>
@@ -180,12 +181,19 @@ void encode_q4_lm_head_and_argmax(
   const bool f16 = plan.act_is_f16;
   const std::uint32_t lm_flags = (f16 ? 1u : 0u) | (plan.lm_head.is_f16 ? 2u : 0u) | (f16 ? 4u : 0u);
   if (logits_out_buf == 0ULL && plan.lm_head.kind == 1u && plan.lm_head.bits > 0u) {
+    const bool t16_lm = qgemm_wants_a9_table16(L) &&
+        qgemm_a9_reg_eligible(L, H, plan.lm_head.bits, plan.lm_head.group_size, plan.lm_head.w_off);
+    if (t16_lm) {
+      encode_table16_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
+      stream.barrier();
+    }
     encode_lm_head_argmax(
         stream, arena, sc.mixed_in,
         BufRef{plan.lm_head.w_buf, plan.lm_head.w_off, 0},
         BufRef{plan.lm_head.s_buf, plan.lm_head.s_off, 0},
         BufRef{plan.lm_head.b_buf, plan.lm_head.b_off, 0},
-        L, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags);
+        L, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags,
+        t16_lm ? &sc.x_mma : nullptr, t16_lm ? &sc.x_unscale : nullptr);
     return;
   }
   const BufRef lg_dst = (logits_out_buf != 0ULL)

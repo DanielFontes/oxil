@@ -1,5 +1,6 @@
 #import "oxil_qwen4.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #import "shaders/qwen4_fitq_linear.hpp"
 #import "shaders/qwen4_fitq_moe.hpp"
 #include "oxil-metal/src/ffi.rs.h"
@@ -390,20 +391,34 @@ void encode_q4_fitq_moe_block(
   const bool sh_gu_pre = overlap_sh && qgemm_needs_prescale(
       stream.using_metal4(), L, m.sh_gate_up.out_features, m.sh_gate_up.in_features,
       m.sh_gate_up.bits, m.sh_gate_up.group_size, 0u, sh_gu_fl, m.sh_gate_up.w_off);
-  const bool sh_dn_pre = overlap_sh && qgemm_needs_prescale(
+  const bool sh_dn_pre = overlap_sh && (qgemm_needs_prescale(
       stream.using_metal4(), L, m.sh_down.out_features, m.sh_down.in_features,
-      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_fl, m.sh_down.w_off);
+      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_fl, m.sh_down.w_off) ||
+      (m.sh_down.bits > 0u && qgemm_wants_a9_table16(L) &&
+       qgemm_a9_reg_eligible(L, m.sh_down.in_features, m.sh_down.bits, m.sh_down.group_size, m.sh_down.w_off)));
   const bool prescale_r = (!bf16_hw
       && ((r_non_fitq && (m.router.bits == 0u || L >= 3u))
           || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u)))) || sh_gu_pre;
+  const auto lin_wants_t16 = [&](const DFlashLinearDesc& lin) noexcept {
+    return lin.kind == 1u && lin.bits > 0u &&
+        qgemm_a9_reg_eligible(L, lin.in_features, lin.bits, lin.group_size, lin.w_off);
+  };
+  const bool t16_r = !prescale_r && qgemm_wants_a9_table16(L) && (H % 64u) == 0u &&
+      ((r_non_fitq && lin_wants_t16(m.router)) ||
+       (!m.has_packed_sg && sg_non_fitq && lin_wants_t16(m.sh_gate)) ||
+       (overlap_sh && lin_wants_t16(m.sh_gate_up)));
   if (prescale_r) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
+  } else if (t16_r) {
+    encode_table16_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
+    stream.barrier();
   }
-  encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_r && r_non_fitq);
+  const bool reuse_r = prescale_r || t16_r;
+  encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, reuse_r && r_non_fitq);
   if (!m.has_packed_sg) {
     if (!r_non_fitq) stream.barrier();
-    encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc, f16, f16, prescale_r && sg_non_fitq);
+    encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc, f16, f16, reuse_r && sg_non_fitq);
   }
   stream.barrier();
 
@@ -424,7 +439,7 @@ void encode_q4_fitq_moe_block(
   stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
   const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
   if (overlap_sh) {
-    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, prescale_r);
+    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, reuse_r);
   }
   stream.barrier();
 

@@ -177,14 +177,27 @@ impl UniversalModel {
         self.load_secs
     }
 
-    /// Returns active Metal backend tag (`"direct-metal4"` or `"direct-metal3"`).
+    /// Returns the actual active Metal backend tag (`"direct-metal4"` or `"direct-metal3"`),
+    /// reflecting any working-set residency fallback taken during engine creation (#67).
     #[must_use]
-    pub fn decode_backend_tag() -> &'static str {
-        if oxil_metal::probe_caps().has_metal4_queue {
+    pub fn decode_backend_tag(&self) -> &'static str {
+        if self.engine.using_metal4() {
             "direct-metal4"
         } else {
             "direct-metal3"
         }
+    }
+
+    /// Returns why Metal 4 fell back to Metal 3 (`"none"` when running on Metal 4).
+    #[must_use]
+    pub fn metal4_fallback_reason(&self) -> String {
+        self.engine.metal4_fallback_reason()
+    }
+
+    /// Returns the active zero-copy mmap weight alignment (`8` or `16`).
+    #[must_use]
+    pub fn min_nocopy_align(&self) -> u32 {
+        self.engine.min_nocopy_align()
     }
 
     /// Current total allocated KV cache + DFlash ring footprint across all live Metal slots.

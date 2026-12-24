@@ -397,6 +397,10 @@ pub(crate) fn extract_python_block(text: &str) -> String {
 }
 
 fn verify_merge_intervals_python(code: &str) -> (bool, String) {
+    verify_merge_intervals_with_cmd("python3", code)
+}
+
+fn verify_merge_intervals_with_cmd(python_cmd: &str, code: &str) -> (bool, String) {
     if !code.contains("def merge_intervals") {
         return (false, "missing def merge_intervals".to_owned());
     }
@@ -409,17 +413,14 @@ fn verify_merge_intervals_python(code: &str) -> (bool, String) {
          assert merge_intervals([[1, 10], [2, 3], [4, 5]]) == [[1, 10]]\n\
          print('OK')\n"
     );
-    match Command::new("python3").args(["-c", &harness]).output() {
+    match Command::new(python_cmd).args(["-c", &harness]).output() {
         Ok(out) if out.status.success() => (true, "5/5 asserts".to_owned()),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().last().unwrap_or("python assert failed");
             (false, last.chars().take(24).collect())
         }
-        Err(_) => (
-            code.contains("sort") && code.contains("return"),
-            "syntax ok (no py3)".to_owned(),
-        ),
+        Err(_) => (false, "python3 missing".to_owned()),
     }
 }
 
@@ -672,6 +673,22 @@ mod tests {
         let resp = "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    intervals.sort()\n    out = [list(intervals[0])]\n    for s, e in intervals[1:]:\n        if s <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], e)\n        else:\n            out.append([s, e])\n    return out\n```";
         let code = extract_python_block(resp);
         assert!(verify_merge_intervals_python(&code).0);
+    }
+
+    #[test]
+    fn python_code_verifier_rejects_broken_code_and_fails_closed_without_python3() {
+        let broken = "def merge_intervals(intervals):\n    return sorted(intervals)\n";
+        assert!(!verify_merge_intervals_python(broken).0);
+
+        let (ok, detail) = verify_merge_intervals_with_cmd("oxil-missing-python3-bin", broken);
+        assert!(!ok, "must never pass broken code when python3 is missing");
+        assert_eq!(detail, "python3 missing");
+
+        let valid = "def merge_intervals(intervals):\n    intervals.sort()\n    out = []\n    for s, e in intervals:\n        if not out or s > out[-1][1]:\n            out.append([s, e])\n        else:\n            out[-1][1] = max(out[-1][1], e)\n    return out\n";
+        let (ok_valid, detail_valid) =
+            verify_merge_intervals_with_cmd("oxil-missing-python3-bin", valid);
+        assert!(!ok_valid, "must fail closed without executing assertions");
+        assert_eq!(detail_valid, "python3 missing");
     }
 
     #[test]

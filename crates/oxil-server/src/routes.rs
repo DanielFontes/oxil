@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::anthropic::{count_tokens_handler, messages_handler};
 use crate::compat::cors_middleware;
+use crate::health_diag::{self, PerfDiagJson};
 use crate::openai::chat_completions_handler;
 use crate::sse::unix_timestamp_secs;
 
@@ -165,6 +166,9 @@ pub struct HealthResponse {
     pub disk_read_bytes: u64,
     /// Current memory pressure state.
     pub memory_pressure: &'static str,
+    /// Additive performance flight recorder (`cb_overhead_ms`, thermal/LPM, working-set cap, env overrides).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag: Option<PerfDiagJson>,
 }
 
 /// Single entry inside `GET /v1/models` and `GET /v1/models/{id}`.
@@ -330,6 +334,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ),
     };
 
+    let diag = Some(health_diag::snapshot(
+        qwen4_prefill_backend_label(decode_backend.as_deref()),
+        qwen4_m4_fallback_reason(decode_backend.as_deref()),
+        None,
+    ));
+
     Json(HealthResponse {
         status: if pressure == MemoryPressureLevel::Hard {
             "degraded"
@@ -355,7 +365,41 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         gpu_active_bytes: gpu.as_bytes(),
         disk_read_bytes: current_disk_read_bytes(),
         memory_pressure: pressure_label,
+        diag,
     })
+}
+
+fn qwen4_prefill_backend_label(decode_backend: Option<&str>) -> &'static str {
+    match std::env::var("OXIL_QWEN4_PREFILL_BACKEND").ok().as_deref() {
+        Some("direct" | "DIRECT" | "metal" | "METAL" | "1") => {
+            if decode_backend.is_some_and(|b| b.contains("metal4")) {
+                "direct-metal4"
+            } else {
+                "direct-metal3"
+            }
+        }
+        Some("mlx" | "MLX" | "0" | "off" | "OFF") => "libmlx",
+        _ => {
+            let ws = oxil_backend::oxil_metal::probe_caps().recommended_working_set_bytes;
+            if ws > 0 && ws < (20u64 << 30) {
+                "direct-metal-auto"
+            } else {
+                "libmlx"
+            }
+        }
+    }
+}
+
+fn qwen4_m4_fallback_reason(decode_backend: Option<&str>) -> &'static str {
+    if decode_backend.is_some_and(|b| b.contains("metal4")) {
+        "none"
+    } else if oxil_backend::oxil_metal::perf_diag_snapshot().residency_capped {
+        "working_set_cap"
+    } else if !oxil_backend::oxil_metal::probe_caps().has_metal4_queue {
+        "no_metal4_queue"
+    } else {
+        "metal3_active"
+    }
 }
 
 fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
@@ -459,6 +503,7 @@ mod tests {
                 gpu_active_bytes: 0,
                 disk_read_bytes: 0,
                 memory_pressure: "normal",
+                diag: None,
             };
             let v = serde_json::to_value(&resp)?;
             assert_eq!(v.get("ple_offload").and_then(|x| x.as_str()), expected);

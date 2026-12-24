@@ -58,11 +58,61 @@ fn claude_plan_strips_cloud_keys_and_sets_anthropic_vars() {
             .contains(&("CLAUDE_CODE_ATTRIBUTION_HEADER".to_owned(), "0".to_owned()))
     );
     assert!(
+        !plan
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"),
+        "disabling experimental betas suppresses advanced-tool-use and turns off ToolSearch"
+    );
+    if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+        assert!(
+            plan.env_set
+                .contains(&("ENABLE_TOOL_SEARCH".to_owned(), "true".to_owned()))
+        );
+    }
+    assert!(
         plan.env_set
             .iter()
             .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1") && v.contains("localhost"))
     );
     assert_eq!(plan.args, vec!["-p", "hello"]);
+}
+
+#[test]
+fn vibe_plan_strips_mistral_cloud_key_and_maps_leading_dir_to_workdir() {
+    let ep = sample_ep();
+    let dir = std::env::temp_dir().to_string_lossy().into_owned();
+    let plan_dir = build_launch_plan(
+        AgentKind::Vibe,
+        Path::new("/Users/test/.local/bin/vibe"),
+        &ep,
+        &[dir.clone(), "--auto-approve".to_owned()],
+        None,
+    );
+    assert!(plan_dir.env_remove.contains(&"MISTRAL_API_KEY".to_owned()));
+    assert!(
+        !plan_dir
+            .env_set
+            .iter()
+            .any(|(k, _)| k == "VIBE_ACTIVE_MODEL"),
+        "VIBE_ACTIVE_MODEL must not be pinned so interactive /model switching stays unblocked"
+    );
+    if std::env::var_os("VIBE_SESSION_LOGGING__GENERATE_TITLES").is_none() {
+        assert!(plan_dir.env_set.contains(&(
+            "VIBE_SESSION_LOGGING__GENERATE_TITLES".to_owned(),
+            "false".to_owned()
+        )));
+    }
+    assert_eq!(plan_dir.args, vec!["--workdir", &dir, "--auto-approve"]);
+
+    let plan_prompt = build_launch_plan(
+        AgentKind::Vibe,
+        Path::new("/Users/test/.local/bin/vibe"),
+        &ep,
+        &["-p".to_owned(), "Explain this repo".to_owned()],
+        None,
+    );
+    assert_eq!(plan_prompt.args, vec!["-p", "Explain this repo"]);
 }
 
 #[test]
@@ -336,6 +386,19 @@ fn opencode_connect_and_disconnect_restores_original_user_config() {
     assert!(m5_raw.contains("\"max\""));
     assert!(m5_raw.contains("\"enable_thinking\": false"));
     assert!(m5_raw.contains("\"attachment\": false"));
+
+    let m5_lite_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Mistral-5-OXIL-Lite".to_owned(),
+        context_length: 1_048_576,
+        vision_loaded: true,
+    };
+    let m5_lite_raw =
+        fs::read_to_string(setup_kilo(&m5_lite_ep).unwrap_or_default()).unwrap_or_default();
+    assert!(m5_lite_raw.contains("\"reasoning\": true"));
+    assert!(m5_lite_raw.contains("\"max\""));
+    assert!(m5_lite_raw.contains("\"min_p\": 0.005"));
+    assert!(m5_lite_raw.contains("\"attachment\": true"));
 
     let glimmer_ep = ServerEndpoint {
         base_url: "http://127.0.0.1:8080".to_owned(),
@@ -641,4 +704,84 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
     };
     assert!(err_ctx.contains("--quick") && err_ctx.contains("--context"));
     Ok(())
+}
+
+#[test]
+fn vibe_launch_plan_disables_oidc_login_modal_and_strips_cloud_key() {
+    let ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "Mistral-5-OXIL-Lite".to_owned(),
+        context_length: 262_144,
+        vision_loaded: false,
+    };
+    let plan = build_launch_plan(
+        AgentKind::Vibe,
+        Path::new("/usr/local/bin/vibe"),
+        &ep,
+        &[],
+        None,
+    );
+    assert!(plan.env_remove.contains(&"MISTRAL_API_KEY".to_owned()));
+    assert!(plan.env_set.contains(&(
+        "VIBE_SESSION_LOGGING__GENERATE_TITLES".to_owned(),
+        "false".to_owned()
+    )));
+    assert!(
+        plan.env_set
+            .contains(&("VIBE_CLI_OIDC_MIGRATION_MODE".to_owned(), "off".to_owned()))
+    );
+    assert!(
+        plan.env_set
+            .contains(&("VIBE_CLI_OIDC_MIGRATION_ENABLED".to_owned(), "0".to_owned()))
+    );
+}
+
+#[test]
+fn bench_warnings_surface_flight_recorder_bottlenecks() {
+    let h = crate::client::HealthInfo {
+        version: Some("0.2.10".to_owned()),
+        mlx_version: None,
+        loaded_model: Some("Muse-Glimmer-1.5-30B-MLX-4bit".to_owned()),
+        architecture: Some("muse_glimmer".to_owned()),
+        mtp_loaded: false,
+        dflash_loaded: true,
+        vision_loaded: false,
+        vision_mode: None,
+        vision_resident: None,
+        kv_mode: Some("q4_asym".to_owned()),
+        ple_offload: None,
+        decode_backend: Some("direct-metal3".to_owned()),
+        max_context_tokens: Some(131_072),
+        phys_footprint_bytes: 0,
+        gpu_active_bytes: 0,
+        disk_read_bytes: 0,
+        mapped_weight_bytes: 0,
+        kv_cache_bytes: 0,
+        memory_pressure: Some("ok".to_owned()),
+        diag: Some(crate::client::HealthDiag {
+            working_set_bytes: 16u64 << 30,
+            weight_residency_bytes: 17u64 << 30,
+            metal4_fallback_reason: "working_set_cap".to_owned(),
+            thermal_state: "serious".to_owned(),
+            low_power_mode: true,
+            cb_commits: 64,
+            cb_mean_wait_ms: 42.0,
+            cb_mean_gpu_ms: 6.0,
+            cb_overhead_ms: 36.0,
+            spec_mean_accept_len: Some(1.15),
+            active_oxil_envs: vec!["OXIL_M4_FEEDBACK".to_owned()],
+            ..crate::client::HealthDiag::default()
+        }),
+    };
+    let warns = crate::bench_helpers::collect_bench_warnings(&h, 24, true);
+    assert!(warns.iter().any(|w| w.contains("Low Power Mode")));
+    assert!(warns.iter().any(|w| w.contains("thermal throttling")));
+    assert!(warns.iter().any(|w| w.contains("commit/driver overhead")));
+    assert!(warns.iter().any(|w| w.contains("working_set_cap")));
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("Low speculative acceptance"))
+    );
+    assert!(warns.iter().any(|w| w.contains("OXIL_M4_FEEDBACK")));
 }

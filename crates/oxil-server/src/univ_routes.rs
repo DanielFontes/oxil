@@ -33,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::anthropic::{
-    collect_anthropic_json, convert_anthropic_messages, count_tokens_handler,
-    resolve_anthropic_effort,
+    collect_anthropic_json, convert_anthropic_messages_with_tools, count_tokens_handler,
+    resolve_anthropic_effort, split_anthropic_tools,
 };
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::{CompatJson, cors_middleware};
@@ -50,7 +50,7 @@ use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_t
 use crate::univ_batch::{UnivBatchEvent, UnivBatchWorker};
 
 mod telemetry;
-use telemetry::{TelemetryPath, log_univ_telemetry};
+use telemetry::{TelemetryPath, build_oxil_metrics, log_univ_telemetry};
 
 /// Shared runtime state for a Universal Direct Metal 4 HTTP server with multi-slot
 /// `HotSessionPool` and `B = 1..32` continuous batching.
@@ -63,6 +63,10 @@ pub struct UniversalAppState {
     pub max_context_tokens: usize,
     /// Active Metal backend label (`"direct-metal4"` or `"direct-metal3"`).
     pub decode_backend: String,
+    /// Why Metal 4 fell back to Metal 3 (`"none"` when running on Metal 4).
+    pub metal4_fallback_reason: String,
+    /// Active zero-copy mmap alignment (`8` on tight RAM, `16` otherwise).
+    pub min_nocopy_align: u32,
     /// Active KV mode (`"tq4"` or `"bf16"`).
     pub kv_mode: String,
     /// Whether companion `DFlash2` drafter is loaded.
@@ -145,7 +149,9 @@ pub async fn serve_universal_with_cache_dir(
     let model_id = model.config.model_id.clone();
     let architecture = model.config.family.as_str().to_owned();
     let max_context_tokens = model.config.max_position_embeddings;
-    let decode_backend = UniversalModel::decode_backend_tag().to_owned();
+    let decode_backend = model.decode_backend_tag().to_owned();
+    let metal4_fallback_reason = model.metal4_fallback_reason();
+    let min_nocopy_align = model.min_nocopy_align();
     let kv_mode = model.kv_mode_label().to_owned();
     let dflash_loaded = model.dflash_loaded();
     let load_secs = model.load_secs();
@@ -171,6 +177,8 @@ pub async fn serve_universal_with_cache_dir(
         architecture,
         max_context_tokens,
         decode_backend,
+        metal4_fallback_reason,
+        min_nocopy_align,
         kv_mode,
         dflash_loaded,
         sessions,
@@ -224,6 +232,11 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
         "memory_pressure": vm_pressure,
+        "diag": crate::health_diag::snapshot(
+            &state.decode_backend,
+            &state.metal4_fallback_reason,
+            Some(state.min_nocopy_align),
+        ),
     }))
 }
 
@@ -295,20 +308,6 @@ fn build_openai_chunk(
     serde_json::to_string(&chunk)
         .ok()
         .map(|j| Event::default().data(j))
-}
-
-fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
-    OxilMetricsJson {
-        ttft_ms: (out.ttft_ms * 100.0).round() / 100.0,
-        decode_tok_s: (out.decode_tok_s * 100.0).round() / 100.0,
-        hypic_prefix_reused_tokens: out.cached_tokens,
-        hypic_stitched_tokens: 0,
-        hypic_recomputed_tokens: out.prompt_tokens.saturating_sub(out.cached_tokens),
-        ssd_hydrated_chunks: 0,
-        mtp_enabled: false,
-        mtp_acceptance_rate: 0.0,
-        hot_session_hit: out.cached_tokens > 0,
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -469,6 +468,7 @@ async fn univ_chat_completions(
                             "openai_sse",
                             &arch_clone,
                             resolved_temp,
+                            effort,
                             &out,
                         );
                         if !out.parsed.tool_calls.is_empty() {
@@ -574,6 +574,7 @@ async fn univ_chat_completions(
         "openai_json",
         &state.architecture,
         resolved_temp,
+        effort,
         &out,
     );
 
@@ -625,18 +626,24 @@ async fn univ_anthropic_messages(
     telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let messages = enrich_messages_async(
-        messages,
-        AudioEnrichOptions::text_only(state.allow_local_media),
-    )
-    .await?;
-    let (tools, _constraint) = resolve_anthropic_constraint(
+    let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
+    let tool_split = split_anthropic_tools(all_tools, req.tool_choice.as_ref());
+    let messages = convert_anthropic_messages_with_tools(
+        req.system.as_ref(),
+        &req.messages,
+        &tool_split.deferred_schemas,
+    )?;
+    let messages = enrich_messages_async(
+        messages,
+        AudioEnrichOptions::text_only(state.allow_local_media),
+    )
+    .await?;
+    let tools = tool_split.prompt_tools;
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
@@ -737,6 +744,7 @@ async fn univ_anthropic_messages(
                         "anthropic",
                         &arch_clone,
                         resolved_temp,
+                        effort,
                         &out,
                     );
                     for tc in out.parsed.tool_calls {

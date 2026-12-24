@@ -28,6 +28,9 @@ void oxil_metal_univ_truncate(std::uint64_t handle, std::uint32_t keep_pos);
 std::uint32_t oxil_metal_univ_kv_pos(std::uint64_t handle);
 std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle);
 std::uint32_t oxil_metal_univ_kv_mode(std::uint64_t handle);
+bool oxil_metal_univ_using_metal4(std::uint64_t handle);
+rust::String oxil_metal_univ_m4_fallback_reason(std::uint64_t handle);
+std::uint32_t oxil_metal_univ_min_nocopy_align(std::uint64_t handle);
 void oxil_metal_univ_vocab_observe(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> token_ids);

@@ -159,10 +159,12 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 | :--- | :--- | :--- | :--- |
 | Official OpenAI `HumanEval` (`164/164`, Qwen4 `xhigh` thinking, `temp=1.0`, `top_p=0.95`, `top_k=20`) | **`95.73%` (`157/164` `pass@1`)** · `0` syntax errors | **`105.0 tok/s`** mean (`103.9` median, `106,014` tok) | `scripts/verify_quality.py --humaneval --reasoning-effort xhigh` |
 | Official OpenAI `HumanEval` (`164/164`, direct greedy, `max_tokens=512`) | **`91.46%` (`150/164` `pass@1`)** | **`131.5 tok/s`** mean (`135.5` median, `33,124` tok) | `scripts/verify_quality.py --humaneval` |
-| Speculative decode parity (`DFlash2` & `MTP`) | **`129/129` bit-exact** (greedy) · Leviathan exact (`TVD < 0.005`) | `109.2 - 132.4 tok/s` (`1.88 - 2.18x`) | `scripts/verify_quality.py --kld` |
+| Speculative decode parity (`DFlash2` & `MTP`) | **`129/129` bit-exact** (greedy, `bf16` KV) · Leviathan exact (`TVD < 0.005`) | `109.2 - 132.4 tok/s` (`1.88 - 2.18x`) | `scripts/verify_quality.py --kld` |
 | Long-context KV & cache KLD vs BF16 | `0.000` (short) · `0.053` (`16K` `TQ4`) · `0.070` (`Quest >131K`) · `0.005` (`500K` SSD) | `21/21` exact through EOS at `131K` · `5/5` needles at `986.6K` | `oxil-bench qwen4 --compare-bf16` |
 | Long-context `NIAH` (`16K -> 478.5K`, `TQ4`) + `HYPIC 32K` | **`13/13` (`100%`) exact needles** + `HYPIC 32K` **`2/2` needles** (`19,688` tok stitched from NVMe) | **`38.98 GiB`** at `478.5K` (`+6.92 GiB` over `32.06 GiB` boot; `39.18 GiB` at `606.7K` in sweep, `+9.41 MiB/1K` steady-state) | `oxil-bench` + `NIAH` suite |
 | 30-Min Continuous Thermal Soak (`PLE mmap` + `DFlash2`, 275×450 tok + 25×8K prefill) | **`123,750` tok**, `0` errors · **`-2.12%` thermal drift** (`89.44 -> 87.54 tok/s`, Darwin `Heavy (2)`) | Min 1 `85.7` -> Min 30 `88.0 tok/s` · **flat RAM `21.31 -> 22.55 GiB`** (`pressure=ok`) | `scripts/bench_thermal_soak.py --duration-mins 30` |
+
+> **Note on `tq4` vs `bf16` greedy parity:** `DFlash2` and `MTP` use exact lossless rejection sampling (`KL = 0` against the target forward pass). Under `--kv-quant tq4` (default, 3.8x smaller KV for 128K–1M contexts), normal 1-ULP GPU floating-point non-associativity between `M=1` GEMV and `M=2..8` GEMM can cross a 4-bit Lloyd-Max bin boundary and flip exact `0.0`-margin greedy ties on long runs. For strict **byte-identical greedy spec-vs-AR parity** (`12/12`), use `--kv-quant bf16` (`oxil config set kv_quant bf16`).
 
 #### Quantization & `PLE mmap` Showdown (`OpenAI HumanEval 164/164`, `temp = 0.0`, M1 Max 64 GB)
 
@@ -287,7 +289,8 @@ oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB)
 
 ```bash
 oxil launch list              # inspect installed agents & apps
-oxil launch claude            # Claude Code (native Anthropic /v1/messages)
+oxil launch claude            # Claude Code (native Anthropic /v1/messages + ToolSearch)
+oxil vibe ~/my-project        # Mistral Vibe (or: oxil launch vibe)
 oxil code ~/my-project        # OpenCode (or: oxil launch opencode)
 oxil launch open-webui        # Open WebUI on http://127.0.0.1:3000
 
@@ -357,13 +360,14 @@ curl -s http://127.0.0.1:8080/health | jq
 
 ## Works with Your Agents & Desktop Apps
 
-One command starts `oxil-server` in the background (if stopped), bypasses corporate `HTTP_PROXY` for loopback traffic, and connects the tool without clobbering your existing setup. Tools that write a config file (`opencode`, `openclaw`, `hermes`) back up your original file once and restore it cleanly via `oxil disconnect <tool>`.
+One command starts `oxil-server` in the background (if stopped), bypasses corporate `HTTP_PROXY` for loopback traffic, and connects the tool without clobbering your existing setup. Tools that write a config file (`opencode`, `vibe`, `openclaw`, `hermes`) back up your original file once and restore it cleanly via `oxil disconnect <tool>`.
 
 ### Coding Agents
 
 | Tool | Command | How it connects |
 |---|---|---|
-| **Claude Code** | `oxil launch claude` | Native Anthropic `/v1/messages` + `count_tokens` + adaptive thinking (env-only) |
+| **Claude Code** | `oxil launch claude` | Native Anthropic `/v1/messages` + `count_tokens` + `ToolSearch` (`defer_loading`) + adaptive thinking |
+| **Mistral Vibe** | `oxil vibe ~/my-project` | Syncs `~/.vibe/config.toml` (`oxil` / `oxil-fast` / `oxil-max`, vision, 200K compact, `$0.00`) + backup |
 | **GitHub Copilot CLI** | `oxil launch copilot` | BYOK env vars (`COPILOT_PROVIDER_BASE_URL`, `COPILOT_MODEL`, vision + 1M context auto-detected) |
 | **OpenCode** | `oxil code ~/my-project` | Auto-configures `opencode.json` (1M context, vision, thinking variants) + backup |
 | **OpenCode Desktop** | `oxil launch opencode-desktop` | Syncs `opencode.json` + opens `OpenCode.app` |
@@ -384,7 +388,7 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
 | **Msty** | `oxil launch msty` | Starts `oxil`, prints provider fields, opens `Msty.app` |
 | **VS Code Copilot / Roo / Continue / Zed / JetBrains** | `oxil launch editor` *(or `vscode`)* | Prints ready-to-paste OpenAI & Anthropic endpoint settings (1M context) |
 
-`oxil launch list` reports installed/connected status for every tool above, `--dry-run` prints the exact command and environment without launching, and `oxil disconnect <opencode|openclaw|hermes>` restores your original config.
+`oxil launch list` reports installed/connected status for every tool above, `--dry-run` prints the exact command and environment without launching, and `oxil disconnect <opencode|vibe|openclaw|hermes>` restores your original config.
 
 *(Verified live end-to-end on real tasks with `Qwen4-35B-A3B-MLX-4bit` on M1 Max 64 GB: **Claude Code** multi-turn `Write` + `Bash` tool calls, **OpenCode** `Write` + `Bash` tool calls + `disconnect`, **Aider** `diff` file creation, **OpenClaw** & **Hermes** config connect + exact backup restore, and **Open WebUI** live startup on port `3000`. Use `oxil --port 8081 launch ...` to pass `oxil` server options before `launch` without colliding with agent flags.)*
 

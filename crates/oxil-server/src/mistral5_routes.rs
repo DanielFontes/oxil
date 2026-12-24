@@ -19,9 +19,9 @@ use oxil_engine::{current_disk_read_bytes, current_phys_footprint, macos_vm_pres
 use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
-    Mistral5SessionManager, ReasoningEffort, ResolvedVisionMode, Utf8StreamDecoder, VisionMode,
-    collect_message_media, encode_mistral5_chat, encode_mistral5_chat_multimodal,
-    has_audio_or_video, parse_mistral5_completion,
+    Mistral5SessionManager, ReasoningEffort, Utf8StreamDecoder, VisionMode, collect_message_media,
+    encode_mistral5_chat, encode_mistral5_chat_multimodal, has_audio_or_video,
+    parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -58,6 +58,15 @@ pub struct Mistral5AppState {
     pub allow_local_media: bool,
     /// Optional `telemetry.jsonl` sink for `oxil stats` and `oxil status --watch`.
     pub telemetry_path: Option<PathBuf>,
+}
+
+const fn m5_effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+    }
 }
 
 impl Mistral5AppState {
@@ -100,15 +109,22 @@ impl Mistral5AppState {
         completion_tokens: usize,
         tools_in: usize,
         tools_out: &[String],
+        effort: ReasoningEffort,
         temp: f32,
         finish_reason: &str,
     ) {
+        let effort_lbl = m5_effort_label(effort);
         let mtp_acc = if dec.draft_proposed > 0 {
             dec.draft_accepted as f64 / dec.draft_proposed as f64
         } else {
             0.0
         };
         let al = dec.avg_accept_len();
+        crate::health_diag::record_request_diag(
+            (dec.draft_proposed > 0).then_some(al),
+            dec.prompt_tokens,
+            pre.cached_tokens,
+        );
         let dec_ts = dec.decode_tok_s();
         let mode = pre.cache_mode.as_str();
         let phys_gb = current_phys_footprint().as_bytes() as f64 / 1e9;
@@ -135,6 +151,7 @@ impl Mistral5AppState {
             al = format!("{al:.2}"),
             tools_in,
             tools_out = %tools_label,
+            effort = effort_lbl,
             temp = format!("{temp:.2}"),
             finish = finish_reason,
             phys_gb = format!("{phys_gb:.2}"),
@@ -174,6 +191,7 @@ impl Mistral5AppState {
                 "spec_al": al,
                 "tools_in": tools_in,
                 "tool_calls_out": tools_out,
+                "reasoning_effort": effort_lbl,
                 "temp": temp,
                 "gpu_active_gb_after": phys_gb,
                 "live_kv_mb": live_kv_mb,
@@ -430,52 +448,20 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
 async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
     let pool = state.sessions.pool_stats();
     let batch = state.batch.stats();
-    let backend = if state.model.used_metal4() {
-        "direct-metal4"
-    } else {
-        "direct-metal3"
-    };
     let vm_pressure = match macos_vm_pressure_level() {
         4 => "critical",
         2 => "warn",
         _ => "ok",
     };
-    Json(json!({
-        "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
-        "version": env!("CARGO_PKG_VERSION"),
-        "loaded_model": state.model_id,
-        "architecture": "mistral5_nemochonk",
-        "decode_backend": backend,
-        "mtp_loaded": state.model.mtp_enabled(),
-        "vision_loaded": state.model.vision_loaded(),
-        "vision_mode": match state.model.vision_mode() {
-            Some(ResolvedVisionMode::Eager) => "eager",
-            Some(ResolvedVisionMode::Lazy) => "lazy",
-            Some(ResolvedVisionMode::Off) | None => "off",
-        },
-        "vision_resident": state.model.vision_resident(),
-        "kv_mode": match state.model.kv_mode() {
-            oxil_models::Mistral5KvMode::Fp8 => "fp8",
-            oxil_models::Mistral5KvMode::Tq4 => "tq4",
-        },
-        "max_context_tokens": state.model.config.max_position_embeddings,
-        "phys_footprint_bytes": current_phys_footprint().as_bytes(),
-        "disk_read_bytes": current_disk_read_bytes(),
-        "mapped_weight_bytes": state.model.mapped_weight_bytes(),
-        "owned_weight_bytes": state.model.owned_weight_bytes(),
-        "kv_cache_bytes": pool.hot_pool_bytes,
-        "hot_slots_active": pool.hot_slots_active,
-        "hot_slots_max": pool.hot_slots_max,
-        "hot_pool_bytes": pool.hot_pool_bytes,
-        "parked_side_active": pool.parked_side_active,
-        "ssd_cache_enabled": pool.ssd_enabled,
-        "ssd_cached_chunks": pool.ssd_chunk_count,
-        "ssd_total_bytes": pool.ssd_total_bytes,
-        "max_batch_size": batch.max_batch_size,
-        "active_requests": batch.active_requests,
-        "queued_requests": batch.queued_requests,
-        "memory_pressure": vm_pressure,
-    }))
+    Json(crate::health_diag::m5_health_payload(
+        vm_pressure,
+        &state.model_id,
+        &state.model,
+        current_phys_footprint().as_bytes(),
+        current_disk_read_bytes(),
+        &pool,
+        &batch,
+    ))
 }
 
 fn m5_model_summary(state: &Mistral5AppState) -> ModelSummary {
@@ -612,6 +598,7 @@ async fn m5_chat_handler(
             max_tokens,
             tools,
             stop_sequences,
+            effort,
             temp,
         ));
     }
@@ -744,6 +731,7 @@ async fn m5_chat_handler(
         tids.len(),
         tools.len(),
         &tool_names,
+        effort,
         temp,
         finish_reason,
     );

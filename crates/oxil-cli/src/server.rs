@@ -437,6 +437,73 @@ fn has_cli_flag(extra_args: &[String], flag: &str) -> bool {
     })
 }
 
+/// Returns `true` when `dflash_dir` is geometry- and `block_size`-compatible with `model_dir`.
+///
+/// Prevents a `block_size = 16` Universal/Glimmer drafter pinned in `~/.config/oxil/config.json`
+/// from crashing `Qwen4` boot (`DFlash2 block_size 16 must be in 2..=8`, Issue #64).
+pub(crate) fn dflash_matches_model(
+    dflash_dir: &std::path::Path,
+    model_dir: &std::path::Path,
+) -> bool {
+    let Ok(df_raw) = fs::read_to_string(dflash_dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(df_val) = serde_json::from_str::<serde_json::Value>(&df_raw) else {
+        return false;
+    };
+    let Some(df_cfg) = df_val.get("dflash_config") else {
+        return false;
+    };
+    let Ok(m_raw) = fs::read_to_string(model_dir.join("config.json")) else {
+        return true;
+    };
+    let Ok(m_val) = serde_json::from_str::<serde_json::Value>(&m_raw) else {
+        return true;
+    };
+    let get_u64 = |v: &serde_json::Value, key: &str| {
+        v.get(key).and_then(serde_json::Value::as_u64).or_else(|| {
+            v.get("text_config")
+                .and_then(|t| t.get(key))
+                .and_then(serde_json::Value::as_u64)
+        })
+    };
+    if let (Some(mh), Some(dh)) = (
+        get_u64(&m_val, "hidden_size"),
+        get_u64(&df_val, "hidden_size"),
+    ) && mh != dh
+    {
+        return false;
+    }
+    if let (Some(mv), Some(dv)) = (
+        get_u64(&m_val, "vocab_size"),
+        get_u64(&df_val, "vocab_size"),
+    ) && mv != dv
+    {
+        return false;
+    }
+    let mt = m_val
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            m_val
+                .get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or("");
+    if mt.to_ascii_lowercase().contains("qwen4") {
+        let blk = df_cfg
+            .get("block_size")
+            .or_else(|| df_val.get("block_size"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(8);
+        if !(2..=8).contains(&blk) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn build_server_args(
     cfg: &ServerConfig,
     extra_args: &[String],
@@ -483,7 +550,7 @@ pub(crate) fn build_server_args(
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
         && let Some(ref df) = cfg.dflash_dir
-        && df.join("config.json").is_file()
+        && dflash_matches_model(df, &model_dir)
     {
         args.push("--dflash-dir".to_owned());
         args.push(df.to_string_lossy().into_owned());
@@ -587,6 +654,41 @@ mod tests {
                 .any(|w| w == ["--default-presence-penalty", "1.5"])
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_server_args_skips_incompatible_dflash_block16_for_qwen4_issue_64() {
+        let _env_lock = crate::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("oxil_cli_issue64_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let qwen4_dir = root.join("Swift-Qwen4-35B-A3B-MLX-4bit");
+        let glimmer_df = root.join("Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit");
+        assert!(std::fs::create_dir_all(&qwen4_dir).is_ok());
+        assert!(std::fs::create_dir_all(&glimmer_df).is_ok());
+        assert!(
+            std::fs::write(
+                qwen4_dir.join("config.json"),
+                r#"{"model_type":"qwen4_moe","hidden_size":2048,"vocab_size":248320}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            std::fs::write(
+                glimmer_df.join("config.json"),
+                r#"{"model_type":"qwen3","hidden_size":6656,"vocab_size":202048,"dflash_config":{"block_size":16}}"#
+            )
+            .is_ok()
+        );
+        let cfg =
+            ServerConfig::from_env(None, None, Some(qwen4_dir), Some(glimmer_df), false, false);
+        let args = build_server_args(&cfg, &[]).unwrap_or_default();
+        assert!(
+            !args.iter().any(|a| a == "--dflash-dir"),
+            "incompatible Glimmer block_size=16 drafter must not be forwarded to Qwen4: {args:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

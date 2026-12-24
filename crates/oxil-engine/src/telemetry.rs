@@ -464,6 +464,7 @@ impl TelemetrySink {
             store_mb = format_args!("{:.1}", rec.hypic_ram_mb),
             tools_in = rec.tools_in,
             tools_out = %tools_out,
+            effort = rec.reasoning_effort,
             think_ch = rec.think_chars,
             temp = format_args!("{:.2}", rec.temp),
             finish = %rec.finish_reason,

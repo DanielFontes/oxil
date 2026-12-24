@@ -560,6 +560,7 @@ impl Mistral5SessionManager {
             .unwrap_or(chunks.len());
         let mut pos = start_pos;
         let mut recorded = 0usize;
+        let mut progress = self.begin_prefill_progress(pos, total);
 
         while pos < total {
             if is_cancelled() {
@@ -581,22 +582,24 @@ impl Mistral5SessionManager {
                 }
             }
             let is_last = end == total;
-            let out = eng
-                .forward(
-                    &prompt_tokens[pos..end],
-                    is_last && need_logits,
-                    false,
-                    false,
-                    sync_mtp,
-                    if is_last && need_logits {
-                        &mut logits
-                    } else {
-                        &mut []
-                    },
-                )
-                .map_err(metal_err)?;
-            last_tok = out.argmax_tokens.last().copied().unwrap_or(last_tok);
+            if is_last {
+                let out = eng
+                    .forward(
+                        &prompt_tokens[pos..end],
+                        need_logits,
+                        false,
+                        false,
+                        sync_mtp,
+                        if need_logits { &mut logits } else { &mut [] },
+                    )
+                    .map_err(metal_err)?;
+                last_tok = out.argmax_tokens.last().copied().unwrap_or(last_tok);
+            } else {
+                eng.forward_no_head(&prompt_tokens[pos..end], sync_mtp)
+                    .map_err(metal_err)?;
+            }
             pos = end;
+            progress.advance(pos);
 
             while let Some(ch) = chunks.get(next_chunk_idx) {
                 if ch.end() > pos {
@@ -604,7 +607,7 @@ impl Mistral5SessionManager {
                 }
                 if ch.end() == pos
                     && let Some((_, queued)) =
-                        self.maybe_record_chunk_to_ssd(slot_id, ch, Vec::new(), 0)
+                        self.maybe_record_chunk_to_ssd(slot_id, ch, total, Vec::new(), 0)
                     && queued
                 {
                     recorded += 1;

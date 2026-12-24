@@ -5,6 +5,7 @@ mod anthropic_sse;
 mod compat;
 mod constraints;
 pub mod discovery;
+pub mod health_diag;
 mod mistral5_anthropic;
 mod mistral5_batch;
 mod mistral5_batch_mtp;

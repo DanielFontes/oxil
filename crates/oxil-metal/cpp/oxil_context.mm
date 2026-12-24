@@ -1,4 +1,5 @@
 #import "oxil_context.hpp"
+#import "oxil_memory_policy.hpp"
 #import "oxil_nax_reg.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 
@@ -176,7 +177,16 @@ OxilContext::OxilContext() {
     caps_.device_name = ns_to_std(device_.name);
     caps_.apple_family = detect_apple_family(device_);
     caps_.gpu_cores = read_gpu_core_count(device_.registryID);
-    caps_.recommended_working_set_bytes = device_.recommendedMaxWorkingSetSize;
+    hw_working_set_bytes_ = device_.recommendedMaxWorkingSetSize;
+    const std::uint64_t cap_mb = read_working_set_cap_mb_env();
+    caps_.recommended_working_set_bytes = effective_working_set_bytes(hw_working_set_bytes_, cap_mb);
+    if (cap_mb > 0ULL && caps_.recommended_working_set_bytes < hw_working_set_bytes_) {
+      std::fprintf(
+          stderr,
+          "[oxil-metal] constrained working-set cap active: %.2f GiB (hw %.2f GiB)\n",
+          double(caps_.recommended_working_set_bytes) / double(1ULL << 30),
+          double(hw_working_set_bytes_) / double(1ULL << 30));
+    }
 
     const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     caps_.os_major = os.majorVersion > 0 ? static_cast<std::uint32_t>(os.majorVersion) : 0;
@@ -234,6 +244,13 @@ OxilContext::OxilContext() {
 }
 
 void OxilContext::init_binary_archive() {
+  // Skip persistent MTLBinaryArchive when Metal GPU Shader Validation is active: loading a
+  // previously cached non-instrumented `.metallib` crashes Metal's GPU validation layer.
+  const char* sv = std::getenv("MTL_SHADER_VALIDATION");
+  if (sv && sv[0] != '\0' && sv[0] != '0') {
+    caps_.binary_archive_active = false;
+    return;
+  }
   const char* home = std::getenv("HOME");
   if (!home || !home[0]) return;
   std::filesystem::path dir = std::filesystem::path(home) / "Library/Caches/oxil";
@@ -297,13 +314,19 @@ void OxilContext::init_residency() {
     // `touch_weight_residency_detached()`, so address-table registration only needs a generous
     // ceiling to keep Metal 4 + NAX active on tight-RAM M5/M6 Macs without forcing persistent wiring.
     constexpr std::uint64_t kMaxWeightShards = 16ULL;
-    const std::uint64_t ws = caps_.recommended_working_set_bytes;
     std::uint64_t total_ram = 0ULL;
     std::size_t ram_sz = sizeof(total_ram);
-    if (sysctlbyname("hw.memsize", &total_ram, &ram_sz, nullptr, 0) != 0) total_ram = ws;
-    const std::uint64_t ram_floor =
-        (total_ram > (3ULL << 30)) ? (total_ram - (3ULL << 30)) : ((ws * 85ULL) / 100ULL);
-    max_residency_bytes_ = std::max(ws, ram_floor);
+    if (sysctlbyname("hw.memsize", &total_ram, &ram_sz, nullptr, 0) != 0) {
+      total_ram = caps_.recommended_working_set_bytes;
+    }
+    OxilMemoryPolicyInput pin{};
+    pin.hw_working_set_bytes = hw_working_set_bytes_;
+    pin.total_ram_bytes = total_ram;
+    pin.cap_working_set_mb = read_working_set_cap_mb_env();
+    pin.apple_family = caps_.apple_family;
+    pin.has_metal4_nax = caps_.has_metal4_nax;
+    pin.allow_over_ws = read_allow_over_ws_env();
+    max_residency_bytes_ = compute_residency_ceiling(pin);
     const std::uint64_t target =
         (max_residency_bytes_ > 0ULL) ? (max_residency_bytes_ / kMaxWeightShards) : (2048ULL << 20);
     shard_cap_bytes_ = std::max<std::uint64_t>(target, 512ULL << 20);
@@ -578,6 +601,11 @@ std::uint64_t OxilContext::resident_weight_bytes() const {
   return weight_bytes_;
 }
 
+std::uint64_t OxilContext::max_residency_bytes() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return max_residency_bytes_;
+}
+
 std::uint64_t OxilContext::weight_residency_epoch() const {
   std::lock_guard<std::mutex> lk(res_mu_);
   return res_epoch_;
@@ -589,24 +617,14 @@ bool OxilContext::weight_residency_capped() const {
 }
 
 bool OxilContext::compute_allow_weight_pin_locked() const noexcept {
-  const std::uint64_t ws_lim = caps_.recommended_working_set_bytes;
-  const std::uint64_t reserve = (ws_lim >= (16ULL << 30)) ? (2ULL << 30) : (ws_lim / 10ULL);
-  std::uint64_t pin_budget = (ws_lim > reserve) ? (ws_lim - reserve) : ws_lim;
-  const std::uint64_t avail = avail_ram_bytes();
-  if (avail > 0ULL) {
-    const std::uint64_t os_cap = (avail > (4ULL << 30)) ? (avail - (4ULL << 30)) : 0ULL;
-    pin_budget = std::min(pin_budget, os_cap);
-  }
-  const char* pin_env = std::getenv("OXIL_PIN_RESIDENCY");
-  const bool force_off = (pin_env != nullptr && pin_env[0] == '0');
-  const bool force_on = (pin_env != nullptr && pin_env[0] == '1');
-  const std::uint64_t auto_budget = std::min((ws_lim * 82ULL) / 100ULL, pin_budget);
-  // Avoid default requestResidency wiring on Apple7/8 (M1/M2) where macOS 27.2+ Metal 4
-  // residency pinning of large file-backed NoCopy buffers can stall/hang first dispatch (#44).
-  const bool auto_arch_ok = (caps_.apple_family >= 9u);
-  return !force_off && weight_bytes_ > 0ULL &&
-         (force_on ? (weight_bytes_ <= pin_budget)
-                   : (auto_arch_ok && weight_bytes_ <= auto_budget));
+  OxilMemoryPolicyInput pin{};
+  pin.hw_working_set_bytes = hw_working_set_bytes_;
+  pin.avail_ram_bytes = avail_ram_bytes();
+  pin.cap_working_set_mb = read_working_set_cap_mb_env();
+  pin.apple_family = caps_.apple_family;
+  pin.has_metal4_nax = caps_.has_metal4_nax;
+  pin.pin_override = read_pin_override_env();
+  return compute_allow_weight_pin(pin, weight_bytes_);
 }
 
 void OxilContext::touch_weight_residency_detached() {

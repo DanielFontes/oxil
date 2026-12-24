@@ -5,7 +5,9 @@
 //! 8-bucket KV/GDP residency sets (`Tier 3`), eliminating IOGPU re-wiring stalls on slot switch.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use oxil_kv::M5NvmeStore;
 use oxil_metal::mistral5::M5StateLayout;
@@ -169,6 +171,10 @@ pub struct M5PoolStats {
     pub ssd_chunk_count: usize,
     /// Total bytes stored on NVMe SSD for the current model.
     pub ssd_total_bytes: u64,
+    /// Tokens processed so far during an active GPU prefill (`0` when idle).
+    pub prefill_tokens_done: usize,
+    /// Total prompt tokens for the active GPU prefill (`0` when idle).
+    pub prefill_tokens_total: usize,
 }
 
 #[derive(Clone)]
@@ -246,6 +252,70 @@ pub struct Mistral5SessionManager {
     pub(crate) ssd: Option<Arc<M5NvmeStore>>,
     pub(crate) inner: Mutex<PoolInner>,
     stats_cache: Mutex<M5PoolStats>,
+    pub(crate) prefill_done: AtomicUsize,
+    pub(crate) prefill_total: AtomicUsize,
+}
+
+/// RAII tracker publishing live prefill progress to `/health` and emitting periodic `stderr`
+/// progress lines (`>= 5 s`) during long (`>= 8K`) prefills; resets counters to `0` on drop.
+pub(crate) struct PrefillProgressGuard<'a> {
+    done: &'a AtomicUsize,
+    total_atom: &'a AtomicUsize,
+    start_pos: usize,
+    total: usize,
+    started_at: Instant,
+    last_log: Instant,
+}
+
+impl<'a> PrefillProgressGuard<'a> {
+    pub(crate) fn start(
+        done: &'a AtomicUsize,
+        total_atom: &'a AtomicUsize,
+        start_pos: usize,
+        total: usize,
+    ) -> Self {
+        let now = Instant::now();
+        done.store(start_pos, Ordering::Relaxed);
+        total_atom.store(total, Ordering::Relaxed);
+        Self {
+            done,
+            total_atom,
+            start_pos,
+            total,
+            started_at: now,
+            last_log: now,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn advance(&mut self, pos: usize) {
+        self.done.store(pos, Ordering::Relaxed);
+        let remaining_at_start = self.total.saturating_sub(self.start_pos);
+        if remaining_at_start < 8_192 || pos >= self.total {
+            return;
+        }
+        if self.last_log.elapsed().as_secs_f64() < 5.0 {
+            return;
+        }
+        self.last_log = Instant::now();
+        let elapsed = self.started_at.elapsed().as_secs_f64().max(1e-3);
+        let computed = pos.saturating_sub(self.start_pos);
+        let tok_s = computed as f64 / elapsed;
+        let rem = self.total.saturating_sub(pos);
+        let eta_s = if tok_s > 0.1 { rem as f64 / tok_s } else { 0.0 };
+        let pct = (pos as f64 / self.total.max(1) as f64) * 100.0;
+        eprintln!(
+            "[oxil-m5] prefill progress done={pos} total={} pct={pct:.1}% tok_s={tok_s:.1} eta_s={eta_s:.1}",
+            self.total
+        );
+    }
+}
+
+impl Drop for PrefillProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total_atom.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Mistral5SessionManager {
@@ -300,7 +370,17 @@ impl Mistral5SessionManager {
                 slot0_claimed: false,
             }),
             stats_cache: Mutex::new(init_stats),
+            prefill_done: AtomicUsize::new(0),
+            prefill_total: AtomicUsize::new(0),
         })
+    }
+
+    pub(crate) fn begin_prefill_progress(
+        &self,
+        start_pos: usize,
+        total: usize,
+    ) -> PrefillProgressGuard<'_> {
+        PrefillProgressGuard::start(&self.prefill_done, &self.prefill_total, start_pos, total)
     }
 
     pub(crate) fn publish_stats_locked(&self, guard: &PoolInner) {
@@ -344,6 +424,8 @@ impl Mistral5SessionManager {
         let ssd_st = self.ssd.as_ref().map(|s| s.stats());
         st.ssd_chunk_count = ssd_st.map_or(0, |s| s.chunk_count);
         st.ssd_total_bytes = ssd_st.map_or(0, |s| s.total_bytes);
+        st.prefill_tokens_done = self.prefill_done.load(Ordering::Relaxed);
+        st.prefill_tokens_total = self.prefill_total.load(Ordering::Relaxed);
         st
     }
 

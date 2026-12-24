@@ -27,6 +27,7 @@ mod mlx_tests;
 mod sampling;
 mod session_decode;
 mod session_exec;
+mod session_ssd_write;
 mod tekken;
 pub mod vision;
 pub mod vision_preprocess;

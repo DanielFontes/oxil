@@ -1,5 +1,6 @@
 #pragma once
 
+#include "oxil_residency_state.hpp"
 #include "oxil_types.hpp"
 #include <algorithm>
 #include <atomic>
@@ -40,25 +41,22 @@ class OxilResidencyHeartbeat {
 #endif
   }
 
-  void touch() noexcept { last_touch_ns_.store(now_ns(), std::memory_order_relaxed); }
-  bool needs_rearm() const noexcept { return needs_rearm_.load(std::memory_order_acquire); }
-  bool is_pinned() const noexcept { return pinned_.load(std::memory_order_acquire); }
+  void touch() noexcept { state_.touch(now_ns()); }
+  bool needs_rearm() const noexcept { return state_.needs_rearm(); }
+  bool is_pinned() const noexcept { return state_.is_pinned(); }
 
   void arm(std::vector<id> sets_snapshot, bool allow_pin) {
 #if OXIL_HAS_METAL32_SDK
     if (!queue_) return;
     const std::int64_t keep_ns = read_keepalive_ns();
     const bool want_pin = allow_pin && keep_ns > 0 && !sets_snapshot.empty();
-    if (!want_pin && !pinned_.load(std::memory_order_acquire) &&
-        !needs_rearm_.load(std::memory_order_acquire)) return;
+    if (!state_.needs_arm_transition(want_pin)) return;
     std::vector<id>* snap_ptr = &sets_snapshot;
     dispatch_sync(queue_, ^{
       if (@available(macOS 15.0, *)) {
-        last_touch_ns_.store(now_ns(), std::memory_order_relaxed);
-        keepalive_ns_ = keep_ns;
+        state_.on_arm_locked(now_ns(), keep_ns, want_pin);
         if (!want_pin) {
           cancel_timer_locked(); end_armed_and_kick_locked();
-          pinned_.store(false, std::memory_order_release); needs_rearm_.store(false, std::memory_order_release);
           return;
         }
         for (id old_s : armed_sets_)
@@ -66,7 +64,6 @@ class OxilResidencyHeartbeat {
             [static_cast<id<MTLResidencySet>>(old_s) endResidency];
         for (id s : *snap_ptr) if (s) [static_cast<id<MTLResidencySet>>(s) requestResidency];
         armed_sets_ = std::move(*snap_ptr);
-        pinned_.store(true, std::memory_order_release); needs_rearm_.store(false, std::memory_order_release);
         start_timer_locked();
       }
     });
@@ -82,7 +79,7 @@ class OxilResidencyHeartbeat {
       cancel_timer_locked();
       if (@available(macOS 15.0, *)) { if (end_sets) end_armed_and_kick_locked(); else armed_sets_.clear(); }
       else armed_sets_.clear();
-      pinned_.store(false, std::memory_order_release); needs_rearm_.store(false, std::memory_order_release);
+      state_.on_disarm_locked();
     });
 #else
     (void)end_sets;
@@ -117,12 +114,14 @@ class OxilResidencyHeartbeat {
   void on_tick_locked() {
     if (timer_ == nil || armed_sets_.empty()) return;
     if (@available(macOS 15.0, *)) {
-      if (now_ns() - last_touch_ns_.load(std::memory_order_relaxed) < keepalive_ns_) {
+      const auto act = state_.on_tick_locked(now_ns(), !armed_sets_.empty());
+      if (act == OxilResidencyState::TickAction::KeepAlive) {
         for (id s : armed_sets_) if (s) [static_cast<id<MTLResidencySet>>(s) requestResidency];
         return;
       }
-      cancel_timer_locked(); end_armed_and_kick_locked();
-      pinned_.store(false, std::memory_order_release); needs_rearm_.store(true, std::memory_order_release);
+      if (act == OxilResidencyState::TickAction::ReleaseIdle) {
+        cancel_timer_locked(); end_armed_and_kick_locked();
+      }
     }
   }
   void dispatch_kick_locked() noexcept {
@@ -148,9 +147,8 @@ class OxilResidencyHeartbeat {
   id<MTLDevice> device_ = nil; id<MTLCommandQueue> kick_queue_m3_ = nil;
   id<MTLBuffer> kick_buf_ = nil; id<MTLComputePipelineState> kick_pso_ = nil;
   dispatch_queue_t queue_ = nil; dispatch_source_t timer_ = nil;
-  std::vector<id> armed_sets_; std::int64_t keepalive_ns_ = 30LL * 1000000000LL;
-  std::atomic<std::int64_t> last_touch_ns_{now_ns()};
-  std::atomic<bool> pinned_{false}; std::atomic<bool> needs_rearm_{false};
+  std::vector<id> armed_sets_;
+  OxilResidencyState state_{now_ns()};
 };
 }  // namespace oxil::metal
 #endif

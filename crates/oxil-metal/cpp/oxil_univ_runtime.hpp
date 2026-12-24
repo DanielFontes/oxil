@@ -339,6 +339,8 @@ struct UnivEngineImpl {
   std::unique_ptr<OxilArena> tail_arena;
   OxilBatchResidency res_cache;
   bool prefer_metal4 = false;
+  std::string metal4_fallback_reason = "none";
+  std::uint32_t min_nocopy_align = 16u;
 
   inline std::uint32_t layer_kv_mode(const UnivGpuLayer& ly) const {
     const bool swa_bf16 = (kv_mode == 0u) ||

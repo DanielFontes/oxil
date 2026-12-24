@@ -237,6 +237,9 @@ pub(crate) mod raw_univ {
         fn oxil_metal_univ_kv_pos(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_kv_bytes(handle: u64) -> Result<u64>;
         fn oxil_metal_univ_kv_mode(handle: u64) -> Result<u32>;
+        fn oxil_metal_univ_using_metal4(handle: u64) -> Result<bool>;
+        fn oxil_metal_univ_m4_fallback_reason(handle: u64) -> Result<String>;
+        fn oxil_metal_univ_min_nocopy_align(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_vocab_observe(handle: u64, token_ids: &[u32]) -> Result<()>;
         fn oxil_metal_univ_prefill(
             handle: u64,

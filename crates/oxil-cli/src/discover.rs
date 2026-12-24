@@ -223,12 +223,19 @@ pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
         })
 }
 
-/// Resolves an optional `DFlash2` companion draft checkpoint directory.
+/// Resolves an optional `DFlash2` companion draft checkpoint directory compatible with the active model.
 pub fn resolve_dflash_dir(cfg: &ServerConfig) -> Option<PathBuf> {
+    let model = resolve_model_dir(cfg).ok();
+    let matches = |d: &Path| {
+        d.join("config.json").is_file()
+            && model
+                .as_deref()
+                .is_none_or(|m| crate::server::dflash_matches_model(d, m))
+    };
     if let Some(dir) = &cfg.dflash_dir {
-        return dir.join("config.json").is_file().then(|| dir.clone());
+        return matches(dir).then(|| dir.clone());
     }
-    list_dflash_checkpoints().into_iter().next()
+    list_dflash_checkpoints().into_iter().find(|d| matches(d))
 }
 
 /// Checks whether `haystack` contains `needle` at a non-digit boundary so `"16bit"` never

@@ -20,7 +20,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::{
-    collect_anthropic_json, convert_anthropic_messages, resolve_anthropic_effort,
+    collect_anthropic_json, convert_anthropic_messages_with_tools, resolve_anthropic_effort,
+    split_anthropic_tools,
 };
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::CompatJson;
@@ -140,7 +141,7 @@ impl Mistral5EventDriver {
         tx: mpsc::UnboundedSender<GenerationEvent>,
     ) -> Self {
         Self {
-            parser: Mistral5SseParser::new(!tools.is_empty()),
+            parser: Mistral5SseParser::with_tools(&tools),
             stops: StopSequenceFilter::new(stop_sequences),
             tools,
             req_id,
@@ -325,13 +326,18 @@ pub(crate) async fn m5_anthropic_messages_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let (tools, constraint) = resolve_anthropic_constraint(
+    let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
+    let tool_split = split_anthropic_tools(all_tools, req.tool_choice.as_ref());
+    let messages = convert_anthropic_messages_with_tools(
+        req.system.as_ref(),
+        &req.messages,
+        &tool_split.deferred_schemas,
+    )?;
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
@@ -361,7 +367,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     };
     let req_id = next_request_id();
     let msg_id = format!("msg_oxil_m5_{}", req_id.0);
-    let prepared = prepare_m5_prompt(&state, &messages, &tools, effort).await?;
+    let prepared = prepare_m5_prompt(&state, &messages, &tool_split.prompt_tools, effort).await?;
     let max_tokens = max_tokens.min(
         state
             .model
@@ -380,11 +386,12 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let st = Arc::clone(&state);
     let stop_sequences = req.stop_sequences;
     let is_stream = req.stream;
-    let tools_count = tools.len();
+    let tools_count = tool_split.prompt_tools.len();
+    let parser_tools = tool_split.parser_tools;
 
     tokio::spawn(async move {
         let tx_err = tx.clone();
-        let mut driver = Mistral5EventDriver::new(tools, stop_sequences, req_id.0, tx);
+        let mut driver = Mistral5EventDriver::new(parser_tools, stop_sequences, req_id.0, tx);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let eos = st.model.tokenizer.eos_id().0;
         let mut non_eos_tokens = 0usize;
@@ -444,6 +451,13 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     non_eos_tokens,
                     metrics,
                 );
+                let finish_lbl = if finish_lbl == "stop_sequence" {
+                    finish_lbl
+                } else if cancel_bg.is_cancelled() || prefill_rep.cancelled_in_prefill {
+                    "cancelled"
+                } else {
+                    finish_lbl
+                };
                 st.log_request_telemetry(
                     req_id.0,
                     if is_stream {
@@ -456,6 +470,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     non_eos_tokens,
                     tools_count,
                     &tool_names,
+                    effort,
                     temp,
                     finish_lbl,
                 );

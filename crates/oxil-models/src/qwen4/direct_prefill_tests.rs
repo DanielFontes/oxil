@@ -148,13 +148,18 @@ fn track_e_direct_prefill_e2e_parity_skip_and_taps() -> Result<(), Box<dyn std::
             .ok_or("expected full chunk 1")?;
 
         let skip_m = compute_logit_oracle_metrics(&backend, &lg_skip, &lg_full)?;
+        let full_vals = lg_full.to_vec_f32()?;
+        let skip_tie = (full_vals[skip_m.ref_top1 as usize] - full_vals[skip_m.cand_top1 as usize])
+            .abs()
+            <= 2.0 * skip_m.max_abs_logit_diff + 1e-4;
         // Final-Layer MoE Skip runs the exact M=1 QGEMV decode kernel on the last token, whereas
-        // `disable_final_skip=true` runs the M-row prescaled MMA prefill kernel; allow <= 1-2 BF16
-        // ULPs (`max_abs < 5e-3`, `|kl_fwd| < 1e-5`) while requiring exact top-1 and 5/5 top-5 match.
+        // `disable_final_skip=true` runs the M-row prescaled MMA/NAX prefill kernel; allow <= 1-2
+        // BF16 ULPs (`max_abs < 5e-3`, `|kl_fwd| < 1e-5`), exact 5/5 top-5 overlap, and top-1
+        // agreement up to a BF16 near-tie (e.g., M5 NAX accumulation rounding on random weights).
         assert!(
             skip_m.max_abs_logit_diff < 5e-3
                 && skip_m.kl_fwd.abs() < 1e-5
-                && skip_m.top1_match
+                && (skip_m.top1_match || skip_tie)
                 && skip_m.top5_overlap == 5,
             "Final-Layer MoE Skip diverged beyond BF16 ULP ({kv_mode:?}): {skip_m:?}"
         );

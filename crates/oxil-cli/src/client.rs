@@ -63,6 +63,84 @@ pub struct HealthInfo {
     /// Current memory pressure label (`"Normal"`, `"Warn"`, `"Critical"`).
     #[serde(default)]
     pub memory_pressure: Option<String>,
+    /// Optional additive performance flight recorder (`GET /health` -> `"diag"`).
+    #[serde(default)]
+    pub diag: Option<HealthDiag>,
+}
+
+/// Additive performance flight-recorder payload returned by `oxil-server` `>= 0.2.10`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(clippy::struct_excessive_bools, dead_code)]
+pub struct HealthDiag {
+    /// Apple GPU family (`7`..`10`).
+    #[serde(default)]
+    pub apple_family: u32,
+    /// GPU core count.
+    #[serde(default)]
+    pub gpu_cores: u32,
+    /// Effective working set in bytes.
+    #[serde(default)]
+    pub working_set_bytes: u64,
+    /// Hardware working set in bytes.
+    #[serde(default)]
+    pub hw_working_set_bytes: u64,
+    /// Static weight bytes registered in `MTLResidencySet`s.
+    #[serde(default)]
+    pub weight_residency_bytes: u64,
+    /// Hard residency ceiling in bytes.
+    #[serde(default)]
+    pub max_residency_bytes: u64,
+    /// Whether weight residency hit its ceiling.
+    #[serde(default)]
+    pub residency_capped: bool,
+    /// Whether wired `requestResidency` is currently active.
+    #[serde(default)]
+    pub residency_pinned: bool,
+    /// Active zero-copy mmap alignment (`8` or `16`).
+    #[serde(default)]
+    pub min_nocopy_align: Option<u32>,
+    /// Metal 4 -> Metal 3 fallback reason (`"none"` when on Metal 4).
+    #[serde(default)]
+    pub metal4_fallback_reason: String,
+    /// Active prefill backend (`"libmlx"`, `"direct-metal4"`, etc.).
+    #[serde(default)]
+    pub prefill_backend: String,
+    /// Whether `MTL4CommitOptions` feedback handler is enabled.
+    #[serde(default)]
+    pub m4_feedback_enabled: bool,
+    /// macOS thermal state (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
+    #[serde(default)]
+    pub thermal_state: String,
+    /// Whether macOS Low Power Mode is enabled.
+    #[serde(default)]
+    pub low_power_mode: bool,
+    /// Completed Metal command buffers since startup.
+    #[serde(default)]
+    pub cb_commits: u64,
+    /// Subset of completed CBs with valid GPU timestamps.
+    #[serde(default)]
+    pub cb_gpu_timed_commits: u64,
+    /// Mean wall wait per CB (`ms`).
+    #[serde(default)]
+    pub cb_mean_wait_ms: f64,
+    /// Mean GPU execution per CB (`ms`).
+    #[serde(default)]
+    pub cb_mean_gpu_ms: f64,
+    /// Estimated Metal commit/driver overhead per CB (`ms`).
+    #[serde(default)]
+    pub cb_overhead_ms: f64,
+    /// Peak observed CB wait (`ms`).
+    #[serde(default)]
+    pub cb_max_wait_ms: f64,
+    /// Last speculative mean acceptance length (`DFlash2` / `MTP`).
+    #[serde(default)]
+    pub spec_mean_accept_len: Option<f64>,
+    /// Last request KV prefix cache reuse ratio (`0.0..=1.0`).
+    #[serde(default)]
+    pub last_prompt_cache_reuse: Option<f64>,
+    /// Active `OXIL_*` environment variable names.
+    #[serde(default)]
+    pub active_oxil_envs: Vec<String>,
 }
 
 impl HealthInfo {

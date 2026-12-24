@@ -2,6 +2,7 @@
 #import "oxil_context.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace oxil::metal {
 
@@ -41,7 +42,10 @@ OxilArena::OxilArena(
 BufRef OxilArena::alloc_scratch(std::uint64_t nbytes) {
   const std::uint64_t aligned = align_up(nbytes, 256ULL);
   if (scratch_cursor_ + aligned > private_bytes_) {
-    throw std::runtime_error("oxil-metal: private scratch arena overflow");
+    throw std::runtime_error(
+        "oxil-metal: private scratch arena overflow (cursor=" +
+        std::to_string(scratch_cursor_) + ", req=" + std::to_string(aligned) +
+        ", cap=" + std::to_string(private_bytes_) + ")");
   }
   BufRef ref = wrap(private_buf_, scratch_cursor_, nbytes);
   scratch_cursor_ += aligned;

@@ -246,7 +246,8 @@ fn build_ai_sdk_model_entry(ep: &ServerEndpoint) -> Value {
         input_modalities.push(json!("image"));
     }
     let lower = ep.model_id.to_ascii_lowercase();
-    let is_m5 = lower.contains("nemochonk") || lower.contains("mistral5");
+    let is_m5 =
+        lower.contains("nemochonk") || lower.contains("mistral5") || lower.contains("mistral-5");
     let is_glimmer = lower.contains("glimmer") || lower.contains("muse");
     let is_qwen3 = lower.contains("qwen3") && !lower.contains("qwen4");
     let is_qwen4 = lower.contains("qwen4");

@@ -204,6 +204,11 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
         saved.no_dflash = Some(false);
     } else {
         saved.model_dir = Some(display_path.clone());
+        if let Some(ref prev_df) = saved.dflash_dir
+            && !server::dflash_matches_model(&expand_tilde(prev_df), &target)
+        {
+            saved.dflash_dir = None;
+        }
     }
     user_config::save(&saved)?;
 

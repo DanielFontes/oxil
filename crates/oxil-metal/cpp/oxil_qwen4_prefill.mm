@@ -166,10 +166,17 @@ void encode_q4_lm_head_prefill(
   const bool f16 = plan.act_is_f16;
   const std::uint32_t lm_flags = (f16 ? 1u : 0u) | (plan.lm_head.is_f16 ? 2u : 0u) | (f16 ? 4u : 0u);
   if (logits_out_buf == 0ULL && plan.lm_head.kind == 1u && plan.lm_head.bits > 0u) {
+    const bool t16_lm = qgemm_wants_a9_table16(L_head) &&
+        qgemm_a9_reg_eligible(L_head, H, plan.lm_head.bits, plan.lm_head.group_size, plan.lm_head.w_off);
+    if (t16_lm) {
+      encode_table16_x(stream, x_in, psc.tmp_aux.x_mma, psc.tmp_aux.x_unscale, L_head, H, f16);
+      stream.barrier();
+    }
     encode_lm_head_argmax(
         stream, arena, x_in, BufRef{plan.lm_head.w_buf, plan.lm_head.w_off, 0},
         BufRef{plan.lm_head.s_buf, plan.lm_head.s_off, 0}, BufRef{plan.lm_head.b_buf, plan.lm_head.b_off, 0},
-        L_head, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags);
+        L_head, V, H, plan.lm_head.bits, plan.lm_head.group_size, argmax_shared, lm_flags,
+        t16_lm ? &psc.tmp_aux.x_mma : nullptr, t16_lm ? &psc.tmp_aux.x_unscale : nullptr);
     return;
   }
   const BufRef lg_dst = (logits_out_buf != 0ULL)
@@ -206,12 +213,14 @@ PrefillDims validate_and_scan_prefill(
   };
   chk(plan.embed_tokens); chk(plan.lm_head); chk(plan.final_hc.up_proj);
   PrefillDims d{plan.hc_count * plan.hidden_size, 16u, 32u, 12352u, 9856u, 16u, 256u, 4u, 512u, 512u, 512u, 8u, 256u};
+  d.max_k = std::max(d.max_k, plan.final_hc.up_proj.in_features);
   for (const auto& p : plan.final_hc.down_proj) { chk(p); d.max_k = std::max(d.max_k, p.in_features); }
   for (std::uint32_t li = 0u; li < n_layers; ++li) {
     const auto& ly = plan.layers[li]; const auto& lc = caches[li];
     for (const auto& p : ly.attn_hc.down_proj) { chk(p); d.max_k = std::max(d.max_k, p.in_features); }
     for (const auto& p : ly.mlp_hc.down_proj)  { chk(p); d.max_k = std::max(d.max_k, p.in_features); }
     chk(ly.attn_hc.up_proj); chk(ly.mlp_hc.up_proj);
+    d.max_k = std::max({d.max_k, ly.attn_hc.up_proj.in_features, ly.mlp_hc.up_proj.in_features});
     if (ly.ple.present) {
       if (ly.ple.state_len > 16u ||
           (ly.ple.kernel_size > 0u && static_cast<std::uint64_t>(ly.ple.kernel_size - 1u) * ly.ple.dilation != ly.ple.state_len)) {
@@ -417,10 +426,14 @@ void encode_q4_linear_prefill(
   }
   const bool need_pre = qgemm_needs_prescale(
       stream.using_metal4(), m, n, k, lin.bits, lin.group_size, 0u, flags, lin.w_off);
-  const bool use_t16 = reuse_prescaled && !need_pre && lin.bits > 0u &&
+  const bool use_t16 = !need_pre && lin.bits > 0u &&
+      qgemm_wants_a9_table16(m) &&
       qgemm_a9_reg_eligible(m, k, lin.bits, lin.group_size, lin.w_off);
   if (need_pre && !reuse_prescaled) {
     encode_prescale_x(stream, x, tmp.x_mma, tmp.x_unscale, m, k, x_is_f16);
+    stream.barrier();
+  } else if (use_t16 && !reuse_prescaled) {
+    encode_table16_x(stream, x, tmp.x_mma, tmp.x_unscale, m, k, x_is_f16);
     stream.barrier();
   }
   const BufRef* px = (need_pre || use_t16) ? &tmp.x_mma : nullptr;
@@ -443,7 +456,8 @@ void encode_q4_linear_parts_prefill(
     return;
   }
   std::uint32_t total_n = 0u;
-  bool any_a8 = false, any_pre = false;
+  bool any_a8 = false, any_pre = false, any_a9_t16 = false;
+  const bool wants_t16 = qgemm_wants_a9_table16(m);
   for (const auto& p : parts) {
     total_n += p.out_features;
     if (stream.using_metal4() && p.bits > 0u &&
@@ -453,11 +467,14 @@ void encode_q4_linear_parts_prefill(
       const std::uint32_t pf = (x_is_f16 ? 1u : 0u) | (p.is_f16 ? 2u : 0u) | (y_is_f16 ? 4u : 0u);
       if (qgemm_needs_prescale(stream.using_metal4(), m, p.out_features, p.in_features, p.bits, p.group_size, 0u, pf, p.w_off)) {
         any_pre = true;
+      } else if (wants_t16 && p.bits > 0u &&
+                 qgemm_a9_reg_eligible(m, p.in_features, p.bits, p.group_size, p.w_off)) {
+        any_a9_t16 = true;
       }
     }
   }
   const bool reuse_a8 = any_a8 && !any_pre;
-  const bool do_a9_t16 = !any_pre && !any_a8 && qgemm_wants_a9_table16(m) && (parts[0].in_features % 64u) == 0u;
+  const bool do_a9_t16 = !any_pre && !any_a8 && any_a9_t16 && (parts[0].in_features % 64u) == 0u;
   if (reuse_a8) {
     encode_quantize_x_i8_blk64(stream, x, tmp.a8_x, tmp.a8_sc, tmp.a8_sum, m, parts[0].in_features, x_is_f16);
     stream.barrier();

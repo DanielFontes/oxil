@@ -62,13 +62,17 @@ impl Qwen4MoeModel {
         }
         if tokens.len() > 1
             && probe_layers == 0
+            && self.direct_prefill_active(backend)
             && let Some((h, t)) = self.try_forward_prefill_direct(
                 backend,
                 tokens,
                 cache,
                 tap_layers,
                 tap_mode,
-                crate::qwen4::direct_prefill::DirectPrefillHints::default(),
+                crate::qwen4::direct_prefill::DirectPrefillHints::for_serving(
+                    tap_layers.is_empty(),
+                    true,
+                ),
             )?
         {
             return Ok((h, Vec::new(), t));

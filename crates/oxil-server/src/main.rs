@@ -76,7 +76,7 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     allow_local_media: bool,
 
-    /// Live KV cache quantization mode (`tq4` recommended for 500K-1M context, or `bf16`).
+    /// Live KV cache quantization mode (`tq4`: 3.8x smaller KV for 500K-1M context; `bf16`: strict byte-identical greedy spec-vs-AR parity).
     #[arg(long, value_enum, default_value_t = KvQuantArg::Tq4)]
     kv_quant: KvQuantArg,
 
@@ -116,8 +116,8 @@ struct Cli {
     #[arg(long)]
     dflash_dir: Option<PathBuf>,
 
-    /// Disable `DFlash2` companion draft auto-discovery and loading.
-    #[arg(long, default_value_t = false, conflicts_with = "dflash_dir")]
+    /// Disable `DFlash2` companion draft auto-discovery and loading (overrides `--dflash-dir`).
+    #[arg(long, default_value_t = false)]
     no_dflash: bool,
 
     /// Keep `DFlash2` draft projections in BF16 instead of on-the-fly affine Q8 quantization.
@@ -331,6 +331,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             &model_root,
             Some(ucfg.hidden_size),
             Some(ucfg.vocab_size),
+            Some(16),
             home.as_deref(),
         );
         // Guard auto-discovered companion DFlash2 against pushing tight Macs (e.g. 24 GB)
@@ -426,6 +427,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             &ckpt,
             exp_hidden,
             exp_vocab,
+            Some(8),
             home.as_deref(),
         );
         let dflash_dir = dflash_resolved.as_ref().map(|(p, _)| p.clone());
@@ -635,18 +637,80 @@ mod tests {
         );
         assert!(std::fs::write(fake_named.join("model.safetensors"), b"stub").is_ok());
 
-        let found = resolve_dflash_dir(None, false, &model_dir, Some(2048), Some(248_320), None);
+        let block16_df = models_root.join("Glimmer").join("Muse-Glimmer-Dflash2");
+        assert!(std::fs::create_dir_all(&block16_df).is_ok());
+        assert!(
+            std::fs::write(
+                block16_df.join("config.json"),
+                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":16}}"#
+            )
+            .is_ok()
+        );
+        assert!(std::fs::write(block16_df.join("model.safetensors"), b"stub").is_ok());
+
+        let found = resolve_dflash_dir(
+            None,
+            false,
+            &model_dir,
+            Some(2048),
+            Some(248_320),
+            Some(8),
+            None,
+        );
         assert!(found.as_ref().is_some_and(|(_, auto)| *auto));
         let found_canon = found.map(|(p, _)| std::fs::canonicalize(&p).unwrap_or(p));
         let df_canon = std::fs::canonicalize(&df_dir).unwrap_or(df_dir.clone());
         assert_eq!(found_canon, Some(df_canon));
 
+        // Issue #64: Qwen4 (`max_block_size = Some(8)`) must skip `block_size: 16` drafters,
+        // while Universal (`max_block_size = Some(16)`) accepts them.
         assert_eq!(
-            resolve_dflash_dir(None, false, &model_dir, Some(9999), Some(248_320), None),
+            resolve_dflash_dir(
+                None,
+                false,
+                &block16_df.join("sibling"),
+                Some(2048),
+                Some(248_320),
+                Some(8),
+                None,
+            ),
+            None
+        );
+        assert!(
+            resolve_dflash_dir(
+                None,
+                false,
+                &block16_df.join("sibling"),
+                Some(2048),
+                Some(248_320),
+                Some(16),
+                None,
+            )
+            .is_some()
+        );
+
+        assert_eq!(
+            resolve_dflash_dir(
+                None,
+                false,
+                &model_dir,
+                Some(9999),
+                Some(248_320),
+                Some(8),
+                None
+            ),
             None
         );
         assert_eq!(
-            resolve_dflash_dir(None, true, &model_dir, Some(2048), Some(248_320), None),
+            resolve_dflash_dir(
+                None,
+                true,
+                &model_dir,
+                Some(2048),
+                Some(248_320),
+                Some(8),
+                None
+            ),
             None
         );
         assert!(is_broad_or_system_dir(Path::new("/"), None));

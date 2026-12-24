@@ -684,6 +684,7 @@ mod tests {
             mapped_weight_bytes: 0,
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
+            diag: None,
         };
         assert_eq!(
             collect_bench_warnings(&optimal, 64, true),
@@ -757,6 +758,7 @@ mod tests {
             mapped_weight_bytes: 0,
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
+            diag: None,
         };
         assert_eq!(
             collect_bench_warnings(&m5_ok, 64, false),
