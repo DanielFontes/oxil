@@ -456,6 +456,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     non_eos_tokens,
                     tools_count,
                     &tool_names,
+                    effort,
                     temp,
                     finish_lbl,
                 );

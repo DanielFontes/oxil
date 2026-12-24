@@ -127,14 +127,18 @@ void encode_q4_linear(
   const BufRef w{lin.w_buf, lin.w_off, 0};
   const bool need_pre = qgemm_needs_prescale(
       stream.using_metal4(), m, n, k, lin.bits, lin.group_size, 0u, flags, lin.w_off);
-  const bool use_t16_reuse = reuse_prescaled && !need_pre && lin.bits > 0u &&
+  const bool use_t16 = !need_pre && lin.bits > 0u &&
+      qgemm_wants_a9_table16(m) &&
       qgemm_a9_reg_eligible(m, k, lin.bits, lin.group_size, lin.w_off);
   if (need_pre && !reuse_prescaled) {
     encode_prescale_x(stream, x, sc.x_mma, sc.x_unscale, m, k, x_is_f16);
     stream.barrier();
+  } else if (use_t16 && !reuse_prescaled) {
+    encode_table16_x(stream, x, sc.x_mma, sc.x_unscale, m, k, x_is_f16);
+    stream.barrier();
   }
-  const BufRef* px = (need_pre || use_t16_reuse) ? &sc.x_mma : nullptr;
-  const BufRef* pu = (need_pre || use_t16_reuse) ? &sc.x_unscale : nullptr;
+  const BufRef* px = (need_pre || use_t16) ? &sc.x_mma : nullptr;
+  const BufRef* pu = (need_pre || use_t16) ? &sc.x_unscale : nullptr;
   if (lin.bits == 0u) {
     encode_dense_bf16_auto(stream, arena, x, w, y, m, n, k, px, pu, flags, y_stride, y_col_off);
   } else {
@@ -163,6 +167,8 @@ void encode_q4_linear_parts(
   }
   bool any_pre = false;
   bool any_fitq = false;
+  bool any_a9_t16 = false;
+  const bool wants_t16 = qgemm_wants_a9_table16(m);
   std::uint32_t total_n = 0u;
   for (const auto& p : parts) {
     if (p.kind >= 2u) {
@@ -172,12 +178,15 @@ void encode_q4_linear_parts(
       if (qgemm_needs_prescale(
               stream.using_metal4(), m, p.out_features, p.in_features, p.bits, p.group_size, 0u, pf, p.w_off)) {
         any_pre = true;
+      } else if (wants_t16 && p.bits > 0u &&
+                 qgemm_a9_reg_eligible(m, p.in_features, p.bits, p.group_size, p.w_off)) {
+        any_a9_t16 = true;
       }
     }
     total_n += p.out_features;
   }
-  const bool do_a9_t16 = !any_pre && !any_fitq && parts.size() > 1u &&
-      qgemm_wants_a9_table16(m) && (parts[0].in_features % 64u) == 0u;
+  const bool do_a9_t16 = !any_pre && any_a9_t16 && parts.size() > 1u &&
+      (parts[0].in_features % 64u) == 0u;
   if (any_pre) {
     encode_prescale_x(stream, x, sc.x_mma, sc.x_unscale, m, parts[0].in_features, x_is_f16);
     stream.barrier();
@@ -200,7 +209,7 @@ void encode_q4_linear_parts(
       const auto& p = parts[idx];
       const std::uint64_t pb = static_cast<std::uint64_t>(p.out_features) * 2ULL;
       const BufRef dst{y.mtl_buf, y.offset + col_bytes, pb};
-      encode_q4_linear(stream, arena, p, x, dst, 1u, sc, x_is_f16, y_is_f16, any_pre);
+      encode_q4_linear(stream, arena, p, x, dst, 1u, sc, x_is_f16, y_is_f16, any_pre || do_a9_t16);
       if (p.kind >= 2u && idx + 1u < parts.size()) stream.barrier();
       col_bytes += pb;
     }
@@ -212,7 +221,7 @@ void encode_q4_linear_parts(
     const std::uint64_t pb = static_cast<std::uint64_t>(m) * p.out_features * 2ULL;
     const std::uint64_t aligned = (pb + 255ULL) & ~255ULL;
     const BufRef dst{sc.concat_tmp.mtl_buf, sc.concat_tmp.offset + tmp_off, pb};
-    encode_q4_linear(stream, arena, p, x, dst, m, sc, x_is_f16, y_is_f16, any_pre);
+    encode_q4_linear(stream, arena, p, x, dst, m, sc, x_is_f16, y_is_f16, any_pre || do_a9_t16);
     if (p.kind >= 2u && idx + 1u < parts.size()) stream.barrier();
     tmp_off += aligned;
   }
@@ -510,15 +519,29 @@ void encode_q4_moe_block(
   const bool sh_gu_need_pre = overlap_sep_sh && qgemm_needs_prescale(
       stream.using_metal4(), L, m.sh_gate_up.out_features, m.sh_gate_up.in_features,
       m.sh_gate_up.bits, m.sh_gate_up.group_size, 0u, sh_gu_flags, m.sh_gate_up.w_off);
-  const bool sh_dn_need_pre = overlap_sep_sh && qgemm_needs_prescale(
+  const bool sh_dn_need_pre = overlap_sep_sh && (qgemm_needs_prescale(
       stream.using_metal4(), L, m.sh_down.out_features, m.sh_down.in_features,
-      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_flags, m.sh_down.w_off);
+      m.sh_down.bits, m.sh_down.group_size, 0u, sh_dn_flags, m.sh_down.w_off) ||
+      (m.sh_down.bits > 0u && qgemm_wants_a9_table16(L) &&
+       qgemm_a9_reg_eligible(L, m.sh_down.in_features, m.sh_down.bits, m.sh_down.group_size, m.sh_down.w_off)));
   const bool gu_need_pre = (L >= 3u) && !bf16_hw;
   const bool prescale_moe = gu_need_pre || r_need_pre || sg_need_pre || sh_gu_need_pre;
+  const auto lin_wants_t16 = [&](const DFlashLinearDesc& lin) noexcept {
+    return lin.kind == 1u && lin.bits > 0u &&
+        qgemm_a9_reg_eligible(L, lin.in_features, lin.bits, lin.group_size, lin.w_off);
+  };
+  const bool t16_moe = !prescale_moe && qgemm_wants_a9_table16(L) && (H % 64u) == 0u &&
+      ((r_non_fitq && lin_wants_t16(m.router)) ||
+       (!m.has_packed_sg && sg_non_fitq && lin_wants_t16(m.sh_gate)) ||
+       (overlap_sep_sh && lin_wants_t16(m.sh_gate_up)));
   if (prescale_moe) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();
+  } else if (t16_moe) {
+    encode_table16_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
+    stream.barrier();
   }
+  const bool reuse_moe_x = prescale_moe || t16_moe;
   const auto nax_bits_ok = [](std::uint32_t b) noexcept {
     return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
   };
@@ -533,13 +556,13 @@ void encode_q4_moe_block(
   if (split_packed_sg) {
     DFlashLinearDesc router_only = m.router;
     router_only.out_features = m.num_experts;
-    encode_q4_linear(stream, arena, router_only, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_moe);
+    encode_q4_linear(stream, arena, router_only, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, reuse_moe_x);
   } else {
-    encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, prescale_moe && r_non_fitq);
+    encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc, f16, f16, reuse_moe_x && r_non_fitq);
   }
   if (!m.has_packed_sg) {
     if (!r_non_fitq) stream.barrier();
-    encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc, f16, f16, prescale_moe && sg_non_fitq);
+    encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc, f16, f16, reuse_moe_x && sg_non_fitq);
   }
   stream.barrier();
 
@@ -610,10 +633,10 @@ void encode_q4_moe_block(
       sh_row.s_off += static_cast<std::uint64_t>(m.num_experts) * sb_row_b;
       sh_row.b_off += static_cast<std::uint64_t>(m.num_experts) * sb_row_b;
     }
-    encode_q4_linear(stream, arena, sh_row, sc.mixed_in, sc.moe_sh_out, L, sc, f16, f16, prescale_moe);
+    encode_q4_linear(stream, arena, sh_row, sc.mixed_in, sc.moe_sh_out, L, sc, f16, f16, reuse_moe_x);
   }
   if (overlap_sep_sh) {
-    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, prescale_moe);
+    encode_q4_linear(stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc, f16, f16, reuse_moe_x);
   }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeRoute);
@@ -767,7 +790,7 @@ void encode_q4_moe_block(
     if (!overlap_sep_sh) {
       encode_q4_linear(
           stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc,
-          f16, f16, prescale_moe && (m.sh_gate_up.kind <= 1u));
+          f16, f16, reuse_moe_x && (m.sh_gate_up.kind <= 1u));
       stream.barrier();
       stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
       stream.set_buffer(sc.fitq_moe_sh_gu, 0);

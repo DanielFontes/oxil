@@ -5,6 +5,7 @@
 #import "oxil_context.hpp"
 #import "oxil_encoder.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #import "shaders/dflash_1cb.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 #include "oxil-metal/src/ffi_sampling.rs.h"
@@ -113,12 +114,18 @@ void encode_df_lin(
   const std::uint32_t df = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u);
   const bool need_pre = qgemm_needs_prescale(
       stream.using_metal4(), m, n, k, lin.bits, lin.group_size, 0u, df, lin.w_off);
+  const bool use_t16 = !need_pre && lin.bits > 0u &&
+      qgemm_wants_a9_table16(m) &&
+      qgemm_a9_reg_eligible(m, k, lin.bits, lin.group_size, lin.w_off);
   if (need_pre && !already_prescaled) {
     encode_prescale_x(stream, x, x_mma, x_unscale, m, k, x_is_f16);
     stream.barrier();
+  } else if (use_t16 && !already_prescaled) {
+    encode_table16_x(stream, x, x_mma, x_unscale, m, k, x_is_f16);
+    stream.barrier();
   }
-  const BufRef* px = need_pre ? &x_mma : nullptr;
-  const BufRef* pu = need_pre ? &x_unscale : nullptr;
+  const BufRef* px = (need_pre || use_t16) ? &x_mma : nullptr;
+  const BufRef* pu = (need_pre || use_t16) ? &x_unscale : nullptr;
   const BufRef w{lin.w_buf, lin.w_off, 0};
   if (lin.bits == 0u) {
     encode_dense_bf16_auto(stream, arena, x, w, y, m, n, k, px, pu, df);
@@ -344,8 +351,17 @@ DFlashBatchStepOut oxil_metal_dflash_batch_step(
     const std::uint64_t logits_bytes = static_cast<std::uint64_t>(std::max(S_tot, 1u)) * V_sub * 2ULL;
     const std::uint64_t fitq_xrot_b = has_fitq ? (static_cast<std::uint64_t>(max_m) * max_k_df * 2ULL) : 0ULL;
     const std::uint64_t fitq_part_b = has_fitq ? std::max<std::uint64_t>(256ULL, static_cast<std::uint64_t>(max_m) * fitq_part_elems * 4ULL) : 0ULL;
+    const std::uint64_t x_mma_b = std::max(
+        static_cast<std::uint64_t>(m_pad) * max_k_df * 2ULL,
+        oxil_table16_bytes(std::min(max_m, 32u), static_cast<std::uint32_t>(max_k_df)));
+    const std::uint64_t x_un_b = std::max(
+        static_cast<std::uint64_t>(m_pad) * 4ULL + 128ULL,
+        oxil_sums32_bytes(std::min(max_m, 32u), static_cast<std::uint32_t>(max_k_df)));
+    const std::uint64_t ctx_kv_stride = align256(static_cast<std::uint64_t>(std::max(M_ctx, 1u)) * 2u * NKV * 128ULL * 2ULL);
     const std::uint64_t priv_need = logits_bytes + po_tot + 2ULL * pml_tot + fitq_xrot_b + fitq_part_b +
-        static_cast<std::uint64_t>(m_pad) * max_k_df * 2ULL +
+        x_mma_b + x_un_b +
+        static_cast<std::uint64_t>(n_layers) * ctx_kv_stride +
+        static_cast<std::uint64_t>(std::max(S_tot, 1u)) * (H * 2ULL + R * 2ULL + 2ULL * 64ULL * 16ULL * 4ULL) +
         static_cast<std::uint64_t>(max_m) * (8ULL * H + 3ULL * I + 4ULL * (NQ + 2u * NKV) * 128ULL) * 2ULL +
         8ULL * 1024ULL * 1024ULL;
     const std::uint64_t ids_b = static_cast<std::uint64_t>(std::max(S_tot, 1u)) * 16ULL * 4ULL;
@@ -385,11 +401,10 @@ DFlashBatchStepOut oxil_metal_dflash_batch_step(
     const BufRef h_proj = arena.alloc_scratch(static_cast<std::uint64_t>(std::max(S_tot, 1u)) * R * 2ULL);
     const BufRef tile_vals = arena.alloc_scratch(static_cast<std::uint64_t>(std::max(S_tot, 1u)) * 64ULL * 16ULL * 4ULL);
     const BufRef tile_ids = arena.alloc_scratch(static_cast<std::uint64_t>(std::max(S_tot, 1u)) * 64ULL * 16ULL * 4ULL);
-    const BufRef x_mma_big = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * max_k_df * 2ULL);
-    const BufRef x_unscale = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL + 128ULL);
+    const BufRef x_mma_big = arena.alloc_scratch(x_mma_b);
+    const BufRef x_unscale = arena.alloc_scratch(x_un_b);
     const BufRef fitq_x_rot = has_fitq ? arena.alloc_scratch(fitq_xrot_b) : x_mma_big;
     const BufRef fitq_partial = has_fitq ? arena.alloc_scratch(fitq_part_b) : x_unscale;
-    const std::uint64_t ctx_kv_stride = align256(static_cast<std::uint64_t>(std::max(M_ctx, 1u)) * 2u * NKV * 128ULL * 2ULL);
     const BufRef ctx_kv_all = arena.alloc_scratch(static_cast<std::uint64_t>(n_layers) * ctx_kv_stride);
 
     OxilCommandStream& stream = rt.ensure_stream(prefer_metal4);
@@ -434,10 +449,25 @@ DFlashBatchStepOut oxil_metal_dflash_batch_step(
       encode_df_rmsnorm(stream, hidden_b, BufRef{plan.hidden_norm_buf, plan.hidden_norm_off, 0},
                         x_norm, M_ctx, H, plan.rms_norm_eps, nf16, x_mma_big, x_unscale, pre_ctx);
       stream.barrier();
+      bool t16_ctx = false;
+      if (!pre_ctx && qgemm_wants_a9_table16(M_ctx) && (H % 64u) == 0u) {
+        for (const auto& ly : plan.layers) {
+          if (ly.kv_proj.kind == 1u && ly.kv_proj.bits > 0u &&
+              qgemm_a9_reg_eligible(M_ctx, ly.kv_proj.in_features, ly.kv_proj.bits,
+                                    ly.kv_proj.group_size, ly.kv_proj.w_off)) {
+            t16_ctx = true;
+            break;
+          }
+        }
+      }
+      if (t16_ctx) {
+        encode_table16_x(stream, x_norm, x_mma_big, x_unscale, M_ctx, H, false);
+        stream.barrier();
+      }
       for (std::uint32_t li = 0u; li < n_layers; ++li) {
         const BufRef layer_kv = slice_ref(ctx_kv_all, li * ctx_kv_stride, ctx_kv_stride);
         encode_df_lin(stream, arena, plan.layers[li].kv_proj, x_norm, layer_kv, M_ctx, x_mma_big, x_unscale,
-                      fitq_x_rot, fitq_partial, 0u, 0u, 0u, false, pre_ctx);
+                      fitq_x_rot, fitq_partial, 0u, 0u, 0u, false, pre_ctx || t16_ctx);
         if (plan.layers[li].kv_proj.kind >= 2u && li + 1u < n_layers) stream.barrier();
       }
       stream.barrier();
@@ -671,15 +701,25 @@ DFlashBatchStepOut oxil_metal_dflash_batch_step(
 
     const bool pre_prop = !bf16_hw && (S_tot >= 3u) &&
         (plan.sel_hidden_proj.kind <= 1u || plan.lm_head.kind <= 1u);
+    const bool t16_prop = !pre_prop && qgemm_wants_a9_table16(S_tot) && (H % 64u) == 0u &&
+        ((plan.sel_hidden_proj.kind == 1u && plan.sel_hidden_proj.bits > 0u &&
+          qgemm_a9_reg_eligible(S_tot, plan.sel_hidden_proj.in_features, plan.sel_hidden_proj.bits,
+                                plan.sel_hidden_proj.group_size, plan.sel_hidden_proj.w_off)) ||
+         (plan.lm_head.kind == 1u && plan.lm_head.bits > 0u &&
+          qgemm_a9_reg_eligible(S_tot, plan.lm_head.in_features, plan.lm_head.bits,
+                                plan.lm_head.group_size, plan.lm_head.w_off)));
     if (pre_prop) {
       encode_prescale_x(stream, proposal_hs, x_mma_big, x_unscale, S_tot, H, false);
       stream.barrier();
+    } else if (t16_prop) {
+      encode_table16_x(stream, proposal_hs, x_mma_big, x_unscale, S_tot, H, false);
+      stream.barrier();
     }
     encode_df_lin(stream, arena, plan.sel_hidden_proj, proposal_hs, h_proj, S_tot, x_mma_big, x_unscale,
-                  fitq_x_rot, fitq_partial, 0u, 0u, 0u, false, pre_prop);
+                  fitq_x_rot, fitq_partial, 0u, 0u, 0u, false, pre_prop || t16_prop);
     if (plan.sel_hidden_proj.kind >= 2u) stream.barrier();
     encode_df_lin(stream, arena, plan.lm_head, proposal_hs, logits, S_tot, x_mma_big, x_unscale,
-                  fitq_x_rot, fitq_partial, V_sub, eff_prefix, eff_tail, false, pre_prop);
+                  fitq_x_rot, fitq_partial, V_sub, eff_prefix, eff_tail, false, pre_prop || t16_prop);
     stream.barrier();
 
     SelectParams sp_all{S_tot, V_sub, R, 0u, eff_prefix, eff_tail, plan.output_multiplier, plan.softcap, nf16 ? 1u : 0u, 0u};

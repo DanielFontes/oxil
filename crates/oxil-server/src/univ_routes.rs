@@ -157,13 +157,28 @@ pub async fn serve_universal(
     Ok(())
 }
 
+const fn effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+    }
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn log_univ_telemetry(endpoint: &str, arch: &str, out: &UniversalGenOutcome) {
+fn log_univ_telemetry(
+    endpoint: &str,
+    arch: &str,
+    effort: ReasoningEffort,
+    out: &UniversalGenOutcome,
+) {
     let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
     let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
     info!(
         endpoint,
         arch,
+        effort = effort_label(effort),
         prompt = out.prompt_tokens,
         cached = out.cached_tokens,
         comp = out.completion_tokens,
@@ -451,7 +466,7 @@ async fn univ_chat_completions(
                         }
                     }
                     UnivBatchEvent::Done(out) => {
-                        log_univ_telemetry("openai_sse", &arch_clone, &out);
+                        log_univ_telemetry("openai_sse", &arch_clone, effort, &out);
                         if !out.parsed.tool_calls.is_empty() {
                             let deltas: Vec<OpenAiToolCallDelta> = out
                                 .parsed
@@ -550,7 +565,7 @@ async fn univ_chat_completions(
             "Universal worker closed before completion".into(),
         ))
     })?;
-    log_univ_telemetry("openai_json", &state.architecture, &out);
+    log_univ_telemetry("openai_json", &state.architecture, effort, &out);
 
     let tool_calls: Vec<OpenAiToolCallOut> = out
         .parsed
@@ -706,7 +721,7 @@ async fn univ_anthropic_messages(
                     }
                 }
                 UnivBatchEvent::Done(out) => {
-                    log_univ_telemetry("anthropic", &arch_clone, &out);
+                    log_univ_telemetry("anthropic", &arch_clone, effort, &out);
                     for tc in out.parsed.tool_calls {
                         let _ = ev_tx.send(GenerationEvent::ToolCall(tc));
                     }

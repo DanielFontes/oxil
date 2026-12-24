@@ -716,16 +716,17 @@ impl Mistral5SessionManager {
         })
     }
 
-    /// Entry point for the batch prefill path, which does not know the request's parked or
-    /// length class: only the `always` policy writes from here.
+    /// Entry point for the batch prefill path: only writes when `OXIL_SSD_POLICY=always` AND the
+    /// full prompt meets the configured `OXIL_SSD_MIN_TOKENS` threshold.
     pub(crate) fn maybe_record_chunk_to_ssd(
         &self,
         slot_id: u32,
         chunk: &M5PromptChunk,
+        prompt_tokens: usize,
         hypic_bytes: Vec<u8>,
         anchor32_hash: u64,
     ) -> Option<(Vec<u8>, bool)> {
-        (SsdWriteConfig::from_env().policy == SsdWritePolicy::Always)
+        batch_prefill_admits_ssd(SsdWriteConfig::from_env(), prompt_tokens)
             .then(|| self.record_chunk_to_ssd(slot_id, chunk, hypic_bytes, anchor32_hash))
             .flatten()
     }
@@ -795,5 +796,41 @@ impl Mistral5SessionManager {
         };
         let queued = ssd.put_async(rec).unwrap_or(false);
         Some((gdp_bytes, queued))
+    }
+}
+
+pub(crate) fn batch_prefill_admits_ssd(cfg: SsdWriteConfig, prompt_tokens: usize) -> bool {
+    matches!(cfg.policy, SsdWritePolicy::Always) && cfg.admits_prompt(prompt_tokens)
+}
+
+#[cfg(test)]
+mod batch_ssd_tests {
+    use super::batch_prefill_admits_ssd;
+    use oxil_kv::{SsdWriteConfig, SsdWritePolicy};
+
+    #[test]
+    fn batch_prefill_respects_min_prompt_tokens_under_always_policy() {
+        let always = SsdWriteConfig {
+            policy: SsdWritePolicy::Always,
+            min_prompt_tokens: 16_384,
+            min_chunk_tokens: 512,
+        };
+        assert!(!batch_prefill_admits_ssd(always, 0));
+        assert!(!batch_prefill_admits_ssd(always, 4_096));
+        assert!(!batch_prefill_admits_ssd(always, 16_383));
+        assert!(batch_prefill_admits_ssd(always, 16_384));
+        assert!(batch_prefill_admits_ssd(always, 32_768));
+
+        let eviction = SsdWriteConfig {
+            policy: SsdWritePolicy::Eviction,
+            ..always
+        };
+        assert!(!batch_prefill_admits_ssd(eviction, 32_768));
+
+        let off = SsdWriteConfig {
+            policy: SsdWritePolicy::Off,
+            ..always
+        };
+        assert!(!batch_prefill_admits_ssd(off, 32_768));
     }
 }

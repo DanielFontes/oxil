@@ -604,7 +604,7 @@ impl Mistral5SessionManager {
                 }
                 if ch.end() == pos
                     && let Some((_, queued)) =
-                        self.maybe_record_chunk_to_ssd(slot_id, ch, Vec::new(), 0)
+                        self.maybe_record_chunk_to_ssd(slot_id, ch, total, Vec::new(), 0)
                     && queued
                 {
                     recorded += 1;

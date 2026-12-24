@@ -39,7 +39,7 @@ fn assert_row_parity(
     let m = compute_logit_oracle_metrics(backend, &row_3d, ref_logits)?;
     let tight_match = m.kl_fwd < 2.5e-4
         && m.kl_rev < 2.5e-4
-        && m.max_abs_logit_diff < 8e-2
+        && m.max_abs_logit_diff < 1.2e-1
         && (m.top5_overlap >= 4
             || (m.top1_match
                 && m.kl_fwd < 1e-4

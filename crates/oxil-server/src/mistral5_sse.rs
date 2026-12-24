@@ -151,6 +151,7 @@ pub(crate) fn build_m5_openai_sse(
     max_tokens: usize,
     tools: Vec<serde_json::Value>,
     stop_sequences: Vec<String>,
+    effort: oxil_models::ReasoningEffort,
     temp: f32,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -368,6 +369,7 @@ pub(crate) fn build_m5_openai_sse(
             non_eos_tokens,
             tools.len(),
             &tool_names_out,
+            effort,
             temp,
             finish,
         );

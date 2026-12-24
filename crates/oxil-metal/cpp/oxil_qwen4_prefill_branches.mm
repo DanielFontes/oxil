@@ -1,6 +1,7 @@
 #import "oxil_qwen4_prefill.hpp"
 #import "oxil_attn_nax.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_qgemm_a9_reg.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 #include "oxil-metal/src/ffi_qwen4_prefill.rs.h"
 
@@ -399,15 +400,27 @@ void encode_q4_moe_prefill(
   const bool nax_hw = stream.using_metal4() && oxil_q4_prefill_nax_moe_ok();
 
   const bool pre_x = !bf16_hw;
+  const auto lin_wants_t16 = [&](const DFlashLinearDesc& lin) noexcept {
+    return lin.kind == 1u && lin.bits > 0u &&
+        qgemm_a9_reg_eligible(M, lin.in_features, lin.bits, lin.group_size, lin.w_off);
+  };
+  const bool t16_x = !pre_x && qgemm_wants_a9_table16(M) && (H % 64u) == 0u &&
+      (lin_wants_t16(m.router) ||
+       (!m.has_packed_sg && lin_wants_t16(m.sh_gate)) ||
+       lin_wants_t16(m.sh_gate_up));
   if (pre_x) {
     encode_prescale_x(stream, psc.mixed_in, psc.tmp_aux.x_mma, psc.tmp_aux.x_unscale, M, H, f16);
     stream.barrier();
+  } else if (t16_x) {
+    encode_table16_x(stream, psc.mixed_in, psc.tmp_aux.x_mma, psc.tmp_aux.x_unscale, M, H, f16);
+    stream.barrier();
   }
-  encode_q4_linear_prefill(stream, arena, m.router, psc.mixed_in, psc.moe_rlogits, M, psc.tmp_aux, f16, f16, pre_x);
+  const bool reuse_x = pre_x || t16_x;
+  encode_q4_linear_prefill(stream, arena, m.router, psc.mixed_in, psc.moe_rlogits, M, psc.tmp_aux, f16, f16, reuse_x);
   if (!m.has_packed_sg) {
-    encode_q4_linear_prefill(stream, arena, m.sh_gate, psc.mixed_in, psc.moe_sh_in, M, psc.tmp_aux, f16, f16, pre_x);
+    encode_q4_linear_prefill(stream, arena, m.sh_gate, psc.mixed_in, psc.moe_sh_in, M, psc.tmp_aux, f16, f16, reuse_x);
   }
-  encode_q4_linear_prefill(stream, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, pre_x);
+  encode_q4_linear_prefill(stream, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, reuse_x);
   stream.barrier();
 
   const std::uint32_t br = m.rt_gate_up.bits, gr = m.rt_gate_up.group_size;

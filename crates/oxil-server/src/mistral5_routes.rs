@@ -60,6 +60,15 @@ pub struct Mistral5AppState {
     pub telemetry_path: Option<PathBuf>,
 }
 
+const fn m5_effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+    }
+}
+
 impl Mistral5AppState {
     /// Creates a new shared Mistral 5 server state with `HotSessionPool`, continuous batching,
     /// and optional persistent `M5S1` NVMe store.
@@ -100,9 +109,11 @@ impl Mistral5AppState {
         completion_tokens: usize,
         tools_in: usize,
         tools_out: &[String],
+        effort: ReasoningEffort,
         temp: f32,
         finish_reason: &str,
     ) {
+        let effort_lbl = m5_effort_label(effort);
         let mtp_acc = if dec.draft_proposed > 0 {
             dec.draft_accepted as f64 / dec.draft_proposed as f64
         } else {
@@ -135,6 +146,7 @@ impl Mistral5AppState {
             al = format!("{al:.2}"),
             tools_in,
             tools_out = %tools_label,
+            effort = effort_lbl,
             temp = format!("{temp:.2}"),
             finish = finish_reason,
             phys_gb = format!("{phys_gb:.2}"),
@@ -174,6 +186,7 @@ impl Mistral5AppState {
                 "spec_al": al,
                 "tools_in": tools_in,
                 "tool_calls_out": tools_out,
+                "reasoning_effort": effort_lbl,
                 "temp": temp,
                 "gpu_active_gb_after": phys_gb,
                 "live_kv_mb": live_kv_mb,
@@ -612,6 +625,7 @@ async fn m5_chat_handler(
             max_tokens,
             tools,
             stop_sequences,
+            effort,
             temp,
         ));
     }
@@ -744,6 +758,7 @@ async fn m5_chat_handler(
         tids.len(),
         tools.len(),
         &tool_names,
+        effort,
         temp,
         finish_reason,
     );
