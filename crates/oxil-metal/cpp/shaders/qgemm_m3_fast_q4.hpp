@@ -606,7 +606,11 @@ inline void oxil_m64_deq16(
 }
 
 // Apple7/8/9 M>=49: `BM=64, BN=64, BK=32` 4x4 MMA + L2 Tile Swizzle (4-row band locality!).
+#ifdef OXIL_M64_VEC
+kernel void oxil_qgemm_m64_vec(
+#else
 kernel void oxil_qgemm_q4_m64_4x4(
+#endif
     const device OxilMmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],
     const device uint8_t* w [[buffer(2)]],
@@ -620,6 +624,12 @@ kernel void oxil_qgemm_q4_m64_4x4(
   constexpr uint BK = 32u;
   constexpr uint STRIDE = 40u;
   constexpr uint TILE_SZ = 64u * STRIDE;
+  constexpr bool full_tile =
+#ifdef OXIL_M64_VEC
+      true;
+#else
+      false;
+#endif
   const uint grid_m = (p.M + 63u) >> 6u;
   const uint grid_n = (p.N + 63u) >> 6u;
   const uint lin = tgp.y * grid_m + tgp.x;
@@ -645,7 +655,7 @@ kernel void oxil_qgemm_q4_m64_4x4(
   const uint wr = tid >> 1u;
   const uint wc16 = tid & 1u;
   const uint out_r = n_tg + wr;
-  const bool w_ok = (out_r < p.N);
+  const bool w_ok = full_tile || (out_r < p.N);
   const size_t src_r = w_ok ? size_t(oxil_map_row(out_r, p)) : 0u;
   const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
   const size_t n_groups = size_t(p.K / uint(OXIL_GS));
@@ -668,6 +678,16 @@ kernel void oxil_qgemm_q4_m64_4x4(
   }
 
   for (uint k_base = 0u; k_base < p.K; k_base += BK) {
+#ifdef OXIL_M64_VEC
+    // Two aligned 16-byte copies per lane fill the same 64x32 activation tile.
+    const uint col = (tid & 3u) * 8u;
+#pragma unroll
+    for (uint s = 0u; s < 2u; ++s) {
+      const uint r = s * 32u + (tid >> 2u);
+      *reinterpret_cast<threadgroup uint4*>(x_s + r * STRIDE + col) =
+          *reinterpret_cast<const device uint4*>(x_in + size_t(m_tg + r) * p.K + k_base + col);
+    }
+#else
 #pragma unroll
     for (uint s = 0u; s < 4u; ++s) {
       const uint r = s * 16u + xr0;
@@ -688,6 +708,7 @@ kernel void oxil_qgemm_q4_m64_4x4(
               : vec<OxilMmaT, 4>(OxilMmaT(0.0f));
 #endif
     }
+#endif
     if (w_ok) {
       const uint g = (k_base + wc16 * 16u) >> G_SHIFT;
       oxil_m64_deq16(wp, oxil_ld16(sp[g], w_f16), oxil_ld16(bp[g], w_f16), wd);
@@ -724,7 +745,7 @@ kernel void oxil_qgemm_q4_m64_4x4(
   const size_t y_col_off = size_t(p.y_col_off);
   for (uint im = 0u; im < 4u; ++im) {
     const uint m_row_base = m_sg + im * 8u;
-    const bool sg_ok = (m_row_base < p.M);
+    const bool sg_ok = full_tile || (m_row_base < p.M);
     if (sg_ok) {
       simdgroup_store(acc[im][0], out_s + 0u,   8u);
       simdgroup_store(acc[im][1], out_s + 64u,  8u);
@@ -733,7 +754,7 @@ kernel void oxil_qgemm_q4_m64_4x4(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_ok) {
-      const uint m_cnt = min(8u, p.M - m_row_base);
+      const uint m_cnt = full_tile ? 8u : min(8u, p.M - m_row_base);
       for (uint e = lane; e < 64u; e += 32u) {
         const uint r = e >> 3u, c = e & 7u;
         if (r < m_cnt) {

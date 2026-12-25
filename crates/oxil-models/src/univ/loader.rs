@@ -467,6 +467,57 @@ mod tests {
 
     #[test]
     #[ignore = "requires local Glimmer weights and exclusive GPU memory"]
+    fn glimmer_prefill_vector_parity() -> Result<(), Box<dyn std::error::Error>> {
+        // The Metal dispatch switches are latched at process startup. Run each
+        // variant in isolation so only one copy of the model is ever resident.
+        if std::env::var_os("GLIMMER_PREFILL_CHILD").is_none() {
+            let mut reference = None;
+            for enabled in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args(["glimmer_prefill_vector_parity", "--ignored", "--nocapture"])
+                    .env("GLIMMER_PREFILL_CHILD", "1")
+                    .env("OXIL_UNIV_GLIMMER_OPTS", "1")
+                    .env("OXIL_UNIV_PREFILL_VEC", enabled)
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                assert!(result.status.success());
+                let text = String::from_utf8(result.stdout)?;
+                let digest = text
+                    .lines()
+                    .find_map(|s| s.strip_prefix("logits: "))
+                    .ok_or("missing logits")?;
+                assert_eq!(reference.get_or_insert_with(|| digest.to_owned()), digest);
+            }
+            return Ok(());
+        }
+        let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
+        let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);
+        let cfg = UniversalConfig::from_dir(&dir)?;
+        let desc = build_univ_init_desc(&dir, &cfg, Some(&draft), 2)?;
+        let engine = oxil_metal::univ::DirectUnivEngine::create(&desc)?;
+        let ids: Vec<_> = (0..1024).map(|i| 100 + i * 31 % 997).collect();
+        let mut logits = vec![0.0; cfg.vocab_size];
+        let mut hash = blake3::Hasher::new();
+        for n in [128, 512, 1024, 137] {
+            let start = std::time::Instant::now();
+            let token = engine.prefill_chunk(&ids[..n], true, Some(&mut logits))?;
+            eprintln!(
+                "vec={} n={n}: {:?}",
+                std::env::var("OXIL_UNIV_PREFILL_VEC")?,
+                start.elapsed()
+            );
+            hash.update(&token.to_le_bytes());
+            for x in &logits {
+                assert!(x.is_finite());
+                hash.update(&x.to_le_bytes());
+            }
+        }
+        println!("\nlogits: {}", hash.finalize());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Glimmer weights and exclusive GPU memory"]
     fn glimmer_prefix_and_branch_parity() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
         let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);

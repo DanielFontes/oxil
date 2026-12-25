@@ -40,6 +40,8 @@ id<MTLComputePipelineState> get_qgemm_pso(
   if (!pso) {
     std::string src = build_qgemm_m3_source(
         bf16_mma, static_cast<int>(bits), static_cast<int>(gs), is_l16);
+    if (std::strcmp(fn_name, "oxil_qgemm_m64_vec") == 0)
+      src.insert(0, "#define OXIL_M64_VEC 1\n");
     pso = ctx.get_pipeline(key, src.c_str(), fn_name, lang_ver);
   }
   tl_cache.emplace(h, pso);
@@ -53,7 +55,7 @@ void encode_qgemm_impl(
     std::uint32_t prefix_rows, std::uint32_t tail_start, std::uint32_t variant,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
     std::uint32_t dtype_flags, std::uint32_t y_stride, std::uint32_t y_col_off,
-    const QgemmRowSums* row_sums, std::uint32_t direct_tn) {
+    const QgemmRowSums* row_sums, std::uint32_t direct_tn, bool vector_prefill) {
   // `variant` 9 forces the direct kernel, 10 replays the pre-direct routing (benchmarks only).
   const bool legacy = (variant == kQgemmVariantLegacy);
   const bool force_direct = (variant == kQgemmVariantDirect);
@@ -153,6 +155,10 @@ void encode_qgemm_impl(
   if (variant == 0u && (k % 64u) == 0u && (gs == 32u || gs == 64u || gs == 128u || gs == 256u)) {
     if (m >= 49u && (w.offset % m_align) == 0u && (xm.offset % 8u) == 0u) {
       fn = "oxil_qgemm_q4_m64_4x4"; bm = 64u; bn = 64u; use_l16 = false;
+      if (vector_prefill && ctx.caps().apple_family == 7u && !raw_bf16 &&
+          (m % 64u) == 0u && (n % 64u) == 0u && (xm.offset % 16u) == 0u &&
+          gs == 64u && (bits == 4u || bits == 6u || bits == 8u))
+        fn = "oxil_qgemm_m64_vec";
     } else if (m >= 17u && (w.offset % m_align) == 0u && (xm.offset % 8u) == 0u) {
       fn = "oxil_qgemm_q4_m32_2x4"; bm = 32u; bn = 64u; use_l16 = false;
     } else if (bits == 4u && m >= 9u && m <= 16u && (w.offset % 8u) == 0u && (xm.offset % 8u) == 0u && n >= 4096u) {

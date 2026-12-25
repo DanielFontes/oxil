@@ -89,7 +89,7 @@ void encode_qgemm_impl(
     std::uint32_t prefix_rows, std::uint32_t tail_start, std::uint32_t variant,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
     std::uint32_t dtype_flags, std::uint32_t y_stride, std::uint32_t y_col_off,
-    const QgemmRowSums* row_sums, std::uint32_t direct_tn);
+    const QgemmRowSums* row_sums, std::uint32_t direct_tn, bool vector_prefill = false);
 void encode_lm_head_argmax_impl(
     OxilCommandStream& stream, OxilArena& arena,
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b,
