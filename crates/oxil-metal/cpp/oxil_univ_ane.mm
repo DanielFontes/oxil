@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace oxil::metal {
@@ -20,8 +22,8 @@ double elapsed(Clock::time_point t) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
-// Match the Metal 3 activation and affine weight preprocessing. Move the
-// factor of 64 from the weights to the join to leave FP16 output headroom.
+// Match the GPU's scaled FP16 weight FMA before multiplying. The ANE
+// activation is 1/64 of the GPU input, so restore that factor at the join.
 constexpr const char* source = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -37,17 +39,26 @@ kernel void ane_pack(device const half* x, device const uchar* w,
   if ((bit & 7) + p.z > 8) q |= uint(w[byte + 1]) << 8;
   q = (q >> (bit & 7)) & ((1u << p.z) - 1u);
   ushort s = scales[j >> 6], b = biases[j >> 6];
-  half scale = p.w ? as_type<half>(s) : half(as_type<float>(uint(s) << 16));
-  half bias = p.w ? as_type<half>(b) : half(as_type<float>(uint(b) << 16));
+  half scale = half((p.w ? float(as_type<half>(s)) : as_type<float>(uint(s) << 16)) * 64.0f);
+  half bias = half((p.w ? float(as_type<half>(b)) : as_type<float>(uint(b) << 16)) * 64.0f);
   aw[i] = fma(half(q), scale, bias);
 }
 kernel void ane_join(device const half* y, device const float* unscale,
-                     device ushort* up, constant uint2& p,
-                     uint i [[thread_position_in_grid]]) {
+                     device ushort* up, constant uint4& p,
+                     device const ushort* ref, device atomic_uint* counts,
+                     uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   uint row = i / p.x;
-  float v = float(y[i]) * (4096.0f * unscale[row]);
+  float v = float(y[i]) * (64.0f * unscale[row]);
   uint u = as_type<uint>(v);
-  up[row * p.y + p.y - p.x + i % p.x] = ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+  ushort candidate = ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+  bool invalid = (as_type<ushort>(y[i]) & 0x7c00u) == 0x7c00u;
+  bool replace = p.z && (invalid || candidate != ref[i]);
+  uint bad = simd_sum(uint(invalid)), fixes = simd_sum(uint(replace));
+  if (!lane) {
+    if (bad) atomic_fetch_add_explicit(counts + 1, bad, memory_order_relaxed);
+    if (fixes) atomic_fetch_add_explicit(counts, fixes, memory_order_relaxed);
+  }
+  up[row * p.y + p.y - p.x + i % p.x] = replace ? ref[i] : candidate;
 }
 )";
 
@@ -76,16 +87,20 @@ double logit_kl(const std::vector<float>& p, const std::vector<float>& q) {
 
 struct AneTrial {
   A ane;
-  id<MTLBuffer> x, w, y;
+  id<MTLBuffer> x, w, y, reference, counts;
   id<MTLComputePipelineState> pack, join;
   unsigned calls = 0;
   double ane_ms = 0;
+  bool check = false;
   AneTrial() {
     ane.open();
     x = share(ane.x);
     w = share(ane.w);
     y = share(ane.y);
     auto& ctx = OxilContext::instance();
+    reference = [ctx.device() newBufferWithLength:A::rows * A::channels * 2 options:MTLResourceStorageModePrivate];
+    counts = [ctx.device() newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    if (!reference || !counts) throw std::runtime_error("ANE: cannot allocate comparison buffers");
     pack = ctx.get_pipeline("ane_pack", source, "ane_pack", 31u);
     join = ctx.get_pipeline("ane_join", source, "ane_join", 31u);
   }
@@ -112,6 +127,24 @@ void UnivEngineImpl::split_up(const UnivGpuLayer& layer, const BufRef& norm, con
   encode_qgemm_impl(s, *arena, norm, l.w, l.s, l.b, up, A::rows, gpu_cols, A::hidden,
                     l.bits, l.gs, 0, 0, 0, &px, &pu, l.is_f16 ? 2u : 0u, intermediate, 0,
                     nullptr, 0, glimmer_enabled("OXIL_UNIV_PREFILL_VEC"));
+  if (t.check) {
+    // Diagnostic replay of the offloaded columns using the original packed
+    // weights and the same FP32 MMA reduction as the unsplit projection.
+    const auto tail = [](BufRef b, std::uint64_t stride) {
+      if (b.nbytes < intermediate * stride)
+        throw std::runtime_error("ANE: truncated projection buffer");
+      b.offset += gpu_cols * stride;
+      b.nbytes = A::channels * stride;
+      return b;
+    };
+    auto last = l;
+    last.rows = A::channels;
+    last.w = tail(l.w, A::hidden * l.bits / 8);
+    last.s = tail(l.s, A::hidden / l.gs * 2);
+    last.b = tail(l.b, A::hidden / l.gs * 2);
+    encode_univ_linear(s, *arena, norm, last, OxilArena::wrap(t.reference, 0, t.reference.length),
+                       A::rows, &px, &pu);
+  }
   s.commit();
   const auto start = Clock::now();
   const bool ok = t.ane.evaluate();
@@ -120,10 +153,12 @@ void UnivEngineImpl::split_up(const UnivGpuLayer& layer, const BufRef& norm, con
   if (!ok) throw std::runtime_error("ANE: evaluation failed");
   ++t.calls;
   s.begin();
-  const unsigned shape[] = {A::channels, intermediate};
+  const unsigned shape[] = {A::channels, intermediate, unsigned(t.check), 0};
   s.set_pipeline(t.join);
   s.set_buffer(OxilArena::wrap(t.y, 0, t.y.length), 0);
   s.set_buffer(pu, 1); s.set_buffer(up, 2); s.set_bytes(shape, sizeof(shape), 3);
+  s.set_buffer(OxilArena::wrap(t.reference, 0, t.reference.length), 4);
+  s.set_buffer(OxilArena::wrap(t.counts, 0, t.counts.length), 5);
   s.dispatch(MTLSizeMake(A::channels * A::rows / grain, 1, 1), MTLSizeMake(grain, 1, 1));
 }
 
@@ -143,6 +178,10 @@ bool oxil_metal_univ_compare_ane(std::uint64_t handle, rust::Slice<const std::ui
           (l.bits != 4 && l.bits != 6 && l.bits != 8))
         throw std::invalid_argument("ANE trial requires affine Q4/Q6/Q8 group 64");
     }
+    const auto* variant = std::getenv("GLIMMER_ANE_VARIANT");
+    const bool check = !variant || std::strcmp(variant, "checked") == 0;
+    if (!check && std::strcmp(variant, "scaled") != 0)
+      throw std::invalid_argument("GLIMMER_ANE_VARIANT must be checked or scaled");
     const auto init = Clock::now();
     AneTrial trial;
     std::fprintf(stderr, "ANE setup %.2f ms\n", elapsed(init));
@@ -158,6 +197,9 @@ bool oxil_metal_univ_compare_ane(std::uint64_t handle, rust::Slice<const std::ui
       e.ane_trial = hybrid ? &trial : nullptr;
       trial.calls = 0;
       trial.ane_ms = 0;
+      trial.check = hybrid && check;
+      auto* counts = static_cast<unsigned*>(trial.counts.contents);
+      counts[0] = counts[1] = 0;
       const auto start = Clock::now();
       e.run_target_forward(tokens.data(), A::rows, true, true, true, logits.data(), nullptr, true);
       const double ms = elapsed(start);
@@ -166,10 +208,12 @@ bool oxil_metal_univ_compare_ane(std::uint64_t handle, rust::Slice<const std::ui
       const double kl = logit_kl(ref, logits);
       const auto best = [](const auto& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
       const bool greedy = best(ref) == best(logits);
-      std::fprintf(stderr, "%s%s %.2f ms %.2f tok/s ANE calls=%u time=%.2f ms KL=%.9g greedy=%d\n",
-                   round++ < 2 ? "warmup " : "", hybrid ? "hybrid" : "GPU", ms,
-                   A::rows * 1000.0 / ms, trial.calls, trial.ane_ms, kl, greedy);
-      passed &= greedy && std::isfinite(kl) && std::abs(kl) <= 1e-6;
+      const bool exact = std::memcmp(ref.data(), logits.data(), ref.size() * sizeof(float)) == 0;
+      std::fprintf(stderr, "%s%s %.2f ms %.2f tok/s ANE calls=%u time=%.2f ms KL=%.9g greedy=%d exact=%d corrections=%u invalid=%u\n",
+                   round++ < 2 ? "warmup " : "", trial.check ? "checked" : (hybrid ? "scaled" : "GPU"), ms,
+                   A::rows * 1000.0 / ms, trial.calls, trial.ane_ms, kl, greedy, exact, counts[0], counts[1]);
+      passed &= greedy && std::isfinite(kl) && std::abs(kl) <= 1e-6 && !counts[1] &&
+                ((hybrid && !check) || exact);
     }
     return passed;
   }

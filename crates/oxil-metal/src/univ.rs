@@ -137,7 +137,8 @@ impl DirectUnivEngine {
     }
 
     /// Runs an isolated Metal 3 / ANE prefill comparison on an empty Glimmer
-    /// engine. Returns whether the last-token logits passed KL and greedy checks.
+    /// engine. Returns whether the last-token logits passed KL and greedy checks
+    /// and, in the default checked trial, matched the GPU bit for bit.
     /// No experimental KV state is retained.
     pub fn compare_ane_prefill(&mut self, tokens: &[u32]) -> Result<bool, MetalError> {
         raw_univ::oxil_metal_univ_compare_ane(self.handle, tokens).map_err(MetalError::from)
