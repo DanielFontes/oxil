@@ -169,6 +169,26 @@ pub struct HealthResponse {
     /// Additive performance flight recorder (`cb_overhead_ms`, thermal/LPM, working-set cap, env overrides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diag: Option<PerfDiagJson>,
+    /// Duration in whole seconds of the most recent Metal 4 GPU completion wait.
+    pub gpu_wait_last_secs: u64,
+    /// Longest Metal 4 GPU completion wait observed since process start, in whole seconds.
+    pub gpu_wait_max_secs: u64,
+    /// Configured Metal 4 wait cap in seconds (`OXIL_M4_WAIT_TIMEOUT_SECS`; `0` before the first wait).
+    pub gpu_wait_timeout_secs: u64,
+    /// Whether a Metal 4 GPU wait is currently blocked past the 30 s warning threshold.
+    pub gpu_wait_stalled: bool,
+    /// Seconds the active stall has lasted (`0` while `gpu_wait_stalled` is `false`).
+    pub gpu_stall_secs: u64,
+    /// Metal 4 GPU waits that crossed the 30 s warning threshold since process start.
+    pub gpu_stalls_total: u64,
+    /// Stalls that eventually signalled within the configured wait cap.
+    pub gpu_stalls_survived: u64,
+    /// Metal 4 GPU waits that hit the configured cap and errored.
+    pub gpu_wait_timeouts: u64,
+    /// Successful re-initialisations of a poisoned Metal 4 stream.
+    pub gpu_recoveries: u64,
+    /// Metal 4 command buffers committed to the queue whose completion is not yet observed.
+    pub gpu_inflight_commits: u64,
 }
 
 /// Single entry inside `GET /v1/models` and `GET /v1/models/{id}`.
@@ -285,6 +305,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         .engine
         .as_ref()
         .map_or(ByteBudget(0), InferenceEngine::gpu_active_bytes);
+    let gpu_queue = oxil_metal::gpu_queue_stats();
     let pressure = state.memory_guard.evaluate(gpu, phys);
     let pressure_label = match pressure {
         MemoryPressureLevel::Ok => "ok",
@@ -366,6 +387,16 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         disk_read_bytes: current_disk_read_bytes(),
         memory_pressure: pressure_label,
         diag,
+        gpu_wait_last_secs: gpu_queue.last_wait_secs,
+        gpu_wait_max_secs: gpu_queue.max_wait_secs,
+        gpu_wait_timeout_secs: gpu_queue.timeout_cap_secs,
+        gpu_wait_stalled: gpu_queue.stall_active,
+        gpu_stall_secs: gpu_queue.stall_secs,
+        gpu_stalls_total: gpu_queue.stalls_total,
+        gpu_stalls_survived: gpu_queue.stalls_survived,
+        gpu_wait_timeouts: gpu_queue.wait_timeouts,
+        gpu_recoveries: gpu_queue.recoveries,
+        gpu_inflight_commits: gpu_queue.inflight_commits,
     })
 }
 
@@ -504,8 +535,28 @@ mod tests {
                 disk_read_bytes: 0,
                 memory_pressure: "normal",
                 diag: None,
+                gpu_wait_last_secs: 0,
+                gpu_wait_max_secs: 0,
+                gpu_wait_timeout_secs: 0,
+                gpu_wait_stalled: false,
+                gpu_stall_secs: 0,
+                gpu_stalls_total: 0,
+                gpu_stalls_survived: 0,
+                gpu_wait_timeouts: 0,
+                gpu_recoveries: 0,
+                gpu_inflight_commits: 0,
             };
             let v = serde_json::to_value(&resp)?;
+            assert_eq!(
+                v.get("gpu_wait_stalled")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                v.get("gpu_inflight_commits")
+                    .and_then(serde_json::Value::as_u64),
+                Some(0)
+            );
             assert_eq!(v.get("ple_offload").and_then(|x| x.as_str()), expected);
             assert_eq!(
                 v.get("vision_mode").and_then(|x| x.as_str()),

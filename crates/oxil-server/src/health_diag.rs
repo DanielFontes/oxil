@@ -151,6 +151,28 @@ pub fn snapshot(
     }
 }
 
+/// Additive Metal 4 GPU queue-wait / stall fields merged into untyped `/health` JSON objects.
+#[must_use]
+pub fn gpu_queue_fields() -> serde_json::Map<String, serde_json::Value> {
+    let g = oxil_backend::oxil_metal::gpu_queue_stats();
+    let v = serde_json::json!({
+        "gpu_wait_last_secs": g.last_wait_secs,
+        "gpu_wait_max_secs": g.max_wait_secs,
+        "gpu_wait_timeout_secs": g.timeout_cap_secs,
+        "gpu_wait_stalled": g.stall_active,
+        "gpu_stall_secs": g.stall_secs,
+        "gpu_stalls_total": g.stalls_total,
+        "gpu_stalls_survived": g.stalls_survived,
+        "gpu_wait_timeouts": g.wait_timeouts,
+        "gpu_recoveries": g.recoveries,
+        "gpu_inflight_commits": g.inflight_commits,
+    });
+    match v {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
 /// Builds the Mistral 5 `/health` JSON payload including additive `diag` telemetry.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 #[must_use]
@@ -182,7 +204,7 @@ pub fn m5_health_payload(
     } else {
         "metal3_active"
     };
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": model_id,
@@ -213,5 +235,9 @@ pub fn m5_health_payload(
         "prefill_tokens_total": pool.prefill_tokens_total,
         "memory_pressure": vm_pressure,
         "diag": snapshot(backend, fb, None),
-    })
+    });
+    if let Some(obj) = body.as_object_mut() {
+        obj.extend(gpu_queue_fields());
+    }
+    body
 }

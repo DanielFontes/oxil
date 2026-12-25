@@ -1,6 +1,7 @@
 #import "oxil_encoder.hpp"
 #import "oxil_arena.hpp"
 #import "oxil_perf_diag.hpp"
+#include "oxil_gpu_telemetry.hpp"
 #include <time.h>
 
 #include <algorithm>
@@ -128,6 +129,7 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
         if (!use_m4_) {
           throw std::runtime_error("oxil-metal: Metal 4 stream recovery allocation failed");
         }
+        gpu_queue_note_recovery();
       }
       ring_slot_ ^= 1u;
       uniform_cursor_ = 0;
@@ -348,6 +350,7 @@ void OxilCommandStream::commit() {
       const std::uint64_t target = ++event_val_;
       [q signalEvent:event_m4_ value:target];
       committed_pending_ = true;
+      gpu_queue_note_commit_queued();
       return;
     }
 #endif
@@ -441,17 +444,12 @@ void OxilCommandStream::wait_and_check_committed() {
     if (@available(macOS 26.0, *)) {
       const std::uint64_t target = event_val_;
       const int max_secs = m4_wait_secs();
-      bool done = (event_m4_.signaledValue >= target);
-      bool failed = fb_m4_ && fb_m4_->fail_gen.load(std::memory_order_acquire) >= target;
-      for (int sec = 0; !done && !failed && sec < max_secs; ++sec) {
-        [event_m4_ waitUntilSignaledValue:target timeoutMS:1000];
-        done = (event_m4_.signaledValue >= target);
-        failed = fb_m4_ && fb_m4_->fail_gen.load(std::memory_order_acquire) >= target;
-        if (!done && !failed && sec == 29) {
-          std::fprintf(stderr, "[oxil-metal] warn: Metal 4 GPU wait > 30s; waiting up to %ds\n", max_secs);
-        }
-      }
+      const M4WaitOutcome outcome = wait_m4_event_tracked(
+          event_m4_, target, max_secs, fb_m4_ ? &fb_m4_->fail_gen : nullptr);
+      const bool done = (outcome == M4WaitOutcome::Signaled);
+      const bool failed = (outcome == M4WaitOutcome::Failed);
       committed_pending_ = false;
+      gpu_queue_note_commit_retired();
       if (fb_m4_) {
         const double gm = fb_m4_->gpu_ms.load(std::memory_order_acquire);
         if (gm > 0.0) last_gpu_ms_ = gm;
@@ -523,6 +521,7 @@ void OxilCommandStream::abort() noexcept {
   } @catch (...) {
   }
   cb_open_ = false;
+  if (committed_pending_ && use_m4_) gpu_queue_note_commit_retired();
   committed_pending_ = false;
   bound_pso_ = nil;
 }

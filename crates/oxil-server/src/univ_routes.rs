@@ -216,7 +216,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         2 => "warn",
         _ => "ok",
     };
-    Json(json!({
+    let mut body = json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
@@ -243,7 +243,11 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
             &state.metal4_fallback_reason,
             Some(state.min_nocopy_align),
         ),
-    }))
+    });
+    if let Some(obj) = body.as_object_mut() {
+        obj.extend(crate::health_diag::gpu_queue_fields());
+    }
+    Json(body)
 }
 
 fn univ_model_summary(state: &UniversalAppState) -> ModelSummary {

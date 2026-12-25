@@ -785,6 +785,7 @@ dependencies = [
  "oxil-backend",
  "oxil-engine",
  "oxil-kv",
+ "oxil-metal",
  "oxil-models",
  "serde",
  "serde_json",
