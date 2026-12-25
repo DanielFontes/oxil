@@ -298,11 +298,13 @@ std::uint32_t oxil_metal_univ_slot_create(
 
 void oxil_metal_univ_slot_destroy(std::uint64_t handle, std::uint32_t slot_id) {
   @autoreleasepool {
-    auto& eng = require_univ_engine(handle);
-    std::lock_guard<std::mutex> lk(eng.mu);
     if (slot_id == 0u) {
       throw std::runtime_error("oxil-metal univ: cannot destroy default slot 0");
     }
+    UnivEngineImpl* eng_ptr = nullptr;
+    try { eng_ptr = &require_univ_engine(handle); } catch (...) { return; }
+    auto& eng = *eng_ptr;
+    std::lock_guard<std::mutex> lk(eng.mu);
     eng.drain_draft_ahead_locked();
     auto it = eng.slots.find(slot_id);
     if (it == eng.slots.end()) return;

@@ -423,7 +423,7 @@ pub async fn serve_mistral5(
     let state_shutdown = Arc::clone(&state);
     axum::serve(listener, build_mistral5_router(state))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            crate::shutdown_signal().await;
             state_shutdown.sessions.flush_ssd();
         })
         .await?;

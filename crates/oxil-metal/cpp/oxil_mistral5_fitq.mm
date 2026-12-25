@@ -77,7 +77,7 @@ inline void validate_fitq_rot_in(std::uint32_t rot_in, std::size_t dim) {
   }
 }
 
-std::mutex g_m5_fitq_pso_mu;
+std::mutex& g_m5_fitq_pso_mu = *new std::mutex();
 M5FitqBasePsos g_m5_fitq_base;
 // Index [0..7] = homogeneous codes t2..t6, t1p5; [8] = mixed;
 // mode 0 = T==1 decode, mode 1 = T>=16 MMA prefill, mode 2 = T=2..15 decode/batch,

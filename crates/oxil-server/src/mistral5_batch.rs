@@ -1,17 +1,9 @@
 //! Continuous batching worker (`Mistral5BatchWorker`) for Mistral 5 Direct Metal 4 HTTP serving.
-//!
-//! Serves BOTH `OpenAI` (`/v1/chat/completions`) and Anthropic (`/v1/messages`) requests:
-//! - When `active == 1` and `queued == 0`: runs the zero-regression `B = 1` `HotSessionPool` +
-//!   `MTP depth=3` + `HYPIC-M5` + `M5S1` fast path, yielding cleanly at the next committed MTP
-//!   boundary (`~65 ms`) if a 2nd concurrent request arrives mid-generation.
-//! - When `active >= 2` (up to `max_batch_size`, default `8` on 64 GB, `16` on 96-128 GB, `32`
-//!   on 192+ GB): prefills arriving streams into isolated `M5SessionSlot`s (reusing `HotFork`
-//!   and `M5S1` prefixes!) and executes lockstep Direct Metal 4 `forward_batch_step` decoding
-//!   with heterogeneous per-row sampling and instant client disconnect cancellation.
+//! Serves `OpenAI` & Anthropic requests (`B = 1` fast path + `B = 2..32` lockstep batching).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -27,12 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::mistral5_constrained::run_constrained_job;
 use crate::mistral5_routes::M5PreparedPrompt;
 
-/// Short ephemeral side-calls (e.g. OpenCode title, Claude Code Haiku summary) below this prompt
-/// length get a finish grace window so they never stall minutes behind a huge `> 4K` cold prefill.
 const SHORT_SIDE_CALL_MAX_TOKENS: usize = 2_048;
-/// Prompt length threshold used to distinguish normal short swarm prompts from huge cold prefills.
 const SHORT_QUEUED_MAX_TOKENS: usize = 4_096;
-/// Maximum tokens a solo short side-call may finish before yielding to a waiting huge prefill.
 const SHORT_SIDE_FINISH_GRACE_TOKENS: usize = 1_024;
 
 /// Incremental token or completion event emitted by [`Mistral5BatchWorker`].
@@ -120,10 +108,24 @@ impl QueueCounters {
 
 /// Handle to the dedicated Mistral 5 continuous-batching worker thread (`Send + Sync`).
 pub struct Mistral5BatchWorker {
-    tx: mpsc::UnboundedSender<M5BatchJob>,
+    tx: Mutex<Option<mpsc::UnboundedSender<M5BatchJob>>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
     active: Arc<AtomicUsize>,
     queued: Arc<QueueCounters>,
     max_batch_size: usize,
+}
+
+impl Drop for Mistral5BatchWorker {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tx.lock() {
+            g.take();
+        }
+        if let Ok(mut g) = self.worker.lock()
+            && let Some(h) = g.take()
+        {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Mistral5BatchWorker {
@@ -138,7 +140,7 @@ impl Mistral5BatchWorker {
         let queued = Arc::new(QueueCounters::new());
         let active_bg = Arc::clone(&active);
         let queued_bg = Arc::clone(&queued);
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("oxil-m5-batch".to_owned())
             .spawn(move || {
                 run_worker_loop(&sessions, rx, &active_bg, &queued_bg, cap);
@@ -149,7 +151,8 @@ impl Mistral5BatchWorker {
                 ))
             })?;
         Ok(Self {
-            tx,
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(handle)),
             active,
             queued,
             max_batch_size: cap,
@@ -166,8 +169,7 @@ impl Mistral5BatchWorker {
         }
     }
 
-    /// Submits a prepared Mistral 5 prompt (text or multimodal, optionally grammar-constrained)
-    /// and returns its streaming event channel.
+    /// Submits a prepared Mistral 5 prompt and returns its streaming event channel.
     pub(crate) fn submit(
         &self,
         prepared: M5PreparedPrompt,
@@ -187,10 +189,13 @@ impl Mistral5BatchWorker {
             cancel,
             event_tx,
         };
-        if let Err(send_err) = self.tx.send(job) {
-            self.queued.dec(&send_err.0);
-            let _ = send_err
-                .0
+        let failed = match self.tx.lock().ok().and_then(|g| g.clone()) {
+            Some(tx) => tx.send(job).err().map(|e| e.0),
+            None => Some(job),
+        };
+        if let Some(j) = failed {
+            self.queued.dec(&j);
+            let _ = j
                 .event_tx
                 .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
                     "Mistral 5 batch worker stopped".into(),
@@ -384,9 +389,7 @@ fn run_worker_loop(
         }
         drain_and_prune_queue(&mut rx, &mut pending, queued);
 
-        // Solo `B = 1` fast path: full HotSessionPool + Esc rewind + HYPIC-M5 + M5S1 + MTP depth=3!
-        // Yields cleanly at the next committed MTP boundary if an unconstrained peer arrives (with
-        // a short finish grace so tiny side-calls never stall 90 s behind a huge cold prefill).
+        // Solo `B = 1` fast path (yields at next MTP boundary if an unconstrained peer arrives).
         if active.is_empty()
             && let Some(mut job) = pop_solo_fast_lane(&mut pending, max_batch_size)
         {

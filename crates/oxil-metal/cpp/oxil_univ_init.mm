@@ -27,8 +27,11 @@ namespace {
 constexpr std::size_t kMaxWinBytes = 1024ULL << 20;
 constexpr std::size_t kAlignedSlabBytes = 64ULL << 20;
 
-std::mutex g_univ_mu;
-std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>> g_univ_engines;
+std::mutex& univ_mu() { static auto* m = new std::mutex(); return *m; }
+auto& univ_engines() {
+  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>>();
+  return *m;
+}
 std::uint64_t g_univ_next = 1u;
 
 inline std::size_t align_page(std::size_t n) { return (n + 16383u) & ~std::size_t(16383u); }
@@ -254,9 +257,10 @@ UnivEngineImpl::~UnivEngineImpl() {
 }
 
 UnivEngineImpl& require_univ_engine(std::uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_univ_mu);
-  auto it = g_univ_engines.find(handle);
-  if (it == g_univ_engines.end()) {
+  std::lock_guard<std::mutex> lk(univ_mu());
+  auto& map = univ_engines();
+  auto it = map.find(handle);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal univ: invalid engine handle");
   }
   return *it->second;
@@ -607,26 +611,34 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     compile_univ_psos(*eng);
     warmup_univ_engine(*eng);
 
-    std::lock_guard<std::mutex> lk(g_univ_mu);
+    std::lock_guard<std::mutex> lk(univ_mu());
     const std::uint64_t id = g_univ_next++;
-    g_univ_engines.emplace(id, std::move(eng));
+    univ_engines().emplace(id, std::move(eng));
     return id;
   }
 }
 
 void oxil_metal_univ_destroy(std::uint64_t handle) {
-  std::unique_ptr<UnivEngineImpl> doomed;
-  bool clear_res = false;
-  {
-    std::lock_guard<std::mutex> lk(g_univ_mu);
-    auto it = g_univ_engines.find(handle);
-    if (it != g_univ_engines.end()) {
-      doomed = std::move(it->second);
-      g_univ_engines.erase(it);
-      clear_res = g_univ_engines.empty();
+  try {
+    std::unique_ptr<UnivEngineImpl> doomed;
+    bool clear_res = false;
+    {
+      std::lock_guard<std::mutex> lk(univ_mu());
+      auto& map = univ_engines();
+      auto it = map.find(handle);
+      if (it != map.end()) {
+        doomed = std::move(it->second);
+        map.erase(it);
+        clear_res = map.empty();
+      }
     }
-  }
-  if (doomed && clear_res) OxilContext::instance().clear_weight_residency();
+    if (doomed) {
+      std::lock_guard<std::mutex> elk(doomed->mu);
+      doomed->drain_draft_ahead_locked();
+      doomed->stream.reset();
+    }
+    if (doomed && clear_res) OxilContext::instance().clear_weight_residency();
+  } catch (...) {}
 }
 
 void oxil_metal_univ_reset(std::uint64_t handle) {

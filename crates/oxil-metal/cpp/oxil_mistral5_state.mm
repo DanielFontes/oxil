@@ -107,11 +107,12 @@ std::uint32_t oxil_metal_m5_slot_create(std::uint64_t handle, std::uint32_t init
 
 void oxil_metal_m5_slot_destroy(std::uint64_t handle, std::uint32_t slot_id) {
   @autoreleasepool {
-    auto* eng = lookup_m5_engine(handle);
-    std::lock_guard<std::mutex> lk(eng->mu);
     if (slot_id == 0u) {
       throw std::runtime_error("oxil-metal m5: cannot destroy default slot 0");
     }
+    Mistral5EngineImpl* eng = nullptr;
+    try { eng = lookup_m5_engine(handle); } catch (...) { return; }
+    std::lock_guard<std::mutex> lk(eng->mu);
     auto it = eng->slots.find(slot_id);
     if (it == eng->slots.end()) return;
     if (eng->active_slot_id == slot_id) {

@@ -27,6 +27,7 @@ mod runtime;
 mod sampler;
 mod single_turn;
 mod telemetry;
+mod think_loop_guard;
 mod types;
 mod worker;
 

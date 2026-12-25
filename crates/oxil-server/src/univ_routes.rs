@@ -158,9 +158,7 @@ pub async fn serve_universal(
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "oxil-server (Universal Metal 4) listening on OpenAI + Anthropic endpoints");
     axum::serve(listener, build_universal_router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
     Ok(())
 }

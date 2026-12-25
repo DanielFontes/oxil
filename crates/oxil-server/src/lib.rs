@@ -30,6 +30,30 @@ pub use routes::{
 pub use schema::{AnthropicMessagesRequest, ChatCompletionRequest};
 pub use univ_routes::{UniversalAppState, build_universal_router, serve_universal};
 
+/// Resolves on either `SIGINT` (Ctrl-C) or `SIGTERM` (`oxil stop` / `kill`) so all three server
+/// engines flush SSD caches and join background batch worker threads cleanly before process exit.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

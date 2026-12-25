@@ -29,8 +29,12 @@ namespace {
 
 constexpr std::size_t kWinBytes = 128ULL << 20;
 
-std::mutex g_m5_engines_mu;
-std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5EngineImpl>> g_m5_engines;
+// Immortal heap-allocated registry avoids C++ static destruction order races at `exit()`.
+std::mutex& m5_engines_mu() { static auto* m = new std::mutex(); return *m; }
+auto& m5_engines_map() {
+  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5EngineImpl>>();
+  return *m;
+}
 std::uint64_t g_m5_next_handle = 1u;
 
 inline std::size_t align_page(std::size_t n) {
@@ -173,9 +177,10 @@ void Mistral5EngineImpl::ensure_scratch(std::uint32_t T, std::uint32_t total_kv)
 }
 
 Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_m5_engines_mu);
-  auto it = g_m5_engines.find(handle);
-  if (it == g_m5_engines.end()) {
+  std::lock_guard<std::mutex> lk(m5_engines_mu());
+  auto& map = m5_engines_map();
+  auto it = map.find(handle);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal m5: invalid engine handle");
   }
   return it->second.get();
@@ -635,23 +640,24 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       }
     }
 
-    std::lock_guard<std::mutex> lk(g_m5_engines_mu);
+    std::lock_guard<std::mutex> lk(m5_engines_mu());
     const std::uint64_t h = g_m5_next_handle++;
-    g_m5_engines.emplace(h, std::move(eng));
+    m5_engines_map().emplace(h, std::move(eng));
     return h;
   }
 }
 
 void oxil_metal_m5_destroy(std::uint64_t handle) {
-  std::unique_ptr<Mistral5EngineImpl> doomed;
-  {
-    std::lock_guard<std::mutex> lk(g_m5_engines_mu);
-    auto it = g_m5_engines.find(handle);
-    if (it != g_m5_engines.end()) {
-      doomed = std::move(it->second);
-      g_m5_engines.erase(it);
+  try {
+    std::unique_ptr<Mistral5EngineImpl> doomed;
+    {
+      std::lock_guard<std::mutex> lk(m5_engines_mu());
+      auto& map = m5_engines_map();
+      auto it = map.find(handle);
+      if (it != map.end()) { doomed = std::move(it->second); map.erase(it); }
     }
-  }
+    if (doomed) { std::lock_guard<std::mutex> elk(doomed->mu); doomed->stream.reset(); }
+  } catch (...) {}
 }
 
 void oxil_metal_m5_reset_cache(std::uint64_t handle) {
@@ -704,8 +710,8 @@ M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
 }
 
 Mistral5PsoTable& mistral5_psos() {
-  static Mistral5PsoTable tbl;
-  static std::mutex mu;
+  static auto& tbl = *new Mistral5PsoTable();
+  static auto& mu = *new std::mutex();
   std::lock_guard<std::mutex> lk(mu);
   if (tbl.initialized) return tbl;
   auto& ctx = OxilContext::instance();

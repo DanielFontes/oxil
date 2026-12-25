@@ -11,8 +11,8 @@
 //!   and seamless demotion back to `DFlash2` when concurrency drains to `1`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use oxil_models::{
@@ -100,10 +100,24 @@ impl QueueCounters {
 
 /// Handle to the dedicated Universal Direct Metal 4 continuous-batching worker (`Send + Sync`).
 pub struct UnivBatchWorker {
-    tx: mpsc::UnboundedSender<UnivBatchJob>,
+    tx: Mutex<Option<mpsc::UnboundedSender<UnivBatchJob>>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
     active: Arc<AtomicUsize>,
     queued: Arc<QueueCounters>,
     max_batch_size: usize,
+}
+
+impl Drop for UnivBatchWorker {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tx.lock() {
+            let _ = g.take();
+        }
+        if let Ok(mut g) = self.worker.lock()
+            && let Some(handle) = g.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl UnivBatchWorker {
@@ -118,7 +132,7 @@ impl UnivBatchWorker {
         let queued = Arc::new(QueueCounters::new());
         let active_bg = Arc::clone(&active);
         let queued_bg = Arc::clone(&queued);
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("oxil-univ-batch".to_owned())
             .spawn(move || {
                 run_worker_loop(&sessions, rx, &active_bg, &queued_bg, cap);
@@ -129,7 +143,8 @@ impl UnivBatchWorker {
                 ))
             })?;
         Ok(Self {
-            tx,
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(handle)),
             active,
             queued,
             max_batch_size: cap,
@@ -163,10 +178,13 @@ impl UnivBatchWorker {
             cancel,
             event_tx,
         };
-        if let Err(send_err) = self.tx.send(job) {
-            self.queued.dec(&send_err.0);
-            let _ = send_err
-                .0
+        let failed = match self.tx.lock().ok().and_then(|g| g.clone()) {
+            Some(tx) => tx.send(job).err().map(|e| e.0),
+            None => Some(job),
+        };
+        if let Some(j) = failed {
+            self.queued.dec(&j);
+            let _ = j
                 .event_tx
                 .send(UnivBatchEvent::Error(ModelError::UnsupportedFormat(
                     "Universal batch worker stopped".into(),

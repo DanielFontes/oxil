@@ -76,7 +76,7 @@ struct ScopedResNR {
   }
 };
 
-std::mutex g_split_mu;
+std::mutex& g_split_mu = *new std::mutex();
 id<MTLBuffer> g_split_buf = nil;
 std::uint64_t g_split_pinned_epoch = 0ULL;
 std::atomic<std::uint32_t> g_split_cur{0u};
@@ -105,7 +105,7 @@ id<MTLComputePipelineState> get_q4_ch_pso(const Q4MoeChainedArgs& a, const char*
   return ctx.get_pipeline(key, src.c_str(), fn, 40u);
 }
 
-std::mutex g_boot_mu;
+std::mutex& g_boot_mu = *new std::mutex();
 NaxRegBootStatus g_boot_status;
 
 void compile_and_verify_m4(id<MTLDevice> dev, const std::string& src, const char* tag, const std::vector<const char*>& fns) {

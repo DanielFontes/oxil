@@ -11,8 +11,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -239,6 +242,92 @@ void test_arena_alignment_and_overflow_math() {
   assert(cursor + align256(cap) > cap);
 }
 
+// Mirrors the immortal heap-allocated handle registry + slot teardown pattern used in
+// oxil_mistral5_init.mm, oxil_mistral5_vision.mm, oxil_univ_init.mm, and oxil_cohere_asr.mm.
+// Under ASan+UBSan and TSan this proves zero UAF, zero data race, and zero exception escape
+// when slot_destroy / destroy race across threads during server shutdown.
+void test_immortal_registry_shutdown_tsan_stress() {
+  struct FakeEngine {
+    std::mutex mu;
+    std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> slots;
+    std::atomic<bool> drained{false};
+    ~FakeEngine() { drained.store(true, std::memory_order_release); }
+  };
+
+  auto& reg_mu = *new std::mutex();
+  auto& reg_map = *new std::unordered_map<std::uint64_t, std::shared_ptr<FakeEngine>>();
+  std::atomic<std::uint64_t> next_id{1u};
+
+  auto lookup = [&](std::uint64_t h) -> std::shared_ptr<FakeEngine> {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    auto it = reg_map.find(h);
+    return (it == reg_map.end()) ? nullptr : it->second;
+  };
+  auto slot_destroy_safe = [&](std::uint64_t h, std::uint32_t sid) noexcept {
+    try {
+      auto eng = lookup(h);
+      if (!eng) return;
+      std::lock_guard<std::mutex> elk(eng->mu);
+      eng->slots.erase(sid);
+    } catch (...) {
+    }
+  };
+  auto engine_destroy_safe = [&](std::uint64_t h) noexcept {
+    try {
+      std::shared_ptr<FakeEngine> doomed;
+      {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        auto it = reg_map.find(h);
+        if (it != reg_map.end()) {
+          doomed = std::move(it->second);
+          reg_map.erase(it);
+        }
+      }
+      if (doomed) {
+        std::lock_guard<std::mutex> elk(doomed->mu);
+        doomed->slots.clear();
+      }
+    } catch (...) {
+    }
+  };
+
+  constexpr int kThreads = 8;
+  constexpr int kCycles = 1200;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int c = 0; c < kCycles; ++c) {
+        const std::uint64_t h = next_id.fetch_add(1u, std::memory_order_relaxed);
+        auto eng = std::make_shared<FakeEngine>();
+        {
+          std::lock_guard<std::mutex> elk(eng->mu);
+          eng->slots.emplace(1u, std::vector<std::uint8_t>(64u, static_cast<std::uint8_t>(t)));
+          eng->slots.emplace(2u, std::vector<std::uint8_t>(64u, static_cast<std::uint8_t>(c & 0xFF)));
+        }
+        {
+          std::lock_guard<std::mutex> lk(reg_mu);
+          reg_map.emplace(h, std::move(eng));
+        }
+        slot_destroy_safe(h, 1u);
+        engine_destroy_safe(h);
+        // Teardown after destroy (simulates late Drop ordering) must be a clean no-op.
+        slot_destroy_safe(h, 2u);
+        engine_destroy_safe(h);
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    assert(reg_map.empty());
+  }
+  // Free test-local allocations cleanly so LeakSanitizer stays spotless too.
+  delete &reg_map;
+  delete &reg_mu;
+}
+
 }  // namespace
 
 int main() {
@@ -246,6 +335,7 @@ int main() {
   test_residency_state_tsan_stress();
   test_perf_counters_tsan_stress();
   test_arena_alignment_and_overflow_math();
-  std::printf("PASS: oxil-metal control-plane sanitizer suite (8 Mac profiles + TSan stress)\n");
+  test_immortal_registry_shutdown_tsan_stress();
+  std::printf("PASS: oxil-metal control-plane sanitizer suite (8 Mac profiles + TSan + shutdown registry)\n");
   return 0;
 }

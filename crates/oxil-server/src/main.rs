@@ -529,9 +529,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, %mlx_version, "oxil-server listening (OpenAI /v1/chat/completions + Anthropic /v1/messages)");
     axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(oxil_server::shutdown_signal())
         .await?;
     Ok(())
 }
