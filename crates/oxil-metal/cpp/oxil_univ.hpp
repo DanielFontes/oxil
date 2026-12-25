@@ -24,6 +24,7 @@ struct UnivSampleOut;
 std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc);
 void oxil_metal_univ_destroy(std::uint64_t handle);
 void oxil_metal_univ_reset(std::uint64_t handle);
+bool oxil_metal_univ_compare_ane(std::uint64_t handle, rust::Slice<const std::uint32_t> tokens);
 void oxil_metal_univ_truncate(std::uint64_t handle, std::uint32_t keep_pos);
 std::uint32_t oxil_metal_univ_kv_pos(std::uint64_t handle);
 std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle);

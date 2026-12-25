@@ -466,6 +466,40 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "experimental M1 ANE comparison, requires exclusive GPU memory"]
+    fn glimmer_compare_ane() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
+        let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);
+        let cfg = UniversalConfig::from_dir(&dir)?;
+        let desc = build_univ_init_desc(&dir, &cfg, Some(&draft), 2)?;
+        let mut engine = oxil_metal::univ::DirectUnivEngine::create(&desc)?;
+        let tokenizer = crate::Qwen4Tokenizer::load(&dir)?;
+        let encode = |text| {
+            tokenizer
+                .encode_segment(text, false)
+                .iter()
+                .take(512)
+                .map(|id| id.0)
+                .collect::<Vec<_>>()
+        };
+        let mut passed = true;
+        for (case, tokens) in [
+            ("code", encode(include_str!("hot_pool.rs"))),
+            (
+                "prose",
+                encode(include_str!("../../../../docs/ARCHITECTURE.md")),
+            ),
+            ("synthetic", (0..512).map(|i| 100 + i * 31 % 997).collect()),
+        ] {
+            eprintln!("ANE case: {case}");
+            passed &= engine.compare_ane_prefill(&tokens)?;
+            assert_eq!(engine.kv_pos()?, 0);
+        }
+        assert!(passed, "ANE prefill rejected: KL or greedy drift");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires local Glimmer weights and exclusive GPU memory"]
     fn glimmer_prefill_vector_parity() -> Result<(), Box<dyn std::error::Error>> {
         // The Metal dispatch switches are latched at process startup. Run each

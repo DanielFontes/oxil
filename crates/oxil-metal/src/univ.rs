@@ -136,6 +136,13 @@ impl DirectUnivEngine {
         raw_univ::oxil_metal_univ_reset(self.handle).map_err(MetalError::from)
     }
 
+    /// Runs an isolated Metal 3 / ANE prefill comparison on an empty Glimmer
+    /// engine. Returns whether the last-token logits passed KL and greedy checks.
+    /// No experimental KV state is retained.
+    pub fn compare_ane_prefill(&mut self, tokens: &[u32]) -> Result<bool, MetalError> {
+        raw_univ::oxil_metal_univ_compare_ane(self.handle, tokens).map_err(MetalError::from)
+    }
+
     /// Rewinds KV cache to `keep_pos` tokens (for `HotSession` prefix reuse & `Esc` rewind).
     pub fn truncate(&self, keep_pos: u32) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_truncate(self.handle, keep_pos).map_err(MetalError::from)
