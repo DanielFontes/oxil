@@ -55,12 +55,33 @@ An already running server cannot inherit changes from your shell.
 | `OXIL_UNIV_DFLASH_TREE` | Build and verify a GPU tree with 4–16 rows including the anchor. Requires the 16-candidate selector, head dimension 128, 16 query heads per KV head and windows at least as large as the block. Includes GPU compaction of accepted paths. |
 | `OXIL_UNIV_DFLASH_PREDRAFT` | Overlap the next GPU draft with CPU token decoding, routing and stream delivery in solo generation. |
 | `OXIL_UNIV_DFLASH_JOIN_KV` | Project the committed context and next draft together per layer for aligned affine 4/6/8-bit K/V weights. Only committed rows enter the ring. |
-| `OXIL_UNIV_LONG_ATTN` | From 8,192 prefix tokens, use 32/64-query tiles for compatible verification blocks of at least four rows (GQA 16, head dimension 128). Upstream chooses the split count. |
+| `OXIL_UNIV_LONG_ATTN` | From 8,192 prefix tokens, use 32/64-query tiles for compatible linear verification blocks of at least four rows (GQA 16, head dimension 128). Branched GQA 16 verification uses one query token per 16-query tile to preserve linear reduction order. |
 | `OXIL_UNIV_DFLASH_SPARSE` | For sampled verification without presence penalty, collect candidate IDs on GPU. Restore vocabulary order before applying Rust's usual filters. Fall back to dense logits on empty or overflowing rows (capacity 1,023 per row). |
 | `OXIL_UNIV_GROUP` | Group target Q/K/V/attention gate, draft Q/K/V and draft context K/V in one dispatch per compatible group. |
 | `OXIL_UNIV_SWIGLU` | Pair gate and up inside one tile, round each projection to BF16, apply SiLU and multiply before writing the result. |
 | `OXIL_UNIV_Q4_GROUP`, `OXIL_UNIV_Q4_SWIGLU` | Legacy Q4-only controls. Setting either to `0` disables that Q4 path, including in a Q4 drafter paired with a Q6 or Q8 target. |
 | `OXIL_UNIV_DFLASH_CHECK` | Off by default. Set to `1` for expensive diagnostic replay of each solo verification block. Compare FP32 logits against unfused linear target execution on the same prefix; abort on greedy mismatch, nonfinite KL, absolute KL above `1e-6`, or missing sampling candidates. |
+
+## Mid-edit cache and validation
+
+Universal Glimmer reuses causal prefixes. The benchmark named HYPIC Mid-Edit
+changes the first function, so later code has different attention inputs even
+when its text is unchanged. The Qwen4 GDN/QSA stitcher does not apply here.
+For a 2,048-token sliding window with a 4,096-entry ring, once wrapped, at
+most 2,048 tokens can be discarded safely. A larger rewind requires another
+slot with an intact prefix or recomputation.
+
+The tree layout follows tree attention in Medusa (arXiv:2401.10774).
+In a 16-query tile for a single token, the MMA kernel gathers the ancestors
+in depth order and uses the linear path length for split boundaries. This
+keeps sibling positions from changing floating-point reduction order.
+
+With the server stopped and `GLIMMER_MODEL` and `GLIMMER_DRAFT` pointing
+to local model directories, run `cargo test -p oxil-models --lib
+glimmer_prefix_and_branch_parity -- --ignored --nocapture`. This compares
+finite FP32 logits for a branched path against a linear replay of equal width.
+When comparing different block widths, check greedy output separately:
+width changes can select different numerical kernels.
 
 ## Device selection
 

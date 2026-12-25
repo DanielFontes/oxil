@@ -402,6 +402,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glimmer_edit_must_retain_the_whole_attention_window() {
+        let ring = Some((4096, 2048));
+        assert!(!is_sliding_rewind_safe(7872, 138, ring));
+        assert!(is_sliding_rewind_safe(7872, 5824, ring));
+        assert!(!is_sliding_rewind_safe(7872, 5823, ring));
+        assert!(is_sliding_rewind_safe(4096, 138, ring));
+    }
+
+    #[test]
     fn route_planner_covers_live_rewind_fork_parked_and_cold() {
         let base: Vec<u32> = (0..10_000).collect();
         let views = vec![base.as_slice()];

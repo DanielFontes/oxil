@@ -466,6 +466,37 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local Glimmer weights and exclusive GPU memory"]
+    fn glimmer_prefix_and_branch_parity() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
+        let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);
+        let cfg = UniversalConfig::from_dir(&dir)?;
+        let desc = build_univ_init_desc(&dir, &cfg, Some(&draft), 2)?;
+        let engine = oxil_metal::univ::DirectUnivEngine::create(&desc)?;
+        let prefix: Vec<_> = (0..1024).map(|i| 100 + i % 31).collect();
+        // The second branch crosses a 32-key page boundary at depth 3.
+        engine.prefill_chunk(&prefix, true, None)?;
+        engine.prefill_chunk(&prefix[..29], true, None)?;
+        let mut tree = vec![0.0; 8 * cfg.vocab_size];
+        let mut chain = tree.clone();
+        let ids = [12, 14, 16, 18, 20, 22, 24, 26];
+        engine.decode_tree_step(&ids, &[-1, 0, 1, 2, 0, 4, 5, 6], Some(&mut tree))?;
+        engine.reset()?;
+        engine.prefill_chunk(&prefix, true, None)?;
+        engine.prefill_chunk(&prefix[..29], true, None)?;
+        engine.decode_step(&[12, 20, 22, 24, 26, 14, 16, 18], Some(&mut chain))?;
+        let v = cfg.vocab_size;
+        assert!(tree.iter().chain(&chain).all(|x| x.is_finite()));
+        for (i, j) in [(0, 0), (4, 1), (5, 2), (6, 3), (7, 4)] {
+            assert!(
+                tree[i * v..(i + 1) * v] == chain[j * v..(j + 1) * v],
+                "branch row {i}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn loads_local_speedd3_mixed_weights_if_present() -> Result<(), ModelError> {
         let Some(home) = std::env::var_os("HOME") else {
             return Ok(());

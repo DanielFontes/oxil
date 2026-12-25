@@ -52,7 +52,7 @@ struct UnivAttnParams {
   uint pass_page_begin;      // L2 multi-pass start page (in 32-key pages)
   uint pass_page_end;        // L2 multi-pass end page exclusive (0 = full range)
   uint pass_flags;           // bit0=RESUMES, bit1=PAUSES, bit2=GRID_1D_KVH, bit3=Q_KVH_MAJOR
-  uint tree_active;          // 1 = ancestor bitmask on kp >= pos_base
+  uint tree_active;          // 1 = ancestor mask, 2 = gather ancestors in linear order
   uint depth_packed[2];      // 16 x 4-bit tree depths for tok 0..15
   uint tree_mask_packed[8];  // 16 x 16-bit ancestor bitmasks for tok 0..15
   uint pad_end;
@@ -69,6 +69,16 @@ inline bool univ_tree_vis(constant UnivAttnParams& p, uint tok, uint kp) {
   if (rel >= p.M || rel >= 16u || tok >= 16u) return false;
   const uint mask = (p.tree_mask_packed[tok >> 1u] >> ((tok & 1u) * 16u)) & 0xFFFFu;
   return ((mask >> rel) & 1u) != 0u;
+}
+
+// Keep the same split boundaries, SIMD lanes and reduction order as a linear
+// replay. Topological node order makes the nth set bit the nth ancestor.
+inline uint univ_path_offset(constant UnivAttnParams& p, uint tok, uint kp) {
+  if (p.tree_active != 2u || kp < p.pos_base) return 0u;
+  uint mask = (p.tree_mask_packed[tok >> 1u] >> ((tok & 1u) * 16u)) & 0xFFFFu;
+  const uint depth = kp - p.pos_base;
+  for (uint i = 0u; i < depth && mask; ++i) mask &= mask - 1u;
+  return mask ? ctz(mask) - depth : 0u;
 }
 
 inline const device OxilBfT* univ_q_row_ptr(
@@ -375,7 +385,8 @@ inline void univ_mma_page_step(
   for (uint pass = 0u; pass < 2u; ++pass) {
     const uint kr = pass * 16u + kr0;
     for (uint dh = 0u; dh < n_halves; ++dh) {
-      load_kv_tile_8<WHOLE_PAGE>(kc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
+      const uint base = WHOLE_PAGE ? kb : kb + univ_path_offset(p, tok_r[0], kb + kr);
+      load_kv_tile_8<WHOLE_PAGE>(kc_h, base, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
                                  p.kv_mode, kv_head_bytes, kr, kc8, KV_s + kr * KV_STRIDE + dh * 64u + kc8);
     }
   }
@@ -413,7 +424,7 @@ inline void univ_mma_page_step(
     bool valid = q_ok_r[rr];
     if (!WHOLE_PAGE && valid) {
       valid = (lane < k_cnt) && (kp >= k_start_r[rr]) &&
-          ((p.tree_active != 0u) ? univ_tree_vis(p, tok_r[rr], kp) : (kp <= q_pos_r[rr]));
+          ((p.tree_active == 1u) ? univ_tree_vis(p, tok_r[rr], kp) : (kp <= q_pos_r[rr]));
     }
     const float sv = valid
         ? ((S_s[s_pair0 + k_s_off + r_loc] + S_s[s_pair1 + k_s_off + r_loc]) * q_unscale[rr])
@@ -424,7 +435,8 @@ inline void univ_mma_page_step(
   for (uint pass = 0u; pass < 2u; ++pass) {
     const uint kr = pass * 16u + kr0;
     for (uint dh = 0u; dh < n_halves; ++dh) {
-      load_kv_tile_8<WHOLE_PAGE>(vc_h, kb, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
+      const uint base = WHOLE_PAGE ? kb : kb + univ_path_offset(p, tok_r[0], kb + kr);
+      load_kv_tile_8<WHOLE_PAGE>(vc_h, base, k_cnt, dh, D, p.kv_cap, p.is_sliding, pow2_slide, kv_mask,
                                  p.kv_mode, kv_head_bytes, kr, kc8, KV_s + kr * KV_STRIDE + dh * 64u + kc8);
     }
   }
@@ -496,8 +508,8 @@ kernel void univ_flash_attn_mma(
   const uint q_idx_max = metal::min(total_q - 1u, q_tile_base + 15u);
   const uint tok_min = q_tile_base / gqa;
   const uint tok_max = q_idx_max / gqa;
-  const uint min_q_pos_tile = (p.tree_active != 0u) ? p.pos_base : (p.pos_base + tok_min);
-  const uint max_k_end = (p.tree_active != 0u) ? (p.pos_base + p.M) : (p.pos_base + tok_max + 1u);
+  const uint min_q_pos_tile = p.pos_base + (p.tree_active == 1u ? 0u : univ_tree_depth(p, tok_min));
+  const uint max_k_end = p.pos_base + (p.tree_active == 1u ? p.M : univ_tree_depth(p, tok_max) + 1u);
   const uint min_k_start = (p.sliding_window > 0u && (min_q_pos_tile + 1u) > p.sliding_window)
       ? (min_q_pos_tile + 1u - p.sliding_window) : 0u;
   const uint max_k_start_tile = (p.sliding_window > 0u && max_k_end > p.sliding_window)
@@ -531,7 +543,7 @@ kernel void univ_flash_attn_mma(
       const uint qh = kvh * gqa + (q_idx % gqa);
       tok_r[rr] = tok;
       const uint lpos = p.pos_base + univ_tree_depth(p, tok);
-      q_pos_r[rr] = p.pos_base + tok;
+      q_pos_r[rr] = lpos;
       k_start_r[rr] = (p.sliding_window > 0u && (lpos + 1u) > p.sliding_window)
           ? (lpos + 1u - p.sliding_window) : 0u;
       const device OxilBfT* qp = univ_q_row_ptr(q_buf, tok, qh, kvh, gqa, p);

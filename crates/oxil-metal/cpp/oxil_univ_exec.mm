@@ -142,7 +142,7 @@ void UnivEngineImpl::run_target_forward(
     const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
     const bool d_ok = (head_dim == 64u || head_dim == 128u);
     static const bool long_enabled = glimmer_enabled("OXIL_UNIV_LONG_ATTN");
-    const bool wide = long_enabled && !reference_forward && !only_last_head && pos_base >= 8192u &&
+    const bool wide = long_enabled && !tree_active && !reference_forward && !only_last_head && pos_base >= 8192u &&
         gqa == 16u && m >= 4u && head_dim == 128u && !layers.empty() && layers.front().attn_gate_proj.present;
     const std::uint32_t attn_mode = !d_ok ? 0u
         : ((wide || (!tree_active && m >= 16u && m * gqa >= 64u)) ? 3u
@@ -346,7 +346,8 @@ void UnivEngineImpl::run_target_forward(
         ap.sliding_window = ly.is_sliding ? ly.sliding_window : 0u;
         ap.is_sliding = ly.is_sliding ? 1u : 0u; ap.kv_mode = lkv_mode; ap.num_splits = splits;
         ap.attn_scale = attn_scale; ap.has_attn_gate = fuse_attn_gate ? 1u : 0u;
-        ap.tree_active = tree_active ? 1u : 0u;
+        // With one query token per MMA tile we can gather its exact linear path.
+        ap.tree_active = tree_active ? (step_attn_mode == 2u && gqa == 16u ? 2u : 1u) : 0u;
         ap.depth_packed[0] = depth_packed[0]; ap.depth_packed[1] = depth_packed[1];
         for (int i = 0; i < 8; ++i) ap.tree_mask_packed[i] = tree_mask_packed[i];
 
