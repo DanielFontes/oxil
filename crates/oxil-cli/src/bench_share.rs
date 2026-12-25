@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::bench_eval::{EvalReport, sha256_hex};
+use crate::client::{HealthDiag, HealthInfo};
 use crate::update::CURRENT_VERSION;
 
 /// Default public endpoint for the OXIL Mac Leaderboard.
@@ -102,8 +103,220 @@ pub struct LeaderboardSubmission {
     pub eval: Option<EvalSummary>,
     /// `true` iff `--eval` ran and passed 100 % (or `--long` NIAH passed 2/2).
     pub quality_verified: bool,
+    /// Optional privacy-safe hardware & Metal run-delta diagnostics (numbers & strict enums only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag: Option<ShareDiag>,
     /// SHA-256 over the canonical metric fields (tamper-evident integrity digest).
     pub payload_sha256: String,
+}
+
+/// Privacy-safe numeric/enum Metal diagnostic summary for `oxil bench --share`.
+/// Never contains file paths, usernames, hostnames, env vars, prompts, or raw logs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ShareDiag {
+    /// Apple GPU family (`7`=M1, `8`=M2, `9`=M3/M4, `10`=M5, `11`=M6).
+    pub apple_family: u32,
+    /// Hardware GPU core count.
+    pub gpu_cores: u32,
+    /// Effective working set (`MiB`).
+    pub working_set_mb: u64,
+    /// Static weight residency (`MiB`).
+    pub weight_residency_mb: u64,
+    /// Whether static weight residency hit its ceiling.
+    pub residency_capped: bool,
+    /// Whether `requestResidency` wired pinning was active.
+    pub residency_pinned: bool,
+    /// Active zero-copy mmap alignment (`8` or `16`), when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_nocopy_align: Option<u32>,
+    /// Metal 4 -> Metal 3 fallback reason enum (`"none"` when Metal 4 is active).
+    pub metal4_fallback_reason: String,
+    /// Active prefill backend enum (`"direct-metal4"`, `"libmlx"`, etc.).
+    pub prefill_backend: String,
+    /// macOS thermal state enum (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
+    pub thermal_state: String,
+    /// Whether macOS Low Power Mode was enabled.
+    pub low_power_mode: bool,
+    /// Whether the Mac was plugged into AC wall power (`false` = running on battery).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_ac_power: Option<bool>,
+    /// Server disk bytes re-read during this benchmark run (`MiB`, exposes silent mmap thrashing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_read_delta_mb: Option<f64>,
+    /// Completed Metal command buffers during this benchmark run (delta).
+    pub cb_commits: u64,
+    /// GPU-timed Metal command buffers during this benchmark run (delta).
+    pub cb_gpu_timed_commits: u64,
+    /// Mean wall-clock CB wait during this benchmark run (`ms`).
+    pub cb_mean_wait_ms: f64,
+    /// Mean GPU execution per CB during this benchmark run (`ms`).
+    pub cb_mean_gpu_ms: f64,
+    /// Estimated driver/commit overhead per CB during this benchmark run (`ms`).
+    pub cb_overhead_ms: f64,
+    /// Peak observed CB wait (`ms`).
+    pub cb_max_wait_ms: f64,
+    /// Metal 4 GPU stalls (>30 s) observed during this benchmark run (delta).
+    pub gpu_stalls_delta: u64,
+    /// Last speculative mean acceptance length (`DFlash2` / `MTP`), when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_mean_accept_len: Option<f64>,
+}
+
+/// Run-scoped command-buffer timing delta between pre-bench and post-bench `/health` snapshots.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CbRunDelta {
+    pub(crate) commits: u64,
+    pub(crate) gpu_timed_commits: u64,
+    pub(crate) mean_wait_ms: f64,
+    pub(crate) mean_gpu_ms: f64,
+    pub(crate) overhead_ms: f64,
+    pub(crate) max_wait_ms: f64,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Computes exact per-run Metal CB timing deltas from `before` and `after` `/health.diag` readings.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn compute_cb_run_delta(before: Option<&HealthDiag>, after: &HealthDiag) -> CbRunDelta {
+    let Some(b) = before.filter(|b| after.cb_commits >= b.cb_commits) else {
+        return CbRunDelta {
+            commits: after.cb_commits,
+            gpu_timed_commits: after.cb_gpu_timed_commits,
+            mean_wait_ms: round2(after.cb_mean_wait_ms),
+            mean_gpu_ms: round2(after.cb_mean_gpu_ms),
+            overhead_ms: round2(after.cb_overhead_ms),
+            max_wait_ms: round2(after.cb_max_wait_ms),
+        };
+    };
+    let commits = after.cb_commits.saturating_sub(b.cb_commits);
+    let gpu_timed = after
+        .cb_gpu_timed_commits
+        .saturating_sub(b.cb_gpu_timed_commits);
+    let wait_ms_sum = (after.cb_mean_wait_ms * after.cb_commits as f64
+        - b.cb_mean_wait_ms * b.cb_commits as f64)
+        .max(0.0);
+    let gpu_ms_sum = (after.cb_mean_gpu_ms * after.cb_gpu_timed_commits as f64
+        - b.cb_mean_gpu_ms * b.cb_gpu_timed_commits as f64)
+        .max(0.0);
+    let mean_wait_ms = if commits > 0 {
+        wait_ms_sum / commits as f64
+    } else {
+        0.0
+    };
+    let mean_gpu_ms = if gpu_timed > 0 {
+        gpu_ms_sum / gpu_timed as f64
+    } else {
+        0.0
+    };
+    let aligned = commits > 0 && gpu_timed.saturating_mul(20) >= commits.saturating_mul(19);
+    let overhead_ms = if aligned {
+        (mean_wait_ms - mean_gpu_ms).max(0.0)
+    } else {
+        0.0
+    };
+    CbRunDelta {
+        commits,
+        gpu_timed_commits: gpu_timed,
+        mean_wait_ms: round2(mean_wait_ms),
+        mean_gpu_ms: round2(mean_gpu_ms),
+        overhead_ms: round2(overhead_ms),
+        max_wait_ms: round2(after.cb_max_wait_ms),
+    }
+}
+
+/// Consent rule for `diag` in `oxil bench --share` (X poll + issue #69 `--yes` privacy guard):
+/// - `--no-diag` always omits `diag`.
+/// - `--with-diag` explicitly includes `diag` (including under `--yes`).
+/// - Interactive `--share` (shows exact JSON before `[y/N]`) includes `diag` by default.
+/// - Non-interactive `--share --yes` skips `[y/N]`, so it omits `diag` unless `--with-diag` is set.
+#[must_use]
+pub const fn should_include_diag(yes: bool, with_diag: bool, no_diag: bool) -> bool {
+    if no_diag {
+        false
+    } else if with_diag {
+        true
+    } else {
+        !yes
+    }
+}
+
+fn sanitize_enum(raw: &str, allowed: &[&str]) -> String {
+    if allowed.contains(&raw) {
+        raw.to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Builds a strictly allow-listed numeric/enum `ShareDiag` from pre- and post-bench `/health`.
+#[must_use]
+pub fn build_share_diag(
+    before: &HealthInfo,
+    after: Option<&HealthInfo>,
+    disk_read_delta_mb: Option<f64>,
+    on_ac_power: Option<bool>,
+) -> Option<ShareDiag> {
+    let end = after.unwrap_or(before);
+    let d = end.diag.as_ref()?;
+    let cb = compute_cb_run_delta(before.diag.as_ref(), d);
+    let stalls_delta = end.gpu_stalls_total.saturating_sub(before.gpu_stalls_total);
+    let min_align = d.min_nocopy_align.filter(|&a| a == 8 || a == 16);
+    let spec_al = d
+        .spec_mean_accept_len
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 64.0)
+        .map(round2);
+    let disk_mb = disk_read_delta_mb
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(round2);
+    Some(ShareDiag {
+        apple_family: d.apple_family,
+        gpu_cores: d.gpu_cores,
+        working_set_mb: d.working_set_bytes >> 20,
+        weight_residency_mb: d.weight_residency_bytes >> 20,
+        residency_capped: d.residency_capped,
+        residency_pinned: d.residency_pinned,
+        min_nocopy_align: min_align,
+        metal4_fallback_reason: sanitize_enum(
+            &d.metal4_fallback_reason,
+            &[
+                "none",
+                "working_set_cap",
+                "working_set_transient_cap",
+                "no_metal4_queue",
+                "no_residency_set",
+                "metal3_active",
+                "libmlx_only",
+            ],
+        ),
+        prefill_backend: sanitize_enum(
+            &d.prefill_backend,
+            &[
+                "direct-metal4",
+                "direct-metal4-nax",
+                "direct-metal3",
+                "libmlx",
+            ],
+        ),
+        thermal_state: sanitize_enum(
+            &d.thermal_state,
+            &["nominal", "fair", "serious", "critical"],
+        ),
+        low_power_mode: d.low_power_mode,
+        on_ac_power,
+        disk_read_delta_mb: disk_mb,
+        cb_commits: cb.commits,
+        cb_gpu_timed_commits: cb.gpu_timed_commits,
+        cb_mean_wait_ms: cb.mean_wait_ms,
+        cb_mean_gpu_ms: cb.mean_gpu_ms,
+        cb_overhead_ms: cb.overhead_ms,
+        cb_max_wait_ms: cb.max_wait_ms,
+        gpu_stalls_delta: stalls_delta,
+        spec_mean_accept_len: spec_al,
+    })
 }
 
 /// Compact public summary of `--eval` gates included in leaderboard submissions.
@@ -198,6 +411,7 @@ pub fn base_submission(
         niah_recall: None,
         eval: None,
         quality_verified: false,
+        diag: None,
         payload_sha256: String::new(),
     }
 }
@@ -220,7 +434,13 @@ pub fn submit_to_leaderboard(
 
     println!("\n=== OXIL Shareable Mac Leaderboard Preview ===");
     println!("Endpoint : {url}");
-    println!("Privacy  : No local paths, usernames, prompts, or IPs are included.");
+    if finalized.diag.is_some() {
+        println!(
+            "Privacy  : No local paths, usernames, prompts, raw logs, or IPs (pass --no-diag for metrics only)."
+        );
+    } else {
+        println!("Privacy  : Metrics only (no diag, local paths, usernames, prompts, or IPs).");
+    }
     println!("{pretty}");
 
     if opts.dry_run {
@@ -371,5 +591,89 @@ mod tests {
             },
         );
         assert!(res.is_err_and(|e| e.contains("https://")));
+    }
+
+    #[test]
+    fn diag_consent_rule_protects_yes_scripts_and_allows_interactive_preview() {
+        // Interactive `--share`: includes diag unless `--no-diag` is passed.
+        assert!(should_include_diag(false, false, false));
+        assert!(!should_include_diag(false, false, true));
+        assert!(should_include_diag(false, true, false));
+        // Unattended `--share --yes`: skips `[y/N]`, so omits diag unless `--with-diag` is passed.
+        assert!(!should_include_diag(true, false, false));
+        assert!(should_include_diag(true, true, false));
+        assert!(!should_include_diag(true, false, true));
+    }
+
+    #[test]
+    fn build_share_diag_computes_per_run_delta_and_sanitizes_enums() -> Result<(), String> {
+        let before: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Qwen3-4B-4bit",
+            "gpu_stalls_total": 1,
+            "diag": {
+                "apple_family": 11,
+                "gpu_cores": 12,
+                "working_set_bytes": 24_159_191_040_u64,
+                "weight_residency_bytes": 2_254_857_830_u64,
+                "residency_capped": false,
+                "residency_pinned": true,
+                "min_nocopy_align": 16,
+                "metal4_fallback_reason": "none",
+                "prefill_backend": "direct-metal4",
+                "thermal_state": "nominal",
+                "low_power_mode": false,
+                "cb_commits": 20,
+                "cb_gpu_timed_commits": 20,
+                "cb_mean_wait_ms": 2.0,
+                "cb_mean_gpu_ms": 1.8,
+                "cb_overhead_ms": 0.2,
+                "cb_max_wait_ms": 3.5
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let after: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Qwen3-4B-4bit",
+            "gpu_stalls_total": 3,
+            "diag": {
+                "apple_family": 11,
+                "gpu_cores": 12,
+                "working_set_bytes": 24_159_191_040_u64,
+                "weight_residency_bytes": 2_254_857_830_u64,
+                "residency_capped": false,
+                "residency_pinned": true,
+                "min_nocopy_align": 16,
+                "metal4_fallback_reason": "/Users/leak",
+                "prefill_backend": "direct-metal4",
+                "thermal_state": "fair",
+                "low_power_mode": false,
+                "cb_commits": 120,
+                "cb_gpu_timed_commits": 120,
+                "cb_mean_wait_ms": 10.333,
+                "cb_mean_gpu_ms": 4.3,
+                "cb_overhead_ms": 6.033,
+                "cb_max_wait_ms": 24.5,
+                "spec_mean_accept_len": 4.25
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        let d = build_share_diag(&before, Some(&after), Some(142.5), Some(true))
+            .ok_or_else(|| "expected ShareDiag".to_owned())?;
+        assert_eq!(d.apple_family, 11);
+        assert_eq!(d.on_ac_power, Some(true));
+        assert_eq!(d.disk_read_delta_mb, Some(142.5));
+        assert_eq!(d.cb_commits, 100);
+        assert_eq!(d.cb_gpu_timed_commits, 100);
+        // Total wait delta = 120*10.333 - 20*2.0 = 1199.96 -> ~12.0 ms/CB
+        // Total gpu delta  = 120*4.3    - 20*1.8 = 480.0   -> 4.8 ms/CB
+        // Overhead delta   = 12.0 - 4.8 = 7.2 ms/CB
+        assert!((d.cb_mean_wait_ms - 12.0).abs() < 0.05);
+        assert!((d.cb_mean_gpu_ms - 4.8).abs() < 0.05);
+        assert!((d.cb_overhead_ms - 7.2).abs() < 0.05);
+        assert_eq!(d.gpu_stalls_delta, 2);
+        // Path-like string rejected by strict enum sanitizer.
+        assert_eq!(d.metal4_fallback_reason, "unknown");
+        assert_eq!(d.spec_mean_accept_len, Some(4.25));
+        Ok(())
     }
 }

@@ -128,10 +128,30 @@ inline bool compute_allow_weight_pin(
                                : (auto_arch_ok && weight_bytes <= auto_budget);
 }
 
-// Minimum buffer byte alignment for zero-copy mmap weight windows (8B on tight RAM, 16B otherwise).
+// Minimum buffer byte alignment for zero-copy mmap weight windows (8B on tight RAM or tight
+// GPU working set, 16B only when weights fit <= 80% of BOTH available RAM and working set).
+// Prevents copying multi-GiB `offset%16==8` shards into anonymous GPU slabs on 24 GB Macs (#67).
 inline std::uint32_t compute_min_nocopy_align(
-    bool advise_willneed, std::uint64_t total_shard_bytes, std::uint64_t ram_cap) noexcept {
-  return (!advise_willneed || total_shard_bytes * 5ULL > ram_cap * 4ULL) ? 8u : 16u;
+    bool advise_willneed,
+    std::uint64_t total_shard_bytes,
+    std::uint64_t ram_cap,
+    std::uint64_t eff_ws = 0ULL) noexcept {
+  const std::uint64_t budget =
+      (eff_ws > 0ULL && ram_cap > 0ULL) ? std::min(ram_cap, eff_ws)
+                                        : (ram_cap > 0ULL ? ram_cap : eff_ws);
+  return (!advise_willneed || budget == 0ULL || total_shard_bytes * 5ULL > budget * 4ULL)
+      ? 8u
+      : 16u;
+}
+
+// Aligned copy-slab thresholds for Universal weight loading (#67 follow-up):
+// Large weight tensors (>= 8 MiB) receive exact page-aligned buffers without discarding the
+// active small-tensor bump slab (16 MiB), eliminating multi-GiB tail fragmentation on 30B models.
+inline constexpr std::size_t kUnivSmallSlabBytes = 16ULL << 20;
+inline constexpr std::size_t kUnivDedicatedSlabThresholdBytes = 8ULL << 20;
+
+inline bool should_use_dedicated_slab_buffer(std::size_t aligned_bytes) noexcept {
+  return aligned_bytes >= kUnivDedicatedSlabThresholdBytes;
 }
 
 // Deterministic Universal engine Metal 4 admission check including actual transient arena footprint.

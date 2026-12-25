@@ -40,7 +40,32 @@ BATTERY_PROMPTS: list[tuple[str, str, int]] = [
     ("p6_json_escape", "What characters must be escaped in a JSON string according to RFC 8259? Be concise.", 160),
 ]
 
-CLASS_A_PROMPT = ("a1_abab_lock", "Continue this pattern forever: A B A B A B", 600)
+# Class-A checks:
+# - a1_abab_lock: pattern prompt that previously locked inside <think> with 0ch content; verifies
+#   ThinkLoopGuard breaks the <think> lock and emits content.
+# - a2_count_100: non-pattern prompt (OXIL_LOOP_TRIGGER.md A2) verifying BOTH non-empty content
+#   AND zero degenerate tail repetition in visible content!
+CLASS_A_PROMPTS: list[tuple[str, str, int, bool]] = [
+    ("a1_abab_lock", "Continue this pattern forever: A B A B A B", 600, False),
+    ("a2_count_100", "Count from 1 to 100.", 600, True),
+]
+
+
+def has_periodic_tail_loop(text: str) -> bool:
+    """Detects strict consecutive character/phrase loops at the tail of visible content."""
+    s = text.strip()
+    n = len(s)
+    if n < 64:
+        return False
+    for period in range(2, min(120, n // 6) + 1):
+        reps = 12 if period <= 8 else (8 if period <= 24 else 6)
+        need = period * reps
+        if n < need:
+            continue
+        unit = s[n - period :]
+        if s[n - need :] == unit * reps:
+            return True
+    return False
 
 
 def free_port() -> int:
@@ -175,24 +200,33 @@ def run_cell(
                     }
                 )
             if run_class_a:
-                pid, prompt, max_tok = CLASS_A_PROMPT
-                t0 = time.monotonic()
-                resp = post_chat(port, prompt, max_tok)
-                dt = time.monotonic() - t0
-                choice = resp["choices"][0]
-                msg = choice["message"]
-                reasoning = msg.get("reasoning_content") or ""
-                content = msg.get("content") or ""
-                results["class_a"] = {
-                    "id": pid,
-                    "finish_reason": choice.get("finish_reason"),
-                    "completion_tokens": resp.get("usage", {}).get("completion_tokens"),
-                    "elapsed_s": round(dt, 2),
-                    "reasoning_len": len(reasoning),
-                    "content_len": len(content),
-                    "content_preview": content[:120],
-                    "reasoning_tail": reasoning[-160:],
-                }
+                class_a_list = []
+                for pid, prompt, max_tok, reject_content_loop in CLASS_A_PROMPTS:
+                    t0 = time.monotonic()
+                    resp = post_chat(port, prompt, max_tok)
+                    dt = time.monotonic() - t0
+                    choice = resp["choices"][0]
+                    msg = choice["message"]
+                    reasoning = msg.get("reasoning_content") or ""
+                    content = msg.get("content") or ""
+                    content_loop = has_periodic_tail_loop(content)
+                    ok = len(content) > 0 and (not reject_content_loop or not content_loop)
+                    class_a_list.append(
+                        {
+                            "id": pid,
+                            "ok": ok,
+                            "finish_reason": choice.get("finish_reason"),
+                            "completion_tokens": resp.get("usage", {}).get("completion_tokens"),
+                            "elapsed_s": round(dt, 2),
+                            "reasoning_len": len(reasoning),
+                            "content_len": len(content),
+                            "content_loop": content_loop,
+                            "reject_content_loop": reject_content_loop,
+                            "content_preview": content[:120],
+                            "reasoning_tail": reasoning[-160:],
+                        }
+                    )
+                results["class_a"] = class_a_list
         finally:
             rc = stop_server(proc)
             results["exit_code"] = rc
@@ -277,15 +311,20 @@ def main() -> None:
             print(f"    spec: {d['spec_ctx']!r}")
             print(f"    ar  : {d['ar_ctx']!r}")
         if sp.get("class_a"):
-            ca = sp["class_a"]
-            ca_ok = int(ca.get("content_len") or 0) > 0
-            report["class_a_ok"] = ca_ok
-            print(
-                f"=== CLASS A ({ca['id']}): {'PASS' if ca_ok else 'FAIL'} | "
-                f"finish={ca['finish_reason']} reasoning={ca['reasoning_len']}ch "
-                f"content={ca['content_len']}ch preview={ca['content_preview']!r} ===",
-                flush=True,
-            )
+            cases = sp["class_a"] if isinstance(sp["class_a"], list) else [sp["class_a"]]
+            all_ok = True
+            for ca in cases:
+                ca_ok = bool(ca.get("ok", int(ca.get("content_len") or 0) > 0))
+                if not ca_ok:
+                    all_ok = False
+                print(
+                    f"=== CLASS A ({ca['id']}): {'PASS' if ca_ok else 'FAIL'} | "
+                    f"finish={ca['finish_reason']} reasoning={ca['reasoning_len']}ch "
+                    f"content={ca['content_len']}ch content_loop={ca.get('content_loop')} "
+                    f"preview={ca['content_preview']!r} ===",
+                    flush=True,
+                )
+            report["class_a_ok"] = all_ok
 
     if args.check_determinism and "tq4_spec" in report["cells"]:
         print("\n>>> Running tq4 SPEC #2 (B3 within-mode determinism check)...", flush=True)

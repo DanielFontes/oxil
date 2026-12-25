@@ -71,7 +71,7 @@ Key `libmlx` (`0.32.5–0.33.0`) hardware invariants enforced in tests:
 
 - **Dual-Drafter (`DFlash2 L = 8` <-> `Lightning MTP k = 1`)**: See [ADR 0001](adr/0001-adaptive-dual-drafter-dflash2-mtp.md) for the full bandwidth-invariant switching policy and zero-overhead deferred state sync.
 - **Adaptive `DFlash2 <-> L = 1` Fallback (`dflash_adaptive_l1.rs`)**: On checkpoints without a bundled `MTP` head (such as `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`), `AdaptivePolicy` drops cleanly to `L = 1` during low-AL prose/`<think>` or `<tool_call>` bursts while deferring `DFlashKvRing` tap updates and re-engaging `DFlash2` on `</think>`, code fences, or exponential backoff.
-- **Lossless Guarantee**: Greedy decoding verifies bit-for-bit against target argmax (`129/129` exact); stochastic decoding (`temp > 0`) uses exact Leviathan rejection sampling (`TVD < 0.005` over `200K` draws).
+- **Lossless Guarantee**: Greedy decoding verifies bit-for-bit against target argmax (`129/129` exact under `--kv-quant bf16`; under default `--kv-quant tq4`, normal 1-ULP `M=1` GEMV vs `M>=2` GEMM rounding can cross a 4-bit Lloyd-Max boundary and flip exact `0.0`-margin ties on long runs, so use `--kv-quant bf16` for strict byte-identical greedy spec-vs-AR parity); stochastic decoding (`temp > 0`) uses exact Leviathan rejection sampling (`TVD < 0.005` over `200K` draws).
 
 ---
 

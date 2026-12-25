@@ -66,6 +66,9 @@ pub struct HealthInfo {
     /// Optional additive performance flight recorder (`GET /health` -> `"diag"`).
     #[serde(default)]
     pub diag: Option<HealthDiag>,
+    /// Metal 4 GPU waits that crossed the 30 s warning threshold since process start (`PR #71`).
+    #[serde(default)]
+    pub gpu_stalls_total: u64,
 }
 
 /// Additive performance flight-recorder payload returned by `oxil-server` `>= 0.2.10`.

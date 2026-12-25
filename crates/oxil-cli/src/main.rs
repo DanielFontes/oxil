@@ -214,6 +214,12 @@ enum Commands {
         /// Skip interactive `[y/N]` confirmation prompt when publishing with `--share`.
         #[arg(long)]
         yes: bool,
+        /// Include privacy-safe Metal/hardware diagnostics in `--share` (required to attach `diag` with `--yes`).
+        #[arg(long, conflicts_with = "no_diag")]
+        with_diag: bool,
+        /// Omit hardware/Metal diagnostics from `--share` (publish benchmark metrics only).
+        #[arg(long, conflicts_with = "with_diag")]
+        no_diag: bool,
         /// Custom leaderboard submission URL override (defaults to `https://oxil.dev/api/leaderboard`).
         #[arg(long, value_name = "URL")]
         leaderboard_url: Option<String>,
@@ -551,6 +557,8 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             share,
             dry_run,
             yes,
+            with_diag,
+            no_diag,
             leaderboard_url,
             markdown,
             out_json,
@@ -564,6 +572,9 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             if dry_run && !share {
                 return Err("`--dry-run` is only valid with `--share`".to_owned());
             }
+            if (with_diag || no_diag) && !share {
+                return Err("`--with-diag` / `--no-diag` are only valid with `--share`".to_owned());
+            }
             let opts = BenchRunOpts {
                 markdown,
                 out_json: out_json.as_deref(),
@@ -571,6 +582,8 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 share,
                 dry_run,
                 yes,
+                with_diag,
+                no_diag,
                 leaderboard_url: leaderboard_url.as_deref(),
             };
             if long || context.is_some() {

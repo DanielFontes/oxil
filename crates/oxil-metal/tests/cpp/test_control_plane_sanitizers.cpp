@@ -137,6 +137,39 @@ void test_simulated_mac_matrix() {
   assert(compute_min_nocopy_align(false, 16ULL * kGiB, 20ULL * kGiB) == 8u);
   assert(compute_min_nocopy_align(true, 17ULL * kGiB, 20ULL * kGiB) == 8u);
   assert(compute_min_nocopy_align(true, 17ULL * kGiB, 56ULL * kGiB) == 16u);
+
+  // Issue #67 follow-up (M4 Pro 24 GB, Glimmer no_dflash = 14.93 GiB, avail_ram ~ 20 GiB,
+  // ws = 17.76 GiB or wired_limit=18.50 GiB): MUST stay align=8 so 9.8 GiB of offset%16==8
+  // shards are never copied into anonymous GPU slabs!
+  const std::uint64_t glimmer_shards = 15288ULL * kMiB;  // ~14.93 GiB
+  assert(compute_min_nocopy_align(true, glimmer_shards, 20ULL * kGiB, 18186ULL * kMiB) == 8u);
+  assert(compute_min_nocopy_align(true, glimmer_shards, 20ULL * kGiB, 18944ULL * kMiB) == 8u);
+  // 36 GB+ Mac (ws = 27 GiB, ram = 30 GiB): 14.93 GiB <= 80% of 27 GiB (21.6 GiB) -> align=16.
+  assert(compute_min_nocopy_align(true, glimmer_shards, 30ULL * kGiB, 27ULL * kGiB) == 16u);
+
+  // Slab fragmentation regression guard (#67 follow-up): simulating 150 x 52 MiB MLP weights
+  // interleaved with 2 MiB scales must waste < 32 MiB total (vs > 4 GiB with a 64 MiB bump slab!).
+  {
+    auto align_page = [](std::size_t n) { return (n + 16383u) & ~std::size_t(16383u); };
+    std::size_t payload = 0u, alloc_total = 0u, cur_used = 0u, cur_cap = 0u;
+    for (int i = 0; i < 150; ++i) {
+      for (std::size_t sz : {std::size_t(52ULL * kMiB), std::size_t(2ULL * kMiB)}) {
+        payload += sz;
+        if (should_use_dedicated_slab_buffer(sz)) {
+          alloc_total += align_page(sz);
+        } else {
+          if (cur_used + sz > cur_cap) {
+            cur_cap = std::max(kUnivSmallSlabBytes, align_page(sz));
+            alloc_total += cur_cap;
+            cur_used = 0u;
+          }
+          cur_used += sz;
+        }
+      }
+    }
+    const std::size_t waste = alloc_total - payload;
+    assert(waste < 32ULL * kMiB);
+  }
 }
 
 void test_residency_state_tsan_stress() {

@@ -25,7 +25,6 @@ namespace oxil::metal {
 namespace {
 
 constexpr std::size_t kMaxWinBytes = 1024ULL << 20;
-constexpr std::size_t kAlignedSlabBytes = 64ULL << 20;
 
 std::mutex& univ_mu() { static auto* m = new std::mutex(); return *m; }
 auto& univ_engines() {
@@ -55,8 +54,17 @@ struct UnivAlignedSlabAlloc {
   BufRef copy(id<MTLDevice> dev, const void* src, std::size_t nbytes,
               std::vector<id<MTLBuffer>>& owner) {
     const std::size_t need = align128(std::max<std::size_t>(nbytes, 16u));
+    if (should_use_dedicated_slab_buffer(need)) {
+      const std::size_t alloc_sz = align_page(need);
+      id<MTLBuffer> nb = [dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+      if (!nb) throw std::runtime_error("oxil-metal univ: aligned weight slab allocation failed");
+      std::memcpy(nb.contents, src, nbytes);
+      OxilContext::instance().pin_weight_buffer(nb);
+      owner.push_back(nb);
+      return OxilArena::wrap(nb, 0u, nbytes);
+    }
     if (!cur || cursor + need > cap) {
-      const std::size_t alloc_sz = std::max(kAlignedSlabBytes, align_page(need));
+      const std::size_t alloc_sz = std::max(kUnivSmallSlabBytes, align_page(need));
       id<MTLBuffer> nb = [dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
       if (!nb) throw std::runtime_error("oxil-metal univ: aligned weight slab allocation failed");
       OxilContext::instance().pin_weight_buffer(nb);
@@ -477,7 +485,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       slab.meta[i].skip_nocopy = (file_len > 0u) && (ref_bytes[i] * 100ULL < std::uint64_t(file_len) * 60ULL);
     }
 
-    slab.min_nocopy_align = compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap);
+    slab.min_nocopy_align =
+        compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap, eff_ws);
     eng->min_nocopy_align = slab.min_nocopy_align;
     eng->embed_tokens = map_linear(eng->shards, slab, dev, desc.embed_tokens);
     eng->final_norm = map_norm(eng->shards, slab, dev, desc.final_norm, desc.hidden_size);

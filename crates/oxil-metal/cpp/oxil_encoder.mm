@@ -78,16 +78,13 @@ void OxilCommandStream::ensure_m4_resources() {
     event_m4_ = [dev newSharedEvent];
     event_val_ = 0;
     fb_m4_.reset();
-    commit_opts_m4_ = nil;
+    fb_handler_m4_ = nil;
     const bool want_fb = m4_feedback_enabled();
     OxilPerfCounters::instance().set_m4_feedback_enabled(want_fb);
     if (want_fb) {
       fb_m4_ = std::make_shared<M4FeedbackState>();
-      commit_opts_m4_ = [[MTL4CommitOptions alloc] init];
-    }
-    if (commit_opts_m4_) {
       auto st = fb_m4_;
-      [commit_opts_m4_ addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      fb_handler_m4_ = ^(id<MTL4CommitFeedback> feedback) {
         const std::uint64_t gen = st->cb_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         const CFTimeInterval gs = feedback.GPUStartTime, ge = feedback.GPUEndTime;
         if (ge > gs) {
@@ -102,7 +99,7 @@ void OxilCommandStream::ensure_m4_resources() {
               : "unknown Metal 4 GPU error";
           st->fail_gen.store(gen, std::memory_order_release);
         }
-      }];
+      };
     }
     m4_poisoned_ = false;
     ++residency_gen_;
@@ -342,8 +339,12 @@ void OxilCommandStream::commit() {
       }
       id<MTL4CommandBuffer> cbs[1] = {cb_m4_};
       id<MTL4CommandQueue> q = OxilContext::instance().queue_m4();
-      if (commit_opts_m4_) {
-        [q commit:cbs count:1 options:commit_opts_m4_];
+      if (fb_handler_m4_) {
+        // Fresh MTL4CommitOptions per commit (Issue #69): reusing one options instance across
+        // commits only invokes the feedback handler for the first commit on macOS 27 Metal 4.
+        MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:fb_handler_m4_];
+        [q commit:cbs count:1 options:opts];
       } else {
         [q commit:cbs count:1];
       }

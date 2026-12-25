@@ -10,12 +10,12 @@ use serde_json::json;
 
 use crate::bench_eval::{self, EvalReport};
 use crate::bench_helpers::{
-    BenchRunOpts, chat_req, collect_bench_warnings, format_ctx_k_precise,
-    format_disk_thrash_warning, format_swap_warning, read_swap_used_mb, resolve_kv_cache_bytes,
-    round1, unix_nonce, unix_now_ms,
+    BenchRunOpts, chat_req, collect_bench_warnings, emit_post_bench_notices, format_ctx_k_precise,
+    read_on_ac_power, read_swap_used_mb, resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
 };
 use crate::bench_share::{
-    self, ShareOpts, base_submission, eval_summary_from, fingerprint_checkpoint_dir,
+    self, ShareOpts, base_submission, build_share_diag, eval_summary_from,
+    fingerprint_checkpoint_dir, should_include_diag,
 };
 use crate::client;
 use crate::discover::{
@@ -183,24 +183,15 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
     eprintln!(
         "Tip: run 'oxil bench --long' for 64K-256K TQ4 long-context + NIAH, or '--eval --share' for the Mac leaderboard."
     );
-    if let Some(delta) = swap_delta_mb
-        && delta > 128.0
-    {
-        eprintln!(
-            "\n[!] {}",
-            format_swap_warning(
-                delta,
-                &report.ple_offload,
-                report.ram_gb,
-                report.dflash_loaded && report.mtp_loaded
-            )
-        );
-    }
-    if let Some(disk_mb) = disk_read_delta_mb
-        && disk_mb > 512.0
-    {
-        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
-    }
+    emit_post_bench_notices(
+        swap_delta_mb,
+        disk_read_delta_mb,
+        &report.ple_offload,
+        report.ram_gb,
+        report.dflash_loaded && report.mtp_loaded,
+        &health,
+        health_after.as_ref(),
+    );
     if opts.markdown {
         println!("\n{}", format_markdown_card(&report));
         if let Some(ref ev) = report.eval {
@@ -246,6 +237,14 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
         if let Some(ref ev) = report.eval {
             sub.quality_verified = ev.quality_verified;
             sub.eval = Some(eval_summary_from(ev));
+        }
+        if should_include_diag(opts.yes, opts.with_diag, opts.no_diag) {
+            sub.diag = build_share_diag(
+                &health,
+                health_after.as_ref(),
+                report.disk_read_delta_mb,
+                read_on_ac_power(),
+            );
         }
         bench_share::submit_to_leaderboard(
             sub,
@@ -608,6 +607,7 @@ fn format_markdown_card(r: &BenchReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench_helpers::format_swap_warning;
 
     #[test]
     fn renders_tui_and_markdown_cards_cleanly() {
@@ -685,6 +685,7 @@ mod tests {
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
             diag: None,
+            gpu_stalls_total: 0,
         };
         assert_eq!(
             collect_bench_warnings(&optimal, 64, true),
@@ -759,6 +760,7 @@ mod tests {
             kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
             diag: None,
+            gpu_stalls_total: 0,
         };
         assert_eq!(
             collect_bench_warnings(&m5_ok, 64, false),

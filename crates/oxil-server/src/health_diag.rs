@@ -112,6 +112,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
 /// Captures a live performance flight-recorder snapshot for `/health`.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -140,9 +144,9 @@ pub fn snapshot(
         low_power_mode: m.low_power_mode,
         cb_commits: m.cb_commits,
         cb_gpu_timed_commits: m.cb_gpu_timed_commits,
-        cb_mean_wait_ms: round2(m.cb_mean_wait_ms),
-        cb_mean_gpu_ms: round2(m.cb_mean_gpu_ms),
-        cb_overhead_ms: round2(m.cb_overhead_ms),
+        cb_mean_wait_ms: round3(m.cb_mean_wait_ms),
+        cb_mean_gpu_ms: round3(m.cb_mean_gpu_ms),
+        cb_overhead_ms: round3(m.cb_overhead_ms),
         cb_max_wait_ms: round2(m.cb_max_wait_ms),
         spec_mean_accept_len: (spec_raw != UNSET_U64).then(|| round2(spec_raw as f64 / 1000.0)),
         last_prompt_cache_reuse: (reuse_raw != UNSET_U64)

@@ -650,6 +650,8 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
         share,
         dry_run,
         yes,
+        with_diag,
+        no_diag,
         leaderboard_url,
         markdown,
         out_json,
@@ -657,7 +659,9 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
     else {
         return Err("expected Bench command".to_owned());
     };
-    assert!(!quick && long && markdown && !eval && !share && !dry_run && !yes);
+    assert!(
+        !quick && long && markdown && !eval && !share && !dry_run && !yes && !with_diag && !no_diag
+    );
     assert!(leaderboard_url.is_none());
     assert_eq!(context.as_deref(), Some("128k"));
     assert_eq!(out_json.as_deref(), Some(Path::new("/tmp/long.json")));
@@ -758,6 +762,7 @@ fn bench_warnings_surface_flight_recorder_bottlenecks() {
         mapped_weight_bytes: 0,
         kv_cache_bytes: 0,
         memory_pressure: Some("ok".to_owned()),
+        gpu_stalls_total: 0,
         diag: Some(crate::client::HealthDiag {
             working_set_bytes: 16u64 << 30,
             weight_residency_bytes: 17u64 << 30,
