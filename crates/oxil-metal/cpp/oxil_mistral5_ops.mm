@@ -572,7 +572,7 @@ void m5_encode_moe_routed_tail(
         routed_out_buf, routed_out_off, L, T);
     return;
   }
-  const M5MoePsos mps = m5_moe_psos(psos, expert_format);
+  const M5MoePsos mps = m5_moe_psos(psos, expert_format, fitq_w1_code, fitq_w2_code);
   const bool experts_is_q3 = (expert_format == 1u);
   id<MTLBuffer> sc = e.scratch_buf;
   const M5MoeParamsHost mp{

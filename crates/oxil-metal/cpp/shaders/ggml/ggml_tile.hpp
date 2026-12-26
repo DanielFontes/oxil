@@ -6,10 +6,10 @@
 
 namespace oxil::metal {
 
-// Shared model-agnostic GGML GPU tile dequantizer (for T >= 16 prefill -> BF16 MMA / NAX GEMM)
-// and column-tile scatter helper (keeps reusable BF16 scratch strictly <= 24 MiB).
-inline std::string build_ggml_tile_source() {
-  std::string src = build_ggml_dequant_source();
+// Shared model-agnostic GGML GPU tile dequantizer (`16 rows/TG` = 4x lower LUT copy cost +
+// compile-time type specialization) and column-tile scatter helper (<= 24 MiB BF16 scratch).
+inline std::string build_ggml_tile_source(int fixed_type = -1) {
+  std::string src = build_ggml_dequant_source(fixed_type, false);
   src += R"(
 struct GgmlDequantTileParams {
   uint row_start;
@@ -19,8 +19,8 @@ struct GgmlDequantTileParams {
 };
 
 // Dequantizes rows `[row_start .. row_start + n_rows)` of ANY GGML weight tensor directly into a
-// contiguous `[n_rows, K]` BF16 tile buffer (4 rows/TG x 128 threads, SRAM-cached LUT).
-// Grid: {ceil(n_rows / 4), 1, 1}, TG: {128, 1, 1}.
+// contiguous `[n_rows, K]` BF16 tile buffer (`16 rows/TG` = `4` SGs x `4` rows, exact SRAM LUT).
+// Grid: {ceil(n_rows / 16), 1, 1}, TG: {128, 1, 1}.
 kernel void oxil_ggml_dequant_to_bf16(
     const device uint8_t* w [[buffer(0)]],
     device ushort* out_bf16 [[buffer(1)]],
@@ -29,26 +29,29 @@ kernel void oxil_ggml_dequant_to_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint tg_lut[2048];
-  ggml_load_tg_lut(p.ggml_type, tid, 128u, tg_lut);
+  OXIL_GGML_SETUP_LUT(p.ggml_type, tid, 128u);
 
-  const uint local_row = tgp * 4u + sg;
-  if (local_row >= p.n_rows) return;
-  const uint src_row = p.row_start + local_row;
+  const uint r_base = tgp * 16u + sg * 4u;
+  if (r_base >= p.n_rows) return;
+  const uint nr = min(4u, p.n_rows - r_base);
   const ulong row_b = ggml_row_bytes(p.ggml_type, p.K);
-  const device uint8_t* w_row = w + ulong(src_row) * row_b;
-  device ushort* dst = out_bf16 + ulong(local_row) * ulong(p.K);
-
   const uint n_b32 = p.K >> 5u;
   const uint l = lane & 3u;
-  for (uint b32 = (lane >> 2u); b32 < n_b32; b32 += 8u) {
-    float4 w_lo, w_hi;
-    ggml_decode_8(p.ggml_type, w_row, b32, l, tg_lut, w_lo, w_hi);
-    const uint k0 = b32 * 32u + l * 8u;
-    reinterpret_cast<device ushort4*>(dst + k0)[0] =
-        ushort4(m5_bf16_st(w_lo.x), m5_bf16_st(w_lo.y), m5_bf16_st(w_lo.z), m5_bf16_st(w_lo.w));
-    reinterpret_cast<device ushort4*>(dst + k0 + 4u)[0] =
-        ushort4(m5_bf16_st(w_hi.x), m5_bf16_st(w_hi.y), m5_bf16_st(w_hi.z), m5_bf16_st(w_hi.w));
+
+  for (uint i = 0u; i < nr; ++i) {
+    const uint local_row = r_base + i;
+    const uint src_row = p.row_start + local_row;
+    const device uint8_t* w_row = w + ulong(src_row) * row_b;
+    device ushort* dst = out_bf16 + ulong(local_row) * ulong(p.K);
+    for (uint b32 = (lane >> 2u); b32 < n_b32; b32 += 8u) {
+      float4 w_lo, w_hi;
+      ggml_decode_8(p.ggml_type, w_row, b32, l, tg_lut, tg_signs, w_lo, w_hi);
+      const uint k0 = b32 * 32u + l * 8u;
+      reinterpret_cast<device ushort4*>(dst + k0)[0] =
+          ushort4(m5_bf16_st(w_lo.x), m5_bf16_st(w_lo.y), m5_bf16_st(w_lo.z), m5_bf16_st(w_lo.w));
+      reinterpret_cast<device ushort4*>(dst + k0 + 4u)[0] =
+          ushort4(m5_bf16_st(w_hi.x), m5_bf16_st(w_hi.y), m5_bf16_st(w_hi.z), m5_bf16_st(w_hi.w));
+    }
   }
 }
 

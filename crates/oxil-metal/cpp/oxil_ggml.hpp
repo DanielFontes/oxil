@@ -74,12 +74,13 @@ void oxil_metal_ggml_eval_moe(
 
 #ifdef __OBJC__
 
-struct M5GgmlPsos {
+struct M5GgmlTypePsos {
   id<MTLComputePipelineState> gemv = nil;
+  id<MTLComputePipelineState> gemv_r1 = nil;
   id<MTLComputePipelineState> gemv_t4 = nil;
-  id<MTLComputePipelineState> lm_head_argmax = nil;
+  id<MTLComputePipelineState> lm_head_argmax_t1 = nil;
+  id<MTLComputePipelineState> lm_head_argmax_t4 = nil;
   id<MTLComputePipelineState> dequant_to_bf16 = nil;
-  id<MTLComputePipelineState> scatter_cols = nil;
   id<MTLComputePipelineState> moe_w1 = nil;
   id<MTLComputePipelineState> moe_w2_par = nil;
   id<MTLComputePipelineState> moe_w1_dedup = nil;
@@ -87,6 +88,14 @@ struct M5GgmlPsos {
   id<MTLComputePipelineState> moe_w1_grp = nil;
   id<MTLComputePipelineState> moe_w2_grp = nil;
 };
+
+struct M5GgmlPsos {
+  id<MTLComputePipelineState> scatter_cols = nil;
+};
+
+/// Returns compile-time specialized Metal PSOs for `ggml_type` (lazy-compiled ONCE per type,
+/// cached lock-free in RAM and persisted in `MTLBinaryArchive`).
+const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type);
 
 void m5_init_ggml_psos(Mistral5PsoTable& tbl);
 
@@ -101,7 +110,9 @@ id<MTLBuffer> m5_build_ggml_expert_ptrs_buf(
     id<MTLDevice> dev,
     const rust::Vec<M5ExpertDesc>& experts,
     std::uint32_t expert_meta,
-    std::vector<id<MTLBuffer>>& used_bufs);
+    std::vector<id<MTLBuffer>>& used_bufs,
+    int& out_w1_type,
+    int& out_w2_type);
 
 void m5_encode_ggml_linear(
     OxilCommandStream& s,

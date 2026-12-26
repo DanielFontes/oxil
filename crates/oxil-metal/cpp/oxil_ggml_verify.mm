@@ -40,7 +40,6 @@ void oxil_metal_ggml_eval_dequant(
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
-    const auto& psos = mistral5_psos();
     const std::size_t rb = oxil_ggml_row_bytes_cpu(ggml_type, cols);
     if (rb == 0u || w_raw.size() < std::size_t(rows) * rb ||
         out_bf16.size() < std::size_t(rows) * cols) {
@@ -53,12 +52,13 @@ void oxil_metal_ggml_eval_dequant(
                                         options:MTLResourceStorageModeShared];
     OxilCommandStream s(/*prefer_metal4=*/false, /*attach_weights=*/false);
     s.begin();
+    const auto& tp = m5_ggml_type_psos(ggml_type);
     const GgmlDequantTileParamsV dp{0u, rows, cols, ggml_type};
-    s.set_pipeline(psos.ggml.dequant_to_bf16);
+    s.set_pipeline(tp.dequant_to_bf16);
     s.set_buffer(mk_vbuf(bw), 0u);
     s.set_buffer(mk_vbuf(bo), 1u);
     s.set_bytes(&dp, sizeof(dp), 2u);
-    s.dispatch(MTLSizeMake((rows + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((rows + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.commit_and_wait();
     std::memcpy(out_bf16.data(), bo.contents, std::size_t(rows) * cols * 2u);
   }
@@ -207,14 +207,16 @@ void oxil_metal_ggml_eval_moe(
     s.begin();
     s.use_resources({bw1, bw2}, MTLResourceUsageRead);
     const M5MoeParamsV mp{t, top_k, latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale, num_experts, 32u};
+    const auto& tp1 = m5_ggml_type_psos(w1_type);
+    const auto& tp2 = m5_ggml_type_psos(w2_type);
     if (t == 1u) {
-      s.set_pipeline(psos.ggml.moe_w1);
+      s.set_pipeline(tp1.moe_w1);
       s.set_buffer(mk_vbuf(bx), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(beptrs), 2u); s.set_buffer(mk_vbuf(bmid), 3u);
       s.set_bytes(&mp, sizeof(mp), 4u);
       s.dispatch(MTLSizeMake((inter_dim + 31u) / 32u, top_k, 1u), MTLSizeMake(128u, 1u, 1u));
       s.barrier();
-      s.set_pipeline(psos.ggml.moe_w2_par);
+      s.set_pipeline(tp2.moe_w2_par);
       s.set_buffer(mk_vbuf(bmid), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(bwts), 2u); s.set_buffer(mk_vbuf(beptrs), 3u);
       s.set_buffer(mk_vbuf(bslot), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
@@ -227,14 +229,14 @@ void oxil_metal_ggml_eval_moe(
       s.set_buffer(mk_vbuf(bind), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
       s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
-      s.set_pipeline(psos.ggml.moe_w1_dedup);
+      s.set_pipeline(tp1.moe_w1_dedup);
       s.set_buffer(mk_vbuf(bx), 0u); s.set_buffer(mk_vbuf(beids), 1u);
       s.set_buffer(mk_vbuf(boffs), 2u); s.set_buffer(mk_vbuf(bss), 3u);
       s.set_buffer(mk_vbuf(beptrs), 4u); s.set_buffer(mk_vbuf(bmid), 5u);
       s.set_bytes(&mp, sizeof(mp), 6u);
       s.dispatch_indirect(mk_vbuf(bind), MTLSizeMake(128u, 1u, 1u));
       s.barrier();
-      s.set_pipeline(psos.ggml.moe_w2_dedup);
+      s.set_pipeline(tp2.moe_w2_dedup);
       s.set_buffer(mk_vbuf(bmid), 0u); s.set_buffer(mk_vbuf(bwts), 1u);
       s.set_buffer(mk_vbuf(beids), 2u); s.set_buffer(mk_vbuf(boffs), 3u);
       s.set_buffer(mk_vbuf(bss), 4u); s.set_buffer(mk_vbuf(beptrs), 5u);
@@ -248,13 +250,13 @@ void oxil_metal_ggml_eval_moe(
       s.set_bytes(&mp, sizeof(mp), 4u);
       s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
-      s.set_pipeline(psos.ggml.moe_w1_grp);
+      s.set_pipeline(tp1.moe_w1_grp);
       s.set_buffer(mk_vbuf(bx), 0u); s.set_buffer(mk_vbuf(btd), 1u);
       s.set_buffer(mk_vbuf(bss), 2u); s.set_buffer(mk_vbuf(beptrs), 3u);
       s.set_buffer(mk_vbuf(bmid), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
       s.dispatch_indirect(mk_vbuf(bind), MTLSizeMake(128u, 1u, 1u));
       s.barrier();
-      s.set_pipeline(psos.ggml.moe_w2_grp);
+      s.set_pipeline(tp2.moe_w2_grp);
       s.set_buffer(mk_vbuf(bmid), 0u); s.set_buffer(mk_vbuf(bwts), 1u);
       s.set_buffer(mk_vbuf(btd), 2u); s.set_buffer(mk_vbuf(bss), 3u);
       s.set_buffer(mk_vbuf(beptrs), 4u); s.set_buffer(mk_vbuf(bslot), 5u);

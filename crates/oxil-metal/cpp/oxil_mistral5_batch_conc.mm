@@ -98,7 +98,7 @@ void m5_encode_gdp_and_moe_batch_concurrent(
   const std::uint32_t T = B * L;
   const bool use_batch_ptrs = (L == 1u && !save_snaps);
   const bool is_fitq = (b.expert_format == 2u);
-  const M5MoePsos mps = m5_moe_psos(psos, b.expert_format);
+  const M5MoePsos mps = m5_moe_psos(psos, b.expert_format, b.fitq_w1_code, b.fitq_w2_code);
   const std::uint32_t H = e.gdp_heads;
   const std::uint32_t HH = e.gdp_hh;
   const std::uint32_t prep_tgs = H + H * HH + (H * HH) / 2u + 1u;

@@ -1,5 +1,5 @@
-// Shared model-agnostic GGML Metal 3/4 runtime: weight resolution, hybrid decode/prefill linear
-// encoding (zero-copy GEMV + 24 MiB BF16 tile -> MMA/NAX prefill), and stacked 3D GGML MoE setup.
+// Shared model-agnostic GGML Metal 3/4 runtime: lazy compile-time per-type specialized PSOs,
+// weight resolution, hybrid decode/prefill linear encoding, and stacked 3D GGML MoE setup.
 
 #include "oxil_ggml.hpp"
 #include "oxil_mistral5_runtime.hpp"
@@ -10,6 +10,8 @@
 #include "shaders/ggml/mistral5_moe_ggml.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,6 +22,7 @@ namespace {
 
 constexpr std::size_t kGgmlTileWBytes = 24ULL << 20;  // 24 MiB reusable BF16 weight tile
 constexpr std::size_t kGgmlTileYBytes = 16ULL << 20;  // 16 MiB reusable tile output (T<=512 x 4096 x 4B)
+constexpr std::uint32_t kMaxGgmlTypeId = 40u;
 
 inline BufRef mk_buf_g(id<MTLBuffer> b, std::size_t off = 0u) {
   return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
@@ -63,6 +66,17 @@ void ensure_ggml_tile_buffers(Mistral5EngineImpl& eng, id<MTLDevice> dev) {
   }
 }
 
+struct GgmlTypePsoCache {
+  std::mutex mu;
+  std::atomic<bool> ready[kMaxGgmlTypeId]{};
+  M5GgmlTypePsos entries[kMaxGgmlTypeId]{};
+};
+
+GgmlTypePsoCache& ggml_type_cache() {
+  static auto* c = new GgmlTypePsoCache();
+  return *c;
+}
+
 }  // namespace
 
 std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols) {
@@ -91,25 +105,52 @@ std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols)
   }
 }
 
+const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
+  if (ggml_type >= kMaxGgmlTypeId || oxil_ggml_row_bytes_cpu(ggml_type, 256u) == 0u) {
+    throw std::runtime_error("oxil-metal ggml: unsupported ggml_type=" + std::to_string(ggml_type));
+  }
+  auto& cache = ggml_type_cache();
+  if (cache.ready[ggml_type].load(std::memory_order_acquire)) {
+    return cache.entries[ggml_type];
+  }
+  std::lock_guard<std::mutex> lk(cache.mu);
+  if (cache.ready[ggml_type].load(std::memory_order_relaxed)) {
+    return cache.entries[ggml_type];
+  }
+  auto& ctx = OxilContext::instance();
+  const int gt = static_cast<int>(ggml_type);
+  const std::string sfx = "_v3_t" + std::to_string(ggml_type);
+  const std::string gemv_src = build_ggml_gemv_source(gt);
+  const std::string tile_src = build_ggml_tile_source(gt);
+  const std::string moe_dec_src = build_mistral5_moe_ggml_decode_source(gt);
+  const std::string moe_grp_src = build_mistral5_moe_ggml_grp_source(gt);
+
+  auto get = [&](const std::string& base, const std::string& src, const char* fn) {
+    return ctx.get_pipeline(base + sfx, src.c_str(), fn, 31u);
+  };
+  auto& e = cache.entries[ggml_type];
+  e.gemv = get("ggml_gemv", gemv_src, "oxil_ggml_gemv");
+  e.gemv_r1 = get("ggml_gemv_r1", gemv_src, "oxil_ggml_gemv_r1");
+  e.gemv_t4 = get("ggml_gemv_t4", gemv_src, "oxil_ggml_gemv_t4");
+  e.lm_head_argmax_t1 = get("ggml_lm_head_argmax_t1", gemv_src, "oxil_ggml_lm_head_argmax_t1");
+  e.lm_head_argmax_t4 = get("ggml_lm_head_argmax_t4", gemv_src, "oxil_ggml_lm_head_argmax_t4");
+  e.dequant_to_bf16 = get("ggml_dequant_to_bf16", tile_src, "oxil_ggml_dequant_to_bf16");
+  e.moe_w1 = get("m5_moe_w1_ggml", moe_dec_src, "oxil_m5_moe_w1_ggml");
+  e.moe_w2_par = get("m5_moe_w2_ggml_par", moe_dec_src, "oxil_m5_moe_w2_ggml_par");
+  e.moe_w1_dedup = get("m5_moe_w1_ggml_dedup", moe_dec_src, "oxil_m5_moe_w1_ggml_dedup");
+  e.moe_w2_dedup = get("m5_moe_w2_ggml_dedup", moe_dec_src, "oxil_m5_moe_w2_ggml_dedup");
+  e.moe_w1_grp = get("m5_moe_w1_ggml_grp_c", moe_grp_src, "oxil_m5_moe_w1_ggml_grp");
+  e.moe_w2_grp = get("m5_moe_w2_ggml_grp_c", moe_grp_src, "oxil_m5_moe_w2_ggml_grp");
+  cache.ready[ggml_type].store(true, std::memory_order_release);
+  return e;
+}
+
 void m5_init_ggml_psos(Mistral5PsoTable& tbl) {
   auto& ctx = OxilContext::instance();
-  const std::string gemv_src = build_ggml_gemv_source();
-  const std::string tile_src = build_ggml_tile_source();
-  const std::string moe_src = build_mistral5_moe_ggml_source();
-  auto get = [&](const char* key, const std::string& src, const char* fn) {
-    return ctx.get_pipeline(key, src.c_str(), fn, 31u);
-  };
-  tbl.ggml.gemv = get("ggml_gemv_v1", gemv_src, "oxil_ggml_gemv");
-  tbl.ggml.gemv_t4 = get("ggml_gemv_t4_v1", gemv_src, "oxil_ggml_gemv_t4");
-  tbl.ggml.lm_head_argmax = get("ggml_lm_head_argmax_v1", gemv_src, "oxil_ggml_lm_head_argmax");
-  tbl.ggml.dequant_to_bf16 = get("ggml_dequant_to_bf16_v1", tile_src, "oxil_ggml_dequant_to_bf16");
-  tbl.ggml.scatter_cols = get("ggml_scatter_cols_v1", tile_src, "oxil_ggml_scatter_cols");
-  tbl.ggml.moe_w1 = get("m5_moe_w1_ggml_v1", moe_src, "oxil_m5_moe_w1_ggml");
-  tbl.ggml.moe_w2_par = get("m5_moe_w2_ggml_par_v1", moe_src, "oxil_m5_moe_w2_ggml_par");
-  tbl.ggml.moe_w1_dedup = get("m5_moe_w1_ggml_dedup_v1", moe_src, "oxil_m5_moe_w1_ggml_dedup");
-  tbl.ggml.moe_w2_dedup = get("m5_moe_w2_ggml_dedup_v1", moe_src, "oxil_m5_moe_w2_ggml_dedup");
-  tbl.ggml.moe_w1_grp = get("m5_moe_w1_ggml_grp_v1", moe_src, "oxil_m5_moe_w1_ggml_grp");
-  tbl.ggml.moe_w2_grp = get("m5_moe_w2_ggml_grp_v1", moe_src, "oxil_m5_moe_w2_ggml_grp");
+  // `scatter_cols` is type-agnostic; per-type specialized GGML kernels compile lazily at model load.
+  const std::string tile_src = build_ggml_tile_source(8);
+  tbl.ggml.scatter_cols =
+      ctx.get_pipeline("ggml_scatter_cols_v2", tile_src.c_str(), "oxil_ggml_scatter_cols", 31u);
 }
 
 M5GpuLinear m5_resolve_ggml_linear(
@@ -124,8 +165,8 @@ M5GpuLinear m5_resolve_ggml_linear(
         "oxil-metal ggml: unsupported GGML linear type=" + std::to_string(ggml_type) +
         " or in_dim=" + std::to_string(d.in_dim));
   }
+  (void)m5_ggml_type_psos(ggml_type);
   const std::size_t total_bytes = std::size_t(d.out_dim) * row_b;
-  // Raw-byte zero-copy mmap resolution (`dtype = 3u` bypasses F32/F16 conversion).
   const M5BufRef w = m5_resolve_buf_ref(
       eng, dev, M5TensorRef{d.w_shard, d.w_offset, 3u}, total_bytes, used_bufs);
   ensure_ggml_tile_buffers(eng, dev);
@@ -135,8 +176,6 @@ M5GpuLinear m5_resolve_ggml_linear(
   M5GpuLinear out;
   out.w_buf = w.buf;
   out.w_off = w.off;
-  // Repurpose unused `s_buf` / `b_buf` on GGML linears to point to the engine's reusable
-  // 24 MiB BF16 weight tile and 16 MiB tile output buffers (automatically residency-pinned!).
   out.s_buf = eng.ggml_tile_w_buf;
   out.s_off = 0u;
   out.b_buf = eng.ggml_tile_y_buf;
@@ -154,7 +193,9 @@ id<MTLBuffer> m5_build_ggml_expert_ptrs_buf(
     id<MTLDevice> dev,
     const rust::Vec<M5ExpertDesc>& experts,
     std::uint32_t expert_meta,
-    std::vector<id<MTLBuffer>>& used_bufs) {
+    std::vector<id<MTLBuffer>>& used_bufs,
+    int& out_w1_type,
+    int& out_w2_type) {
   if (experts.size() != eng.moe_num_experts) {
     throw std::runtime_error("oxil-metal ggml: expert count mismatch");
   }
@@ -165,6 +206,11 @@ id<MTLBuffer> m5_build_ggml_expert_ptrs_buf(
   if (w1_rb == 0u || w2_rb == 0u) {
     throw std::runtime_error("oxil-metal ggml: unsupported GGML expert type in expert_meta");
   }
+  (void)m5_ggml_type_psos(t1);
+  (void)m5_ggml_type_psos(t2);
+  out_w1_type = static_cast<int>(t1);
+  out_w2_type = static_cast<int>(t2);
+
   const std::size_t w1_bytes = std::size_t(eng.moe_inter_dim) * w1_rb;
   const std::size_t w2_bytes = std::size_t(eng.moe_latent_dim) * w2_rb;
 
@@ -197,10 +243,7 @@ void m5_encode_ggml_linear(
     bool out_f32,
     float clamp_scale) {
   const std::uint32_t ggml_type = lin.meta;
-  // Hybrid path:
-  // 1) T == 1: direct zero-copy GEMV (zero scratch overhead).
-  // 2) T == 2..15 (or tiny N <= 64, or missing tile buffer): direct 4-token-batched zero-copy GEMV.
-  // 3) T >= 16 on dense matrices: GPU dequant tile into 24 MiB BF16 scratch -> existing BF16 MMA / NAX!
+  const auto& tp = m5_ggml_type_psos(ggml_type);
   const bool use_tile_gemm =
       (T >= 16u) && (lin.out_dim >= 64u) && ((lin.in_dim % 64u) == 0u) &&
       (lin.s_buf != nil) && (lin.b_buf != nil);
@@ -211,14 +254,23 @@ void m5_encode_ggml_linear(
         apply_relu2 ? 1u : 0u, out_f32 ? 1u : 0u,
         clamp_scale, (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f};
     if (T == 1u) {
-      s.set_pipeline(psos.ggml.gemv);
-      s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
-      s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
-      s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
-      s.set_bytes(&gp, sizeof(gp), 3u);
-      s.dispatch(MTLSizeMake((lin.out_dim + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+      if (lin.out_dim >= 256u) {
+        s.set_pipeline(tp.gemv);
+        s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
+        s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
+        s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
+        s.set_bytes(&gp, sizeof(gp), 3u);
+        s.dispatch(MTLSizeMake((lin.out_dim + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+      } else {
+        s.set_pipeline(tp.gemv_r1);
+        s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
+        s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
+        s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
+        s.set_bytes(&gp, sizeof(gp), 3u);
+        s.dispatch(MTLSizeMake((lin.out_dim + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+      }
     } else {
-      s.set_pipeline(psos.ggml.gemv_t4);
+      s.set_pipeline(tp.gemv_t4);
       s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
       s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
       s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
@@ -230,7 +282,6 @@ void m5_encode_ggml_linear(
     return;
   }
 
-  // Prefill T >= 16: chunked GPU dequant -> BF16 scratch -> existing BF16 MMA / Metal 4 NAX!
   const std::size_t bf16_row_b = std::size_t(lin.in_dim) * 2u;
   const std::size_t elem_y_b = out_f32 ? 4u : 2u;
   const std::uint32_t max_rows_w = static_cast<std::uint32_t>(kGgmlTileWBytes / bf16_row_b);
@@ -240,14 +291,12 @@ void m5_encode_ggml_linear(
   const std::uint32_t max_tile = std::max<std::uint32_t>(64u, max_tile_raw & ~63u);
 
   if (lin.out_dim <= max_rows_w) {
-    // Single-tile fast path (~95% of layers): dequant entire weight matrix into 24 MiB BF16 buffer
-    // and write MMA/NAX result directly to `y_buf` with ZERO scatter copy!
     const GgmlDequantTileParamsHost dp{0u, lin.out_dim, lin.in_dim, ggml_type};
-    s.set_pipeline(psos.ggml.dequant_to_bf16);
+    s.set_pipeline(tp.dequant_to_bf16);
     s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 0u);
     s.set_buffer(mk_buf_g(lin.s_buf, 0u), 1u);
     s.set_bytes(&dp, sizeof(dp), 2u);
-    s.dispatch(MTLSizeMake((lin.out_dim + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((lin.out_dim + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
     M5GpuLinear bf16_lin{};
@@ -257,20 +306,18 @@ void m5_encode_ggml_linear(
     bf16_lin.in_dim = lin.in_dim;
     bf16_lin.format = 0u;
     m5_encode_linear(s, psos, x_buf, x_off, bf16_lin, y_buf, y_off, T, apply_relu2, out_f32, clamp_scale);
-    // Guard shared `ggml_tile_w_buf` against back-to-back concurrent GGML linears on Metal 4.
     s.barrier();
     return;
   }
 
-  // Multi-tile path (only for >24 MiB matrices: ffn_up, ffn_down, gdp_wk during T >= 16 prefill).
   for (std::uint32_t r0 = 0u; r0 < lin.out_dim; r0 += max_tile) {
     const std::uint32_t n_tile = std::min<std::uint32_t>(max_tile, lin.out_dim - r0);
     const GgmlDequantTileParamsHost dp{r0, n_tile, lin.in_dim, ggml_type};
-    s.set_pipeline(psos.ggml.dequant_to_bf16);
+    s.set_pipeline(tp.dequant_to_bf16);
     s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 0u);
     s.set_buffer(mk_buf_g(lin.s_buf, 0u), 1u);
     s.set_bytes(&dp, sizeof(dp), 2u);
-    s.dispatch(MTLSizeMake((n_tile + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((n_tile + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
     M5GpuLinear bf16_lin{};
@@ -294,7 +341,7 @@ void m5_encode_ggml_linear(
 
 void m5_encode_ggml_lm_head_argmax(
     OxilCommandStream& s,
-    const Mistral5PsoTable& psos,
+    const Mistral5PsoTable& /*psos*/,
     id<MTLBuffer> x_buf,
     std::size_t x_off,
     const M5GpuLinear& lm_head,
@@ -303,8 +350,9 @@ void m5_encode_ggml_lm_head_argmax(
     std::uint32_t T,
     std::uint32_t eff_v,
     std::uint32_t n_blocks) {
+  const auto& tp = m5_ggml_type_psos(lm_head.meta);
   const GgmlLmHeadArgmaxParamsHost lp{T, eff_v, lm_head.in_dim, n_blocks, lm_head.meta, 0u};
-  s.set_pipeline(psos.ggml.lm_head_argmax);
+  s.set_pipeline((T <= 1u) ? tp.lm_head_argmax_t1 : tp.lm_head_argmax_t4);
   s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
   s.set_buffer(mk_buf_g(lm_head.w_buf, lm_head.w_off), 1u);
   s.set_buffer(mk_buf_g(blk_v), 2u);
