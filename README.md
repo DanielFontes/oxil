@@ -7,8 +7,9 @@
 </p>
 
 <p align="center">
-  <strong>Low-level multi-format LLM &amp; VLM inference engine pushing Apple Silicon to its limits.</strong><br />
-  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M6) · MLX, OXIL FITQ &amp; Zero-Copy GGUF v3.
+  <strong>Zero cold starts. Infinite flow. Local on Mac.</strong><br />
+  Built for heavy local coding sessions on Apple Silicon (M1 to M6). Frontier models, instant 500K resume, completely offline.<br />
+  <em>Pure Rust + Direct Metal 4 · MLX, OXIL FITQ &amp; Zero-Copy GGUF v3.</em>
 </p>
 
 <div align="center">
