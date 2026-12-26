@@ -14,14 +14,38 @@ macOS. An incompatible model, layout, compiler or ANE evaluation leaves
 the GPU responsible for the FFN. Check stderr for `Splash: selected ...`;
 zero channels means GPU-only for the rest of the process.
 
-Before accepting requests the engine warms up and measures the GPU, then
+On a cache miss the engine warms up and measures the GPU before serving, then
 measures two candidate channel counts on 512 synthetic tokens, with all
 52 layers and DFlash2 taps. It resets the slot between runs and on exit.
-This adds about 15–20 seconds of startup work on the test machine.
+This adds about 15–20 seconds of startup work on the first run.
 Only a faster candidate with finite KL ≤ 1e-6 and matching argmax can win.
 This compares the final position of one block. It cannot certify arbitrary
 inputs. An earlier trial on a 512-token code prefix changed the greedy
 token with both splits, so there is no force-enable option.
+
+### Startup profiles
+
+The server stores both accepted and rejected calibrations in `splash-m1/`
+under `--ssd-cache-dir` (default `~/.cache/oxil-hypic`). `--no-ssd-cache`
+skips both reading and writing. Remove the corresponding `.plist` to
+recalibrate. A cached zero skips all ANE setup. A positive hit still
+loads the selected ANE programs. No prompts, token IDs or model data
+are included in a profile.
+
+The cache key includes the GPU, RAM, OS build, executable identity (including
+the compiled-in kernels), KV mode, FFN quantization and file metadata for the
+target and drafter configs and weight shards. It uses paths, device/inode,
+sizes and nanosecond modification/change times to avoid hashing the entire
+checkpoint at startup. A new build or a changed checkpoint invalidates the
+key. Malformed profiles trigger calibration; incomplete runs are not saved.
+Runtime failures retire the split and remove the saved choice. Three consecutive
+512-row tap-capturing blocks starting before position 4096 that take over 115%
+of the measured GPU time also retire it. The comparison excludes long-context
+blocks because their attention costs are different.
+
+On M1 Max SpeedD3, process start to healthy was 21.00 s on a profile miss,
+5.67 and 5.68 s on GPU-only profile hits, and 5.65 s on a warmed start
+without the flag. This measures startup, not token generation.
 
 | M1 Max 64 GB, macOS 15.8.4, SpeedD3 Balanced | tok/s | KL | Greedy match |
 |---|---:|---:|---|
@@ -33,9 +57,39 @@ These are individual calibration timings. **Both candidates were rejected.**
 The served workload on this system therefore gets no ANE speedup.
 With the environment variables below, run `cargo test --release -p oxil-models
 --lib glimmer_splash_fallback_parity -- --ignored --nocapture` with the server
-stopped. This SpeedD3 regression checks that both candidates ran, that the
-guard rejected them and that the resulting GPU FP32 logit digests, greedy
+stopped. This SpeedD3 regression compares three sequential processes: default,
+fresh calibration and cached rejection. It checks that both candidates ran
+only once, that the guard rejected them and that GPU FP32 logit digests, greedy
 IDs and KV positions match the default across 128/512/1024/137-token chunks.
+
+### Answer quality with active ANE (isolated test build)
+
+An uninstalled local copy selected 4,096 or 6,144 channels for a controlled
+comparison, without consulting a profile. Instrumentation confirmed at least
+one hybrid block per request and no runtime fallback. The normal server still
+enforces the calibration guard. All runs used SpeedD3 Balanced, Q4 DFlash2,
+temperature zero, reasoning off, a fresh cache per process and the same prompts.
+The evaluation counted task success, not identical wording.
+
+| Task | GPU | 4,096 | 6,144 |
+|---|---:|---:|---:|
+| Python: first index with duplicates, merge overlapping intervals | 2/2 | 2/2 | 2/2 |
+| JSON: deduplication and grouping names by team | 2/2 | 2/2 | 2/2 |
+| Tool choice and exact arguments | 2/3 | 2/3 | 2/3 |
+| Streaming arithmetic | 1/1 | 1/1 | 1/1 |
+| Recall at 4,462 and 8,097 prompt tokens | 2/2 | 2/2 | 2/2 |
+
+Each Python function passed 1,000 deterministic cases. The interval sort key
+differed. All three returned JSON in ordinary text for the German ticket
+request instead of a structured tool call. All three initially ran out of
+tokens on the English ticket at 125; the table uses the 512-token tool retry.
+Neither tool was executed.
+
+Single-run TTFT in seconds (GPU / 4,096 / 6,144): 43.59 / 37.14 / 33.88 at
+4,462 tokens (138 cached), 66.05 / 66.19 / 64.88 at 8,097 (none cached).
+The second series reversed backend order. These ten greedy tasks do not
+establish equivalent distributions, reliability on longer sessions, or a
+stable speedup. They do not justify weakening the KL guard.
 
 ### Execution
 

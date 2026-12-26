@@ -222,9 +222,6 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    if cli.splash_m1 {
-        oxil_metal::univ::enable_splash_m1();
-    }
     if cli.gpu_timing {
         oxil_backend::oxil_metal::set_m4_feedback_enabled(true);
     }
@@ -274,6 +271,9 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         home.as_deref(),
     );
     let ssd_cache_dir = ssd_resolved.as_ref().map(|(p, _)| p.clone());
+    if cli.splash_m1 {
+        oxil_metal::univ::enable_splash_m1(ssd_cache_dir.as_deref());
+    }
     let phys_ram = physical_memory_bytes();
     let ceiling = match cli.memory_ceiling_gib {
         Some(gib) => ByteBudget::from_gib(gib),

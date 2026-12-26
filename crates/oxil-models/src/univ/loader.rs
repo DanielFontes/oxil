@@ -516,10 +516,15 @@ mod tests {
         // variant in isolation so only one copy of the model is ever resident.
         if std::env::var_os("GLIMMER_PREFILL_CHILD").is_none() {
             let mut reference = None;
-            for enabled in ["0", "1"] {
+            let cache = std::env::temp_dir().join(format!("oxil-splash-{}", std::process::id()));
+            if splash {
+                std::fs::create_dir(&cache)?;
+            }
+            for enabled in ["0", "1"].into_iter().chain(splash.then_some("cached")) {
                 let result = std::process::Command::new(std::env::current_exe()?)
                     .args([filter, "--ignored", "--nocapture"])
                     .env("GLIMMER_PREFILL_CHILD", enabled)
+                    .env("GLIMMER_TEST_CACHE", &cache)
                     .env("OXIL_UNIV_GLIMMER_OPTS", "1")
                     .env("OXIL_UNIV_PREFILL_VEC", if splash { "1" } else { enabled })
                     .output()?;
@@ -530,6 +535,9 @@ mod tests {
                     assert!(log.contains("Splash: 4096/19968 GPU"));
                     assert!(log.contains("Splash: 6144/19968 GPU"));
                     assert!(log.contains("selected 0/19968 ANE channels"));
+                } else if enabled == "cached" {
+                    assert!(log.contains("Splash: cached 0/19968 ANE channels"));
+                    assert!(!log.contains("hybrid"));
                 } else {
                     assert!(!log.contains("Splash:"));
                 }
@@ -540,10 +548,14 @@ mod tests {
                     .ok_or("missing logits")?;
                 assert_eq!(reference.get_or_insert_with(|| digest.to_owned()), digest);
             }
+            if splash {
+                std::fs::remove_dir_all(cache)?;
+            }
             return Ok(());
         }
-        if splash && std::env::var("GLIMMER_PREFILL_CHILD")? == "1" {
-            oxil_metal::univ::enable_splash_m1();
+        if splash && std::env::var("GLIMMER_PREFILL_CHILD")? != "0" {
+            let cache = std::path::PathBuf::from(std::env::var("GLIMMER_TEST_CACHE")?);
+            oxil_metal::univ::enable_splash_m1(Some(&cache));
         }
         let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
         let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);

@@ -4,9 +4,16 @@ use crate::MetalError;
 use crate::ffi_sampling::GpuSampleRowDescFfi;
 use crate::ffi_univ::raw_univ;
 
-/// Opt in before the first prefill. Each compatible engine calibrates once.
-pub fn enable_splash_m1() {
-    raw_univ::oxil_metal_splash_enable();
+static SPLASH_CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Opt in before model creation. `None` runs calibration without disk caching.
+pub fn enable_splash_m1(cache: Option<&std::path::Path>) {
+    SPLASH_CACHE.get_or_init(|| {
+        cache
+            .and_then(std::path::Path::to_str)
+            .unwrap_or_default()
+            .to_owned()
+    });
 }
 
 pub use crate::ffi_univ::raw_univ::{
@@ -85,7 +92,9 @@ impl DirectUnivEngine {
 
     /// Maps zero-copy safetensors shards, compiles Metal pipelines, and allocates KV caches.
     pub fn create(desc: &UnivInitDesc) -> Result<Self, MetalError> {
-        let handle = raw_univ::oxil_metal_univ_create(desc)?;
+        let cache = SPLASH_CACHE.get().map(String::as_str);
+        let handle =
+            raw_univ::oxil_metal_univ_create(desc, cache.is_some(), cache.unwrap_or_default())?;
         let kv_mode = raw_univ::oxil_metal_univ_kv_mode(handle).unwrap_or(desc.kv_mode);
         Ok(Self {
             handle,

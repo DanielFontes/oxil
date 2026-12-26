@@ -1,9 +1,9 @@
 #include "oxil_ane.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_splash_profile.hpp"
 #include "shaders/glimmer_splash.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -12,7 +12,6 @@
 namespace oxil::metal {
 namespace {
 constexpr unsigned M = 512, H = 6656, I = 19968;
-std::atomic<bool> requested{false};
 
 BufRef ref(id<MTLBuffer> b) { return OxilArena::wrap(b, 0, b.length); }
 
@@ -48,8 +47,6 @@ struct Matrix {
 struct Pack { unsigned mode, width, stride, start, bits, f16, offset, gelu; };
 } // namespace
 
-void oxil_metal_splash_enable() { requested.store(true); }
-
 struct SplashFfn {
   const unsigned n, gpu;
   Matrix gu, down;
@@ -57,6 +54,9 @@ struct SplashFfn {
   id<MTLBuffer> prefix, scales, biases, mma, unscale, fault;
   id<MTLComputePipelineState> pack, copy, join;
   unsigned completed = 0;
+  unsigned slow_blocks = 0;
+  double gpu_seconds = 0;
+  NSString* profile_path = nil;
 
   // Submit the independent GPU work before waiting for the producer on
   // the CPU. The event also orders untracked buffers across command buffers.
@@ -146,6 +146,7 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   auto& down = t.down;
   auto failed = [&]() {
     std::fprintf(stderr, "Splash: invalid ANE result at layer %u; reverting to GPU\n", li);
+    if (t.profile_path) [NSFileManager.defaultManager removeItemAtPath:t.profile_path error:nil];
     splash.reset();
     return false;
   };
@@ -186,8 +187,19 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   return true;
 }
 
-void UnivEngineImpl::calibrate_splash() {
-  if (!requested.load() || !glimmer_enabled("OXIL_UNIV_GLIMMER_OPTS")) return;
+void UnivEngineImpl::observe_splash(double seconds) {
+  if (!splash || !splash->gpu_seconds) return;
+  auto& t = *splash;
+  t.slow_blocks = seconds > 1.15*t.gpu_seconds ? t.slow_blocks+1 : 0;
+  if (t.slow_blocks >= 3) {
+    std::fprintf(stderr, "Splash: three slow blocks; retiring split and invalidating profile\n");
+    if (t.profile_path) [NSFileManager.defaultManager removeItemAtPath:t.profile_path error:nil];
+    splash.reset();
+  }
+}
+
+void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::string& cache) {
+  if (!glimmer_enabled("OXIL_UNIV_GLIMMER_OPTS")) return;
   const auto supported = [](const UnivGpuLinear& w, unsigned rows, unsigned cols) {
     return w.present && w.rows == rows && w.cols == cols && w.gs == 64 &&
            (w.bits == 4 || w.bits == 6 || w.bits == 8) &&
@@ -205,7 +217,17 @@ void UnivEngineImpl::calibrate_splash() {
   // Before publishing the engine, use the same stress input as the FP16
   // regression test. Keep calibration independent of user prompts and caches.
   @autoreleasepool {
+    NSString* path = splash_path(*this, desc, cache);
     try {
+      if (auto saved = load_splash(path)) {
+        if (saved->channels) {
+          splash = std::make_shared<SplashFfn>(saved->channels);
+          splash->gpu_seconds = saved->gpu;
+          splash->profile_path = path;
+        }
+        std::fprintf(stderr, "Splash: cached %u/%u ANE channels\n", saved->channels, I);
+        return;
+      }
       std::uint32_t tokens[M];
       for (unsigned i = 0; i < M; ++i) tokens[i] = 100 + i*31 % 997;
       struct Restore {
@@ -221,7 +243,7 @@ void UnivEngineImpl::calibrate_splash() {
       };
       run(gold); // warm GPU pipelines
       const double base = run(gold);
-      double best = base;
+      SplashProfile best{0, base, base, 0, false};
       std::shared_ptr<SplashFfn> selected;
       for (unsigned n : {4096u, 6144u}) {
         @autoreleasepool {
@@ -234,17 +256,24 @@ void UnivEngineImpl::calibrate_splash() {
           const bool greedy = top(gold) == top(result);
           std::fprintf(stderr, "Splash: %u/%u GPU %.2f hybrid %.2f tok/s KL %.9g greedy=%d\n",
                        n, I, M/base, M/seconds, kl, greedy);
-          if (greedy && std::isfinite(kl) && std::abs(kl) <= 1e-6 && seconds < best) {
+          const SplashProfile candidate{n, base, seconds, kl, greedy};
+          if (candidate.acceptable() && seconds < best.hybrid) {
             selected = splash;
-            best = seconds;
+            best = candidate;
           }
           splash.reset();
         }
       }
       splash = std::move(selected);
+      if (splash) {
+        splash->gpu_seconds = base;
+        splash->profile_path = path;
+      }
+      save_splash(path, best);
       std::fprintf(stderr, "Splash: selected %u/%u ANE channels\n", splash ? splash->n : 0, I);
     } catch (const std::exception& e) {
       splash.reset();
+      if (path) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
       std::fprintf(stderr, "Splash: %s; using GPU\n", e.what());
     }
   }

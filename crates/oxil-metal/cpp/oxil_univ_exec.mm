@@ -8,6 +8,7 @@
 #include "shaders/univ_attn.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -129,6 +130,9 @@ void UnivEngineImpl::run_target_forward(
 
     auto& sl = active_slot();
     const std::uint32_t pos_base = sl.kv_pos;
+    // Benchmark only blocks comparable to the short-context calibration.
+    const bool monitor = splash && m == 512 && pos_base < 4096 && cap_taps && !parents;
+    const auto started = monitor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ensure_slot_kv_capacity(sl, pos_base + m);
     ensure_tok_buf(m);
     if (cap_taps) {
@@ -613,6 +617,7 @@ void UnivEngineImpl::run_target_forward(
     stream->commit_and_wait();
     guard.armed = false;
     sl.kv_pos = pos_base + m;
+    if (monitor) observe_splash(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count());
     if (cap_taps) {
       dflash.last_tap_tokens = inline_scatter_taps ? 0u : m;
       dflash.last_tap_start_pos = static_cast<std::int32_t>(pos_base);

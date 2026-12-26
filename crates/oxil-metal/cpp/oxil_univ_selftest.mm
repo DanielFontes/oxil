@@ -1,5 +1,6 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_splash_profile.hpp"
 
 #include "shaders/univ_attn.hpp"
 #include "shaders/univ_dflash.hpp"
@@ -13,6 +14,28 @@
 namespace oxil::metal {
 
 namespace {
+
+bool test_splash_profiles() {
+  NSString* path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  struct Cleanup {
+    NSString* file;
+    ~Cleanup() { [NSFileManager.defaultManager removeItemAtPath:file error:nil]; }
+  } cleanup{path};
+  if (load_splash(path)) return false;
+  for (const SplashProfile valid : {SplashProfile{4096, 4, 3, 1e-7, true},
+                                    SplashProfile{0, 4, 4, 0, false}}) {
+    save_splash(path, valid);
+    auto saved = load_splash(path);
+    if (!saved || saved->channels != valid.channels || saved->gpu != valid.gpu) return false;
+  }
+  for (const SplashProfile bad : {SplashProfile{8192, 4, 3, 0, true}, SplashProfile{4096, 4, 3, 0, false},
+                                 SplashProfile{6144, 4, 3, 1e-4, true}, SplashProfile{6144, 4, 5, 0, true}}) {
+    save_splash(path, bad);
+    if (load_splash(path)) return false;
+  }
+  return [@"broken" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+         !load_splash(path);
+}
 
 inline std::uint16_t f2bf(float f) noexcept {
   std::uint32_t u = 0u; std::memcpy(&u, &f, 4);
@@ -246,6 +269,7 @@ bool test_indirect_batch_splits(
 
 bool oxil_metal_univ_selftest() {
   @autoreleasepool {
+    if (!test_splash_profiles()) return false;
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
     if (!dev) return false;
