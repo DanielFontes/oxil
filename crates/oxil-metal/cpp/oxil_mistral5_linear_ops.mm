@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace oxil::metal {
@@ -98,6 +99,7 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
   tbl.q4_lm_head_argmax = get31("m5_q4_lm_head_argmax_v2", aff_src, "oxil_m5_q4_lm_head_argmax");
 
   m5_init_affine_psos(tbl);
+  m5_init_ggml_psos(tbl);
 
   if (ctx.caps().has_metal4_nax) {
     auto get40 = [&](const char* key, const char* fn) {
@@ -161,6 +163,31 @@ void m5_fill_cpu_embeds(
       const std::size_t tok = std::min<std::size_t>(tokens[t], eng.vocab_size - 1u);
       const auto* src_row = reinterpret_cast<const std::uint16_t*>(emb_base + tok * row_b);
       for (std::size_t d = 0u; d < D; ++d) tmp[d] = f32_to_bf16_cpu(f16_ld_cpu(src_row[d]));
+      for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
+        std::memcpy(dst + (std::size_t(t) * repeat_streams + rs) * row_b, tmp.data(), row_b);
+      }
+    }
+  } else if ((eng.tok_emb_bits & kM5LinearGgmlFlag) != 0u) {
+    const std::uint32_t gtype = eng.tok_emb_bits & 0xFFu;
+    const std::size_t g_rb = oxil_ggml_row_bytes_cpu(gtype, static_cast<std::uint32_t>(D));
+    std::vector<std::uint16_t> tmp(D);
+    for (std::uint32_t t = 0u; t < T; ++t) {
+      const std::size_t tok = std::min<std::size_t>(tokens[t], eng.vocab_size - 1u);
+      const auto* src_row = emb_base + tok * g_rb;
+      if (gtype == 0u) {
+        const auto* fp = reinterpret_cast<const float*>(src_row);
+        for (std::size_t d = 0u; d < D; ++d) tmp[d] = f32_to_bf16_cpu(fp[d]);
+      } else if (gtype == 8u) {
+        for (std::size_t b = 0u; b < D / 32u; ++b) {
+          const auto* blk = src_row + b * 34u;
+          const std::uint16_t h = static_cast<std::uint16_t>(blk[0] | (std::uint16_t(blk[1]) << 8u));
+          const float sc = f16_ld_cpu(h);
+          const auto* qs = reinterpret_cast<const std::int8_t*>(blk + 2u);
+          for (std::size_t j = 0u; j < 32u; ++j) tmp[b * 32u + j] = f32_to_bf16_cpu(float(qs[j]) * sc);
+        }
+      } else {
+        throw std::runtime_error("oxil-metal m5: unsupported GGML tok_embeddings type (expected BF16/F16/F32/Q8_0)");
+      }
       for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
         std::memcpy(dst + (std::size_t(t) * repeat_streams + rs) * row_b, tmp.data(), row_b);
       }
@@ -248,6 +275,10 @@ void m5_encode_linear(
     }
   };
 
+  if (lin.format == kM5GpuLinearGgml) {
+    m5_encode_ggml_linear(s, psos, x_buf, x_off, lin, y_buf, y_off, T, apply_relu2, out_f32, clamp_scale);
+    return;
+  }
   if (lin.format == kM5GpuLinearAffine) {
     const bool aligned_qgemm =
         (lin.w_off & 7u) == 0u && (lin.s_off & 1u) == 0u && (lin.b_off & 1u) == 0u;
@@ -353,7 +384,9 @@ void m5_encode_lm_head_argmax(
   const std::uint32_t n_blocks = 256u;
   const std::uint32_t eff_v = std::min<std::uint32_t>(V_scan, lm_head.out_dim);
   const M5LmHeadArgmaxParamsHost lhp{T, eff_v, lm_head.in_dim, n_blocks};
-  if (lm_head.format == 1u) {
+  if (lm_head.format == kM5GpuLinearGgml) {
+    m5_encode_ggml_lm_head_argmax(s, psos, x_buf, x_off, lm_head, blk_v, blk_i, T, eff_v, n_blocks);
+  } else if (lm_head.format == 1u) {
     s.set_pipeline(psos.fp8_lm_head_argmax);
     s.set_buffer(mk_buf(x_buf, x_off), 0u);
     s.set_buffer(mk_buf(lm_head.w_buf, lm_head.w_off), 1u);

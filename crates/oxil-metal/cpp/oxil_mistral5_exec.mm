@@ -155,7 +155,8 @@ M5StepOut m5_forward_core(
         const auto& b0 = eng->blocks[st.block_begin];
         const bool has_sc0 = (b0.ffn_kind == 2u);
         const M5WideReadParamsHost wrp0{
-            T, eng->dim, eng->num_residuals, has_sc0 ? 1u : 0u, eng->norm_eps, 0.0f};
+            T, eng->dim, eng->num_residuals, has_sc0 ? 1u : 0u, eng->norm_eps,
+            (eng->wide_max_forget < 0.0f) ? 1.0f : 0.0f};
         s.set_pipeline(psos.wide_read_norm);
         s.set_buffer(mk_buf(sc, L.streams), 0u);
         s.set_buffer(mk_ref(b0.attn_read_logit), 1u);
@@ -368,7 +369,9 @@ M5StepOut m5_forward_core(
 
       if (st.includes_head) {
         if (st.block_begin == st.block_end) {
-          const M5WideReadParamsHost wrp_out{T, eng->dim, eng->num_residuals, 0u, eng->norm_eps, 0.0f};
+          const M5WideReadParamsHost wrp_out{
+              T, eng->dim, eng->num_residuals, 0u, eng->norm_eps,
+              (eng->wide_max_forget < 0.0f) ? 1.0f : 0.0f};
           s.set_pipeline(psos.wide_read_norm);
           s.set_buffer(mk_buf(sc, L.streams), 0u);
           s.set_buffer(mk_ref(eng->wide_readout_logit), 1u);

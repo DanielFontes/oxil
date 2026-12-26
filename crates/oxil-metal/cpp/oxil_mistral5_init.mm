@@ -90,10 +90,8 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     final_norm = M5BufRef{};
     mtp_weight_bufs.clear();
     slots.clear();
-    active_small_slab = nil;
-    staged_experts_buf = nil;
-    staged_eptrs_buf = nil;
-    owned_weight_bufs.clear();
+    active_small_slab = nil; staged_experts_buf = nil; staged_eptrs_buf = nil;
+    ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear();
       sh.straddle_bufs.clear();
@@ -293,6 +291,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           eng->tok_emb_b_off + sb_bytes > eng->shards[eng->tok_emb_b_shard].mmap_len) {
         throw std::runtime_error("oxil-metal m5: affine tok_embeddings range exceeds mapped shard");
       }
+    } else if ((eng->tok_emb_bits & kM5LinearGgmlFlag) != 0u) {
+      const std::size_t rb = oxil_ggml_row_bytes_cpu(eng->tok_emb_bits & 0xFFu, eng->dim);
+      if (rb == 0u || eng->tok_emb_file_off + std::size_t(eng->vocab_size) * rb > eng->shards[eng->tok_emb_shard].mmap_len) {
+        throw std::runtime_error("oxil-metal m5: GGML tok_embeddings invalid or out of shard bounds");
+      }
     } else {
       throw std::runtime_error("oxil-metal m5: unsupported tok_emb_bits");
     }
@@ -379,11 +382,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
                 *eng, dev, bd.fitq_experts, ebufs,
                 gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
           } else if (bd.expert_format == kM5ExpertAffine) {
-            gb.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
-                *eng, dev, bd.experts, bd.expert_meta, ebufs);
+            gb.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_meta, ebufs);
+          } else if (bd.expert_format == kM5ExpertGgml) {
+            gb.expert_ptrs_buf = m5_build_ggml_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_meta, ebufs);
           } else {
-            gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(
-                *eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
+            gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
           }
           eng->owned_weight_bufs.push_back(gb.expert_ptrs_buf);
           if (bd.expert_format == 0u) {
@@ -444,11 +447,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
             *eng, dev, init.mtp.fitq_experts, mb,
             m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign);
       } else if (init.mtp.expert_format == kM5ExpertAffine) {
-        m.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
-            *eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
+        m.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
+      } else if (init.mtp.expert_format == kM5ExpertGgml) {
+        m.expert_ptrs_buf = m5_build_ggml_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
       } else {
-        m.expert_ptrs_buf = m5_build_expert_ptrs_buf(
-            *eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
+        m.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
       }
       eng->owned_weight_bufs.push_back(m.expert_ptrs_buf);
       m5_dedup_bufs(mb);
@@ -508,7 +511,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
-        eng->lm_head.format != kM5GpuLinearAffine &&
+        eng->lm_head.format != kM5GpuLinearAffine && eng->lm_head.format != kM5GpuLinearGgml &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
         ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));

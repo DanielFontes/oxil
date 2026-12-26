@@ -82,9 +82,10 @@ kernel void oxil_m5_gdp_prep(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = (p.pad1 != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       for (uint t = 0u; t < p.T; ++t) {
         const float d_in = m5_bf16_ld(decay_raw[size_t(t) * size_t(H) + size_t(h)]) + dtb;
         const float sp = (d_in <= 20.0f)
@@ -218,9 +219,10 @@ kernel void oxil_m5_gdp_prep_prefill(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = (p.pad1 != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       for (uint t = t0; t < t1; ++t) {
         const float d_in = m5_bf16_ld(decay_raw[size_t(t) * size_t(H) + size_t(h)]) + dtb;
         const float sp = (d_in <= 20.0f)

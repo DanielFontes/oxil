@@ -85,15 +85,16 @@ kernel void oxil_m5_gdp_prep_batch(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = ((p.has_lower_bound & 2u) != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       const float d_in = m5_bf16_ld(decay_raw[size_t(b) * size_t(H) + size_t(h)]) + dtb;
       const float sp = (d_in <= 20.0f)
           ? metal::precise::log(1.0f + metal::precise::exp(d_in))
           : d_in;
       float log_g = neg_exp_a * sp;
-      if (p.has_lower_bound != 0u) log_g = metal::max(log_g, p.lower_bound);
+      if ((p.has_lower_bound & 1u) != 0u) log_g = metal::max(log_g, p.lower_bound);
       g_out[size_t(b) * size_t(H) + size_t(h)] = metal::precise::exp(log_g);
       for (uint hh = 0u; hh < HH; ++hh) {
         const size_t bi = (size_t(b) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);

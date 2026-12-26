@@ -91,7 +91,7 @@ void m5_encode_gdp_and_moe_concurrent(
       e.gdp_lower_bound,
       e.norm_eps,
       save_snaps ? 1u : 0u,
-      0u, 0u};
+      0u, (e.wide_max_forget < 0.0f) ? 1u : 0u};
   const std::uint32_t prep_tgs =
       e.gdp_heads + e.gdp_heads * e.gdp_hh + (e.gdp_heads * e.gdp_hh) / 2u + 1u;
   const BufRef k_ref = save_snaps ? mk_buf(st.spec_k_buf) : mk_buf(sc, L.ws7);

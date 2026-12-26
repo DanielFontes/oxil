@@ -256,7 +256,7 @@ void m5_encode_gdp_core(
       e.gdp_lower_bound,
       e.norm_eps,
       save_snaps ? 1u : 0u,
-      0u, 0u,
+      0u, (e.wide_max_forget < 0.0f) ? 1u : 0u,
   };
   const std::uint32_t prep_tgs =
       e.gdp_heads + e.gdp_heads * e.gdp_hh + (e.gdp_heads * e.gdp_hh) / 2u + 1u;
@@ -589,7 +589,8 @@ void m5_encode_moe_routed_tail(
   } else if (T >= 16u) {
     const bool use_moe_nax =
         s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
-        expert_format != kM5ExpertAffine && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
+        expert_format != kM5ExpertAffine && expert_format != kM5ExpertGgml &&
+        (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
         psos.moe_w1_mxfp4_grp_nax != nil;
     M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : 32u;
     s.set_pipeline(psos.moe_bucket_slots);

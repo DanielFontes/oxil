@@ -5,6 +5,7 @@
 #include "oxil_encoder.hpp"
 #include "oxil_mistral5.hpp"
 #include "oxil_mistral5_affine.hpp"
+#include "oxil_ggml.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -257,6 +258,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp_nax = nil;
   M5AffinePsos aff;
+  M5GgmlPsos ggml;
 };
 
 Mistral5PsoTable& mistral5_psos();
@@ -295,6 +297,8 @@ struct Mistral5EngineImpl {
   std::vector<id<MTLBuffer>> owned_weight_bufs;
   std::size_t small_slab_cursor = 0;
   id<MTLBuffer> active_small_slab = nil;
+  id<MTLBuffer> ggml_tile_w_buf = nil;
+  id<MTLBuffer> ggml_tile_y_buf = nil;
   std::uint64_t owned_weight_bytes = 0;
   std::uint64_t mapped_shard_bytes = 0;
 

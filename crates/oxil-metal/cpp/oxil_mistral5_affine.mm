@@ -27,6 +27,10 @@ void check_affine_meta(std::uint32_t meta, std::uint32_t cols) {
 }  // namespace
 
 M5MoePsos m5_moe_psos(const Mistral5PsoTable& p, std::uint8_t expert_format) {
+  if (expert_format == kM5ExpertGgml) {
+    return {p.ggml.moe_w1, p.ggml.moe_w2_par, p.ggml.moe_w1_dedup, p.ggml.moe_w2_dedup,
+            p.ggml.moe_w1_grp, p.ggml.moe_w2_grp};
+  }
   if (expert_format == kM5ExpertAffine) {
     return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup, p.aff.w1_grp, p.aff.w2_grp};
   }
@@ -91,6 +95,9 @@ M5GpuLinear m5_resolve_linear_any(
     const M5LinearDesc& d,
     bool quantize_bf16_to_fp8,
     std::vector<id<MTLBuffer>>& used_bufs) {
+  if ((d.format & kM5LinearGgmlFlag) != 0u) {
+    return m5_resolve_ggml_linear(eng, dev, d, used_bufs);
+  }
   if ((d.format & kM5LinearAffineFlag) == 0u) {
     return m5_resolve_linear(eng, dev, d, quantize_bf16_to_fp8, used_bufs);
   }

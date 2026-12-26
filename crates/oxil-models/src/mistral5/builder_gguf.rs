@@ -18,8 +18,10 @@ pub const GGML_LINEAR_FLAG: u32 = 0x200;
 /// `M5BlockDesc.expert_format` identifying stacked 3D GGML experts (`expert_meta = w1 | w2 << 16`).
 pub const EXPERT_GGML: u8 = 4;
 /// `M5TensorRef.dtype` instructing `m5_resolve_buf_ref` to keep raw FP32 bytes (no BF16 downcast)
-/// for pre-activated `hc_*` Hyper-Connection weights and `-exp(A_log)` `ssm_a` vectors.
+/// for pre-activated `hc_*` Hyper-Connection 1D vectors and `-exp(A_log)` `ssm_a` vectors.
 pub const DTYPE_F32_RAW: u32 = 6;
+/// `M5TensorRef.dtype` for raw FP32 2D `[N, N]` square matrices (`hc_*_mix.weight`).
+pub const DTYPE_F32_MAT_RAW: u32 = 7;
 /// Sentinel `wide_max_forget` signaling pre-activated `F32` `hc_*` + `ssm_a` to `oxil-metal`.
 pub const WIDE_PREACTIVATED_SENTINEL: f32 = -1.0;
 
@@ -71,6 +73,16 @@ fn tref_f32_raw(
         )));
     }
     loc_to_ref(loc, shard_offset, 0, true)
+}
+
+fn tref_f32_mat_raw(
+    cat: &GgufCatalog,
+    shard_offset: usize,
+    name: &str,
+) -> Result<M5TensorRef, ModelError> {
+    let mut r = tref_f32_raw(cat, shard_offset, name)?;
+    r.dtype = DTYPE_F32_MAT_RAW;
+    Ok(r)
 }
 
 fn gguf_linear(
@@ -240,7 +252,7 @@ pub fn build_gguf_engine_init_desc(
             has_indexer: b.has_indexer,
             attn_read_logit: tref_f32_raw(catalog, 0, &format!("{p}.hc_attn_read.weight"))?,
             attn_write_logit: tref_f32_raw(catalog, 0, &format!("{p}.hc_attn_write.weight"))?,
-            attn_ret_logit: tref_f32_raw(catalog, 0, &format!("{p}.hc_attn_mix.weight"))?,
+            attn_ret_logit: tref_f32_mat_raw(catalog, 0, &format!("{p}.hc_attn_mix.weight"))?,
             attn_norm: tref(catalog, 0, &format!("{p}.attn_norm.weight"))?,
             ..M5BlockDesc::default()
         };
@@ -308,7 +320,7 @@ pub fn build_gguf_engine_init_desc(
             Mistral5FfnKind::Dense => {
                 bd.ffn_read_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_read.weight"))?;
                 bd.ffn_write_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_write.weight"))?;
-                bd.ffn_ret_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_mix.weight"))?;
+                bd.ffn_ret_logit = tref_f32_mat_raw(catalog, 0, &format!("{p}.hc_ffn_mix.weight"))?;
                 bd.ffn_norm = tref(catalog, 0, &format!("{p}.ffn_norm.weight"))?;
                 bd.dense_w1 = gguf_linear(catalog, 0, &format!("{p}.ffn_up.weight"), cfg.dim)?;
                 bd.dense_w2 = gguf_linear(
@@ -321,7 +333,7 @@ pub fn build_gguf_engine_init_desc(
             Mistral5FfnKind::ShortcutMoE => {
                 bd.ffn_read_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_read.weight"))?;
                 bd.ffn_write_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_write.weight"))?;
-                bd.ffn_ret_logit = tref_f32_raw(catalog, 0, &format!("{p}.hc_ffn_mix.weight"))?;
+                bd.ffn_ret_logit = tref_f32_mat_raw(catalog, 0, &format!("{p}.hc_ffn_mix.weight"))?;
                 bd.ffn_norm = tref(catalog, 0, &format!("{p}.ffn_norm.weight"))?;
                 bd.shortcut_read_logit =
                     tref_f32_raw(catalog, 0, &format!("{p}.hc_moe_read.weight"))?;
