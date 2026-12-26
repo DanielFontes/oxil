@@ -1,6 +1,7 @@
 #import "oxil_encoder.hpp"
 #import "oxil_arena.hpp"
 #import "oxil_perf_diag.hpp"
+#include "oxil_gpu_telemetry.hpp"
 #include <time.h>
 
 #include <algorithm>
@@ -32,8 +33,13 @@ inline int m4_wait_secs() {
 }
 
 bool m4_feedback_enabled() {
+  const int ov = OxilPerfCounters::instance().m4_feedback_override();
+  if (ov != 0) return ov > 0;
+  // Opt-in by default (Issue #73): per-commit MTL4CommitOptions feedback handlers regress
+  // M5 Pro macOS 26.6 decode by 29-70% and cold TTFT by 4x. Enable via `--gpu-timing` or
+  // `OXIL_M4_FEEDBACK=1` when profiling per-CB GPU timing.
   const char* fb = std::getenv("OXIL_M4_FEEDBACK");
-  return !(fb && fb[0] == '0' && fb[1] == '\0');
+  return fb && fb[0] == '1' && fb[1] == '\0';
 }
 }  // namespace
 
@@ -77,16 +83,13 @@ void OxilCommandStream::ensure_m4_resources() {
     event_m4_ = [dev newSharedEvent];
     event_val_ = 0;
     fb_m4_.reset();
-    commit_opts_m4_ = nil;
+    fb_handler_m4_ = nil;
     const bool want_fb = m4_feedback_enabled();
     OxilPerfCounters::instance().set_m4_feedback_enabled(want_fb);
     if (want_fb) {
       fb_m4_ = std::make_shared<M4FeedbackState>();
-      commit_opts_m4_ = [[MTL4CommitOptions alloc] init];
-    }
-    if (commit_opts_m4_) {
       auto st = fb_m4_;
-      [commit_opts_m4_ addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      fb_handler_m4_ = ^(id<MTL4CommitFeedback> feedback) {
         const std::uint64_t gen = st->cb_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         const CFTimeInterval gs = feedback.GPUStartTime, ge = feedback.GPUEndTime;
         if (ge > gs) {
@@ -101,7 +104,7 @@ void OxilCommandStream::ensure_m4_resources() {
               : "unknown Metal 4 GPU error";
           st->fail_gen.store(gen, std::memory_order_release);
         }
-      }];
+      };
     }
     m4_poisoned_ = false;
     ++residency_gen_;
@@ -128,6 +131,7 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
         if (!use_m4_) {
           throw std::runtime_error("oxil-metal: Metal 4 stream recovery allocation failed");
         }
+        gpu_queue_note_recovery();
       }
       ring_slot_ ^= 1u;
       uniform_cursor_ = 0;
@@ -340,14 +344,19 @@ void OxilCommandStream::commit() {
       }
       id<MTL4CommandBuffer> cbs[1] = {cb_m4_};
       id<MTL4CommandQueue> q = OxilContext::instance().queue_m4();
-      if (commit_opts_m4_) {
-        [q commit:cbs count:1 options:commit_opts_m4_];
+      if (fb_handler_m4_) {
+        // Fresh MTL4CommitOptions per commit (Issue #69): reusing one options instance across
+        // commits only invokes the feedback handler for the first commit on macOS 27 Metal 4.
+        MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:fb_handler_m4_];
+        [q commit:cbs count:1 options:opts];
       } else {
         [q commit:cbs count:1];
       }
       const std::uint64_t target = ++event_val_;
       [q signalEvent:event_m4_ value:target];
       committed_pending_ = true;
+      gpu_queue_note_commit_queued();
       return;
     }
 #endif
@@ -441,17 +450,12 @@ void OxilCommandStream::wait_and_check_committed() {
     if (@available(macOS 26.0, *)) {
       const std::uint64_t target = event_val_;
       const int max_secs = m4_wait_secs();
-      bool done = (event_m4_.signaledValue >= target);
-      bool failed = fb_m4_ && fb_m4_->fail_gen.load(std::memory_order_acquire) >= target;
-      for (int sec = 0; !done && !failed && sec < max_secs; ++sec) {
-        [event_m4_ waitUntilSignaledValue:target timeoutMS:1000];
-        done = (event_m4_.signaledValue >= target);
-        failed = fb_m4_ && fb_m4_->fail_gen.load(std::memory_order_acquire) >= target;
-        if (!done && !failed && sec == 29) {
-          std::fprintf(stderr, "[oxil-metal] warn: Metal 4 GPU wait > 30s; waiting up to %ds\n", max_secs);
-        }
-      }
+      const M4WaitOutcome outcome = wait_m4_event_tracked(
+          event_m4_, target, max_secs, fb_m4_ ? &fb_m4_->fail_gen : nullptr);
+      const bool done = (outcome == M4WaitOutcome::Signaled);
+      const bool failed = (outcome == M4WaitOutcome::Failed);
       committed_pending_ = false;
+      gpu_queue_note_commit_retired();
       if (fb_m4_) {
         const double gm = fb_m4_->gpu_ms.load(std::memory_order_acquire);
         if (gm > 0.0) last_gpu_ms_ = gm;
@@ -523,6 +527,7 @@ void OxilCommandStream::abort() noexcept {
   } @catch (...) {
   }
   cb_open_ = false;
+  if (committed_pending_ && use_m4_) gpu_queue_note_commit_retired();
   committed_pending_ = false;
   bound_pso_ = nil;
 }

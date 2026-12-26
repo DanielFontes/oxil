@@ -125,7 +125,7 @@ class OxilCommandStream {
   id<MTL4ComputeCommandEncoder> enc_m4_ API_AVAILABLE(macos(26.0)) = nil;
   id<MTL4ArgumentTable> arg_table_ API_AVAILABLE(macos(26.0)) = nil;
   id<MTLSharedEvent> event_m4_ API_AVAILABLE(macos(26.0)) = nil;
-  MTL4CommitOptions* commit_opts_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  MTL4CommitFeedbackHandler fb_handler_m4_ API_AVAILABLE(macos(26.0)) = nil;
   struct M4FeedbackState;
   std::shared_ptr<M4FeedbackState> fb_m4_;
   bool m4_poisoned_ = false;

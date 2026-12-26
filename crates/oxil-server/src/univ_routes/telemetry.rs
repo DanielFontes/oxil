@@ -25,7 +25,7 @@ pub(super) fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
 }
 
 #[derive(Clone)]
-pub(super) struct TelemetryPath(pub PathBuf);
+pub(crate) struct TelemetryPath(pub PathBuf);
 
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn log_univ_telemetry(

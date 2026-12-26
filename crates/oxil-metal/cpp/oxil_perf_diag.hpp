@@ -13,7 +13,7 @@ struct PerfCountersSnap {
   double cb_mean_gpu_ms = 0.0;
   double cb_overhead_ms = 0.0;
   double cb_max_wait_ms = 0.0;
-  bool m4_feedback_enabled = true;
+  bool m4_feedback_enabled = false;
 };
 
 // Lock-free per-CB Metal timing flight recorder (0 ObjC/Metal headers -> TSan-testable in CI).
@@ -49,6 +49,18 @@ class OxilPerfCounters {
     m4_feedback_enabled_.store(enabled, std::memory_order_relaxed);
   }
 
+  // Runtime CLI override (`--gpu-timing`): `1` forces on, `-1` forces off, `0` defers to env.
+  void set_m4_feedback_override(int mode) noexcept {
+    m4_feedback_override_.store(mode, std::memory_order_relaxed);
+    if (mode != 0) {
+      m4_feedback_enabled_.store(mode > 0, std::memory_order_relaxed);
+    }
+  }
+
+  int m4_feedback_override() const noexcept {
+    return m4_feedback_override_.load(std::memory_order_relaxed);
+  }
+
   PerfCountersSnap snapshot() const noexcept {
     PerfCountersSnap s{};
     const std::uint64_t n = cb_commits_.load(std::memory_order_relaxed);
@@ -82,7 +94,8 @@ class OxilPerfCounters {
   std::atomic<std::uint64_t> cb_gpu_ns_total_{0};
   std::atomic<std::uint64_t> cb_gpu_timed_commits_{0};
   std::atomic<std::uint64_t> cb_max_wait_ns_{0};
-  std::atomic<bool> m4_feedback_enabled_{true};
+  std::atomic<bool> m4_feedback_enabled_{false};
+  std::atomic<int> m4_feedback_override_{0};
 };
 
 }  // namespace oxil::metal

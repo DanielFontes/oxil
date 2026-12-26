@@ -39,26 +39,7 @@ inline std::uint16_t f32_to_bf16_cpu(float f) {
   return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
 }
 
-inline float f16_to_f32_cpu(std::uint16_t h) {
-  const std::uint32_t sign = (std::uint32_t(h) & 0x8000u) << 16u;
-  const std::uint32_t exp = (h >> 10u) & 0x1Fu;
-  const std::uint32_t mant = h & 0x3FFu;
-  std::uint32_t bits = 0u;
-  if (exp == 0u) {
-    if (mant == 0u) bits = sign;
-    else {
-      float f = std::ldexp(static_cast<float>(mant), -24);
-      return (sign != 0u) ? -f : f;
-    }
-  } else if (exp == 31u) {
-    bits = sign | 0x7F800000u | (mant << 13u);
-  } else {
-    bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
-  }
-  float f = 0.0f;
-  std::memcpy(&f, &bits, sizeof(f));
-  return f;
-}
+inline float f16_to_f32_cpu(std::uint16_t h) { return oxil_half_to_f32_cpu(h, false); }
 
 inline std::uint8_t f32_to_fp8_e4m3_cpu(float v) {
   if (!std::isfinite(v)) return 0u;
@@ -205,6 +186,7 @@ void populate_scratch_residency(
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
   add(eng.scratch_buf); add(eng.dsa_scores_buf);
   add(eng.staged_experts_buf); add(eng.staged_eptrs_buf);
+  add(eng.ggml_tile_w_buf); add(eng.ggml_tile_y_buf);
   add(eng.hypic_a_buf); add(eng.hypic_b_buf);
   add(eng.hypic_a_f16_buf); add(eng.hypic_b_f16_buf);
   add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf); add(eng.hypic_seam_probe_buf);
@@ -255,15 +237,33 @@ void m5_dedup_bufs(std::vector<id<MTLBuffer>>& v) {
 }
 
 M5BufRef m5_resolve_buf_ref(
-    Mistral5EngineImpl& eng,
-    id<MTLDevice> dev,
-    const M5TensorRef& r,
-    std::size_t byte_len,
-    std::vector<id<MTLBuffer>>& used_bufs) {
-  if (r.dtype == 2u || r.dtype == 1u) {
-    if (r.shard_idx >= eng.shards.size()) {
-      throw std::runtime_error("oxil-metal m5: shard_idx out of range");
+    Mistral5EngineImpl& eng, id<MTLDevice> dev, const M5TensorRef& r,
+    std::size_t byte_len, std::vector<id<MTLBuffer>>& used_bufs) {
+  if (r.dtype == kM5DtypeF32Raw || r.dtype == kM5DtypeF32MatRaw) {
+    const std::size_t n = byte_len / 2u;
+    auto sl = resolve_slice(eng, dev, r.shard_idx, r.byte_offset,
+                            (r.dtype == kM5DtypeF32MatRaw) ? (n * n * 4u) : (n * 4u), used_bufs, true);
+    return M5BufRef{sl.buf, sl.off};
+  }
+  if (r.dtype >= kM5DtypeF16ToF32Raw && r.dtype <= kM5DtypeBf16MatToF32Raw) {
+    if (r.shard_idx >= eng.shards.size()) throw std::runtime_error("oxil-metal m5: shard_idx out of range");
+    const auto& sh = eng.shards[r.shard_idx];
+    const std::size_t n = byte_len / 2u;
+    const bool is_mat = (r.dtype == kM5DtypeF16MatToF32Raw || r.dtype == kM5DtypeBf16MatToF32Raw);
+    const bool is_bf16 = (r.dtype >= kM5DtypeBf16ToF32Raw);
+    const std::size_t n_elems = is_mat ? (n * n) : n;
+    const std::size_t off = static_cast<std::size_t>(r.byte_offset);
+    if (off > sh.mmap_len || n_elems * 2u > sh.mmap_len - off) {
+      throw std::runtime_error("oxil-metal m5: F16/BF16->F32 tensor slice out of shard bounds");
     }
+    std::vector<float> tmp(n_elems);
+    const auto* hsrc = reinterpret_cast<const std::uint16_t*>(static_cast<const std::uint8_t*>(sh.mmap_ptr) + off);
+    for (std::size_t i = 0u; i < n_elems; ++i) tmp[i] = is_bf16 ? bf16_to_f32_cpu(hsrc[i]) : f16_to_f32_cpu(hsrc[i]);
+    auto sl = alloc_small_copy(eng, dev, tmp.data(), n_elems * sizeof(float), used_bufs);
+    return M5BufRef{sl.buf, sl.off};
+  }
+  if (r.dtype == 2u || r.dtype == 1u) {
+    if (r.shard_idx >= eng.shards.size()) throw std::runtime_error("oxil-metal m5: shard_idx out of range");
     const auto& sh = eng.shards[r.shard_idx];
     const std::size_t n_elems = byte_len / 2u;
     const std::size_t src_bytes = n_elems * ((r.dtype == 2u) ? 4u : 2u);
@@ -784,12 +784,7 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
   attach_m3_indirect();
 }
 
-void Mistral5EngineImpl::sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx) {
-  sync_residency_and_attach_stage_slots(s, stage_idx, &active_slot_id, 1u);
-}
-
-void Mistral5EngineImpl::sync_residency_and_attach_mtp(OxilCommandStream& s) {
-  sync_residency_and_attach_stage_slots(s, stages.size(), &active_slot_id, 1u);
-}
+void Mistral5EngineImpl::sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx) { sync_residency_and_attach_stage_slots(s, stage_idx, &active_slot_id, 1u); }
+void Mistral5EngineImpl::sync_residency_and_attach_mtp(OxilCommandStream& s) { sync_residency_and_attach_stage_slots(s, stages.size(), &active_slot_id, 1u); }
 
 }  // namespace oxil::metal

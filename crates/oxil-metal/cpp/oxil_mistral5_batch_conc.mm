@@ -98,7 +98,7 @@ void m5_encode_gdp_and_moe_batch_concurrent(
   const std::uint32_t T = B * L;
   const bool use_batch_ptrs = (L == 1u && !save_snaps);
   const bool is_fitq = (b.expert_format == 2u);
-  const M5MoePsos mps = m5_moe_psos(psos, b.expert_format);
+  const M5MoePsos mps = m5_moe_psos(psos, b.expert_format, b.fitq_w1_code, b.fitq_w2_code);
   const std::uint32_t H = e.gdp_heads;
   const std::uint32_t HH = e.gdp_hh;
   const std::uint32_t prep_tgs = H + H * HH + (H * HH) / 2u + 1u;
@@ -133,11 +133,13 @@ void m5_encode_gdp_and_moe_batch_concurrent(
 
   // Wave 2: Batched GDP prep || MoE router!
   const M5BatchGdpConcParamsHost bp{
-      B, H, 128u, 64u, HH, e.has_gdp_lower_bound ? 1u : 0u, e.gdp_lower_bound, e.norm_eps};
+      B, H, 128u, 64u, HH,
+      (e.has_gdp_lower_bound ? 1u : 0u) | ((e.wide_max_forget < 0.0f) ? 2u : 0u),
+      e.gdp_lower_bound, e.norm_eps};
   const M5GdpParamsHost gp_prep{
       L, H, 128u, 64u, HH, save_snaps ? 0u : 1u,
       e.has_gdp_lower_bound ? 1u : 0u, e.gdp_lower_bound, e.norm_eps,
-      save_snaps ? 1u : 0u, 0u, 0u};
+      save_snaps ? 1u : 0u, 0u, (e.wide_max_forget < 0.0f) ? 1u : 0u};
   if (use_batch_ptrs) {
     s.set_pipeline(psos.gdp_prep_batch);
     s.set_buffer(mk_buf(sc, L_sc.ws0), 0u); s.set_buffer(mk_buf(sc, L_sc.ws1), 1u);

@@ -60,49 +60,70 @@ fn qwen4_and_dflash_reusable_x_mma_buffers_fit_apple9_table16_and_sums32() {
 #[test]
 fn dflash_single_stream_priv_need_covers_all_allocations_with_headroom() {
     // Exact Swift-Qwen4-35B-A3B DFlash2 parameters (`oxil_dflash.mm`).
-    let (block, n_ctx, n_layers) = (8u64, 8u64, 5u64);
+    let (block, n_layers) = (8u64, 5u64);
     let slots = block - 1;
     let (hidden, inter, n_q, n_kv, rank, v_sub) =
         (2_048u64, 6_144u64, 16u64, 2u64, 512u64, 248_320u64);
     let max_k_df = 10_240u32;
-    let max_bm = block.max(n_ctx);
 
-    for splits in [1u64, 4, 8] {
-        let logits_bytes = slots * v_sub * 2;
-        let ctx_kv_stride = align256(n_ctx.max(1) * 2 * n_kv * 128 * 2);
-        let x_mma_bytes = (8 * u64::from(max_k_df) * 2).max(table16_bytes(8, max_k_df));
-        let x_unscale_bytes = 128u64.max(sums32_bytes(8, max_k_df));
+    for n_ctx in [8u64, 32, 512, 2_048] {
+        let max_bm = block.max(n_ctx);
+        let m_pad = (max_bm + 7) & !7;
+        let t16_m = u32::try_from(max_bm.min(32)).unwrap_or(32);
+        for bf16_hw in [false, true] {
+            for splits in [1u64, 4, 8] {
+                let logits_bytes = slots * v_sub * 2;
+                let ctx_kv_stride = align256(n_ctx.max(1) * 2 * n_kv * 128 * 2);
+                let x_mma_bytes = if bf16_hw {
+                    (8 * u64::from(max_k_df) * 2).max(table16_bytes(t16_m, max_k_df))
+                } else {
+                    (8 * u64::from(max_k_df) * 2).max(m_pad * u64::from(max_k_df) * 2)
+                };
+                let x_unscale_bytes = if bf16_hw {
+                    128u64.max(sums32_bytes(t16_m, max_k_df))
+                } else {
+                    128u64.max(m_pad * 4)
+                };
 
-        let act_bytes = max_bm * (7 * hidden + 3 * inter + 4 * (n_q + 2 * n_kv) * 128) * 2
-            + n_q * block * splits * 130 * 4
-            + slots * (rank * 2 + 2 * 64 * 16 * 4)
-            + n_layers * ctx_kv_stride
-            + x_mma_bytes
-            + x_unscale_bytes;
-        let priv_need = logits_bytes + act_bytes + 4 * 1024 * 1024;
+                let act_bytes = max_bm * (2 * hidden) * 2
+                    + block * (5 * hidden + 3 * inter + 4 * (n_q + 2 * n_kv) * 128) * 2
+                    + n_q * block * splits * 130 * 4
+                    + slots * (rank * 2 + 2 * 64 * 16 * 4)
+                    + n_layers * ctx_kv_stride
+                    + x_mma_bytes
+                    + x_unscale_bytes;
+                let priv_need = logits_bytes + act_bytes + 4 * 1024 * 1024;
 
-        // Exact sum of every `arena.alloc_scratch(...)` call in `oxil_dflash.mm` (256-byte aligned).
-        let alloc_sum = align256(block * hidden * 2)
-            + 2 * align256(max_bm * hidden * 2)
-            + 4 * align256(block * hidden * 2)
-            + align256(block * (n_q + 2 * n_kv) * 128 * 2)
-            + align256(n_q * block * 128 * 2)
-            + 2 * align256(n_kv * block * 128 * 2)
-            + align256(block * n_q * 128 * 2)
-            + align256(block * 2 * inter * 2)
-            + align256(block * inter * 2)
-            + align256(n_q * block * splits * 128 * 4)
-            + 2 * align256(n_q * block * splits * 4)
-            + align256(logits_bytes)
-            + align256(slots * rank * 2)
-            + 2 * align256(slots * 64 * 16 * 4)
-            + align256(x_mma_bytes)
-            + align256(x_unscale_bytes)
-            + align256(n_layers * ctx_kv_stride);
+                // Exact sum of every `arena.alloc_scratch(...)` call in `oxil_dflash.mm` (256-byte aligned).
+                let alloc_sum = align256(block * hidden * 2)
+                    + 2 * align256(max_bm * hidden * 2)
+                    + 4 * align256(block * hidden * 2)
+                    + align256(block * (n_q + 2 * n_kv) * 128 * 2)
+                    + align256(n_q * block * 128 * 2)
+                    + 2 * align256(n_kv * block * 128 * 2)
+                    + align256(block * n_q * 128 * 2)
+                    + align256(block * 2 * inter * 2)
+                    + align256(block * inter * 2)
+                    + align256(n_q * block * splits * 128 * 4)
+                    + 2 * align256(n_q * block * splits * 4)
+                    + align256(logits_bytes)
+                    + align256(slots * rank * 2)
+                    + 2 * align256(slots * 64 * 16 * 4)
+                    + align256(x_mma_bytes)
+                    + align256(x_unscale_bytes)
+                    + align256(n_layers * ctx_kv_stride);
 
-        assert!(
-            priv_need >= alloc_sum + 3 * 1024 * 1024,
-            "splits={splits}: priv_need={priv_need} too tight for alloc_sum={alloc_sum}"
-        );
+                assert!(
+                    priv_need >= alloc_sum + 3 * 1024 * 1024,
+                    "n_ctx={n_ctx} bf16={bf16_hw} splits={splits}: priv_need={priv_need} too tight for alloc_sum={alloc_sum}"
+                );
+                if bf16_hw && n_ctx == 2_048 {
+                    assert!(
+                        priv_need < 48 * 1024 * 1024,
+                        "Apple9/10 DFlash arena should stay compact (<48 MiB) at n_ctx=2048, got {priv_need}"
+                    );
+                }
+            }
+        }
     }
 }

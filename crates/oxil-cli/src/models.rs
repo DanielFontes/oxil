@@ -271,7 +271,13 @@ pub struct PullOpts<'a> {
 /// `HuggingFace` `org/repo` via `hf`, auto-bundling companion drafters/vision/audio add-ons.
 #[allow(clippy::too_many_lines)]
 pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
-    let (repo, folder) = resolve_pull_spec(target)?;
+    let (repo, folder, extra_hf_args) =
+        if let Some((r, f, extra)) = crate::gguf_pull::resolve_gguf_pull_spec(target) {
+            (r, f, extra)
+        } else {
+            let (r, f) = resolve_pull_spec(target)?;
+            (r, f, Vec::new())
+        };
     let models_root = opts.dir.map_or_else(
         || home_dir().join("models"),
         |d| {
@@ -332,6 +338,7 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
     if repo.starts_with("ukisai/Swift-Qwen4-") {
         args.extend(["--exclude".to_owned(), "*.gguf".to_owned()]);
     }
+    args.extend(extra_hf_args);
 
     let disable_xet = should_disable_xet();
     if opts.dry_run {

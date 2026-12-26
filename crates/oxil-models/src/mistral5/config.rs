@@ -56,6 +56,8 @@ pub enum Mistral5ExpertFormat {
     AffineQ3Gs64,
     /// FITQ v1.0 / `oQh` v2 Hadamard-rotated trellis experts (`t2..t6`, `rot_out=128`).
     FitqOqhV2,
+    /// Native zero-copy GGUF v3 / GGML stacked 3D experts (including mixed GSQ-RCO per-block types).
+    Gguf,
 }
 
 /// Parsed `vision_encoder` configuration block from Mistral 5 `params.json`.
@@ -359,7 +361,8 @@ const fn default_rope_theta() -> f32 {
 
 impl Mistral5Config {
     /// Returns `true` when `model_dir` contains a native Mistral 5 (`params.json` with
-    /// `hybrid_layer_pattern` + `gdp`) or MLX-converted `mistral_large5` (`config.json`).
+    /// `hybrid_layer_pattern` + `gdp`), MLX-converted `mistral_large5` (`config.json`), or
+    /// GGUF v3 `nemochonk` checkpoint (file or directory).
     #[must_use]
     pub fn is_mistral5_dir(model_dir: &Path) -> bool {
         let p = model_dir.join("params.json");
@@ -371,11 +374,16 @@ impl Mistral5Config {
             return true;
         }
         super::config_mlx::is_mlx_mistral5_dir(model_dir)
+            || super::config_gguf::is_gguf_mistral5_path(model_dir)
     }
 
-    /// Loads and validates `params.json` (or MLX `mistral_large5` `config.json`, plus optional
-    /// standalone `omlx_oqh.json`) from `model_dir`.
+    /// Loads and validates `params.json` (or MLX `mistral_large5` `config.json`, or GGUF v3
+    /// `nemochonk` metadata, plus optional standalone `omlx_oqh.json`) from `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
+        if super::config_gguf::is_gguf_mistral5_path(model_dir) {
+            let cat = crate::gguf::GgufCatalog::open(model_dir)?;
+            return super::config_gguf::load_gguf_config(&cat, model_dir);
+        }
         let path = model_dir.join("params.json");
         let mut cfg = if path.is_file() {
             let raw = fs::read_to_string(&path)

@@ -267,14 +267,18 @@ struct Mistral5VisionImpl {
   }
 };
 
-std::mutex g_vit_mu;
+std::mutex& vit_mu() { static auto* m = new std::mutex(); return *m; }
+auto& vit_engines() {
+  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5VisionImpl>>();
+  return *m;
+}
 std::uint64_t g_vit_next = 1u;
-std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5VisionImpl>> g_vit_engines;
 
 Mistral5VisionImpl* lookup_vit(std::uint64_t h) {
-  std::lock_guard<std::mutex> lk(g_vit_mu);
-  auto it = g_vit_engines.find(h);
-  if (it == g_vit_engines.end()) {
+  std::lock_guard<std::mutex> lk(vit_mu());
+  auto& map = vit_engines();
+  auto it = map.find(h);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal m5 vision: invalid handle");
   }
   return it->second.get();
@@ -453,23 +457,26 @@ std::uint64_t oxil_metal_m5_vision_create(const M5VisionInitDesc& desc) {
     impl->layers.push_back(lo);
   }
 
-  std::lock_guard<std::mutex> lk(g_vit_mu);
+  std::lock_guard<std::mutex> lk(vit_mu());
   const std::uint64_t id = g_vit_next++;
-  g_vit_engines.emplace(id, std::move(impl));
+  vit_engines().emplace(id, std::move(impl));
   return id;
 }
 
 void oxil_metal_m5_vision_destroy(std::uint64_t handle) {
-  std::unique_ptr<Mistral5VisionImpl> victim;
-  {
-    std::lock_guard<std::mutex> lk(g_vit_mu);
-    auto it = g_vit_engines.find(handle);
-    if (it != g_vit_engines.end()) {
-      victim = std::move(it->second);
-      g_vit_engines.erase(it);
+  try {
+    std::unique_ptr<Mistral5VisionImpl> victim;
+    {
+      std::lock_guard<std::mutex> lk(vit_mu());
+      auto& map = vit_engines();
+      auto it = map.find(handle);
+      if (it != map.end()) {
+        victim = std::move(it->second);
+        map.erase(it);
+      }
     }
-  }
-  @autoreleasepool { victim.reset(); }
+    @autoreleasepool { victim.reset(); }
+  } catch (...) {}
 }
 
 void oxil_metal_m5_vision_warmup(std::uint64_t handle) {

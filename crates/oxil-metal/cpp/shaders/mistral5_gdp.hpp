@@ -82,9 +82,10 @@ kernel void oxil_m5_gdp_prep(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = (p.pad1 != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       for (uint t = 0u; t < p.T; ++t) {
         const float d_in = m5_bf16_ld(decay_raw[size_t(t) * size_t(H) + size_t(h)]) + dtb;
         const float sp = (d_in <= 20.0f)
@@ -94,8 +95,11 @@ kernel void oxil_m5_gdp_prep(
         if (p.has_lower_bound != 0u) log_g = metal::max(log_g, p.lower_bound);
         g_out[size_t(t) * size_t(H) + size_t(h)] = metal::precise::exp(log_g);
         for (uint hh = 0u; hh < HH; ++hh) {
-          const size_t bi = (size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
-          beta_out[bi] = m5_sigmoid(m5_bf16_ld(beta_raw[bi]));
+          const size_t dst_bi = (size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
+          const size_t src_bi = (p.pad1 != 0u)
+              ? ((size_t(t) * size_t(HH) + size_t(hh)) * size_t(H) + size_t(h))
+              : dst_bi;
+          beta_out[dst_bi] = m5_sigmoid(m5_bf16_ld(beta_raw[src_bi]));
         }
       }
     }
@@ -106,6 +110,7 @@ kernel void oxil_m5_gdp_prep(
   const uint is_q = (tg < H) ? 1u : 0u;
   const uint is_k = (tg >= H && tg < H + k_tgs) ? 1u : 0u;
   uint local_off = 0u;
+  uint dst_off = 0u;
   uint conv_off = 0u;
   uint raw_stride = 0u;
   const device ushort* src_buf = q_raw;
@@ -114,20 +119,30 @@ kernel void oxil_m5_gdp_prep(
 
   if (is_q != 0u) {
     local_off = tg * 128u + lane * 4u;
+    dst_off = local_off;
     conv_off = local_off;
     raw_stride = q_dim;
     src_buf = q_raw;
     cw_buf = q_cw;
     dst_buf = q_out;
   } else if (is_k != 0u) {
-    local_off = (tg - H) * 128u + lane * 4u;
+    const uint c = tg - H;
+    local_off = c * 128u + lane * 4u;
+    dst_off = (p.pad1 != 0u) ? (((c % H) * HH + (c / H)) * 128u + lane * 4u) : local_off;
     conv_off = q_dim + local_off;
     raw_stride = k_dim;
     src_buf = k_raw;
     cw_buf = k_cw;
     dst_buf = k_out;
   } else {
-    local_off = (tg - H - k_tgs) * 128u + lane * 4u;
+    const uint v_tg = tg - H - k_tgs;
+    local_off = v_tg * 128u + lane * 4u;
+    if (p.pad1 != 0u) {
+      const uint c = v_tg * 2u + (lane >> 4u);
+      dst_off = ((c % H) * HH + (c / H)) * 64u + (lane & 15u) * 4u;
+    } else {
+      dst_off = local_off;
+    }
     conv_off = q_dim + k_dim + local_off;
     raw_stride = v_dim;
     src_buf = v_raw;
@@ -161,12 +176,12 @@ kernel void oxil_m5_gdp_prep(
 
     if (is_q != 0u) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f) * kInvSqrt128;
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt * inv);
     } else if (is_k != 0u) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt * inv);
     } else {
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt);
     }
   }
 
@@ -218,9 +233,10 @@ kernel void oxil_m5_gdp_prep_prefill(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = (p.pad1 != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       for (uint t = t0; t < t1; ++t) {
         const float d_in = m5_bf16_ld(decay_raw[size_t(t) * size_t(H) + size_t(h)]) + dtb;
         const float sp = (d_in <= 20.0f)
@@ -230,8 +246,11 @@ kernel void oxil_m5_gdp_prep_prefill(
         if (p.has_lower_bound != 0u) log_g = metal::max(log_g, p.lower_bound);
         g_out[size_t(t) * size_t(H) + size_t(h)] = metal::precise::exp(log_g);
         for (uint hh = 0u; hh < HH; ++hh) {
-          const size_t bi = (size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
-          beta_out[bi] = m5_sigmoid(m5_bf16_ld(beta_raw[bi]));
+          const size_t dst_bi = (size_t(t) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
+          const size_t src_bi = (p.pad1 != 0u)
+              ? ((size_t(t) * size_t(HH) + size_t(hh)) * size_t(H) + size_t(h))
+              : dst_bi;
+          beta_out[dst_bi] = m5_sigmoid(m5_bf16_ld(beta_raw[src_bi]));
         }
       }
     }
@@ -240,20 +259,29 @@ kernel void oxil_m5_gdp_prep_prefill(
 
   const uint is_q = (tg < H) ? 1u : 0u;
   const uint is_k = (tg >= H && tg < H + k_tgs) ? 1u : 0u;
-  uint local_off = 0u, conv_off = 0u, raw_stride = 0u;
+  uint local_off = 0u, dst_off = 0u, conv_off = 0u, raw_stride = 0u;
   const device ushort* src_buf = q_raw;
   const device ushort* cw_buf = q_cw;
   device ushort* dst_buf = q_out;
   if (is_q != 0u) {
     local_off = tg * 128u + lane * 4u;
-    conv_off = local_off; raw_stride = q_dim;
+    dst_off = local_off; conv_off = local_off; raw_stride = q_dim;
     src_buf = q_raw; cw_buf = q_cw; dst_buf = q_out;
   } else if (is_k != 0u) {
-    local_off = (tg - H) * 128u + lane * 4u;
+    const uint c = tg - H;
+    local_off = c * 128u + lane * 4u;
+    dst_off = (p.pad1 != 0u) ? (((c % H) * HH + (c / H)) * 128u + lane * 4u) : local_off;
     conv_off = q_dim + local_off; raw_stride = k_dim;
     src_buf = k_raw; cw_buf = k_cw; dst_buf = k_out;
   } else {
-    local_off = (tg - H - k_tgs) * 128u + lane * 4u;
+    const uint v_tg = tg - H - k_tgs;
+    local_off = v_tg * 128u + lane * 4u;
+    if (p.pad1 != 0u) {
+      const uint c = v_tg * 2u + (lane >> 4u);
+      dst_off = ((c % H) * HH + (c / H)) * 64u + (lane & 15u) * 4u;
+    } else {
+      dst_off = local_off;
+    }
     conv_off = q_dim + k_dim + local_off; raw_stride = v_dim;
     src_buf = v_raw; cw_buf = v_cw; dst_buf = v_out;
   }
@@ -285,12 +313,12 @@ kernel void oxil_m5_gdp_prep_prefill(
     s0 = s1; s1 = s2; s2 = x3;
     if (is_q != 0u) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f) * kInvSqrt128;
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt * inv);
     } else if (is_k != 0u) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt * inv);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt * inv);
     } else {
-      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(local_off), yt);
+      m5_gdp_st4(dst_buf + size_t(t) * size_t(raw_stride) + size_t(dst_off), yt);
     }
   }
 }

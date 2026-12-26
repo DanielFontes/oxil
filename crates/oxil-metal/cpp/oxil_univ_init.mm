@@ -25,10 +25,12 @@ namespace oxil::metal {
 namespace {
 
 constexpr std::size_t kMaxWinBytes = 1024ULL << 20;
-constexpr std::size_t kAlignedSlabBytes = 64ULL << 20;
 
-std::mutex g_univ_mu;
-std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>> g_univ_engines;
+std::mutex& univ_mu() { static auto* m = new std::mutex(); return *m; }
+auto& univ_engines() {
+  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>>();
+  return *m;
+}
 std::uint64_t g_univ_next = 1u;
 
 inline std::size_t align_page(std::size_t n) { return (n + 16383u) & ~std::size_t(16383u); }
@@ -52,8 +54,17 @@ struct UnivAlignedSlabAlloc {
   BufRef copy(id<MTLDevice> dev, const void* src, std::size_t nbytes,
               std::vector<id<MTLBuffer>>& owner) {
     const std::size_t need = align128(std::max<std::size_t>(nbytes, 16u));
+    if (should_use_dedicated_slab_buffer(need)) {
+      const std::size_t alloc_sz = align_page(need);
+      id<MTLBuffer> nb = [dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+      if (!nb) throw std::runtime_error("oxil-metal univ: aligned weight slab allocation failed");
+      std::memcpy(nb.contents, src, nbytes);
+      OxilContext::instance().pin_weight_buffer(nb);
+      owner.push_back(nb);
+      return OxilArena::wrap(nb, 0u, nbytes);
+    }
     if (!cur || cursor + need > cap) {
-      const std::size_t alloc_sz = std::max(kAlignedSlabBytes, align_page(need));
+      const std::size_t alloc_sz = std::max(kUnivSmallSlabBytes, align_page(need));
       id<MTLBuffer> nb = [dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
       if (!nb) throw std::runtime_error("oxil-metal univ: aligned weight slab allocation failed");
       OxilContext::instance().pin_weight_buffer(nb);
@@ -254,9 +265,10 @@ UnivEngineImpl::~UnivEngineImpl() {
 }
 
 UnivEngineImpl& require_univ_engine(std::uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_univ_mu);
-  auto it = g_univ_engines.find(handle);
-  if (it == g_univ_engines.end()) {
+  std::lock_guard<std::mutex> lk(univ_mu());
+  auto& map = univ_engines();
+  auto it = map.find(handle);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal univ: invalid engine handle");
   }
   return *it->second;
@@ -442,14 +454,13 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     bool has_sliding = false;
     for (const auto& ld : desc.layers) { if (ld.is_sliding) { has_sliding = true; break; } }
     // Default `kv_tq4 == true` (`desc.kv_mode >= 1`):
-    // - Small all-full-attention models (256 MiB..8 GiB weights, e.g. Qwen3-4B/8B) with >= 8 GiB
+    // - Small all-full-attention models (256 MiB..8 GiB weights, e.g. Qwen3-4B/8B) with >= 4 GiB
     //   headroom keep lossless BF16 KV (`0`): avoids unrotated 4-bit KV drift on 36-layer dense
-    //   models while using < 1 GiB KV and running faster on decode & HotSession TTFT.
+    //   models (including 16 GB Macs) while using < 1 GiB KV and running faster on decode & TTFT.
     // - Larger or hybrid SWA models (e.g. Muse-Glimmer-30B) use asymmetric `q4_gs32_zpf16` (`2`).
     // Explicit `OXIL_UNIV_KV_MODE=bf16|tq4|q4_asym` always overrides.
-    const bool small_dense_bf16_ok = !has_sliding &&
-        (total_shard_bytes >= (256ULL << 20)) && (total_shard_bytes <= (8ULL << 30)) &&
-        (ram_cap >= total_shard_bytes + (8ULL << 30));
+    const bool small_dense_bf16_ok =
+        compute_small_dense_bf16_ok(has_sliding, total_shard_bytes, ram_cap);
     std::uint32_t resolved_kv = (desc.kv_mode == 0u || small_dense_bf16_ok) ? 0u : 2u;
     if (const char* env_kv = std::getenv("OXIL_UNIV_KV_MODE")) {
       if (std::strcmp(env_kv, "bf16") == 0 || std::strcmp(env_kv, "0") == 0) resolved_kv = 0u;
@@ -473,7 +484,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       slab.meta[i].skip_nocopy = (file_len > 0u) && (ref_bytes[i] * 100ULL < std::uint64_t(file_len) * 60ULL);
     }
 
-    slab.min_nocopy_align = compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap);
+    slab.min_nocopy_align =
+        compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap, eff_ws);
     eng->min_nocopy_align = slab.min_nocopy_align;
     eng->embed_tokens = map_linear(eng->shards, slab, dev, desc.embed_tokens);
     eng->final_norm = map_norm(eng->shards, slab, dev, desc.final_norm, desc.hidden_size);
@@ -559,6 +571,27 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     ctx.commit_weight_residency();
     const std::uint64_t arena_bytes =
         (ctx.caps().recommended_working_set_bytes <= (14ULL << 30)) ? (128ULL << 20) : (256ULL << 20);
+    // Account for actual KV cache + DFlash2 tail arena / context ring / taps attached to Metal 4
+    // residency sets (Issue #74: prevents 24 GB M4 Pro Glimmer+DFlash2 from silently overflowing
+    // `recommendedMaxWorkingSetSize` and emitting 0.3 ms aborted CBs / 1-token U+FFFD).
+    std::uint64_t df_ring_bytes = 0ULL;
+    if (eng->dflash.enabled) {
+      df_ring_bytes = std::uint64_t(eng->dflash.num_layers) * 2ULL *
+          std::uint64_t(eng->dflash.n_kv) * std::uint64_t(eng->dflash.max_ctx) *
+          std::uint64_t(eng->dflash.head_dim) * 2ULL;
+    }
+    std::uint64_t kv_floor_bytes = 0ULL;
+    for (const auto& ly : eng->layers) {
+      const std::uint64_t cap_toks = ly.is_sliding
+          ? std::max<std::uint64_t>(1024ULL, std::uint64_t(ly.sliding_window) + eng->sliding_slack)
+          : 4096ULL;
+      const std::uint64_t head_b = (eng->kv_mode == 0u || (ly.is_sliding && eng->kv_mode == 1u))
+          ? (std::uint64_t(eng->head_dim) * 2ULL)
+          : ((std::uint64_t(eng->head_dim) / 2ULL) + (std::uint64_t(eng->head_dim) / 32ULL) * 4ULL);
+      kv_floor_bytes += 2ULL * std::uint64_t(eng->num_kv_heads) * cap_toks * head_b;
+    }
+    const std::uint64_t extra_transient_bytes = estimate_universal_runtime_residency_bytes(
+        eng->dflash.enabled, df_ring_bytes, kv_floor_bytes);
     OxilMemoryPolicyInput adm_in{};
     adm_in.hw_working_set_bytes = ctx.hw_working_set_bytes();
     adm_in.total_ram_bytes = ram_cap;
@@ -572,7 +605,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
         ctx.weight_residency_capped(),
         ctx.resident_weight_bytes(),
         arena_bytes,
-        adm_in);
+        adm_in,
+        extra_transient_bytes);
     eng->prefer_metal4 = adm.use_metal4;
     eng->metal4_fallback_reason = adm.fallback_reason;
     if (ctx.caps().has_metal4_queue && !eng->prefer_metal4) {
@@ -607,26 +641,34 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     compile_univ_psos(*eng);
     warmup_univ_engine(*eng);
 
-    std::lock_guard<std::mutex> lk(g_univ_mu);
+    std::lock_guard<std::mutex> lk(univ_mu());
     const std::uint64_t id = g_univ_next++;
-    g_univ_engines.emplace(id, std::move(eng));
+    univ_engines().emplace(id, std::move(eng));
     return id;
   }
 }
 
 void oxil_metal_univ_destroy(std::uint64_t handle) {
-  std::unique_ptr<UnivEngineImpl> doomed;
-  bool clear_res = false;
-  {
-    std::lock_guard<std::mutex> lk(g_univ_mu);
-    auto it = g_univ_engines.find(handle);
-    if (it != g_univ_engines.end()) {
-      doomed = std::move(it->second);
-      g_univ_engines.erase(it);
-      clear_res = g_univ_engines.empty();
+  try {
+    std::unique_ptr<UnivEngineImpl> doomed;
+    bool clear_res = false;
+    {
+      std::lock_guard<std::mutex> lk(univ_mu());
+      auto& map = univ_engines();
+      auto it = map.find(handle);
+      if (it != map.end()) {
+        doomed = std::move(it->second);
+        map.erase(it);
+        clear_res = map.empty();
+      }
     }
-  }
-  if (doomed && clear_res) OxilContext::instance().clear_weight_residency();
+    if (doomed) {
+      std::lock_guard<std::mutex> elk(doomed->mu);
+      doomed->drain_draft_ahead_locked();
+      doomed->stream.reset();
+    }
+    if (doomed && clear_res) OxilContext::instance().clear_weight_residency();
+  } catch (...) {}
 }
 
 void oxil_metal_univ_reset(std::uint64_t handle) {

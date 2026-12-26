@@ -47,6 +47,7 @@ pub fn build_launch_plan(
             args.extend(rest.iter().cloned());
         }
         AgentKind::Vibe => push_vibe_plan(rest, &mut args, &mut env_set, &mut env_remove),
+        AgentKind::Pi => push_pi_plan(ep, rest, &mut args),
         AgentKind::Copilot => push_copilot_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Aider => push_aider_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Cline => {
@@ -204,6 +205,26 @@ fn push_vibe_plan(
     }
 }
 
+/// Local `Pi` coding agent launch plan (`pi` CLI, Issue #70).
+///
+/// Targets the `oxil` provider registered in `~/.pi/agent/models.json` via `--provider oxil` and
+/// `--model <active-model>` unless the user explicitly overrides those flags.
+fn push_pi_plan(ep: &ServerEndpoint, rest: &[String], args: &mut Vec<String>) {
+    let has_provider = rest
+        .iter()
+        .any(|a| a == "--provider" || a.starts_with("--provider="));
+    let has_model = rest
+        .iter()
+        .any(|a| a == "--model" || a.starts_with("--model="));
+    if !has_provider {
+        args.extend(["--provider".to_owned(), "oxil".to_owned()]);
+    }
+    if !has_model {
+        args.extend(["--model".to_owned(), ep.model_id.clone()]);
+    }
+    args.extend(rest.iter().cloned());
+}
+
 /// BYOK provider env vars for the `GitHub Copilot CLI` (`copilot`), mirroring the
 /// `COPILOT_PROVIDER_*` / `COPILOT_MODEL` contract documented by `copilot help providers-env`.
 ///
@@ -314,4 +335,48 @@ fn merged_loopback_no_proxy() -> String {
         }
     }
     entries.join(",")
+}
+
+#[cfg(test)]
+mod pi_plan_tests {
+    use super::*;
+
+    #[test]
+    fn pi_launch_plan_injects_oxil_provider_and_model_unless_overridden() {
+        let ep = ServerEndpoint {
+            base_url: "http://127.0.0.1:8080".to_owned(),
+            model_id: "Mistral-5-OXIL-Lite".to_owned(),
+            context_length: 262_144,
+            vision_loaded: false,
+        };
+        let plan = build_launch_plan(
+            AgentKind::Pi,
+            Path::new("/usr/local/bin/pi"),
+            &ep,
+            &["--print".to_owned()],
+            None,
+        );
+        assert_eq!(
+            plan.args,
+            vec![
+                "--provider",
+                "oxil",
+                "--model",
+                "Mistral-5-OXIL-Lite",
+                "--print"
+            ]
+        );
+
+        let custom = build_launch_plan(
+            AgentKind::Pi,
+            Path::new("/usr/local/bin/pi"),
+            &ep,
+            &["--provider".to_owned(), "custom".to_owned()],
+            None,
+        );
+        assert_eq!(
+            custom.args,
+            vec!["--model", "Mistral-5-OXIL-Lite", "--provider", "custom"]
+        );
+    }
 }

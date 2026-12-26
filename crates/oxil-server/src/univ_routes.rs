@@ -39,7 +39,7 @@ use crate::anthropic::{
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::{CompatJson, cors_middleware};
 use crate::constraints::{resolve_anthropic_constraint, resolve_openai_constraint};
-use crate::openai::{convert_messages, enrich_messages_async};
+use crate::openai::{convert_messages, enrich_messages_async, reject_unsupported_visual_media};
 use crate::routes::{ApiError, ModelSummary, ModelsListResponse, ServerDefaults};
 use crate::schema::{
     AnthropicMessagesRequest, AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse,
@@ -50,7 +50,8 @@ use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_t
 use crate::univ_batch::{UnivBatchEvent, UnivBatchWorker};
 
 mod telemetry;
-use telemetry::{TelemetryPath, build_oxil_metrics, log_univ_telemetry};
+pub(crate) use telemetry::TelemetryPath;
+use telemetry::{build_oxil_metrics, log_univ_telemetry};
 
 /// Shared runtime state for a Universal Direct Metal 4 HTTP server with multi-slot
 /// `HotSessionPool` and `B = 1..32` continuous batching.
@@ -88,6 +89,10 @@ pub fn build_universal_router(state: Arc<UniversalAppState>) -> Router {
         .route("/v1/models", get(univ_list_models))
         .route("/v1/models/{*id}", get(univ_get_model))
         .route("/v1/chat/completions", post(univ_chat_completions))
+        .route(
+            "/v1/responses",
+            post(crate::responses::univ_responses_handler),
+        )
         .route("/v1/messages", post(univ_anthropic_messages))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -194,9 +199,7 @@ pub async fn serve_universal_with_cache_dir(
         router = router.layer(Extension(TelemetryPath(dir.join("telemetry.jsonl"))));
     }
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
     Ok(())
 }
@@ -210,11 +213,12 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         2 => "warn",
         _ => "ok",
     };
-    Json(json!({
+    let mut body = json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
+        "model_format": "mlx",
         "decode_backend": state.decode_backend,
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
@@ -232,12 +236,12 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
         "memory_pressure": vm_pressure,
-        "diag": crate::health_diag::snapshot(
-            &state.decode_backend,
-            &state.metal4_fallback_reason,
-            Some(state.min_nocopy_align),
-        ),
-    }))
+        "diag": crate::health_diag::snapshot(&state.decode_backend, &state.metal4_fallback_reason, Some(state.min_nocopy_align)),
+    });
+    if let Some(obj) = body.as_object_mut() {
+        obj.extend(crate::health_diag::gpu_queue_fields());
+    }
+    Json(body)
 }
 
 fn univ_model_summary(state: &UniversalAppState) -> ModelSummary {
@@ -311,7 +315,7 @@ fn build_openai_chunk(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn univ_chat_completions(
+pub(crate) async fn univ_chat_completions(
     State(state): State<Arc<UniversalAppState>>,
     telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
@@ -322,6 +326,7 @@ async fn univ_chat_completions(
         )));
     }
     let messages = convert_messages(&req.messages)?;
+    reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
         messages,
         AudioEnrichOptions::text_only(state.allow_local_media),
@@ -638,6 +643,7 @@ async fn univ_anthropic_messages(
         &req.messages,
         &tool_split.deferred_schemas,
     )?;
+    reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
         messages,
         AudioEnrichOptions::text_only(state.allow_local_media),

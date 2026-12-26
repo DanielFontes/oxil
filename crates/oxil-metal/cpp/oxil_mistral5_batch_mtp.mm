@@ -123,7 +123,8 @@ void encode_gdp_batch_mtp_block(
 
   const M5GdpParamsHost gp_prep{
       L, H, 128u, 64u, HH, 0u,
-      e.has_gdp_lower_bound ? 1u : 0u, e.gdp_lower_bound, e.norm_eps, 1u, 0u, 0u};
+      e.has_gdp_lower_bound ? 1u : 0u, e.gdp_lower_bound, e.norm_eps, 1u, 0u,
+      (e.wide_max_forget < 0.0f) ? 1u : 0u};
   s.set_pipeline(psos.gdp_prep);
   for (std::uint32_t r = 0u; r < B; ++r) {
     const auto& st = bslots[r]->gdp_states[b.gdp_idx];
@@ -403,7 +404,8 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
         const auto& b0 = eng->blocks[st.block_begin];
         const bool has_sc0 = (b0.ffn_kind == 2u);
         const M5WideReadParamsHost wrp0{
-            total_T, eng->dim, eng->num_residuals, has_sc0 ? 1u : 0u, eng->norm_eps, 0.0f};
+            total_T, eng->dim, eng->num_residuals, has_sc0 ? 1u : 0u, eng->norm_eps,
+            (eng->wide_max_forget < 0.0f) ? 1.0f : 0.0f};
         s.set_pipeline(psos.wide_read_norm);
         s.set_buffer(mk_buf(sc, L_sc.streams), 0u);
         s.set_buffer(mk_ref(b0.attn_read_logit), 1u);
@@ -532,7 +534,9 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
 
       if (st.includes_head) {
         if (st.block_begin == st.block_end) {
-          const M5WideReadParamsHost wrp_out{total_T, eng->dim, eng->num_residuals, 0u, eng->norm_eps, 0.0f};
+          const M5WideReadParamsHost wrp_out{
+              total_T, eng->dim, eng->num_residuals, 0u, eng->norm_eps,
+              (eng->wide_max_forget < 0.0f) ? 1.0f : 0.0f};
           s.set_pipeline(psos.wide_read_norm);
           s.set_buffer(mk_buf(sc, L_sc.streams), 0u);
           s.set_buffer(mk_ref(eng->wide_readout_logit), 1u);

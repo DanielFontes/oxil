@@ -190,10 +190,29 @@ impl HypicStore {
         }
     }
 
+    fn pick_lru_eviction_victim(&self) -> Option<ChunkHash> {
+        // When an SSD tier is attached, spill SSD-backed/dirty chunks before dropping RAM-only
+        // chunks (such as a `< min_chunk_tokens` system-prompt root prefix) whose eviction would
+        // break subsequent ExactPrefixBoundary matching.
+        if let Some(tier) = self.nvme.as_ref()
+            && let Some((&spillable, _)) = self
+                .lru_stamp
+                .iter()
+                .filter(|(h, _)| self.gate.dirty_chunks.contains(*h) || tier.has_chunk(**h))
+                .min_by_key(|&(_, &ts)| ts)
+        {
+            return Some(spillable);
+        }
+        self.lru_stamp
+            .iter()
+            .min_by_key(|&(_, &ts)| ts)
+            .map(|(&h, _)| h)
+    }
+
     fn evict_lru_until(&mut self, max_ram_bytes: u64) -> usize {
         let mut evicted = 0;
         while self.total_bytes() > max_ram_bytes {
-            let Some((&oldest, _)) = self.lru_stamp.iter().min_by_key(|&(_, &ts)| ts) else {
+            let Some(oldest) = self.pick_lru_eviction_victim() else {
                 self.retire_orphan_boundaries();
                 break;
             };

@@ -412,7 +412,7 @@ fn read_json_backup(tool: &str) -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
-fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
+pub(crate) fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;

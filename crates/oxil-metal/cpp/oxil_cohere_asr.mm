@@ -91,10 +91,13 @@ struct CohereAsrEngineImpl {
   }
 };
 
-std::mutex g_asr_mu;
-std::unordered_map<uint64_t, std::unique_ptr<CohereAsrEngineImpl>> g_asr_engines;
+std::mutex& asr_mu() { static auto* m = new std::mutex(); return *m; }
+auto& asr_engines() {
+  static auto* m = new std::unordered_map<uint64_t, std::unique_ptr<CohereAsrEngineImpl>>();
+  return *m;
+}
 uint64_t g_asr_next = 1;
-CohereAsrPipelines g_asr_pso;
+CohereAsrPipelines& g_asr_pso = *new CohereAsrPipelines();
 bool g_asr_pso_ready = false;
 
 inline std::size_t align_page(std::size_t n) {
@@ -371,7 +374,7 @@ void run_decoder_pass(
 } // namespace
 
 uint64_t cohere_asr_create(const CohereAsrInitDesc& desc) {
-  std::lock_guard<std::mutex> lk(g_asr_mu);
+  std::lock_guard<std::mutex> lk(asr_mu());
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
@@ -444,7 +447,7 @@ uint64_t cohere_asr_create(const CohereAsrInitDesc& desc) {
     impl->dec_layers.assign(desc.dec_layers.begin(), desc.dec_layers.end());
 
     const uint64_t handle = g_asr_next++;
-    g_asr_engines.emplace(handle, std::move(impl));
+    asr_engines().emplace(handle, std::move(impl));
     return handle;
   }
 }
@@ -455,9 +458,10 @@ rust::Vec<uint32_t> cohere_asr_transcribe(
     uint32_t num_frames,
     rust::Slice<const uint32_t> prompt_ids,
     uint32_t max_tokens) {
-  std::lock_guard<std::mutex> lk(g_asr_mu);
-  auto it = g_asr_engines.find(handle);
-  if (it == g_asr_engines.end()) {
+  std::lock_guard<std::mutex> lk(asr_mu());
+  auto& map = asr_engines();
+  auto it = map.find(handle);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal asr: invalid handle");
   }
   const CohereAsrEngineImpl& e = *it->second;
@@ -714,8 +718,10 @@ rust::Vec<uint32_t> cohere_asr_transcribe(
 }
 
 void cohere_asr_destroy(uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_asr_mu);
-  g_asr_engines.erase(handle);
+  try {
+    std::lock_guard<std::mutex> lk(asr_mu());
+    asr_engines().erase(handle);
+  } catch (...) {}
 }
 
 } // namespace oxil::metal

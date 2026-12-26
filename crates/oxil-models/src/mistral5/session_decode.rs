@@ -5,8 +5,8 @@ use std::time::Instant;
 use crate::ModelError;
 use crate::mistral5::hot_pool::{M5HotSlot, Mistral5SessionManager, metal_err};
 use crate::mistral5::{
-    M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits,
-    verify_sampled_draft,
+    M5AdaptiveMtp, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64,
+    sample_from_logits, verify_sampled_draft,
 };
 
 pub(crate) enum DecodeSlotResult {
@@ -23,8 +23,26 @@ pub(crate) enum DecodeSlotResult {
     },
 }
 
+/// Minimum thinking tokens required before spending a GDP checkpoint slot at `[/THINK]`.
+/// Keeps empty or trivial `<think>` blocks from crowding out the pre-decode `Esc` checkpoint.
+const MIN_THINK_CP_TOKENS: usize = 64;
+
+#[inline]
+const fn should_capture_think_close_cp(
+    allow_checkpoints: bool,
+    prompt_len: usize,
+    slot_len: usize,
+    just_committed_think_close: bool,
+    captured_think_close_cp: bool,
+) -> bool {
+    allow_checkpoints
+        && just_committed_think_close
+        && !captured_think_close_cp
+        && slot_len.saturating_sub(prompt_len) >= MIN_THINK_CP_TOKENS
+}
+
 impl Mistral5SessionManager {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn decode_slot_locked<F, Y>(
         &self,
         slot: &mut M5HotSlot,
@@ -34,6 +52,7 @@ impl Mistral5SessionManager {
         first_argmax: u32,
         first_logits: &[f32],
         total_prefill_ms: f64,
+        allow_checkpoints: bool,
         on_token: &mut F,
         should_yield: &Y,
     ) -> Result<DecodeSlotResult, ModelError>
@@ -69,6 +88,7 @@ impl Mistral5SessionManager {
             .tokenizer
             .special_id("[/THINK]")
             .map_or(35, |t| t.0);
+        let mut captured_think_close_cp = false;
         let mut think_guard = M5ThinkBudgetGuard::new(think_open, think_close, eos, max_tokens);
         let mut cur_tok = if need_logits {
             sample_from_logits(first_logits, sample, &mut rng)
@@ -124,6 +144,13 @@ impl Mistral5SessionManager {
                     )
                     .map_err(metal_err)?;
                 slot.tokens.push(cur_tok);
+                self.maybe_capture_think_close_checkpoint(
+                    slot,
+                    allow_checkpoints,
+                    prompt_len,
+                    cur_tok == think_close,
+                    &mut captured_think_close_cp,
+                );
                 stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
                 stats.verify_steps += 1;
 
@@ -159,7 +186,7 @@ impl Mistral5SessionManager {
             });
         }
 
-        let depth = u32::try_from(self.model.config.mtp_depth.min(3)).unwrap_or(3);
+        let mut mtp_gov = M5AdaptiveMtp::new(self.model.config.mtp_depth);
         let mut verify_logits = if need_logits {
             vec![0.0f32; 4 * v]
         } else {
@@ -167,16 +194,87 @@ impl Mistral5SessionManager {
         };
         let mut verify_buf = Vec::with_capacity(4);
         let mut prefetched_drafts: Option<Vec<u32>> = None;
+        let mut prev_commit_ms = 0.0f64;
 
         while generated.len() < max_tokens {
             let remaining = max_tokens - generated.len();
-            let d = depth.min(u32::try_from(remaining.saturating_sub(1)).unwrap_or(depth));
-            let drafts = if let Some(pf) = prefetched_drafts.take() {
+            let force_think_l1 =
+                allow_checkpoints && !captured_think_close_cp && cur_tok == think_close;
+            let d = if force_think_l1 {
+                0
+            } else {
+                mtp_gov.next_depth(remaining)
+            };
+            if d == 0 && prefetched_drafts.is_none() {
+                let t_vf = Instant::now();
+                let step = eng
+                    .forward(
+                        &[cur_tok],
+                        need_logits,
+                        false,
+                        false,
+                        true,
+                        if need_logits {
+                            &mut verify_logits[..v]
+                        } else {
+                            &mut []
+                        },
+                    )
+                    .map_err(metal_err)?;
+                slot.tokens.push(cur_tok);
+                self.maybe_capture_think_close_checkpoint(
+                    slot,
+                    allow_checkpoints,
+                    prompt_len,
+                    cur_tok == think_close,
+                    &mut captured_think_close_cp,
+                );
+                let l1_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+                stats.verify_ms += l1_ms;
+                stats.verify_steps += 1;
+                if !force_think_l1 {
+                    mtp_gov.observe(0, 0, 0, l1_ms);
+                }
+                prev_commit_ms = 0.0;
+
+                let next_tok = think_guard.filter_and_observe(
+                    if need_logits {
+                        sample_from_logits(&verify_logits[..v], sample, &mut rng)
+                    } else {
+                        step.argmax_tokens.first().copied().unwrap_or(eos)
+                    },
+                    generated.len(),
+                );
+                generated.push(next_tok);
+                stats.completion_tokens = generated.len();
+                if next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens {
+                    break;
+                }
+                cur_tok = next_tok;
+                if should_yield() {
+                    stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(DecodeSlotResult::Yielded {
+                        next_input_token: cur_tok,
+                        rng,
+                        think_guard,
+                        generated_count: generated.len(),
+                        stats,
+                    });
+                }
+                continue;
+            }
+
+            let mut draft_ms_step = 0.0f64;
+            let drafts = if let Some(mut pf) = prefetched_drafts.take() {
+                if pf.len() > d as usize {
+                    pf.truncate(d as usize);
+                }
                 pf
             } else if d > 0 {
                 let t_dr = Instant::now();
                 let dr = eng.mtp_draft(cur_tok, d).map_err(metal_err)?.draft_tokens;
-                stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                draft_ms_step = t_dr.elapsed().as_secs_f64() * 1000.0;
+                stats.draft_ms += draft_ms_step;
                 dr
             } else {
                 Vec::new()
@@ -203,7 +301,8 @@ impl Mistral5SessionManager {
                     },
                 )
                 .map_err(metal_err)?;
-            stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+            let vf_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_ms += vf_ms;
             stats.verify_steps += 1;
 
             let mut accepted_in_verify = 1usize;
@@ -230,6 +329,13 @@ impl Mistral5SessionManager {
                                 matched_all = false;
                                 break;
                             }
+                            if cand == think_close && allow_checkpoints && !captured_think_close_cp
+                            {
+                                let next_row = &verify_logits[(i + 1) * v..(i + 2) * v];
+                                next_tok = sample_from_logits(next_row, sample, &mut rng);
+                                matched_all = false;
+                                break;
+                            }
                         }
                         Err(correction) => {
                             next_tok = correction;
@@ -246,6 +352,11 @@ impl Mistral5SessionManager {
                         generated.push(cand);
                         if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
                             stopped = true;
+                            matched_all = false;
+                            break;
+                        }
+                        if cand == think_close && allow_checkpoints && !captured_think_close_cp {
+                            next_tok = step.argmax_tokens.get(i + 1).copied().unwrap_or(eos);
                             matched_all = false;
                             break;
                         }
@@ -267,13 +378,28 @@ impl Mistral5SessionManager {
                 };
             }
 
-            slot.tokens
-                .extend_from_slice(&verify_buf[..accepted_in_verify]);
+            let used_d = u32::try_from(drafts.len()).unwrap_or(0);
+            mtp_gov.observe(
+                used_d,
+                drafts.len(),
+                accepted_in_verify.saturating_sub(1),
+                draft_ms_step + vf_ms + prev_commit_ms,
+            );
+
+            let committed_slice = &verify_buf[..accepted_in_verify];
+            let just_committed_think_close = committed_slice.last() == Some(&think_close);
+            slot.tokens.extend_from_slice(committed_slice);
             if stopped {
                 let t_cm = Instant::now();
-                eng.commit_spec(&verify_buf[..accepted_in_verify])
-                    .map_err(metal_err)?;
+                eng.commit_spec(committed_slice).map_err(metal_err)?;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                self.maybe_capture_think_close_checkpoint(
+                    slot,
+                    allow_checkpoints,
+                    prompt_len,
+                    just_committed_think_close,
+                    &mut captured_think_close_cp,
+                );
                 stats.completion_tokens = generated.len();
                 break;
             }
@@ -284,25 +410,35 @@ impl Mistral5SessionManager {
             let stop_after_next =
                 next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens;
             let yield_now = !stop_after_next && should_yield();
-            let next_d = if stop_after_next || yield_now {
+            let hold_for_think_cp = allow_checkpoints
+                && !captured_think_close_cp
+                && (just_committed_think_close || next_tok == think_close);
+            let next_d = if stop_after_next || yield_now || hold_for_think_cp {
                 0
             } else {
-                let rem_after = max_tokens - generated.len();
-                depth.min(u32::try_from(rem_after.saturating_sub(1)).unwrap_or(depth))
+                mtp_gov.next_depth(max_tokens - generated.len())
             };
 
             let t_cm = Instant::now();
             if next_d > 0 {
                 let fused = eng
-                    .commit_spec_and_mtp_draft(&verify_buf[..accepted_in_verify], next_tok, next_d)
+                    .commit_spec_and_mtp_draft(committed_slice, next_tok, next_d)
                     .map_err(metal_err)?;
                 prefetched_drafts = Some(fused.draft_tokens);
-                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                prev_commit_ms = t_cm.elapsed().as_secs_f64() * 1000.0;
+                stats.commit_ms += prev_commit_ms;
             } else {
-                eng.commit_spec(&verify_buf[..accepted_in_verify])
-                    .map_err(metal_err)?;
+                eng.commit_spec(committed_slice).map_err(metal_err)?;
+                prev_commit_ms = 0.0;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             }
+            self.maybe_capture_think_close_checkpoint(
+                slot,
+                allow_checkpoints,
+                prompt_len,
+                just_committed_think_close,
+                &mut captured_think_close_cp,
+            );
 
             if stop_after_next {
                 break;
@@ -327,6 +463,30 @@ impl Mistral5SessionManager {
         })
     }
 
+    fn maybe_capture_think_close_checkpoint(
+        &self,
+        slot: &mut M5HotSlot,
+        allow_checkpoints: bool,
+        prompt_len: usize,
+        just_committed_think_close: bool,
+        captured_think_close_cp: &mut bool,
+    ) {
+        let len = slot.tokens.len();
+        if !should_capture_think_close_cp(
+            allow_checkpoints,
+            prompt_len,
+            len,
+            just_committed_think_close,
+            *captured_think_close_cp,
+        ) {
+            return;
+        }
+        if let Ok(gdp_bytes) = self.capture_gdp_snapshot(slot.slot_id) {
+            self.push_live_checkpoint(slot, len, gdp_bytes);
+            *captured_think_close_cp = true;
+        }
+    }
+
     pub(crate) fn capture_gdp_snapshot(&self, slot_id: u32) -> Result<Vec<u8>, ModelError> {
         let sz = usize::try_from(self.layout.gdp_snapshot_bytes)
             .map_err(|_| ModelError::InvalidShape("gdp snapshot size overflow".into()))?;
@@ -336,5 +496,32 @@ impl Mistral5SessionManager {
             .snapshot_gdp(slot_id, &mut buf)
             .map_err(metal_err)?;
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_THINK_CP_TOKENS, should_capture_think_close_cp};
+
+    #[test]
+    fn decode_checkpoint_triggers_once_at_non_trivial_think_close() {
+        let start = 16_568usize;
+        let short = start + MIN_THINK_CP_TOKENS - 1;
+        let long = start + MIN_THINK_CP_TOKENS;
+        assert!(!should_capture_think_close_cp(
+            false, start, long, true, false
+        ));
+        assert!(!should_capture_think_close_cp(
+            true, start, short, true, false
+        ));
+        assert!(!should_capture_think_close_cp(
+            true, start, long, false, false
+        ));
+        assert!(should_capture_think_close_cp(
+            true, start, long, true, false
+        ));
+        assert!(!should_capture_think_close_cp(
+            true, start, long, true, true
+        ));
     }
 }

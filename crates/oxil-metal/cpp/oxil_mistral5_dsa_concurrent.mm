@@ -127,7 +127,7 @@ void m5_encode_dsa_and_moe_concurrent(
       e.dsa_ln_eps, split_k, 0u, 0u};
 
   const bool is_fitq = (d.expert_format == 2u);
-  const M5MoePsos mps = m5_moe_psos(psos, d.expert_format);
+  const M5MoePsos mps = m5_moe_psos(psos, d.expert_format, d.fitq_w1_code, d.fitq_w2_code);
   const std::uint32_t M = T * e.moe_top_k;
   const std::uint32_t w1_rot_m = d.fitq_shared_w1_isign ? T : M;
   const std::uint32_t w1_slot_div = d.fitq_shared_w1_isign ? e.moe_top_k : 1u;

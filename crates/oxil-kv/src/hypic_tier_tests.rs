@@ -129,3 +129,36 @@ fn eviction_policy_writes_only_on_evict_and_reads_leave_mtimes() -> Result<(), K
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn eviction_prefers_ssd_spillable_chunks_over_ram_only_root_prefix() -> Result<(), KvError> {
+    let backend = oxil_backend::require_metal_backend!();
+    let (mut store, dir) = open("root_prefix_preserve", SsdWritePolicy::Eviction)?;
+    store.begin_request(20_000);
+    // Chunk 0 (< min_chunk_tokens=2048): RAM-only root system prompt.
+    let (root_h, root_c) = record(&backend, &mut store, 10, 500)?;
+    let one_chunk_bytes = store.total_bytes();
+    assert!(one_chunk_bytes > 0);
+    // Chunk 1 (>= min_chunk_tokens=2048): SSD-admitted body chunk.
+    let (body_h, body_c) = record(&backend, &mut store, 11, 4_096)?;
+    assert!(store.total_bytes() > one_chunk_bytes);
+
+    // Tight 1-chunk RAM budget must spill `body` to SSD while keeping RAM-only `root` alive.
+    let evicted = store.evict_ram_to_budget(one_chunk_bytes);
+    assert_eq!(evicted, 1);
+    assert!(written(&store, &dir)? > 0);
+    assert!(
+        store.has_chunk(root_h) && store.has_chain(root_c),
+        "RAM-only root prefix chunk should survive while SSD-spillable chunks spill first"
+    );
+    assert!(
+        store.has_chunk(body_h) && store.has_chain(body_c),
+        "SSD-spilled body chunk must remain hit-eligible on NVMe"
+    );
+
+    // Zero budget (memory pressure) must still evict everything cleanly.
+    store.evict_ram_to_budget(0);
+    assert_eq!(store.total_bytes(), 0);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

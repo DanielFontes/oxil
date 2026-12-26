@@ -3,11 +3,13 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::bench_share::compute_cb_run_delta;
 use crate::client::HealthInfo;
 use crate::discover::{macos_version, sysctl_string, unified_ram_bytes};
 use crate::profiles::{PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB};
@@ -29,6 +31,10 @@ pub struct BenchRunOpts<'a> {
     pub dry_run: bool,
     /// Skip interactive confirmation prompt for `--share` (`--yes`).
     pub yes: bool,
+    /// Explicitly include hardware/Metal diagnostics in `--share` (required with `--yes`).
+    pub with_diag: bool,
+    /// Omit hardware/Metal diagnostics from `--share` (metrics only).
+    pub no_diag: bool,
     /// Optional custom leaderboard API endpoint URL.
     pub leaderboard_url: Option<&'a str>,
 }
@@ -173,6 +179,30 @@ pub(crate) fn parse_swap_used_mb(raw: &str) -> Option<f64> {
 
 pub(crate) fn read_swap_used_mb() -> Option<f64> {
     sysctl_string("vm.swapusage").and_then(|s| parse_swap_used_mb(&s))
+}
+
+/// Parses `/usr/bin/pmset -g batt` first line (`'AC Power'` -> `Some(true)`, `'Battery Power'` -> `Some(false)`).
+pub(crate) fn parse_pmset_on_ac_power(raw: &str) -> Option<bool> {
+    let first = raw.lines().next()?;
+    if first.contains("'AC Power'") {
+        Some(true)
+    } else if first.contains("'Battery Power'") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Probes whether the Mac is currently running on AC wall power (`Some(false)` = battery).
+pub(crate) fn read_on_ac_power() -> Option<bool> {
+    let out = Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_pmset_on_ac_power(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub(crate) fn format_swap_warning(
@@ -401,8 +431,9 @@ pub(crate) fn collect_bench_warnings(
             ));
         }
         if d.cb_commits >= 20 && d.cb_overhead_ms > 5.0 {
+            let hint = overhead_bottleneck_hint(h.decode_backend.as_deref(), d.m4_feedback_enabled);
             warnings.push(format!(
-                "[BOTTLENECK] Metal commit/driver overhead is {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`.",
+                "[BOTTLENECK] Metal commit/driver overhead is {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). {hint}",
                 d.cb_overhead_ms, d.cb_mean_gpu_ms, d.cb_mean_wait_ms, d.cb_commits
             ));
         }
@@ -430,4 +461,181 @@ pub(crate) fn collect_bench_warnings(
         }
     }
     warnings
+}
+
+/// Checks post-run `/health` deltas after `oxil bench` finishes (Issue #69 fix: catches
+/// commit/driver overhead, GPU queue stalls, or thermal throttling that occurred during the run).
+#[must_use]
+pub(crate) fn collect_post_bench_warnings(
+    before: &HealthInfo,
+    after: Option<&HealthInfo>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(ha) = after else {
+        return warnings;
+    };
+    let stalls_delta = ha.gpu_stalls_total.saturating_sub(before.gpu_stalls_total);
+    if stalls_delta > 0 {
+        warnings.push(format!(
+            "[BOTTLENECK] Metal 4 GPU queue stalled {stalls_delta} time(s) (>30 s) during this benchmark."
+        ));
+    }
+    if let Some(ref d) = ha.diag {
+        let cb = compute_cb_run_delta(before.diag.as_ref(), d);
+        if cb.commits >= 20 && cb.overhead_ms > 5.0 {
+            let hint =
+                overhead_bottleneck_hint(ha.decode_backend.as_deref(), d.m4_feedback_enabled);
+            warnings.push(format!(
+                "[BOTTLENECK] Metal commit/driver overhead during this run was {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). {hint}",
+                cb.overhead_ms, cb.mean_gpu_ms, cb.mean_wait_ms, cb.commits
+            ));
+        }
+        let was_hot = before
+            .diag
+            .as_ref()
+            .is_some_and(|b| matches!(b.thermal_state.as_str(), "serious" | "critical"));
+        if !was_hot && matches!(d.thermal_state.as_str(), "serious" | "critical") {
+            warnings.push(format!(
+                "[BOTTLENECK] macOS entered `{}` thermal state during this benchmark (scores may be throttled).",
+                d.thermal_state
+            ));
+        }
+        let was_lpm = before.diag.as_ref().is_some_and(|b| b.low_power_mode);
+        if !was_lpm && d.low_power_mode {
+            warnings.push(
+                "[BOTTLENECK] macOS Low Power Mode turned ON during this benchmark (throttles GPU clocks)."
+                    .to_owned(),
+            );
+        }
+    }
+    warnings
+}
+
+/// Emits post-run swap, disk-thrash, and Metal delta warnings to stderr.
+pub(crate) fn emit_post_bench_notices(
+    swap_delta_mb: Option<f64>,
+    disk_read_delta_mb: Option<f64>,
+    ple_offload: &str,
+    ram_gb: u64,
+    dual_drafters: bool,
+    before: &HealthInfo,
+    after: Option<&HealthInfo>,
+) {
+    if let Some(delta) = swap_delta_mb
+        && delta > 128.0
+    {
+        eprintln!(
+            "\n[!] {}",
+            format_swap_warning(delta, ple_offload, ram_gb, dual_drafters)
+        );
+    }
+    if let Some(disk_mb) = disk_read_delta_mb
+        && disk_mb > 512.0
+    {
+        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
+    }
+    for w in collect_post_bench_warnings(before, after) {
+        eprintln!("\n[!] {w}");
+    }
+}
+
+fn overhead_bottleneck_hint(
+    decode_backend: Option<&str>,
+    m4_feedback_enabled: bool,
+) -> &'static str {
+    let on_metal3 = decode_backend.is_some_and(|b| b.contains("metal3"));
+    if on_metal3 {
+        "Check background GPU load or thermal throttling."
+    } else if m4_feedback_enabled {
+        "Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`."
+    } else {
+        "Try `OXIL_NO_METAL4=1`."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pmset_ac_and_battery_power_states() {
+        assert_eq!(
+            parse_pmset_on_ac_power(
+                "Now drawing from 'AC Power'\n -InternalBattery-0\t100%; charged"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_pmset_on_ac_power(
+                "Now drawing from 'Battery Power'\n -InternalBattery-0\t82%; discharging"
+            ),
+            Some(false)
+        );
+        assert_eq!(parse_pmset_on_ac_power(""), None);
+    }
+
+    #[test]
+    fn post_bench_warning_catches_run_delta_overhead_even_when_pre_run_was_clean()
+    -> Result<(), String> {
+        let before: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Qwen3-4B-4bit",
+            "gpu_stalls_total": 0,
+            "diag": {
+                "cb_commits": 20,
+                "cb_gpu_timed_commits": 20,
+                "cb_mean_wait_ms": 2.4,
+                "cb_mean_gpu_ms": 2.3,
+                "cb_overhead_ms": 0.1,
+                "thermal_state": "nominal",
+                "low_power_mode": false
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let after: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Qwen3-4B-4bit",
+            "gpu_stalls_total": 1,
+            "diag": {
+                "cb_commits": 220,
+                "cb_gpu_timed_commits": 220,
+                "cb_mean_wait_ms": 11.4,
+                "cb_mean_gpu_ms": 3.3,
+                "cb_overhead_ms": 8.1,
+                "thermal_state": "serious",
+                "low_power_mode": false
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let warns = collect_post_bench_warnings(&before, Some(&after));
+        assert!(warns.iter().any(|w| w.contains("overhead during this run")));
+        assert!(warns.iter().any(|w| w.contains("stalled 1 time(s)")));
+        assert!(warns.iter().any(|w| w.contains("`serious` thermal state")));
+        Ok(())
+    }
+
+    #[test]
+    fn metal3_overhead_warning_omits_metal4_env_suggestions() -> Result<(), String> {
+        let h: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Muse-Glimmer-1.5-30B-MLX-4bit",
+            "decode_backend": "direct-metal3",
+            "diag": {
+                "cb_commits": 434,
+                "cb_gpu_timed_commits": 434,
+                "cb_mean_wait_ms": 837.3,
+                "cb_mean_gpu_ms": 826.0,
+                "cb_overhead_ms": 11.3,
+                "m4_feedback_enabled": false,
+                "thermal_state": "nominal",
+                "low_power_mode": false
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let warns = collect_bench_warnings(&h, 24, true);
+        let ovh = warns
+            .iter()
+            .find(|w| w.contains("Metal commit/driver overhead"))
+            .ok_or_else(|| "expected overhead warning".to_owned())?;
+        assert!(!ovh.contains("OXIL_NO_METAL4=1"));
+        assert!(!ovh.contains("OXIL_M4_FEEDBACK=0"));
+        Ok(())
+    }
 }

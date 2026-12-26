@@ -20,8 +20,8 @@ use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
     Mistral5SessionManager, ReasoningEffort, Utf8StreamDecoder, VisionMode, collect_message_media,
-    encode_mistral5_chat, encode_mistral5_chat_multimodal, has_audio_or_video,
-    parse_mistral5_completion,
+    encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
+    has_audio_or_video, parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -251,14 +251,16 @@ pub(crate) async fn prepare_m5_prompt(
     let media_inputs = collect_message_media(effective_msgs);
     let (prompt_ids, img_token_id, mm_embeds_bf16, media_spans) = if media_inputs.is_empty() {
         let model = Arc::clone(&state.model);
+        let span_cache = Arc::clone(state.sessions.span_cache());
         let msgs_owned = effective_msgs.to_vec();
         let tools_owned = tools_opt.map(<[_]>::to_vec);
         let ids: Vec<u32> = tokio::task::spawn_blocking(move || {
-            encode_mistral5_chat(
+            encode_mistral5_chat_with_span_cache(
                 &model.tokenizer,
                 &msgs_owned,
                 tools_owned.as_deref(),
                 effort,
+                Some(&span_cache),
             )
             .into_iter()
             .map(|t| t.0)
@@ -302,13 +304,14 @@ pub(crate) async fn prepare_m5_prompt(
         }
         let vcfg = state.model.config.vision.as_ref();
         let img_tok = vcfg.map_or(10u32, |v| v.image_token_id);
-        let (tids, spans) = encode_mistral5_chat_multimodal(
+        let (tids, spans) = encode_mistral5_chat_multimodal_with_span_cache(
             &state.model.tokenizer,
             effective_msgs,
             tools_opt,
             effort,
             vcfg,
             &grids,
+            Some(state.sessions.span_cache()),
         );
         let ids: Vec<u32> = tids.into_iter().map(|t| t.0).collect();
         let img_tok_count = ids.iter().filter(|&&t| t == img_tok).count();
@@ -423,7 +426,7 @@ pub async fn serve_mistral5(
     let state_shutdown = Arc::clone(&state);
     axum::serve(listener, build_mistral5_router(state))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            crate::shutdown_signal().await;
             state_shutdown.sessions.flush_ssd();
         })
         .await?;
@@ -438,6 +441,10 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
         .route("/v1/models", get(m5_models_handler))
         .route("/v1/models/{*id}", get(m5_get_model_handler))
         .route("/v1/chat/completions", post(m5_chat_handler))
+        .route(
+            "/v1/responses",
+            post(crate::responses::m5_responses_handler),
+        )
         .route("/v1/messages", post(m5_anthropic_messages_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -512,7 +519,7 @@ async fn m5_get_model_handler(
     )))
 }
 
-async fn m5_chat_handler(
+pub(crate) async fn m5_chat_handler(
     State(state): State<Arc<Mistral5AppState>>,
     CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {

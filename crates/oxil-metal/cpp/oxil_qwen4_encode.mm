@@ -676,16 +676,10 @@ void encode_q4_moe_block(
   if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(rt_dn_w, 1);
-    stream.set_buffer(rt_dn_s, 2);
-    stream.set_buffer(rt_dn_b, 3);
-    stream.set_buffer(sh_dn_w, 4);
-    stream.set_buffer(sh_dn_s, 5);
-    stream.set_buffer(sh_dn_b, 6);
-    stream.set_buffer(sc.moe_slot_info, 7);
-    stream.set_buffer(sc.moe_slot_w, 8);
-    stream.set_buffer(sc.moe_sh_out, 9);
-    stream.set_buffer(sc.mlp_out, 10);
+    stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4); stream.set_buffer(sh_dn_s, 5); stream.set_buffer(sh_dn_b, 6);
+    stream.set_buffer(sc.moe_slot_info, 7); stream.set_buffer(sc.moe_slot_w, 8);
+    stream.set_buffer(sc.moe_sh_out, 9); stream.set_buffer(sc.mlp_out, 10);
     stream.set_bytes(&mp, sizeof(mp), 11);
     const std::uint32_t rows_tg = (dn_q4 != 0u) ? 8u : 4u;
     stream.dispatch(MTLSizeMake(1, (H + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(32u * (m.top_k + 1u), 1, 1));
@@ -707,32 +701,18 @@ void encode_q4_moe_block(
     stream.set_pipeline(dn_nax
         ? get_q4_moe_nax_pso("oxil_q4_moe_down_big_nax", f16, dbr, dgr, dbs, dgs)
         : get_q4_moe_pso("oxil_q4_moe_down_big", f16, dbr, dgr, dbs, dgs));
-    stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(rt_dn_w, 1);
-    stream.set_buffer(rt_dn_s, 2);
-    stream.set_buffer(rt_dn_b, 3);
-    stream.set_buffer(sh_dn_w, 4);
-    stream.set_buffer(sh_dn_s, 5);
-    stream.set_buffer(sh_dn_b, 6);
-    stream.set_buffer(sc.moe_meta_b, 7);
-    stream.set_buffer(sc.moe_slots, 8);
-    stream.set_bytes(&mp, sizeof(mp), 9);
+    stream.set_buffer(sc.moe_act, 0); stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4); stream.set_buffer(sh_dn_s, 5); stream.set_buffer(sh_dn_b, 6);
+    stream.set_buffer(sc.moe_meta_b, 7); stream.set_buffer(sc.moe_slots, 8); stream.set_bytes(&mp, sizeof(mp), 9);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 36ULL, 12}, MTLSizeMake(128, 1, 1));
   }
   if (L > 8u && bf16_hw) {
     stream.set_pipeline(dn_nax
         ? get_q4_moe_nax_pso("oxil_q4_moe_down_big16_nax", f16, dbr, dgr, dbs, dgs)
         : get_q4_moe_pso("oxil_q4_moe_down_big16", f16, dbr, dgr, dbs, dgs));
-    stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(rt_dn_w, 1);
-    stream.set_buffer(rt_dn_s, 2);
-    stream.set_buffer(rt_dn_b, 3);
-    stream.set_buffer(sh_dn_w, 4);
-    stream.set_buffer(sh_dn_s, 5);
-    stream.set_buffer(sh_dn_b, 6);
-    stream.set_buffer(sc.moe_meta_b16, 7);
-    stream.set_buffer(sc.moe_slots, 8);
-    stream.set_bytes(&mp, sizeof(mp), 9);
+    stream.set_buffer(sc.moe_act, 0); stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4); stream.set_buffer(sh_dn_s, 5); stream.set_buffer(sh_dn_b, 6);
+    stream.set_buffer(sc.moe_meta_b16, 7); stream.set_buffer(sc.moe_slots, 8); stream.set_bytes(&mp, sizeof(mp), 9);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 60ULL, 12}, MTLSizeMake(128, 1, 1));
   }
   const BufRef sh_slot_dst{
@@ -764,12 +744,9 @@ void encode_q4_moe_block(
   }
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_combine", f16, dbr, dgr, dbs, dgs));
-  stream.set_buffer(sc.moe_slots, 0);
-  stream.set_buffer(sc.moe_slot_info, 1);
-  stream.set_buffer(sc.moe_slot_w, 2);
-  stream.set_buffer(sc.moe_sh_out, 3);
-  stream.set_buffer(sc.mlp_out, 4);
-  stream.set_bytes(&mp, sizeof(mp), 5);
+  stream.set_buffer(sc.moe_slots, 0); stream.set_buffer(sc.moe_slot_info, 1);
+  stream.set_buffer(sc.moe_slot_w, 2); stream.set_buffer(sc.moe_sh_out, 3);
+  stream.set_buffer(sc.mlp_out, 4); stream.set_bytes(&mp, sizeof(mp), 5);
   stream.dispatch(MTLSizeMake((H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeComb);

@@ -81,6 +81,36 @@ impl Mistral5Model {
         Ok(step.argmax_tokens)
     }
 
+    /// Runs a single fast non-speculative `L = 1` decode step on `slot_id` while keeping its MTP
+    /// KV cache and `saved_hidden_buf` synchronized (`mtp_kv_pos + 1 == kv_pos`) with zero replay.
+    pub fn slot_forward_l1_sync_mtp(
+        &self,
+        slot_id: u32,
+        token: u32,
+        need_logits: bool,
+        logits_buf: &mut Vec<f32>,
+    ) -> Result<u32, ModelError> {
+        self.engine.slot_bind(slot_id).map_err(metal_err)?;
+        let need_len = if need_logits {
+            self.config.vocab_size
+        } else {
+            0
+        };
+        if logits_buf.len() < need_len {
+            logits_buf.resize(need_len, 0.0);
+        }
+        let out_slice = if need_logits {
+            &mut logits_buf[..need_len]
+        } else {
+            &mut []
+        };
+        let step = self
+            .engine
+            .forward(&[token], need_logits, false, false, true, out_slice)
+            .map_err(metal_err)?;
+        Ok(step.argmax_tokens.first().copied().unwrap_or(0))
+    }
+
     /// Runs `depth` (`1..=3`) MTP draft steps on `slot_id`.
     pub fn slot_mtp_draft(
         &self,

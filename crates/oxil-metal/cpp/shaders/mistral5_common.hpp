@@ -212,10 +212,13 @@ kernel void oxil_m5_wide_read_norm(
   const device ushort* row = streams + size_t(t) * size_t(p.num_streams) * size_t(p.D);
 
   float f1[4], f2[4];
+  const bool preact = (p.pad0 != 0.0f);
+  const device float* r1_f32 = reinterpret_cast<const device float*>(read_logit1);
+  const device float* r2_f32 = reinterpret_cast<const device float*>(read_logit2);
   for (uint s = 0u; s < p.num_streams; ++s) {
-    f1[s] = m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit1[s])));
+    f1[s] = preact ? r1_f32[s] : m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit1[s])));
     if (p.has_read2 != 0u) {
-      f2[s] = m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit2[s])));
+      f2[s] = preact ? r2_f32[s] : m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit2[s])));
     }
   }
 
@@ -300,12 +303,28 @@ kernel void oxil_m5_wide_write(
     u += m5_bf16_ld(extra_upd[size_t(t) * size_t(p.D) + size_t(d)]);
   }
   device ushort* row = streams + size_t(t) * size_t(p.num_streams) * size_t(p.D);
-  for (uint s = 0u; s < p.num_streams; ++s) {
-    const float w = m5_sigmoid(m5_bf16_ld(write_logit[s])) * 2.0f;
-    const float ret = fma(m5_sigmoid(-m5_bf16_ld(retention_logit[s])), -p.max_forget, 1.0f);
-    const size_t idx = size_t(s) * size_t(p.D) + size_t(d);
-    const float cur = m5_bf16_ld(row[idx]);
-    row[idx] = m5_bf16_st(fma(u, w, cur * ret));
+  if (p.max_forget < 0.0f) {
+    const device float* wf = reinterpret_cast<const device float*>(write_logit);
+    const device float* mf = reinterpret_cast<const device float*>(retention_logit);
+    float prev_s[4];
+    for (uint s = 0u; s < p.num_streams; ++s) {
+      prev_s[s] = m5_bf16_ld(row[size_t(s) * size_t(p.D) + size_t(d)]);
+    }
+    for (uint s = 0u; s < p.num_streams; ++s) {
+      float acc = u * wf[s];
+      for (uint k = 0u; k < p.num_streams; ++k) {
+        acc = fma(mf[s * p.num_streams + k], prev_s[k], acc);
+      }
+      row[size_t(s) * size_t(p.D) + size_t(d)] = m5_bf16_st(acc);
+    }
+  } else {
+    for (uint s = 0u; s < p.num_streams; ++s) {
+      const float w = m5_sigmoid(m5_bf16_ld(write_logit[s])) * 2.0f;
+      const float ret = fma(m5_sigmoid(-m5_bf16_ld(retention_logit[s])), -p.max_forget, 1.0f);
+      const size_t idx = size_t(s) * size_t(p.D) + size_t(d);
+      const float cur = m5_bf16_ld(row[idx]);
+      row[idx] = m5_bf16_st(fma(u, w, cur * ret));
+    }
   }
 }
 
@@ -346,13 +365,19 @@ kernel void oxil_m5_wide_write_read_norm(
   const device ushort* u_row = upd + size_t(t) * size_t(p.D);
   const device ushort* e_row = extra_upd + size_t(t) * size_t(p.D);
 
+  const bool preact = (p.max_forget < 0.0f);
+  const device float* wf = reinterpret_cast<const device float*>(write_logit);
+  const device float* mf = reinterpret_cast<const device float*>(retention_logit);
+  const device float* r1_f32 = reinterpret_cast<const device float*>(read_logit1);
+  const device float* r2_f32 = reinterpret_cast<const device float*>(read_logit2);
   float ww[4], rr[4], f1[4], f2[4];
   for (uint s = 0u; s < p.num_streams; ++s) {
-    ww[s] = m5_sigmoid(m5_bf16_ld(write_logit[s])) * 2.0f;
-    rr[s] = fma(m5_sigmoid(-m5_bf16_ld(retention_logit[s])), -p.max_forget, 1.0f);
-    f1[s] = m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit1[s])));
+    ww[s] = preact ? wf[s] : (m5_sigmoid(m5_bf16_ld(write_logit[s])) * 2.0f);
+    rr[s] = preact ? mf[s * p.num_streams + s]
+                   : fma(m5_sigmoid(-m5_bf16_ld(retention_logit[s])), -p.max_forget, 1.0f);
+    f1[s] = preact ? r1_f32[s] : m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit1[s])));
     if (p.has_read2 != 0u) {
-      f2[s] = m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit2[s])));
+      f2[s] = preact ? r2_f32[s] : m5_bf16_round(m5_sigmoid(m5_bf16_ld(read_logit2[s])));
     }
   }
 
@@ -367,14 +392,32 @@ kernel void oxil_m5_wide_write_read_norm(
     if (p.has_extra != 0u) u += m5_bf16_ld(e_row[d]);
     float m1 = 0.0f;
     float m2 = 0.0f;
-    for (uint s = 0u; s < p.num_streams; ++s) {
-      const size_t idx = size_t(s) * size_t(p.D) + size_t(d);
-      const float cur = m5_bf16_ld(row[idx]);
-      const ushort nv = m5_bf16_st(fma(u, ww[s], cur * rr[s]));
-      row[idx] = nv;
-      const float x = m5_bf16_ld(nv);
-      m1 = fma(f1[s], x, m1);
-      if (p.has_read2 != 0u) m2 = fma(f2[s], x, m2);
+    if (preact) {
+      float prev_s[4];
+      for (uint s = 0u; s < p.num_streams; ++s) {
+        prev_s[s] = m5_bf16_ld(row[size_t(s) * size_t(p.D) + size_t(d)]);
+      }
+      for (uint s = 0u; s < p.num_streams; ++s) {
+        float acc = u * ww[s];
+        for (uint k = 0u; k < p.num_streams; ++k) {
+          acc = fma(mf[s * p.num_streams + k], prev_s[k], acc);
+        }
+        const ushort nv = m5_bf16_st(acc);
+        row[size_t(s) * size_t(p.D) + size_t(d)] = nv;
+        const float x = m5_bf16_ld(nv);
+        m1 = fma(f1[s], x, m1);
+        if (p.has_read2 != 0u) m2 = fma(f2[s], x, m2);
+      }
+    } else {
+      for (uint s = 0u; s < p.num_streams; ++s) {
+        const size_t idx = size_t(s) * size_t(p.D) + size_t(d);
+        const float cur = m5_bf16_ld(row[idx]);
+        const ushort nv = m5_bf16_st(fma(u, ww[s], cur * rr[s]));
+        row[idx] = nv;
+        const float x = m5_bf16_ld(nv);
+        m1 = fma(f1[s], x, m1);
+        if (p.has_read2 != 0u) m2 = fma(f2[s], x, m2);
+      }
     }
     const float r1 = m5_bf16_round(m1);
     ss1 += r1 * r1;

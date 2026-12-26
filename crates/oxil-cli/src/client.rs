@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// Subset of `GET /health` consumed by `oxil status`, `doctor`, `bench`, and `launch`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct HealthInfo {
     /// Running `oxil-server` package version string (for CLI/server drift checks).
     #[serde(default)]
@@ -20,6 +20,9 @@ pub struct HealthInfo {
     /// Model architecture tag (e.g. `"mistral5_nemochonk"` or omitted for Qwen4).
     #[serde(default)]
     pub architecture: Option<String>,
+    /// Checkpoint storage/quantization format (`"gguf"`, `"fitq"`, `"mlx"`, `"native"`).
+    #[serde(default)]
+    pub model_format: Option<String>,
     /// Whether bundled `Lightning MTP` is loaded.
     #[serde(default)]
     pub mtp_loaded: bool,
@@ -66,6 +69,9 @@ pub struct HealthInfo {
     /// Optional additive performance flight recorder (`GET /health` -> `"diag"`).
     #[serde(default)]
     pub diag: Option<HealthDiag>,
+    /// Metal 4 GPU waits that crossed the 30 s warning threshold since process start (`PR #71`).
+    #[serde(default)]
+    pub gpu_stalls_total: u64,
 }
 
 /// Additive performance flight-recorder payload returned by `oxil-server` `>= 0.2.10`.
