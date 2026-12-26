@@ -12,14 +12,40 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace oxil::metal {
+
+float oxil_half_to_f32_cpu(std::uint16_t h, bool is_bf16) {
+  float out = 0.0f;
+  if (is_bf16) {
+    const std::uint32_t u = static_cast<std::uint32_t>(h) << 16u;
+    std::memcpy(&out, &u, sizeof(float));
+    return out;
+  }
+  const std::uint32_t sign = (std::uint32_t(h) & 0x8000u) << 16u;
+  const std::uint32_t exp = (h >> 10u) & 0x1Fu;
+  const std::uint32_t mant = h & 0x3FFu;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      std::memcpy(&out, &sign, sizeof(float));
+      return out;
+    }
+    const float f = std::ldexp(static_cast<float>(mant), -24);
+    return (sign != 0u) ? -f : f;
+  }
+  const std::uint32_t bits =
+      sign | ((exp == 31u ? 0xFFu : (exp + 112u)) << 23u) | (mant << 13u);
+  std::memcpy(&out, &bits, sizeof(float));
+  return out;
+}
 
 namespace {
 

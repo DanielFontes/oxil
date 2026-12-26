@@ -136,6 +136,28 @@ fn parses_gguf_v3_lazy_arrays_and_audits_mixed_types() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn row_major_shape_strips_ggml_4d_singleton_padding() {
+    let mk = |ggml_dims: &[u64]| super::GgufTensorInfo {
+        name: "t".to_owned(),
+        ggml_dims: ggml_dims.to_vec(),
+        ggml_type: GgmlType::F32,
+        file_offset: 0,
+        byte_len: 0,
+    };
+    assert_eq!(
+        mk(&[3072, 262_144, 1, 1]).row_major_shape(),
+        vec![262_144, 3072]
+    );
+    assert_eq!(
+        mk(&[768, 4096, 512, 1]).row_major_shape(),
+        vec![512, 4096, 768]
+    );
+    assert_eq!(mk(&[3072, 1, 1, 1]).row_major_shape(), vec![3072]);
+    assert_eq!(mk(&[3, 3, 1, 1]).row_major_shape(), vec![3, 3]);
+    assert_eq!(mk(&[1, 1, 1, 1]).row_major_shape(), vec![1]);
+}
+
+#[test]
 fn audit_rejects_unsupported_ggml_type_cleanly() -> Result<(), Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!("oxil_gguf_unsup_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

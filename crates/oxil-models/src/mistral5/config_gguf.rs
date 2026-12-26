@@ -85,6 +85,18 @@ fn layer_u32_arr(
     }
 }
 
+fn resolve_trunk_block_count(
+    raw_blocks: usize,
+    nextn_layers: usize,
+    has_embedded_nextn: bool,
+) -> usize {
+    if nextn_layers > 0 && raw_blocks > nextn_layers && has_embedded_nextn {
+        raw_blocks - nextn_layers
+    } else {
+        raw_blocks
+    }
+}
+
 /// Builds a validated [`Mistral5Config`] from a `nemochonk` GGUF v3 [`GgufCatalog`].
 pub fn load_gguf_config(
     catalog: &GgufCatalog,
@@ -98,7 +110,20 @@ pub fn load_gguf_config(
         )));
     }
 
-    let n_blocks = req_usize(gf, "nemochonk.block_count")?;
+    let raw_blocks = req_usize(gf, "nemochonk.block_count")?;
+    let nextn_layers = opt_usize(gf, "nemochonk.nextn_predict_layers", 0);
+    // Converters that embed MTP inside the trunk GGUF (e.g. lmstudio-community) report
+    // `block_count = trunk + nextn` (41 = 40 + 1). Strip trailing `blk.<N>.nextn.*` blocks
+    // so `blocks` holds only the trunk and `build_companion_mtp` binds `blk.<trunk>` cleanly.
+    let has_embedded_nextn = nextn_layers > 0
+        && raw_blocks > nextn_layers
+        && catalog
+            .get(&format!(
+                "blk.{}.nextn.eh_proj.weight",
+                raw_blocks - nextn_layers
+            ))
+            .is_some();
+    let n_blocks = resolve_trunk_block_count(raw_blocks, nextn_layers, has_embedded_nextn);
     let dim = req_usize(gf, "nemochonk.embedding_length")?;
     let max_pos = opt_usize(gf, "nemochonk.context_length", 1_048_576);
     let n_heads = req_usize(gf, "nemochonk.attention.head_count")?;
@@ -236,4 +261,18 @@ pub fn load_gguf_config(
         blocks,
         hybrid_layer_pattern: pattern,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_trunk_block_count;
+
+    #[test]
+    fn strips_embedded_nextn_mtp_layer_from_block_count() {
+        // lmstudio-community GGUF: block_count=41 includes embedded blk.40.nextn.*
+        assert_eq!(resolve_trunk_block_count(41, 1, true), 40);
+        // Standalone trunk GGUF (ISTA-DASLab): block_count=40 with companion mtp-*.gguf
+        assert_eq!(resolve_trunk_block_count(40, 0, false), 40);
+        assert_eq!(resolve_trunk_block_count(40, 1, false), 40);
+    }
 }

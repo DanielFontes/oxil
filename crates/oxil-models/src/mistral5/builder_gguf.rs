@@ -22,6 +22,14 @@ pub const EXPERT_GGML: u8 = 4;
 pub const DTYPE_F32_RAW: u32 = 6;
 /// `M5TensorRef.dtype` for raw FP32 2D `[N, N]` square matrices (`hc_*_mix.weight`).
 pub const DTYPE_F32_MAT_RAW: u32 = 7;
+/// `M5TensorRef.dtype` for F16 1D vectors upcast to FP32 at load time.
+pub const DTYPE_F16_TO_F32_RAW: u32 = 8;
+/// `M5TensorRef.dtype` for F16 2D `[N, N]` square matrices (`hc_*_mix.weight`) upcast to FP32.
+pub const DTYPE_F16_MAT_TO_F32_RAW: u32 = 9;
+/// `M5TensorRef.dtype` for BF16 1D vectors upcast to FP32 at load time.
+pub const DTYPE_BF16_TO_F32_RAW: u32 = 10;
+/// `M5TensorRef.dtype` for BF16 2D `[N, N]` square matrices upcast to FP32.
+pub const DTYPE_BF16_MAT_TO_F32_RAW: u32 = 11;
 /// Sentinel `wide_max_forget` signaling pre-activated `F32` `hc_*` + `ssm_a` to `oxil-metal`.
 pub const WIDE_PREACTIVATED_SENTINEL: f32 = -1.0;
 
@@ -66,13 +74,22 @@ fn tref_f32_raw(
     name: &str,
 ) -> Result<M5TensorRef, ModelError> {
     let loc = cat.require(name)?;
-    if loc.info.ggml_type != GgmlType::F32 {
-        return Err(ModelError::UnsupportedFormat(format!(
-            "GGUF tensor `{name}` expected F32, got {}",
-            loc.info.ggml_type.name()
-        )));
-    }
-    loc_to_ref(loc, shard_offset, 0, true)
+    let dtype = match loc.info.ggml_type {
+        GgmlType::F32 => DTYPE_F32_RAW,
+        GgmlType::F16 => DTYPE_F16_TO_F32_RAW,
+        GgmlType::Bf16 => DTYPE_BF16_TO_F32_RAW,
+        other => {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF tensor `{name}` expected F32/F16/BF16, got {}",
+                other.name()
+            )));
+        }
+    };
+    Ok(M5TensorRef {
+        shard_idx: to_u32(loc.shard_idx + shard_offset, "shard_idx")?,
+        byte_offset: loc.info.file_offset as u64,
+        dtype,
+    })
 }
 
 fn tref_f32_mat_raw(
@@ -81,7 +98,11 @@ fn tref_f32_mat_raw(
     name: &str,
 ) -> Result<M5TensorRef, ModelError> {
     let mut r = tref_f32_raw(cat, shard_offset, name)?;
-    r.dtype = DTYPE_F32_MAT_RAW;
+    r.dtype = match r.dtype {
+        DTYPE_F32_RAW => DTYPE_F32_MAT_RAW,
+        DTYPE_F16_TO_F32_RAW => DTYPE_F16_MAT_TO_F32_RAW,
+        _ => DTYPE_BF16_MAT_TO_F32_RAW,
+    };
     Ok(r)
 }
 

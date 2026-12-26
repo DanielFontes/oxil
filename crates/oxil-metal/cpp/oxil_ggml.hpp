@@ -30,6 +30,15 @@ inline constexpr std::uint8_t kM5ExpertGgml = 4u;
 inline constexpr std::uint32_t kM5DtypeF32Raw = 6u;
 /// `M5TensorRef.dtype` for raw FP32 2D square matrices (`hc_*_mix [N, N]`).
 inline constexpr std::uint32_t kM5DtypeF32MatRaw = 7u;
+/// `M5TensorRef.dtype` for F16 1D / 2D `[N, N]` upcast to FP32 at load time.
+inline constexpr std::uint32_t kM5DtypeF16ToF32Raw = 8u;
+inline constexpr std::uint32_t kM5DtypeF16MatToF32Raw = 9u;
+/// `M5TensorRef.dtype` for BF16 1D / 2D `[N, N]` upcast to FP32 at load time.
+inline constexpr std::uint32_t kM5DtypeBf16ToF32Raw = 10u;
+inline constexpr std::uint32_t kM5DtypeBf16MatToF32Raw = 11u;
+
+/// Converts one IEEE F16 (`is_bf16 == false`) or BF16 (`is_bf16 == true`) word to FP32.
+float oxil_half_to_f32_cpu(std::uint16_t h, bool is_bf16);
 
 /// Byte size of one quantized GGML row of `cols` elements (`0` if unsupported or invalid).
 std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols);

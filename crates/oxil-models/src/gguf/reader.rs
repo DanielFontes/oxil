@@ -203,14 +203,21 @@ pub struct GgufTensorInfo {
 }
 
 impl GgufTensorInfo {
-    /// Returns PyTorch/safetensors row-major shape (reversed GGML dimensions `[N, K]` or `[E, N, K]`).
+    /// Returns PyTorch/safetensors row-major shape (reversed GGML dimensions `[N, K]` or
+    /// `[E, N, K]`), trimming GGML's trailing singleton padding (`[K, N, 1, 1]` -> `[N, K]`)
+    /// to match `llama.cpp`'s `ggml_n_dims()` semantics.
     #[must_use]
     pub fn row_major_shape(&self) -> Vec<usize> {
-        self.ggml_dims
+        let mut dims: Vec<usize> = self
+            .ggml_dims
             .iter()
-            .rev()
             .filter_map(|&d| usize::try_from(d).ok())
-            .collect()
+            .collect();
+        while dims.len() > 1 && dims.last() == Some(&1) {
+            dims.pop();
+        }
+        dims.reverse();
+        dims
     }
 }
 
