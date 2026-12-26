@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Low-level LLM &amp; VLM inference engine pushing Apple Silicon to its limits.</strong><br />
-  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M6).
+  <strong>Low-level multi-format LLM &amp; VLM inference engine pushing Apple Silicon to its limits.</strong><br />
+  Pure Rust + Direct Metal 4 kernels for Apple Silicon (M1 to M6) · MLX, OXIL FITQ &amp; Zero-Copy GGUF v3.
 </p>
 
 <div align="center">
@@ -19,10 +19,10 @@ English | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-T
 
 <p align="center">
   <a href="https://oxil.dev"><strong>oxil.dev</strong></a> ·
-  <a href="https://oxil.dev/benchmarks">Interactive Benchmarks</a> ·
-  <a href="https://oxil.dev/leaderboard">Mac Leaderboard</a> ·
+  <a href="https://oxil.dev/leaderboard">Live Mac Leaderboard</a> ·
+  <a href="https://oxil.dev/compare">Compare</a> ·
   <a href="https://oxil.dev/compatibility">Mac Compatibility</a> ·
-  <a href="https://oxil.dev/community">Community Reports</a> ·
+  <a href="https://oxil.dev/releases">Releases</a> ·
   <a href="https://huggingface.co/oxil-engine">Hugging Face</a>
 </p>
 
@@ -47,7 +47,9 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 **OXIL** addresses all three natively on Apple Silicon: **`114-189 tok/s`** lossless Qwen4 coding & batched decode, **`Mistral 5 Nano 95B`** on **48 GB Macs (`34.94 GiB` FITQ, `0 MB` swap)**, a zero-`libmlx` **Universal Direct Metal 4 engine** (`Muse Glimmer 1.5`, `Qwen3-4B`), native **photo + video-with-audio (`Cohere ASR`)**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (`24.1 s` cold SSD resume) on a 2021 Apple M1 Max (64 GB).
 
-> **Current scope (`v0.2.0`)**: OXIL runs **`Mistral 5 Nano 95B-A7B`** (Pure Direct Metal 4 end-to-end, including the new **`34.94 GiB` `OXIL-Q2.5-FITQ-MTP`** pack for **48 GB Macs**, `OXIL-Q3-MTP` for 64 GB, `MXFP4+FP8+ViT` for 96 GB+, `MTP depth=3`, `HYPIC-M5`, `M5S1 NVMe`, `B=1..32` batching), **`Qwen4-35B-A3B`** (`1M` `TQ4` context, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), our new **Universal Direct Metal 4 Engine** (**`Meta Muse Glimmer 1.5 30B + DFlash2`** and **`Qwen3-4B`**, zero `libmlx`, `TQ4` 128K/1M, **`B=1..32` continuous batching + 4-slot `HotSessionPool` / `<1 ms` `HotFork` across OpenAI & Anthropic SSE**), **Native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` (`912 MB`, `0.00%` WER EN/FR)** for end-to-end **video-with-audio & audio** analysis, **`oxil bench --eval --share`** (`oxil.dev/leaderboard`), and the **`oxil quantize`** Metal 4 GPU quantizer CLI.
+> **Current scope (`v0.3.0` — the `0.3.x` multi-format wave)**: OXIL stabilizes **MLX safetensors** and **OXIL FITQ/LDLQ** while progressively rolling out **native zero-copy GGUF v3** (and future open formats) on Direct Metal 4 so Apple Silicon users get maximum freedom across models and quantization labs (**Mistral**, **ISTA-DASLab**, **Unsloth**, and the open community) with **0% quality loss**.
+> - **New in `v0.3.0` — Native Zero-Copy GGUF v3 (`Mistral 5 Nano 95B-A7B`)**: direct `mmap` load (`~691 ms`, `72.3 MiB` owned RAM, zero conversion), all **13 GGML quant types** GPU-parity verified (`cos = 0.999976`, `32/32` bit-exact vs `llama.cpp`), **M5 NAX GGML MoE prefill**, lossless **adaptive MTP**, and full `TQ4` KV + `HYPIC` + NVMe SSD. Flagship pick: [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) **`IQ3_S`** (`3.25 bpw`, `38.34 GB` GPU, **`99.9%` recovery** vs `56.46 GB` base across AIME25 `92.71`, GPQA-D `89.39`, LiveCodeBench v6 `89.14`, Terminal-Bench 2.1 `87.64`, DeepSWE 1.1 `69.91` — fits 48–64 GB Macs; `IQ2_S` `32.4 GB` & `IQ2_XXS` `26.5 GB` fit 36 GB Macs). Universal GGUF support for additional architectures (Qwen3/4, Unsloth Dynamic GGUFs, etc.) rolls out progressively across `0.3.x`.
+> - **Stabilized MLX + FITQ + Universal Metal 4**: **`Mistral 5 Nano 95B`** (`26.0 GiB` `OXIL Lite`, `34.94 GiB` `Q2.5-FITQ`, `44.2 GiB` `Q3`, `59.0 GiB` Native MXFP4+FP8+ViT), **`Qwen4-35B-A3B`** (`1M` `TQ4` KV, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), **Universal Direct Metal 4** (**`Meta Muse Glimmer 1.5 30B`**, **`Qwen3-4B`**), native **`Cohere Transcribe 2.0 Nano` ASR**, OpenAI **`/v1/responses`** + `/v1/chat/completions` + Anthropic **`/v1/messages`** (`Claude Code`, `Codex`, `Mistral Vibe`, `Pi`, `OpenCode`), and the multi-format **`oxil bench --eval --share`** leaderboard ([`oxil.dev/leaderboard`](https://oxil.dev/leaderboard)).
 
 ---
 
@@ -234,7 +236,7 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 *(Measured Boot RAM includes `oxil-server` runtime + `DFlash2` + `MTP` overhead via Darwin `phys_footprint`. On tight-memory Macs, `oxil config set no_mtp true` runs `DFlash2`-only mode and saves up to `1.58 GiB` RAM on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding speed.)*
 
-### 1. Install `oxil` & pull a supported MLX checkpoint
+### 1. Install `oxil` & pull a model (`GGUF v3`, `FITQ`, or `MLX`)
 
 **Prebuilt macOS arm64 binary (fastest, no Rust/Xcode required):**
 
@@ -260,7 +262,13 @@ make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 
 ```bash
 oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and Memory Advisor
-oxil setup                      # interactive profile picker (Mistral 5 48/64/96+, Qwen4, Glimmer 1.5, Qwen3)
+oxil setup                      # interactive profile picker (Mistral 5, Qwen4, Glimmer 1.5, Qwen3)
+
+# NEW in v0.3.0 — Zero-copy GGUF v3 (ISTA-DASLab GSQ-RCO IQ3_S: 38.3 GB GPU, 99.9% recovery, 48-64 GB Macs)
+oxil models pull ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF --file '*IQ3_S*'
+
+# Or OXIL FITQ / MLX presets:
+oxil models pull mistral5-lite  # Mistral 5 Nano 95B for 32-36 GB Macs (26.0 GiB FITQ + lazy Vision/Audio)
 oxil models pull mistral5-q2.5  # Mistral 5 Nano 95B for 48 GB+ Macs (34.94 GiB FITQ+LDLQ, 0 swap)
 oxil models pull mistral5-q3    # Mistral 5 Nano 95B for 64 GB+ Macs (or `mistral5-native` on 96+ GB)
 oxil models pull swift-qwen4    # Qwen4 35B default (~2x speed w/ auto-bundled DFlash2)
@@ -268,16 +276,14 @@ oxil models pull glimmer-1.5    # Meta Muse Glimmer 1.5 30B + DFlash2 (Universal
 oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB) for video/audio input
 ```
 
-> **What's New in `v0.2.0`**:
-> - **Mistral 5 Nano on 48 GB Macs (`OXIL-Q2.5-FITQ-MTP`, `34.94 GiB`)**: Compressed with OXIL's Metal 4 GPU **FITQ Trellis + QTIP Block-16 LDLQ** quantizer (`5.165` PPL / `0.0704` KL — higher fidelity than 3-bit affine at `9.23 GiB` less RAM), `54–57 tok/s` B=1, `83.9 tok/s` B=8, `128K–524K` `2/2` NIAH at `0.0 MB` swap, and verified official `effort=max` reasoning parity (`85.0%` MMLU-Pro, `83.3%` AIME 2025, `72.0%` GPQA-Diamond).
-> - **Universal Direct Metal 4 Engine**: Run **`Meta Muse Glimmer 1.5 30B + DFlash2`** (`13.6 GiB`, `31.6–42.1 tok/s`, `110K+` `TQ4`) and **`Qwen3-4B`** (`2.8 GiB`, `71–73 tok/s`, `313 tok/s` prefill) natively in Pure Rust + Direct Metal 4 with zero `libmlx`.
-> - **Native Metal 4 Audio & Video-with-Audio (`Cohere Transcribe 2.0 Nano`, `912 MB`)**: Local `0.00% WER` (EN/FR) transcription with `0 MiB` idle RAM, automatically paired with `video_url` frame extraction and `input_audio` across Qwen4, Mistral 5, and Muse Glimmer.
-> - **Verified Quality Evals + Shareable Mac Leaderboard**: Run `oxil bench --eval` (4 deterministic code/math/tool/NIAH gates with SHA-256 output proof) and opt-in `--share` to [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard) (`--dry-run` previews exact JSON; zero paths or PII).
-> - **User-Facing `oxil quantize` CLI**: Quantize local Mistral 5 / Qwen4 checkpoints directly on Apple Silicon Metal 4 GPU (`oxil quantize <INPUT> <OUTPUT> --preset 48gb` / `q3`, `--dry-run` supported).
-> - **Wave 4C/4E Metal 4 Speedups**: Coalesced 64-key/TG DSA indexer + 8-head MQA split-K cut Mistral 5 128K Turn-2 latency by `-41.6%` (`596 -> 348 ms`) and boosted 128K decode by `+24%` (`43.0 -> 53.2 tok/s`), while `BQ=64` prefill attention + boot warmup cut Universal Cold TTFT by `4.0–4.3x`.
-> - **Official Provider Sampling & Reasoning Defaults (Qwen4 Loop Fix)**: When clients omit thinking/sampling parameters (e.g. Hermes, Cline, Aider, OpenCode default), OXIL now matches official provider defaults out of the box (`reasoning_effort=high` for Qwen4 & Mistral 5; `generation_config.json` for Universal), and automatically applies Qwen4's official Non-Thinking **`presence_penalty=1.5`** (`temp=0.7, top_p=0.8, top_k=20`) whenever thinking is turned off (`enable_thinking: false` / `reasoning_effort: "off"` / `oxil config set reasoning off`) to prevent repetition & tool-read loops. Explicit `temperature: 0.0` (greedy) and explicit `presence_penalty: 0.0` are always honored verbatim.
+> **What's New in `v0.3.0` (`0.3.x` Multi-Format Wave)**:
+> - **Native Zero-Copy GGUF v3 on Direct Metal 4 (`Mistral 5 Nano 95B`)**: Direct `mmap` loading (`691 ms` cold load, `72.3 MiB` owned RAM, zero weight conversion) with **`cos = 0.999976`** and **`32/32` bit-exact parity vs `llama.cpp`** across all **13 GGML quant types** (`IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16/F16/F32`). Includes **M5 NAX GGML MoE prefill**, lossless **adaptive MTP** (`44–48 tok/s` coding on M1 Max `IQ2_XXS`), full `TQ4` KV + `HYPIC` + NVMe SSD, and full native reasoning/tool-calling across Claude Code, Codex (`/v1/responses`), Mistral Vibe, Pi, and OpenCode.
+> - **Recommended GGUF Quant (`ISTA-DASLab` GSQ-RCO `IQ3_S`)**: `3.25 bpw` (`38.34 GB` GPU / `39.97 GB` file) achieves **`99.9%` recovery** (`85.76` vs `85.88` base across AIME25 `92.71`, GPQA-D `89.39`, LiveCodeBench v6 `89.14`, Terminal-Bench 2.1 `87.64`, DeepSWE 1.1 `69.91`) — fitting 48–64 GB Macs cleanly (`IQ2_S` `32.4 GB` `98.7%`, `IQ2_XXS` `26.5 GB` `95.8%`). Universal GGUF rollout for additional architectures (Qwen, Unsloth Dynamic GGUFs, etc.) continues progressively across `0.3.x`.
+> - **Multi-Format Live Leaderboard (`GGUF`, `FITQ`, `MLX`, `Native`)**: `oxil bench --eval --share` tags every submission with `model_format` and lets you compare formats side-by-side on [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard).
+> - **Community Fixes Shipped in `v0.3.0`**: strict `/v1/responses` `response.failed` error propagation (`#76`), Mistral 5 affine `tail_start` dispatch fix, Apple9/10 `DFlash2` scratch arena cap, and restored 24 GB Mac `16K` HYPIC RAM prompt cache reuse.
+> - **Native `Pi` Launcher (`oxil pi`) & OpenAI `/v1/responses` SSE**: Full streaming tool calls, reasoning items, and one-command local launches alongside Claude Code (`oxil launch claude`), Mistral Vibe (`oxil vibe`), and OpenCode (`oxil code`).
 
-*(You can also download manually with `hf download` or switch between any local `Qwen4`, `Mistral 5`, `Muse Glimmer 1.5`, or `Qwen3` checkpoint via `oxil models use <name>`. Share your verified Apple Silicon numbers via `oxil bench --eval --share` to [oxil.dev/leaderboard](https://oxil.dev/leaderboard) or in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
+*(You can also download manually with `hf download` or switch between any local `GGUF`, `FITQ`, or `MLX` checkpoint (`Mistral 5`, `Qwen4`, `Muse Glimmer 1.5`, `Qwen3`) via `oxil models use <name>`. Share your verified Apple Silicon numbers via `oxil bench --eval --share` to [oxil.dev/leaderboard](https://oxil.dev/leaderboard) or in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)!)*
 
 ### 2. Launch agents, inspect, ask & benchmark
 
@@ -363,7 +369,9 @@ One command starts `oxil-server` in the background (if stopped), bypasses corpor
 | Tool | Command | How it connects |
 |---|---|---|
 | **Claude Code** | `oxil launch claude` | Native Anthropic `/v1/messages` + `count_tokens` + `ToolSearch` (`defer_loading`) + adaptive thinking |
+| **Codex / OpenAI Responses** | `http://127.0.0.1:8080/v1/responses` | Native OpenAI Responses API SSE (streaming reasoning, tool calls, strict `response.failed` propagation) |
 | **Mistral Vibe** | `oxil vibe ~/my-project` | Syncs `~/.vibe/config.toml` (`oxil` / `oxil-fast` / `oxil-max`, vision, 200K compact, `$0.00`) + backup |
+| **Pi Coding Agent** | `oxil pi ~/my-project` | Native Pi launcher with full reasoning & streaming tool-calling support |
 | **GitHub Copilot CLI** | `oxil launch copilot` | BYOK env vars (`COPILOT_PROVIDER_BASE_URL`, `COPILOT_MODEL`, vision + 1M context auto-detected) |
 | **OpenCode** | `oxil code ~/my-project` | Auto-configures `opencode.json` (1M context, vision, thinking variants) + backup |
 | **OpenCode Desktop** | `oxil launch opencode-desktop` | Syncs `opencode.json` + opens `OpenCode.app` |
