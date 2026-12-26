@@ -37,6 +37,8 @@ struct LongBenchReport {
     loaded_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_format: Option<String>,
     decode_backend: String,
     kv_mode: String,
     ple_offload: String,
@@ -154,6 +156,7 @@ pub fn cmd_bench_long(
         macos: meta.macos,
         loaded_model: ep.model_id,
         architecture: health.architecture.clone(),
+        model_format: health.model_format.clone(),
         decode_backend: meta.decode_backend,
         kv_mode: meta.kv_mode,
         ple_offload: meta.ple_offload,
@@ -369,6 +372,7 @@ fn emit_long_report(
             report.loaded_model.clone(),
         );
         sub.architecture.clone_from(&report.architecture);
+        sub.model_format.clone_from(&report.model_format);
         sub.model_fingerprint_sha256 = ckpt_dir.as_deref().and_then(fingerprint_checkpoint_dir);
         sub.decode_backend.clone_from(&report.decode_backend);
         sub.kv_mode.clone_from(&report.kv_mode);

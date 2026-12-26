@@ -225,6 +225,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
+        "model_format": "mlx",
         "decode_backend": state.decode_backend,
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
@@ -242,11 +243,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
         "memory_pressure": vm_pressure,
-        "diag": crate::health_diag::snapshot(
-            &state.decode_backend,
-            &state.metal4_fallback_reason,
-            Some(state.min_nocopy_align),
-        ),
+        "diag": crate::health_diag::snapshot(&state.decode_backend, &state.metal4_fallback_reason, Some(state.min_nocopy_align)),
     });
     if let Some(obj) = body.as_object_mut() {
         obj.extend(crate::health_diag::gpu_queue_fields());

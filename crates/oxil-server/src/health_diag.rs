@@ -203,6 +203,24 @@ pub fn m5_health_payload(
         oxil_models::Mistral5KvMode::Fp8 => "fp8",
         oxil_models::Mistral5KvMode::Tq4 => "tq4",
     };
+    let model_format = match model.config.expert_format {
+        oxil_models::Mistral5ExpertFormat::Gguf => "gguf",
+        oxil_models::Mistral5ExpertFormat::FitqOqhV2 => "fitq",
+        oxil_models::Mistral5ExpertFormat::AffineQ3Gs64 => "mlx",
+        oxil_models::Mistral5ExpertFormat::Mxfp4 => {
+            let low = model_id.to_ascii_lowercase();
+            if low.contains("mlx")
+                || low.contains("4bit")
+                || low.contains("6bit")
+                || low.contains("8bit")
+                || low.contains("oq3")
+            {
+                "mlx"
+            } else {
+                "native"
+            }
+        }
+    };
     let fb = if model.used_metal4() {
         "none"
     } else {
@@ -219,6 +237,7 @@ pub fn m5_health_payload(
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": model_id,
         "architecture": "mistral5_nemochonk",
+        "model_format": model_format,
         "decode_backend": backend,
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),

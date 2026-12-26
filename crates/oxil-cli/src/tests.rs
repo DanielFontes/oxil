@@ -744,25 +744,13 @@ fn vibe_launch_plan_disables_oidc_login_modal_and_strips_cloud_key() {
 fn bench_warnings_surface_flight_recorder_bottlenecks() {
     let h = crate::client::HealthInfo {
         version: Some("0.2.10".to_owned()),
-        mlx_version: None,
         loaded_model: Some("Muse-Glimmer-1.5-30B-MLX-4bit".to_owned()),
         architecture: Some("muse_glimmer".to_owned()),
-        mtp_loaded: false,
         dflash_loaded: true,
-        vision_loaded: false,
-        vision_mode: None,
-        vision_resident: None,
         kv_mode: Some("q4_asym".to_owned()),
-        ple_offload: None,
         decode_backend: Some("direct-metal3".to_owned()),
         max_context_tokens: Some(131_072),
-        phys_footprint_bytes: 0,
-        gpu_active_bytes: 0,
-        disk_read_bytes: 0,
-        mapped_weight_bytes: 0,
-        kv_cache_bytes: 0,
         memory_pressure: Some("ok".to_owned()),
-        gpu_stalls_total: 0,
         diag: Some(crate::client::HealthDiag {
             working_set_bytes: 16u64 << 30,
             weight_residency_bytes: 17u64 << 30,
@@ -777,6 +765,7 @@ fn bench_warnings_surface_flight_recorder_bottlenecks() {
             active_oxil_envs: vec!["OXIL_M4_FEEDBACK".to_owned()],
             ..crate::client::HealthDiag::default()
         }),
+        ..crate::client::HealthInfo::default()
     };
     let warns = crate::bench_helpers::collect_bench_warnings(&h, 24, true);
     assert!(warns.iter().any(|w| w.contains("Low Power Mode")));

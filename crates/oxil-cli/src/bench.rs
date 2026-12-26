@@ -216,6 +216,7 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
             report.loaded_model.clone(),
         );
         sub.architecture.clone_from(&report.architecture);
+        sub.model_format.clone_from(&health.model_format);
         sub.model_fingerprint_sha256 = ckpt_dir.as_deref().and_then(fingerprint_checkpoint_dir);
         sub.decode_backend.clone_from(&report.decode_backend);
         sub.kv_mode.clone_from(&report.kv_mode);
@@ -668,7 +669,6 @@ mod tests {
             version: Some("0.1.9".to_owned()),
             mlx_version: Some("0.32.5".to_owned()),
             loaded_model: Some("Swift-Qwen4-35B-A3B-MLX-4bit".to_owned()),
-            architecture: None,
             mtp_loaded: true,
             dflash_loaded: true,
             vision_loaded: true,
@@ -680,12 +680,8 @@ mod tests {
             max_context_tokens: Some(1_048_576),
             phys_footprint_bytes: 22_000_000_000,
             gpu_active_bytes: 21_500_000_000,
-            disk_read_bytes: 0,
-            mapped_weight_bytes: 0,
-            kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
-            diag: None,
-            gpu_stalls_total: 0,
+            ..client::HealthInfo::default()
         };
         assert_eq!(
             collect_bench_warnings(&optimal, 64, true),
@@ -741,26 +737,17 @@ mod tests {
         // Mistral 5 optimal health produces zero false DFlash2/PLE warnings and clean aligned card.
         let m5_ok = client::HealthInfo {
             version: Some("0.1.9".to_owned()),
-            mlx_version: None,
             loaded_model: Some("NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned()),
             architecture: Some("mistral5_nemochonk".to_owned()),
             mtp_loaded: true,
-            dflash_loaded: false,
-            vision_loaded: false,
             vision_mode: Some("off".to_owned()),
             vision_resident: Some(false),
             kv_mode: Some("tq4".to_owned()),
-            ple_offload: None,
             decode_backend: Some("direct-metal4".to_owned()),
             max_context_tokens: Some(1_048_576),
             phys_footprint_bytes: 1_000_000_000,
-            gpu_active_bytes: 0,
-            disk_read_bytes: 0,
-            mapped_weight_bytes: 0,
-            kv_cache_bytes: 0,
             memory_pressure: Some("ok".to_owned()),
-            diag: None,
-            gpu_stalls_total: 0,
+            ..client::HealthInfo::default()
         };
         assert_eq!(
             collect_bench_warnings(&m5_ok, 64, false),

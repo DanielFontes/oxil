@@ -56,6 +56,9 @@ pub struct LeaderboardSubmission {
     /// Model architecture identifier (e.g. `"qwen4"`, `"mistral5_nemochonk"`, `"muse_glimmer"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub architecture: Option<String>,
+    /// Checkpoint format identifier (`"gguf"`, `"fitq"`, `"mlx"`, `"native"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_format: Option<String>,
     /// Short SHA-256 of the model's `config.json` / `params.json` (proves exact checkpoint).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_fingerprint_sha256: Option<String>,
@@ -342,9 +345,18 @@ struct ShareResponse {
 }
 
 /// Computes a privacy-safe short SHA-256 over the checkpoint's static metadata JSON
-/// (`config.json` or `params.json`), never exposing any local path.
+/// (`config.json` / `params.json`) or the first 64 KiB header of its primary `.gguf` file,
+/// never exposing any local path.
 #[must_use]
 pub fn fingerprint_checkpoint_dir(dir: &Path) -> Option<String> {
+    if dir.is_file()
+        && dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return hash_gguf_header(dir);
+    }
     for fname in ["config.json", "params.json"] {
         let p = dir.join(fname);
         if let Ok(bytes) = fs::read(&p) {
@@ -352,7 +364,36 @@ pub fn fingerprint_checkpoint_dir(dir: &Path) -> Option<String> {
             return Some(full[..16].to_owned());
         }
     }
-    None
+    let mut ggufs: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let low = name.to_ascii_lowercase();
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && !low.starts_with("mtp-")
+                && !low.starts_with("mmproj-")
+        })
+        .collect();
+    ggufs.sort();
+    ggufs.first().and_then(|p| hash_gguf_header(p))
+}
+
+fn hash_gguf_header(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    if n < 24 || &buf[..4] != b"GGUF" {
+        return None;
+    }
+    let full = sha256_hex(&buf[..n]);
+    Some(full[..16].to_owned())
 }
 
 /// Computes the canonical integrity digest over a submission (with `payload_sha256` cleared).
@@ -394,6 +435,7 @@ pub fn base_submission(
         macos,
         loaded_model,
         architecture: None,
+        model_format: None,
         model_fingerprint_sha256: None,
         decode_backend: String::new(),
         kv_mode: String::new(),

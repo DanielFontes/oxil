@@ -131,6 +131,9 @@ pub struct HealthResponse {
     pub mlx_version: String,
     /// Active loaded model identifier when serving inference.
     pub loaded_model: Option<String>,
+    /// Storage/quantization format of the active model (`"mlx"`, `"gguf"`, `"fitq"`, `"native"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_format: Option<&'static str>,
     /// Whether native `Lightning MTP` speculative decode is active.
     pub mtp_loaded: bool,
     /// Whether `DFlash2` (`L = 8`) block-diffusion speculative decode is active.
@@ -373,6 +376,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         },
         version: env!("CARGO_PKG_VERSION"),
         mlx_version: state.mlx_version.clone(),
+        model_format: loaded_model.as_ref().map(|_| "mlx"),
         loaded_model,
         mtp_loaded,
         dflash_loaded,
@@ -522,6 +526,7 @@ mod tests {
                 version: "0.1.1",
                 mlx_version: "0.31.1".to_owned(),
                 loaded_model: expected.map(|_| "Swift-Qwen4".to_owned()),
+                model_format: expected.map(|_| "mlx"),
                 mtp_loaded: false,
                 dflash_loaded: true,
                 vision_loaded: true,
