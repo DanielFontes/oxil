@@ -1,15 +1,16 @@
-//! Self-calibrating, 100% lossless adaptive MTP depth governor (`d in {0, max_depth}`).
+//! Self-calibrating, 100% lossless multi-depth adaptive MTP governor (`d in 0..=max_depth`).
 //!
-//! Directly compares measured wall-clock throughput of `L = 1` (`1 / ms_ema[0]`) against full
-//! speculative `d = max_depth` (`E[tok(d)] / ms_ema[d]`) on the exact host Mac and model:
+//! Directly compares measured (or interpolated-until-measured) wall-clock throughput across every
+//! candidate depth `d in 0..=max_depth` (`E[tok(d)] / est_ms(d)`) on the exact host Mac and model:
 //! - On bandwidth-bound models (native MXFP4 / MLX / OXIL-Lite, `t3/t0 ~ 1.4x`), stays at `d = 3`.
-//! - On ALU-heavy sparse MoE quants (e.g. GGUF `IQ2_XXS`, `t3/t0 ~ 2.6x`), automatically drops to
-//!   `d = 0` (`L = 1` with zero-replay `sync_mtp_prefill`, `~38 tok/s`) on low-acceptance prose
-//!   (`+25%` faster than fixed `d = 3`), and stays/ramps back up to `d = 3` (`~45 tok/s`) on
-//!   high-acceptance structured code.
+//! - On ALU-heavy sparse MoE quants (e.g. GGUF `IQ3_S` / `IQ2_XXS`, `t3/t0 ~ 2.4x`), selects the
+//!   exact throughput-optimal intermediate depth `d = 1` or `d = 2` in moderate-acceptance coding
+//!   (`p ~ 0.60..0.82`) instead of collapsing all the way to `d = 0`, drops to `d = 0` (`L = 1`
+//!   with zero-replay `sync_mtp_prefill`) on low-acceptance prose, and ramps up to `d = 3` on
+//!   high-acceptance repetitive code.
 //! - Periodically probes `d = max_depth` while at `d = 0` (backing off `28 -> 44 -> 60` steps) so
 //!   mid-reply prose->code transitions re-engage speculation automatically.
-//! - Zero quality impact: `d = 0` and `d = max_depth` both preserve exact target distributions.
+//! - Zero quality impact: every `d in 0..=3` preserves exact target distributions.
 //!
 //! Env overrides:
 //! - `OXIL_MTP_ADAPTIVE=0`: disable adaptation (fixed `max_depth`).
@@ -237,6 +238,23 @@ impl M5AdaptiveMtp {
         total
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn est_ms(&self, d: usize, max_d: usize) -> f64 {
+        if self.ms_samples[d] > 0 {
+            return self.ms_ema[d].max(0.1);
+        }
+        let t0 = self.ms_ema[0];
+        let t_max = self.ms_ema[max_d];
+        if d == 0 || max_d == 0 {
+            return t0.max(0.1);
+        }
+        if d >= max_d {
+            return t_max.max(0.1);
+        }
+        let frac = (d as f64) / (max_d as f64);
+        (t0 + (t_max - t0) * frac).max(0.1)
+    }
+
     fn reselect_depth(&mut self, hysteresis: f64) {
         let max_d = usize::try_from(self.max_depth).unwrap_or(0);
         if max_d == 0 || self.ms_samples[0] == 0 || self.ms_samples[max_d] == 0 {
@@ -252,15 +270,28 @@ impl M5AdaptiveMtp {
             self.ms_ema[0] = 0.0;
             return;
         }
-        let tps_0 = 1.0 / t0.max(0.1);
-        let tps_max = self.expected_tokens(max_d) / t_max.max(0.1);
-        let cur_is_spec = self.current_depth > 0;
-        let want_spec = if cur_is_spec {
-            tps_max * (1.0 + hysteresis) >= tps_0
-        } else {
-            tps_max > tps_0 * (1.0 + hysteresis)
-        };
-        let next_d = if want_spec { self.max_depth } else { 0 };
+        for d in 1..max_d {
+            if self.ms_samples[d] > 0 && self.ms_ema[d] < t0 * 0.90 {
+                self.ms_samples[0] = 0;
+                self.ms_ema[0] = 0.0;
+                return;
+            }
+        }
+        let cur_d = usize::try_from(self.current_depth.min(self.max_depth)).unwrap_or(0);
+        let cur_tps = self.expected_tokens(cur_d) / self.est_ms(cur_d, max_d);
+        let mut best_d = cur_d;
+        let mut best_tps = cur_tps * (1.0 + hysteresis);
+        for d in 0..=max_d {
+            if d == cur_d {
+                continue;
+            }
+            let tps = self.expected_tokens(d) / self.est_ms(d, max_d);
+            if tps > best_tps {
+                best_tps = tps;
+                best_d = d;
+            }
+        }
+        let next_d = u32::try_from(best_d).unwrap_or(0);
         if next_d != self.current_depth {
             self.current_depth = next_d;
             self.steps_since_switch = 0;
@@ -301,10 +332,9 @@ mod tests {
         gov.observe(3, 3, 3, 73.0);
         assert_eq!(gov.next_depth(100), 3);
         gov.observe(3, 3, 3, 73.0);
-        assert_eq!(
-            gov.current_depth(),
-            3,
-            "expected probe to re-enable d=3, got d={} (p={:.2})",
+        assert!(
+            gov.current_depth() >= 2,
+            "expected probe to re-enable speculation (d>=2), got d={} (p={:.2})",
             gov.current_depth(),
             gov.p_ema()
         );
@@ -336,22 +366,45 @@ mod tests {
     }
 
     #[test]
-    fn structured_code_on_heavy_moe_stays_at_depth_3_while_moderate_drops_to_l1() {
+    fn structured_code_on_heavy_moe_stays_speculative_while_moderate_drops_to_l1() {
         let mut gov = M5AdaptiveMtp::with_config(3, None);
-        // p ~ 0.83 on heavy MoE (t0=26ms, t3=73ms): E[tok(3)] = 3.09 -> 42.4 tok/s > 38.5 -> d=3!
+        // p ~ 0.83 on heavy MoE (t0=26ms, t3=73ms): speculative d=2/3 beats L=1 (38.5 tok/s)!
         gov.observe(3, 3, 2, 73.0);
         gov.observe(3, 3, 2, 73.0);
         gov.observe(3, 3, 3, 73.0);
         assert_eq!(gov.next_depth(100), 0);
         gov.observe(0, 0, 0, 26.0);
         gov.observe(0, 0, 0, 26.0);
-        assert_eq!(gov.current_depth(), 3);
+        assert!(gov.current_depth() >= 2);
 
-        // If acceptance later drops to p ~ 0.55 (prose), drops back to d=0 (38.5 > 27.6 tok/s)!
-        for _ in 0..6 {
-            gov.observe(3, 3, 1, 73.0);
+        // If acceptance later drops to p ~ 0.45 (prose), drops back to d=0!
+        let cur = gov.current_depth();
+        for _ in 0..8 {
+            gov.observe(cur, cur as usize, 0, 58.0);
         }
         assert_eq!(gov.current_depth(), 0);
+    }
+
+    #[test]
+    fn intermediate_depth_wins_on_heavy_moe_coding_regime() {
+        let mut gov = M5AdaptiveMtp::with_config(3, None);
+        // Heavy MoE GGUF (t0=26ms, t1=37ms, t3=68ms) at p ~ 0.68:
+        // d=0 -> 38.5 tok/s, d=3 -> 36.2 tok/s (would collapse to d=0 under binary {0,3}),
+        // while d=1 -> 1.68 / 37ms = 45.4 tok/s (+18% faster than d=0)!
+        gov.observe(3, 3, 2, 68.0);
+        gov.observe(3, 3, 1, 68.0);
+        gov.observe(3, 3, 2, 68.0);
+        assert_eq!(gov.next_depth(100), 0);
+        gov.observe(0, 0, 0, 26.0);
+        gov.observe(0, 0, 0, 26.0);
+        assert_eq!(gov.current_depth(), 1);
+
+        // Real d=1 timings (37 ms) keep d=1 locked in cleanly!
+        for _ in 0..5 {
+            gov.observe(1, 1, 1, 37.0);
+            gov.observe(1, 1, 0, 37.0);
+        }
+        assert_eq!(gov.current_depth(), 1);
     }
 
     #[test]

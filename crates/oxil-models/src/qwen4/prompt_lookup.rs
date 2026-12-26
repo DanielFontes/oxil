@@ -317,6 +317,61 @@ impl SuffixLookup {
         self.try_propose_greedy_bounded(active_props, active_props)
     }
 
+    /// Short-window lossless prompt-copy proposal tuned for Mistral 5's `L <= 4` (`1..=3` drafts)
+    /// verification window: triggers on verbatim `>= 6` suffix matches at `0.0 ms` GPU draft cost,
+    /// tightening to `>= 8` if recent acceptance drops.
+    #[must_use]
+    pub(crate) fn try_propose_short(&mut self, max_props: usize) -> Option<Vec<u32>> {
+        if max_props == 0 {
+            return None;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return None;
+        }
+        let min_req = if self.attempts >= 2 && self.ewma_accept < 1.8 {
+            8
+        } else {
+            6
+        };
+        if self.match_len < min_req {
+            return None;
+        }
+        let begin = self.match_end + 1;
+        if begin >= self.tokens.len() {
+            return None;
+        }
+        let avail = self.tokens.len() - begin;
+        let min_avail = max_props.min(2);
+        if avail < min_avail {
+            return None;
+        }
+        let take = avail.min(max_props);
+        Some(self.tokens[begin..begin + take].to_vec())
+    }
+
+    /// Updates short-window (`1..=3` drafts) SAM acceptance statistics and backoff cooldown.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn observe_outcome_short(
+        &mut self,
+        accepted: usize,
+        proposed: usize,
+        stochastic: bool,
+    ) {
+        self.attempts += 1;
+        let acc_f = accepted as f64;
+        self.ewma_accept = if self.attempts == 1 {
+            acc_f
+        } else {
+            0.7 * self.ewma_accept + 0.3 * acc_f
+        };
+        if proposed >= 2 && accepted == 0 {
+            self.cooldown = if stochastic { 4 } else { 2 };
+        } else if stochastic && proposed >= 3 && accepted < 2 {
+            self.cooldown = 2;
+        }
+    }
+
     /// Updates adaptive lookup confidence after verifying a lookup-proposed block.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn observe_outcome(&mut self, accepted: usize) {
@@ -519,5 +574,28 @@ mod tests {
             assert!(sam.try_propose_stochastic_bounded(7, 15).is_none());
         }
         assert!(sam.try_propose_stochastic_bounded(7, 15).is_some());
+    }
+
+    #[test]
+    fn suffix_lookup_short_window_supports_mistral5_l4_and_cooldown() {
+        let mut sam = SuffixLookup::with_capacity(64);
+        for t in [
+            10u32, 20, 30, 40, 50, 60, 201, 202, 203, 999, 10, 20, 30, 40, 50,
+        ] {
+            sam.extend(t);
+        }
+        // 5-token match: below 6-token threshold -> stays silent.
+        assert!(sam.try_propose_short(3).is_none());
+
+        // Extend to 6-token match: proposes `[201, 202, 203]`.
+        sam.extend(60);
+        assert_eq!(sam.try_propose_short(3), Some(vec![201, 202, 203]));
+
+        // 0/3 accepted in stochastic mode triggers 4-step cooldown.
+        sam.observe_outcome_short(0, 3, true);
+        for _ in 0..4 {
+            assert!(sam.try_propose_short(3).is_none());
+        }
+        assert_eq!(sam.try_propose_short(3), Some(vec![201, 202, 203]));
     }
 }
