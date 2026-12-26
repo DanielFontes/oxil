@@ -473,13 +473,18 @@ impl SchemaArena {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
-                let mut max_items = obj
+                let max_items = obj
                     .get("maxItems")
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok());
-                if items.is_some_and(|it| matches!(self.get(it), SchemaNode::Unsatisfiable)) {
-                    max_items = Some(0);
-                }
+                // An array whose element schema is uninhabited can hold no element, but that
+                // cannot be decided here: a `$ref` inside a cycle is still the `Unsatisfiable`
+                // placeholder its own compilation will replace, so a recursive array read its
+                // own unfinished element as empty and capped itself at zero. The cap is also
+                // unnecessary. `compute_min_depths` already yields `None` for an array that
+                // needs an element it cannot have, and `can_fit` refuses an element whose
+                // schema has no minimum depth, so both the automaton and the mask decline the
+                // element without a bound on the count.
                 if let Some(mx) = max_items
                     && min_items > mx
                 {

@@ -14,6 +14,8 @@ mod grammar_m5;
 mod grammar_schema;
 mod grammar_schema_mask;
 #[cfg(test)]
+mod grammar_schema_ref_tests;
+#[cfg(test)]
 mod grammar_tests;
 mod grammar_tool;
 mod grammar_types;
