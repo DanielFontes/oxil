@@ -68,20 +68,11 @@ id<MTLComputePipelineState> get_df_pso(const char* fn_name) {
 }
 
 void encode_linear(
-    OxilCommandStream& stream,
-    OxilArena& arena,
-    const DFlashLinearDesc& lin,
-    const BufRef& x,
-    const BufRef& y,
-    std::uint32_t m,
-    std::uint32_t out_n_override = 0u,
-    std::uint32_t prefix_rows = 0u,
-    std::uint32_t tail_start = 0u,
-    const BufRef* prescaled_x = nullptr,
-    const BufRef* prescaled_unscale = nullptr,
-    bool x_is_f16 = false,
-    const BufRef* fitq_x_rot = nullptr,
-    const BufRef* fitq_partial = nullptr) {
+    OxilCommandStream& stream, OxilArena& arena, const DFlashLinearDesc& lin,
+    const BufRef& x, const BufRef& y, std::uint32_t m,
+    std::uint32_t out_n_override = 0u, std::uint32_t prefix_rows = 0u, std::uint32_t tail_start = 0u,
+    const BufRef* prescaled_x = nullptr, const BufRef* prescaled_unscale = nullptr,
+    bool x_is_f16 = false, const BufRef* fitq_x_rot = nullptr, const BufRef* fitq_partial = nullptr) {
   if (lin.kind == 2u || lin.kind == 3u) {
     encode_q4_fitq_linear(
         stream, lin, x, y, m, *fitq_x_rot, *fitq_partial, x_is_f16, false,
@@ -259,14 +250,10 @@ struct DFlashRuntime {
     dflash_weight_bufs.clear();
     std::unordered_set<std::uint64_t> seen;
     seen.reserve(plan.layers.size() * 24u + 32u);
-    collect_linear(dflash_weight_bufs, seen, plan.embed_tokens);
-    collect_linear(dflash_weight_bufs, seen, plan.lm_head);
-    collect_linear(dflash_weight_bufs, seen, plan.fc);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.hidden_norm_buf);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.norm_buf);
-    collect_linear(dflash_weight_bufs, seen, plan.sel_hidden_proj);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_pred_cb_buf);
-    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_succ_cb_buf);
+    collect_linear(dflash_weight_bufs, seen, plan.embed_tokens); collect_linear(dflash_weight_bufs, seen, plan.lm_head);
+    collect_linear(dflash_weight_bufs, seen, plan.fc); collect_raw_buf(dflash_weight_bufs, seen, plan.hidden_norm_buf);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.norm_buf); collect_linear(dflash_weight_bufs, seen, plan.sel_hidden_proj);
+    collect_raw_buf(dflash_weight_bufs, seen, plan.sel_pred_cb_buf); collect_raw_buf(dflash_weight_bufs, seen, plan.sel_succ_cb_buf);
     for (const auto& layer : plan.layers) {
       collect_raw_buf(dflash_weight_bufs, seen, layer.input_ln_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.post_attn_ln_buf);
       collect_raw_buf(dflash_weight_bufs, seen, layer.q_norm_buf); collect_raw_buf(dflash_weight_bufs, seen, layer.k_norm_buf);
@@ -316,26 +303,14 @@ DFlashRuntime& df_runtime() {
 
 DFlashStepOut oxil_metal_dflash_step(
     const DFlashPlanDesc& plan,
-    std::uint64_t ctx_hidden_buf,
-    std::uint64_t ctx_hidden_off,
-    bool ctx_is_f16,
-    std::uint32_t n_ctx,
-    std::uint32_t write_head,
-    std::int32_t start_pos,
-    rust::Slice<const std::uint64_t> ring_k_bufs,
-    rust::Slice<const std::uint64_t> ring_k_offs,
-    rust::Slice<const std::uint64_t> ring_v_bufs,
-    rust::Slice<const std::uint64_t> ring_v_offs,
-    bool ring_is_f16,
-    std::uint32_t max_ctx,
-    std::uint32_t new_ctx_len,
-    std::uint32_t anchor_id,
-    std::int32_t pos_offset,
-    std::uint32_t vocab_prefix,
-    std::uint32_t vocab_tail_start,
-    std::uint32_t vocab_sub_n,
-    bool ctx_stable,
-    bool prefer_metal4) {
+    std::uint64_t ctx_hidden_buf, std::uint64_t ctx_hidden_off, bool ctx_is_f16,
+    std::uint32_t n_ctx, std::uint32_t write_head, std::int32_t start_pos,
+    rust::Slice<const std::uint64_t> ring_k_bufs, rust::Slice<const std::uint64_t> ring_k_offs,
+    rust::Slice<const std::uint64_t> ring_v_bufs, rust::Slice<const std::uint64_t> ring_v_offs,
+    bool ring_is_f16, std::uint32_t max_ctx, std::uint32_t new_ctx_len,
+    std::uint32_t anchor_id, std::int32_t pos_offset,
+    std::uint32_t vocab_prefix, std::uint32_t vocab_tail_start, std::uint32_t vocab_sub_n,
+    bool ctx_stable, bool prefer_metal4) {
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   if (n_layers == 0 || plan.head_dim != 128u || plan.block_size < 2u || plan.block_size > 8u ||
       plan.num_heads != plan.num_kv_heads * 8u || plan.selector_top_k != 16u) {
@@ -364,13 +339,8 @@ DFlashStepOut oxil_metal_dflash_step(
     auto& rt = df_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
 
-    const std::uint32_t B = plan.block_size;
-    const std::uint32_t S = B - 1u;
-    const std::uint32_t H = plan.hidden_size;
-    const std::uint32_t I = plan.intermediate_size;
-    const std::uint32_t NQ = plan.num_heads;
-    const std::uint32_t NKV = plan.num_kv_heads;
-    const std::uint32_t R = plan.selector_rank;
+    const std::uint32_t B = plan.block_size, S = B - 1u, H = plan.hidden_size, I = plan.intermediate_size;
+    const std::uint32_t NQ = plan.num_heads, NKV = plan.num_kv_heads, R = plan.selector_rank;
     const bool narrow_ok = !(plan.lm_head.kind == 0u && plan.lm_head.bits == 0u);
     const std::uint32_t V_sub = (narrow_ok && vocab_sub_n > 0u) ? vocab_sub_n : plan.vocab_size;
     const std::uint32_t eff_vocab_prefix = narrow_ok ? vocab_prefix : 0u;
@@ -414,18 +384,24 @@ DFlashStepOut oxil_metal_dflash_step(
         ? std::max<std::uint64_t>(256ULL, static_cast<std::uint64_t>(std::max(B, n_ctx)) * fitq_part_elems * 4ULL)
         : 0ULL;
     const std::int32_t splits = (new_ctx_len >= 1024u) ? 8 : ((new_ctx_len >= 256u) ? 4 : 1);
+    const bool bf16_hw_arena = OxilContext::instance().caps().has_metal32_bfloat;
     const std::uint32_t max_bm = std::max(B, n_ctx);
+    const std::uint32_t m_pad = (max_bm + 7u) & ~7u;
+    const std::uint32_t t16_m = std::min(max_bm, 32u);
     const std::uint64_t sp_u64 = static_cast<std::uint64_t>(splits);
     const std::uint64_t ctx_kv_stride =
         (static_cast<std::uint64_t>(std::max(n_ctx, 1u)) * 2u * NKV * 128ULL * 2ULL + 255ULL) & ~255ULL;
     const std::uint64_t x_mma_bytes = std::max<std::uint64_t>(
         8ULL * max_k_df * 2ULL,
-        oxil_table16_bytes(max_bm, static_cast<std::uint32_t>(max_k_df)));
+        bf16_hw_arena ? oxil_table16_bytes(t16_m, static_cast<std::uint32_t>(max_k_df))
+                      : (static_cast<std::uint64_t>(m_pad) * max_k_df * 2ULL));
     const std::uint64_t x_unscale_bytes = std::max<std::uint64_t>(
         128ULL,
-        oxil_sums32_bytes(max_bm, static_cast<std::uint32_t>(max_k_df)));
+        bf16_hw_arena ? oxil_sums32_bytes(t16_m, static_cast<std::uint32_t>(max_k_df))
+                      : (static_cast<std::uint64_t>(m_pad) * 4ULL));
     const std::uint64_t act_bytes =
-        static_cast<std::uint64_t>(max_bm) * (7ULL * H + 3ULL * I + 4ULL * (NQ + 2u * NKV) * 128ULL) * 2ULL +
+        static_cast<std::uint64_t>(max_bm) * (2ULL * H) * 2ULL +
+        static_cast<std::uint64_t>(B) * (5ULL * H + 3ULL * I + 4ULL * (NQ + 2u * NKV) * 128ULL) * 2ULL +
         static_cast<std::uint64_t>(NQ) * B * sp_u64 * 130ULL * 4ULL +
         static_cast<std::uint64_t>(S) * (R * 2ULL + 2ULL * 64ULL * 16ULL * 4ULL) +
         static_cast<std::uint64_t>(n_layers) * ctx_kv_stride +
@@ -572,8 +548,7 @@ DFlashStepOut oxil_metal_dflash_step(
       stream.set_buffer(BufRef{plan.embed_tokens.w_buf, plan.embed_tokens.w_off, 0}, 0);
       stream.set_buffer(BufRef{plan.embed_tokens.s_buf, plan.embed_tokens.s_off, 0}, 1);
       stream.set_buffer(BufRef{plan.embed_tokens.b_buf, plan.embed_tokens.b_off, 0}, 2);
-      stream.set_buffer(hidden_a, 3);
-      stream.set_bytes(&ep, sizeof(ep), 4);
+      stream.set_buffer(hidden_a, 3); stream.set_bytes(&ep, sizeof(ep), 4);
       stream.dispatch(MTLSizeMake(1, B, 1), MTLSizeMake(256, 1, 1));
       stream.barrier();
     }
@@ -611,12 +586,9 @@ DFlashStepOut oxil_metal_dflash_step(
       {
         QkvPrepParams qp{NQ, NKV, B, pos_offset, neg_log2_step, plan.rms_norm_eps, nf16 ? 1u : 0u, 0u};
         stream.set_pipeline(get_df_pso("oxil_dflash_qkv_prep"));
-        stream.set_buffer(qkv, 0);
-        stream.set_buffer(BufRef{layer.q_norm_buf, layer.q_norm_off, 0}, 1);
+        stream.set_buffer(qkv, 0); stream.set_buffer(BufRef{layer.q_norm_buf, layer.q_norm_off, 0}, 1);
         stream.set_buffer(BufRef{layer.k_norm_buf, layer.k_norm_off, 0}, 2);
-        stream.set_buffer(q_rot, 3);
-        stream.set_buffer(blk_k, 4);
-        stream.set_buffer(blk_v, 5);
+        stream.set_buffer(q_rot, 3); stream.set_buffer(blk_k, 4); stream.set_buffer(blk_v, 5);
         stream.set_bytes(&qp, sizeof(qp), 6);
         stream.dispatch(MTLSizeMake(1, NQ + 2u * NKV, B), MTLSizeMake(32, 1, 1));
         stream.barrier();
@@ -629,25 +601,14 @@ DFlashStepOut oxil_metal_dflash_step(
         const BufRef rv = (new_ctx_len > 0u)
             ? BufRef{ring_v_bufs[li], ring_v_offs[li], 0} : blk_v;
         RingAttnParams ap{
-            static_cast<std::int32_t>(new_ctx_len),
-            static_cast<std::int32_t>(max_ctx),
-            static_cast<std::int32_t>(B),
-            plan.is_causal ? 1 : 0,
-            splits,
-            NQ,
-            attn_scale,
-            ring_is_f16 ? 1u : 0u};
+            static_cast<std::int32_t>(new_ctx_len), static_cast<std::int32_t>(max_ctx),
+            static_cast<std::int32_t>(B), plan.is_causal ? 1 : 0, splits,
+            NQ, attn_scale, ring_is_f16 ? 1u : 0u};
         const bool use_q4_ring = (B >= 4u);
         stream.set_pipeline(get_df_pso(use_q4_ring ? "oxil_dflash_ring_attn_q4_p1" : "oxil_dflash_ring_attn_p1"));
-        stream.set_buffer(q_rot, 0);
-        stream.set_buffer(rk, 1);
-        stream.set_buffer(rv, 2);
-        stream.set_buffer(blk_k, 3);
-        stream.set_buffer(blk_v, 4);
-        stream.set_buffer(merged, 5);
-        stream.set_buffer(part_o, 6);
-        stream.set_buffer(part_m, 7);
-        stream.set_buffer(part_l, 8);
+        stream.set_buffer(q_rot, 0); stream.set_buffer(rk, 1); stream.set_buffer(rv, 2);
+        stream.set_buffer(blk_k, 3); stream.set_buffer(blk_v, 4); stream.set_buffer(merged, 5);
+        stream.set_buffer(part_o, 6); stream.set_buffer(part_m, 7); stream.set_buffer(part_l, 8);
         stream.set_bytes(&ap, sizeof(ap), 9);
         if (use_q4_ring) {
           const std::uint32_t q_tiles = (B + 3u) / 4u;
@@ -658,11 +619,8 @@ DFlashStepOut oxil_metal_dflash_step(
         stream.barrier();
         if (splits > 1) {
           stream.set_pipeline(get_df_pso("oxil_dflash_ring_attn_p2"));
-          stream.set_buffer(part_o, 0);
-          stream.set_buffer(part_m, 1);
-          stream.set_buffer(part_l, 2);
-          stream.set_buffer(merged, 3);
-          stream.set_bytes(&ap, sizeof(ap), 4);
+          stream.set_buffer(part_o, 0); stream.set_buffer(part_m, 1); stream.set_buffer(part_l, 2);
+          stream.set_buffer(merged, 3); stream.set_bytes(&ap, sizeof(ap), 4);
           stream.dispatch(MTLSizeMake(1, NQ, B), MTLSizeMake(32, 1, 1));
           stream.barrier();
         }
@@ -764,30 +722,24 @@ DFlashStepOut oxil_metal_dflash_step(
         S, V_sub, R, anchor_id, eff_vocab_prefix, eff_vocab_tail,
         plan.output_multiplier, plan.softcap, nf16 ? 1u : 0u, 0u};
     stream.set_pipeline(get_df_pso("oxil_dflash_topk16_s1"));
-    stream.set_buffer(logits, 0);
-    stream.set_buffer(tile_vals, 1);
-    stream.set_buffer(tile_ids, 2);
+    stream.set_buffer(logits, 0); stream.set_buffer(tile_vals, 1); stream.set_buffer(tile_ids, 2);
     stream.set_bytes(&sp, sizeof(sp), 3);
     stream.dispatch(MTLSizeMake(1, S, 64), MTLSizeMake(256, 1, 1));
     stream.barrier();
 
     stream.set_pipeline(get_df_pso("oxil_dflash_topk16_s2"));
-    stream.set_buffer(tile_vals, 0);
-    stream.set_buffer(tile_ids, 1);
-    stream.set_buffer(out_ids, 2);
-    stream.set_buffer(out_unary, 3);
+    stream.set_buffer(tile_vals, 0); stream.set_buffer(tile_ids, 1);
+    stream.set_buffer(out_ids, 2); stream.set_buffer(out_unary, 3);
     stream.set_bytes(&sp, sizeof(sp), 4);
     stream.dispatch(MTLSizeMake(1, S, 1), MTLSizeMake(256, 1, 1));
     stream.barrier();
 
     const std::uint32_t pair_tgs = (S * 256u + 7u) / 8u;
     stream.set_pipeline(get_df_pso("oxil_dflash_pair_scores"));
-    stream.set_buffer(out_ids, 0);
-    stream.set_buffer(h_proj, 1);
+    stream.set_buffer(out_ids, 0); stream.set_buffer(h_proj, 1);
     stream.set_buffer(BufRef{plan.sel_pred_cb_buf, plan.sel_pred_cb_off, 0}, 2);
     stream.set_buffer(BufRef{plan.sel_succ_cb_buf, plan.sel_succ_cb_off, 0}, 3);
-    stream.set_buffer(out_pair, 4);
-    stream.set_bytes(&sp, sizeof(sp), 5);
+    stream.set_buffer(out_pair, 4); stream.set_bytes(&sp, sizeof(sp), 5);
     stream.dispatch(MTLSizeMake(1, pair_tgs, 1), MTLSizeMake(256, 1, 1));
 
     qwen4_wait_before_m4_commit(stream);

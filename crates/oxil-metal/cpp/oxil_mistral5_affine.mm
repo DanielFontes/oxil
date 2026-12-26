@@ -79,10 +79,11 @@ void m5_encode_affine_qgemm(
     return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
   };
   const std::uint32_t variant = (T >= 3u && T <= 32u) ? 1u : 0u;
-  encode_qgemm_auto(
+  encode_qgemm_impl(
       s, arena, x, ref(lin.w_buf, lin.w_off), ref(lin.s_buf, lin.s_off),
       ref(lin.b_buf, lin.b_off), y, T, lin.out_dim, lin.in_dim, lin.meta & 15u,
-      1u << ((lin.meta >> 4u) & 15u), 0u, variant, nullptr, nullptr, lin.sb_is_f16 ? 2u : 0u);
+      1u << ((lin.meta >> 4u) & 15u), 0u, 0u, variant, nullptr, nullptr,
+      lin.sb_is_f16 ? 2u : 0u, 0u, 0u, nullptr, 0u);
   if (apply_relu2) {
     s.barrier();
     s.set_pipeline(psos.aff.relu2);

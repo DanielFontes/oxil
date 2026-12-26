@@ -344,6 +344,12 @@ impl ResponsesSseState {
         {
             self.x_oxil = Some(xo.clone());
         }
+        if let Some(err) = chunk.get("error")
+            && !err.is_null()
+        {
+            self.emit_failed(err);
+            return false;
+        }
         if let Some(choice) = chunk
             .get("choices")
             .and_then(Value::as_array)
@@ -461,6 +467,76 @@ impl ResponsesSseState {
         };
         let _ = self.emit(terminal, json!({ "response": resp }));
     }
+
+    fn emit_failed(&mut self, err: &Value) {
+        if !self.ensure_started() {
+            return;
+        }
+        let code = err
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| err.get("type").and_then(Value::as_str))
+            .unwrap_or("server_error");
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("upstream stream error");
+        let mut output_items = Vec::new();
+        if self.reasoning_opened {
+            output_items.push(json!({
+                "id": self.reasoning_id,
+                "type": "reasoning",
+                "status": if self.reasoning_closed { "completed" } else { "incomplete" },
+                "summary": [{ "type": "summary_text", "text": self.reasoning_acc }],
+                "content": [{ "type": "reasoning_text", "text": self.reasoning_acc }],
+            }));
+        }
+        if self.msg_opened {
+            output_items.push(json!({
+                "id": self.msg_id,
+                "type": "message",
+                "status": if self.msg_closed { "completed" } else { "incomplete" },
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": self.text_acc, "annotations": [] }],
+            }));
+        }
+        for tc in &self.tool_calls {
+            if !tc.opened {
+                continue;
+            }
+            output_items.push(json!({
+                "id": tc.item_id,
+                "type": "function_call",
+                "status": "incomplete",
+                "call_id": tc.call_id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+            }));
+        }
+        let mut resp = json!({
+            "id": self.resp_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": "failed",
+            "model": self.model,
+            "output": output_items,
+            "output_text": self.text_acc,
+            "error": { "code": code, "message": message },
+            "incomplete_details": null,
+            "usage": self.usage.take().unwrap_or_else(|| json!({
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "input_tokens_details": { "cached_tokens": 0 },
+                "output_tokens_details": { "reasoning_tokens": 0 },
+            })),
+        });
+        if let (Some(xo), Some(obj)) = (self.x_oxil.take(), resp.as_object_mut()) {
+            obj.insert("x_oxil".to_owned(), xo);
+        }
+        let _ = self.emit("response.failed", json!({ "response": resp }));
+    }
 }
 
 /// Adapts a streaming `/v1/chat/completions` SSE body into an `OpenAI` Responses API SSE response.
@@ -477,7 +553,16 @@ pub(crate) fn adapt_chat_sse_to_responses_sse(body: Body) -> Response {
             () = cancel_bg.cancelled() => None,
             next = next_body_chunk(&mut stream) => next,
         } {
-            let Ok(bytes) = chunk_res else { break };
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    state.emit_failed(&json!({
+                        "type": "server_error",
+                        "message": format!("upstream stream read failed: {e}"),
+                    }));
+                    return;
+                }
+            };
             buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(nl) = buf.find('\n') {
                 let line = buf[..nl].trim_end_matches('\r').to_owned();
@@ -546,6 +631,79 @@ mod tests {
         assert!(text.contains("event: response.completed"));
         assert!(text.contains("\"output_text\":\"391\""));
         assert!(text.contains("\"cached_tokens\":4"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_error_after_text_emits_response_failed_not_completed() -> Result<(), String> {
+        let input = concat!(
+            "data: {\"model\":\"Mistral-5-OXIL-Lite\",\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"error\":{\"type\":\"server_error\",\"message\":\"test failure\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = adapt_chat_sse_to_responses_sse(Body::from(input));
+        let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        assert!(text.contains("event: response.failed\n"), "{text}");
+        assert!(!text.contains("event: response.completed\n"), "{text}");
+        assert!(
+            !text.contains("event: response.output_text.done\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"status\":\"failed\""), "{text}");
+        assert!(text.contains("\"code\":\"server_error\""), "{text}");
+        assert!(text.contains("\"message\":\"test failure\""), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_error_mid_tool_call_does_not_emit_arguments_done() -> Result<(), String> {
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"query\",\"arguments\":\"{\\\"row\\\":\"}}]}}]}\n\n",
+            "data: {\"error\":{\"code\":\"gpu_stall\",\"message\":\"metal 4 timeout\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = adapt_chat_sse_to_responses_sse(Body::from(input));
+        let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        assert!(text.contains("event: response.failed\n"), "{text}");
+        assert!(
+            !text.contains("event: response.function_call_arguments.done\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("event: response.output_item.done\n"),
+            "{text}"
+        );
+        assert!(!text.contains("event: response.completed\n"), "{text}");
+        assert!(text.contains("\"code\":\"gpu_stall\""), "{text}");
+        assert!(text.contains("\"status\":\"incomplete\""), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_error_before_any_delta_emits_created_in_progress_then_failed()
+    -> Result<(), String> {
+        let input = concat!(
+            "data: {\"error\":{\"type\":\"server_error\",\"message\":\"prefill aborted\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = adapt_chat_sse_to_responses_sse(Body::from(input));
+        let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        assert!(text.contains("event: response.created\n"), "{text}");
+        assert!(text.contains("event: response.in_progress\n"), "{text}");
+        assert!(text.contains("event: response.failed\n"), "{text}");
+        assert!(!text.contains("event: response.completed\n"), "{text}");
+        assert!(text.contains("\"sequence_number\":0"), "{text}");
+        assert!(text.contains("\"sequence_number\":1"), "{text}");
+        assert!(text.contains("\"sequence_number\":2"), "{text}");
         Ok(())
     }
 }

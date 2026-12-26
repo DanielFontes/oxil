@@ -119,11 +119,7 @@ impl Qwen4MoeModel {
         store.begin_request(chunks.iter().map(|c| c.len()).sum());
         let writes_before = store.ssd_chunk_writes();
         // Under `eviction`, keep the larger pure-RAM cap so entries are not spilled early.
-        let hypic_ram_budget = if tight_ws {
-            64 * 1024 * 1024
-        } else {
-            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
-        };
+        let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
         let mut plan = store.plan(model_id, chunks);
         if let Some(last) = plan.last_mut()
             && last.mode != ChunkReuseMode::FullPrefill
@@ -202,10 +198,14 @@ impl Qwen4MoeModel {
             let (content_hash, chain_hash) = hashes[idx];
             let is_last = idx + 1 == chunks.len();
             // Decide BEFORE running `record_chunk_streamed` whether this chunk will be persisted
-            // so tight 24 GB Macs running `--no-ssd-cache` beyond 4K skip QSA/GDN capture entirely.
-            let allow_ram_only = store.records_to_ssd()
-                || !tight_ws
-                || running_tokens.saturating_add(chunk_tokens.len()) <= 4_096;
+            // so tight 24 GB Macs keep <=16K prompts cacheable when SSD tier is active while
+            // `--no-ssd-cache` stays bounded to <=4K.
+            let allow_ram_only = allow_hypic_cache_chunk(
+                store.records_to_ssd(),
+                store.has_ssd_tier(),
+                tight_ws,
+                running_tokens.saturating_add(chunk_tokens.len()),
+            );
             // In pure-RAM `--no-ssd-cache` mode, skip spending ~33 MiB of GDN state per tiny
             // unique mid-turn chunk (< 128 tok); `HotSessionPool` already preserves exact turn
             // state in O(1), while `idx == 0` system prompts and >= 128-tok chunks still cache.
@@ -598,5 +598,68 @@ impl Qwen4MoeModel {
             ssd_recorded_chunks,
             ssd_hydrate_ms,
         })
+    }
+}
+
+/// Tight-working-set (24 GB Mac) HYPIC RAM budget: holds a root prefix plus 2-3 chunks (`128 MiB`)
+/// while staying pressure-evictable to `0` under `Soft`/`Hard` memory pressure.
+const TIGHT_WS_HYPIC_RAM_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+/// Bridges the `4_097..16_383` gap below `SsdWriteConfig::default().min_prompt_tokens` (`16_384`)
+/// on 24 GB Macs when the SSD tier is active, while keeping `--no-ssd-cache` capped at `4_096`.
+const TIGHT_WS_TIERED_RAM_MAX_TOKENS: usize = 16_384;
+const TIGHT_WS_NO_SSD_MAX_TOKENS: usize = 4_096;
+
+pub(super) fn hypic_ram_budget_for_ws(store: &HypicStore, tight_ws: bool, ws_bytes: u64) -> u64 {
+    if tight_ws {
+        TIGHT_WS_HYPIC_RAM_BUDGET_BYTES
+    } else {
+        store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
+    }
+}
+
+pub(super) const fn allow_hypic_cache_chunk(
+    records_to_ssd: bool,
+    has_ssd_tier: bool,
+    tight_ws: bool,
+    end_tokens: usize,
+) -> bool {
+    if records_to_ssd || !tight_ws {
+        return true;
+    }
+    let cap = if has_ssd_tier {
+        TIGHT_WS_TIERED_RAM_MAX_TOKENS
+    } else {
+        TIGHT_WS_NO_SSD_MAX_TOKENS
+    };
+    end_tokens <= cap
+}
+
+#[cfg(test)]
+mod tight_ws_cache_tests {
+    use super::{
+        TIGHT_WS_HYPIC_RAM_BUDGET_BYTES, allow_hypic_cache_chunk, hypic_ram_budget_for_ws,
+    };
+    use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
+
+    #[test]
+    fn tight_ws_24gb_caches_16k_prompts_below_ssd_threshold() {
+        // 24 GB Mac with SSD tier enabled: prompts up to 16,384 tokens still cache in RAM HYPIC
+        // even when `records_to_ssd()` is false (`< min_prompt_tokens=16,384`).
+        assert!(allow_hypic_cache_chunk(false, true, true, 4_096));
+        assert!(allow_hypic_cache_chunk(false, true, true, 16_000));
+        assert!(allow_hypic_cache_chunk(false, true, true, 16_384));
+        // Prompts >= 16,384 have `records_to_ssd == true`, so 44K caches seamlessly too.
+        assert!(allow_hypic_cache_chunk(true, true, true, 44_000));
+        // `--no-ssd-cache` on 24 GB preserves the 4K RAM-only cap.
+        assert!(allow_hypic_cache_chunk(false, false, true, 4_096));
+        assert!(!allow_hypic_cache_chunk(false, false, true, 16_000));
+        // >= 32 GB Macs (`!tight_ws`) always allow HYPIC caching.
+        assert!(allow_hypic_cache_chunk(false, false, false, 44_000));
+
+        let store = HypicStore::new(PlannerConfig::default(), DriftGuardConfig::default());
+        assert_eq!(
+            hypic_ram_budget_for_ws(&store, true, 16 * 1024 * 1024 * 1024),
+            TIGHT_WS_HYPIC_RAM_BUDGET_BYTES
+        );
     }
 }
