@@ -203,15 +203,47 @@ pub fn resolve_gguf_pull_spec(raw: &str) -> Option<(String, String, Vec<String>)
     if repo_name.is_empty() || repo_name.contains('/') {
         return None;
     }
-    let folder = format!("{repo_name}-{quant}");
-    let args = vec![
-        "--include".to_owned(),
-        format!("*{quant}*.gguf"),
-        "--include".to_owned(),
-        format!("*{quant}*/*.gguf"),
-        "--include".to_owned(),
-        "mtp*.gguf".to_owned(),
-    ];
+    let is_exact_gguf = quant.len() > 5
+        && quant
+            .get(quant.len() - 5..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".gguf"));
+    let (folder, args) = if is_exact_gguf {
+        let base_file = quant.rsplit('/').next().unwrap_or(&quant);
+        let stem = base_file[..base_file.len() - 5].trim();
+        let repo_stem = repo_name
+            .strip_suffix("-GGUF")
+            .or_else(|| repo_name.strip_suffix("-gguf"))
+            .unwrap_or(repo_name);
+        let folder = if stem.is_empty() {
+            repo_name.to_owned()
+        } else if stem
+            .to_ascii_lowercase()
+            .starts_with(&repo_stem.to_ascii_lowercase())
+        {
+            stem.to_owned()
+        } else {
+            format!("{repo_name}-{}", stem.replace('/', "-"))
+        };
+        let mut inc = vec!["--include".to_owned(), quant.clone()];
+        if !quant.contains('/') {
+            inc.push("--include".to_owned());
+            inc.push(format!("*/{quant}"));
+        }
+        inc.push("--include".to_owned());
+        inc.push("mtp*.gguf".to_owned());
+        (folder, inc)
+    } else {
+        let folder = format!("{repo_name}-{}", quant.replace('/', "-"));
+        let inc = vec![
+            "--include".to_owned(),
+            format!("*{quant}*.gguf"),
+            "--include".to_owned(),
+            format!("*{quant}*/*.gguf"),
+            "--include".to_owned(),
+            "mtp*.gguf".to_owned(),
+        ];
+        (folder, inc)
+    };
     Some((repo, folder, args))
 }
 
@@ -243,5 +275,34 @@ mod tests {
         );
         assert!(p_folder.ends_with("-IQ2_S"));
         assert!(resolve_gguf_pull_spec("mistral5-lite").is_none());
+
+        // Exact `repo:filename.gguf` spec (#77): must match the filename directly, never `*...gguf*.gguf`.
+        let (f_repo, f_folder, f_args) = resolve_gguf_pull_spec(
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            f_repo,
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+        );
+        assert_eq!(f_folder, "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S");
+        assert!(
+            f_args
+                .iter()
+                .any(|a| a == "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf")
+        );
+        assert!(
+            f_args
+                .iter()
+                .any(|a| a == "*/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf")
+        );
+        assert!(f_args.iter().any(|a| a == "mtp*.gguf"));
+        assert!(!f_args.iter().any(|a| a.contains(".gguf*.gguf")));
+
+        let (_, sub_folder, sub_args) =
+            resolve_gguf_pull_spec("unsloth/Model-GGUF:IQ3_S/model-IQ3_S.gguf").unwrap_or_default();
+        assert_eq!(sub_folder, "model-IQ3_S");
+        assert!(sub_args.iter().any(|a| a == "IQ3_S/model-IQ3_S.gguf"));
+        assert!(!sub_args.iter().any(|a| a.starts_with("*/")));
     }
 }
