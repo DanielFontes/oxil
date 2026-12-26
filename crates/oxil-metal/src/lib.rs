@@ -23,7 +23,9 @@ pub mod qgemm;
 /// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
 pub mod univ;
 
-pub use diag::{PerfDiagSnapshot, perf_diag_snapshot, verify_offset8_parity};
+pub use diag::{
+    PerfDiagSnapshot, perf_diag_snapshot, set_m4_feedback_enabled, verify_offset8_parity,
+};
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
     Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,

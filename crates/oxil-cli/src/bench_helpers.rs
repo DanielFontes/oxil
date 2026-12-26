@@ -431,8 +431,9 @@ pub(crate) fn collect_bench_warnings(
             ));
         }
         if d.cb_commits >= 20 && d.cb_overhead_ms > 5.0 {
+            let hint = overhead_bottleneck_hint(h.decode_backend.as_deref(), d.m4_feedback_enabled);
             warnings.push(format!(
-                "[BOTTLENECK] Metal commit/driver overhead is {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`.",
+                "[BOTTLENECK] Metal commit/driver overhead is {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). {hint}",
                 d.cb_overhead_ms, d.cb_mean_gpu_ms, d.cb_mean_wait_ms, d.cb_commits
             ));
         }
@@ -482,8 +483,10 @@ pub(crate) fn collect_post_bench_warnings(
     if let Some(ref d) = ha.diag {
         let cb = compute_cb_run_delta(before.diag.as_ref(), d);
         if cb.commits >= 20 && cb.overhead_ms > 5.0 {
+            let hint =
+                overhead_bottleneck_hint(ha.decode_backend.as_deref(), d.m4_feedback_enabled);
             warnings.push(format!(
-                "[BOTTLENECK] Metal commit/driver overhead during this run was {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`.",
+                "[BOTTLENECK] Metal commit/driver overhead during this run was {:.1} ms/CB (GPU {:.1} ms vs wall {:.1} ms across {} CBs). {hint}",
                 cb.overhead_ms, cb.mean_gpu_ms, cb.mean_wait_ms, cb.commits
             ));
         }
@@ -533,6 +536,20 @@ pub(crate) fn emit_post_bench_notices(
     }
     for w in collect_post_bench_warnings(before, after) {
         eprintln!("\n[!] {w}");
+    }
+}
+
+fn overhead_bottleneck_hint(
+    decode_backend: Option<&str>,
+    m4_feedback_enabled: bool,
+) -> &'static str {
+    let on_metal3 = decode_backend.is_some_and(|b| b.contains("metal3"));
+    if on_metal3 {
+        "Check background GPU load or thermal throttling."
+    } else if m4_feedback_enabled {
+        "Try `OXIL_M4_FEEDBACK=0` or `OXIL_NO_METAL4=1`."
+    } else {
+        "Try `OXIL_NO_METAL4=1`."
     }
 }
 
@@ -592,6 +609,33 @@ mod tests {
         assert!(warns.iter().any(|w| w.contains("overhead during this run")));
         assert!(warns.iter().any(|w| w.contains("stalled 1 time(s)")));
         assert!(warns.iter().any(|w| w.contains("`serious` thermal state")));
+        Ok(())
+    }
+
+    #[test]
+    fn metal3_overhead_warning_omits_metal4_env_suggestions() -> Result<(), String> {
+        let h: HealthInfo = serde_json::from_value(serde_json::json!({
+            "loaded_model": "Muse-Glimmer-1.5-30B-MLX-4bit",
+            "decode_backend": "direct-metal3",
+            "diag": {
+                "cb_commits": 434,
+                "cb_gpu_timed_commits": 434,
+                "cb_mean_wait_ms": 837.3,
+                "cb_mean_gpu_ms": 826.0,
+                "cb_overhead_ms": 11.3,
+                "m4_feedback_enabled": false,
+                "thermal_state": "nominal",
+                "low_power_mode": false
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let warns = collect_bench_warnings(&h, 24, true);
+        let ovh = warns
+            .iter()
+            .find(|w| w.contains("Metal commit/driver overhead"))
+            .ok_or_else(|| "expected overhead warning".to_owned())?;
+        assert!(!ovh.contains("OXIL_NO_METAL4=1"));
+        assert!(!ovh.contains("OXIL_M4_FEEDBACK=0"));
         Ok(())
     }
 }

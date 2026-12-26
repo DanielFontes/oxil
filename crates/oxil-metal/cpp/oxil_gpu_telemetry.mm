@@ -1,4 +1,5 @@
 #include "oxil_gpu_telemetry.hpp"
+#include "oxil_perf_diag.hpp"
 
 #include "oxil-metal/src/ffi_gpu.rs.h"
 
@@ -58,6 +59,10 @@ GpuQueueStatsRaw oxil_metal_gpu_queue_stats() {
     }
   }
   return out;
+}
+
+void oxil_metal_set_m4_feedback(bool enabled) {
+  OxilPerfCounters::instance().set_m4_feedback_override(enabled ? 1 : -1);
 }
 
 }  // namespace oxil::metal

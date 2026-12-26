@@ -22,7 +22,7 @@ pub struct PerfDiagSnapshot {
     pub residency_capped: bool,
     /// Whether `OxilResidencyHeartbeat` currently holds wired `requestResidency`.
     pub residency_pinned: bool,
-    /// Whether `MTL4CommitOptions` feedback handler is enabled (`OXIL_M4_FEEDBACK!=0`).
+    /// Whether `MTL4CommitOptions` feedback handler is enabled (`--gpu-timing` or `OXIL_M4_FEEDBACK=1`).
     pub m4_feedback_enabled: bool,
     /// Live macOS thermal state (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
     pub thermal_state: String,
@@ -65,6 +65,13 @@ pub fn perf_diag_snapshot() -> PerfDiagSnapshot {
         cb_overhead_ms: r.cb_overhead_ms,
         cb_max_wait_ms: r.cb_max_wait_ms,
     }
+}
+
+/// Explicitly enables or disables per-commit Metal 4 GPU timing feedback (`--gpu-timing`).
+///
+/// Defaults to `false` (Issue #73) to avoid 29–70% M5 Pro macOS 26.6 decode regression.
+pub fn set_m4_feedback_enabled(enabled: bool) {
+    crate::ffi_gpu::raw_gpu::oxil_metal_set_m4_feedback(enabled);
 }
 
 /// Verifies exact Metal 4 vs Metal 3 parity when weight/scale/bias offsets satisfy `offset % 16 == 8`.

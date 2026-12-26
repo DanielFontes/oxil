@@ -91,7 +91,42 @@ void test_simulated_mac_matrix() {
     auto over = m4_24g;
     over.allow_over_ws = true;
     assert(compute_residency_ceiling(over) == 21ULL * kGiB);
+
+    // Issue #74 exact reproduction: M4 Pro 24 GB (ws = 17.76 GiB = 18186 MiB):
+    // - Glimmer + DFlash2 weights = 17.231 GiB (17644 MiB), arena = 256 MiB, plus KV (256 MiB)
+    //   + tail_arena (32 MiB) + DFlash2 ring (128 MiB) + taps (64 MiB) = 18380 MiB > 18186 MiB
+    //   -> MUST cleanly fall back to Metal 3 (`working_set_transient_cap`) instead of overflowing!
+    // - Glimmer no_dflash weights = 15.61 GiB (15985 MiB) + arena (256 MiB) + KV (256 MiB)
+    //   = 16497 MiB <= 18186 MiB -> stays on direct-metal4!
+    auto m4_24g_real = m4_24g;
+    m4_24g_real.hw_working_set_bytes = 18186ULL * kMiB;
+    const std::uint64_t df_extra =
+        estimate_universal_runtime_residency_bytes(true, 128ULL * kMiB, 256ULL * kMiB);
+    const auto glimmer_df = decide_universal_metal4(
+        true, true, false, 17644ULL * kMiB, 256ULL * kMiB, m4_24g_real, df_extra);
+    assert(!glimmer_df.use_metal4);
+    assert(std::strcmp(glimmer_df.fallback_reason, "working_set_transient_cap") == 0);
+
+    const std::uint64_t solo_extra =
+        estimate_universal_runtime_residency_bytes(false, 0ULL, 256ULL * kMiB);
+    const auto glimmer_solo = decide_universal_metal4(
+        true, true, false, 15985ULL * kMiB, 256ULL * kMiB, m4_24g_real, solo_extra);
+    assert(glimmer_solo.use_metal4);
+    assert(std::strcmp(glimmer_solo.fallback_reason, "none") == 0);
+
+    // Same Glimmer + DFlash2 on 36 GB+ Mac (ws = 27 GiB) keeps Metal 4.
+    const auto m4_36g_df = decide_universal_metal4(
+        true, true, false, 17644ULL * kMiB, 256ULL * kMiB, from_profile("m4-max-36g"), df_extra);
+    assert(m4_36g_df.use_metal4);
   }
+
+  // Mac 16 GB lossless BF16 KV threshold (`4 GiB` headroom): Qwen3-4B (2.3 GiB) on 16 GB Mac
+  // (~11 GiB avail RAM) keeps lossless BF16 KV; sliding-window or tight RAM stays quantized.
+  assert(compute_small_dense_bf16_ok(false, 2355ULL * kMiB, 11ULL * kGiB));
+  assert(compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 11ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 6ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(true, 2355ULL * kMiB, 11ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(false, 10ULL * kGiB, 48ULL * kGiB));
 
   // Simulate 24 GB cap ON a 64 GB M1 Max host (exact live-gate path).
   {
@@ -248,6 +283,16 @@ void test_perf_counters_tsan_stress() {
   assert(std::abs(final_snap.cb_mean_gpu_ms - 4.0) < 0.01);
   assert(std::abs(final_snap.cb_overhead_ms - 9.5) < 0.01);
   assert(std::abs(final_snap.cb_max_wait_ms - 17.0) < 0.01);
+
+  // Issue #73: Metal 4 commit feedback defaults to opt-in (`false`) unless explicitly enabled.
+  OxilPerfCounters fb_check;
+  assert(!fb_check.snapshot().m4_feedback_enabled);
+  assert(fb_check.m4_feedback_override() == 0);
+  fb_check.set_m4_feedback_override(1);
+  assert(fb_check.snapshot().m4_feedback_enabled);
+  assert(fb_check.m4_feedback_override() == 1);
+  fb_check.set_m4_feedback_override(-1);
+  assert(!fb_check.snapshot().m4_feedback_enabled);
 
   // Partial async GPU timing (<95% timed) must report 0.0 overhead instead of skewed prefill bias!
   OxilPerfCounters mixed;

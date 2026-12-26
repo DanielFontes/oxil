@@ -262,6 +262,33 @@ fn extract_mistral_thinking_value(val: &serde_json::Value, out: &mut String) {
     }
 }
 
+/// Rejects image/video attachments with a clear HTTP 400 when the active model has no vision tower
+/// (`vision_loaded: false`), instead of silently omitting frames (Issue #72).
+pub(crate) fn reject_unsupported_visual_media(
+    messages: &[ChatMessage],
+    model_id: &str,
+    arch: &str,
+) -> Result<(), ApiError> {
+    let has_visual = messages.iter().any(|m| {
+        m.parts.iter().any(|p| {
+            matches!(
+                p,
+                ContentPart::Media(media)
+                    if matches!(media.kind, MediaKind::Image | MediaKind::Video)
+            )
+        })
+    });
+    if has_visual {
+        return Err(ApiError(EngineError::InvalidRequest(format!(
+            "Model `{model_id}` (architecture `{arch}`) does not have a vision encoder loaded \
+             (`vision_loaded: false`) and cannot process image/video inputs yet. Text and tool \
+             calling are supported; for vision on Apple Silicon use Mistral 5 (with \
+             `Mistral5-Vision-FP8`) or Qwen4."
+        ))));
+    }
+    Ok(())
+}
+
 /// Runs local video audio-demux/ASR and optional keyframe expansion on a blocking worker when any
 /// message contains `Video` or `Audio` attachments (zero overhead for text/image-only turns).
 pub(crate) async fn enrich_messages_async(
@@ -541,5 +568,38 @@ mod tests {
             Some("Inspect Cargo.toml first.")
         );
         assert_eq!(converted[0].content, "Checking workspace manifest.");
+    }
+
+    #[test]
+    fn rejects_image_and_video_when_model_has_no_vision_encoder() {
+        let raw = json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]
+            }
+        ]);
+        let msgs: Vec<OpenAiMessage> = serde_json::from_value(raw).unwrap_or_default();
+        let converted = convert_messages(&msgs).unwrap_or_default();
+        let err = super::reject_unsupported_visual_media(
+            &converted,
+            "Muse-Glimmer-1.5-30B-MLX-4bit",
+            "muse_glimmer",
+        );
+        assert!(err.is_err());
+
+        let text_raw = json!([{"role": "user", "content": "hello"}]);
+        let text_msgs: Vec<OpenAiMessage> = serde_json::from_value(text_raw).unwrap_or_default();
+        let text_conv = convert_messages(&text_msgs).unwrap_or_default();
+        assert!(
+            super::reject_unsupported_visual_media(
+                &text_conv,
+                "Muse-Glimmer-1.5-30B-MLX-4bit",
+                "muse_glimmer",
+            )
+            .is_ok()
+        );
     }
 }

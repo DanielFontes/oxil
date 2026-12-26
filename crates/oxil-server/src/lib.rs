@@ -14,6 +14,8 @@ mod mistral5_routes;
 mod mistral5_sse;
 mod openai;
 pub mod quantize;
+mod responses;
+mod responses_sse;
 mod routes;
 mod schema;
 mod schema_anthropic;

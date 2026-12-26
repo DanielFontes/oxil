@@ -20,5 +20,6 @@ pub(crate) mod raw_gpu {
         include!("oxil_gpu_telemetry.hpp");
 
         fn oxil_metal_gpu_queue_stats() -> GpuQueueStatsRaw;
+        fn oxil_metal_set_m4_feedback(enabled: bool);
     }
 }

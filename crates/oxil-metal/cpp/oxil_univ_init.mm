@@ -454,14 +454,13 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     bool has_sliding = false;
     for (const auto& ld : desc.layers) { if (ld.is_sliding) { has_sliding = true; break; } }
     // Default `kv_tq4 == true` (`desc.kv_mode >= 1`):
-    // - Small all-full-attention models (256 MiB..8 GiB weights, e.g. Qwen3-4B/8B) with >= 8 GiB
+    // - Small all-full-attention models (256 MiB..8 GiB weights, e.g. Qwen3-4B/8B) with >= 4 GiB
     //   headroom keep lossless BF16 KV (`0`): avoids unrotated 4-bit KV drift on 36-layer dense
-    //   models while using < 1 GiB KV and running faster on decode & HotSession TTFT.
+    //   models (including 16 GB Macs) while using < 1 GiB KV and running faster on decode & TTFT.
     // - Larger or hybrid SWA models (e.g. Muse-Glimmer-30B) use asymmetric `q4_gs32_zpf16` (`2`).
     // Explicit `OXIL_UNIV_KV_MODE=bf16|tq4|q4_asym` always overrides.
-    const bool small_dense_bf16_ok = !has_sliding &&
-        (total_shard_bytes >= (256ULL << 20)) && (total_shard_bytes <= (8ULL << 30)) &&
-        (ram_cap >= total_shard_bytes + (8ULL << 30));
+    const bool small_dense_bf16_ok =
+        compute_small_dense_bf16_ok(has_sliding, total_shard_bytes, ram_cap);
     std::uint32_t resolved_kv = (desc.kv_mode == 0u || small_dense_bf16_ok) ? 0u : 2u;
     if (const char* env_kv = std::getenv("OXIL_UNIV_KV_MODE")) {
       if (std::strcmp(env_kv, "bf16") == 0 || std::strcmp(env_kv, "0") == 0) resolved_kv = 0u;
@@ -572,6 +571,27 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     ctx.commit_weight_residency();
     const std::uint64_t arena_bytes =
         (ctx.caps().recommended_working_set_bytes <= (14ULL << 30)) ? (128ULL << 20) : (256ULL << 20);
+    // Account for actual KV cache + DFlash2 tail arena / context ring / taps attached to Metal 4
+    // residency sets (Issue #74: prevents 24 GB M4 Pro Glimmer+DFlash2 from silently overflowing
+    // `recommendedMaxWorkingSetSize` and emitting 0.3 ms aborted CBs / 1-token U+FFFD).
+    std::uint64_t df_ring_bytes = 0ULL;
+    if (eng->dflash.enabled) {
+      df_ring_bytes = std::uint64_t(eng->dflash.num_layers) * 2ULL *
+          std::uint64_t(eng->dflash.n_kv) * std::uint64_t(eng->dflash.max_ctx) *
+          std::uint64_t(eng->dflash.head_dim) * 2ULL;
+    }
+    std::uint64_t kv_floor_bytes = 0ULL;
+    for (const auto& ly : eng->layers) {
+      const std::uint64_t cap_toks = ly.is_sliding
+          ? std::max<std::uint64_t>(1024ULL, std::uint64_t(ly.sliding_window) + eng->sliding_slack)
+          : 4096ULL;
+      const std::uint64_t head_b = (eng->kv_mode == 0u || (ly.is_sliding && eng->kv_mode == 1u))
+          ? (std::uint64_t(eng->head_dim) * 2ULL)
+          : ((std::uint64_t(eng->head_dim) / 2ULL) + (std::uint64_t(eng->head_dim) / 32ULL) * 4ULL);
+      kv_floor_bytes += 2ULL * std::uint64_t(eng->num_kv_heads) * cap_toks * head_b;
+    }
+    const std::uint64_t extra_transient_bytes = estimate_universal_runtime_residency_bytes(
+        eng->dflash.enabled, df_ring_bytes, kv_floor_bytes);
     OxilMemoryPolicyInput adm_in{};
     adm_in.hw_working_set_bytes = ctx.hw_working_set_bytes();
     adm_in.total_ram_bytes = ram_cap;
@@ -585,7 +605,8 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
         ctx.weight_residency_capped(),
         ctx.resident_weight_bytes(),
         arena_bytes,
-        adm_in);
+        adm_in,
+        extra_transient_bytes);
     eng->prefer_metal4 = adm.use_metal4;
     eng->metal4_fallback_reason = adm.fallback_reason;
     if (ctx.caps().has_metal4_queue && !eng->prefer_metal4) {

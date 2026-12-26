@@ -153,6 +153,10 @@ struct Cli {
     /// Maximum concurrent streams decoded in a continuous batch (auto-scaled by unified RAM if omitted).
     #[arg(long)]
     max_batch_size: Option<usize>,
+
+    /// Enable per-commit Metal 4 GPU timing feedback (opt-in; disabled by default for M5 Pro decode speed, Issue #73).
+    #[arg(long, default_value_t = false)]
+    gpu_timing: bool,
 }
 
 fn build_server_defaults(cli: &Cli) -> ServerDefaults {
@@ -212,6 +216,9 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
+    if cli.gpu_timing {
+        oxil_backend::oxil_metal::set_m4_feedback_enabled(true);
+    }
     if cli.check_mlx {
         return match run_check_mlx() {
             Ok(()) => ExitCode::SUCCESS,

@@ -332,7 +332,11 @@ where
             let keep = (k.keep as usize).min(k.commit_idx.len()).min(tlen);
             if keep == 0 {
                 cancel_ahead(eng, &mut pending)?;
-                return Ok(SoloLoopStop::Finished);
+                return Err(ModelError::UnsupportedFormat(
+                    "universal DFlash2 verify returned keep=0 (Metal GPU fault or working-set \
+                     residency overflow; retry with OXIL_NO_METAL4=1)"
+                        .to_owned(),
+                ));
             }
             let cidx = &k.commit_idx[..keep];
             observe_kick_edges(&tree, cidx, k.next_anchor_id, &mut obs_buf);

@@ -80,7 +80,7 @@ pub struct PerfDiagJson {
     pub metal4_fallback_reason: String,
     /// Active prefill backend (`"libmlx"`, `"direct-metal4"`, `"direct-metal3"`).
     pub prefill_backend: String,
-    /// Whether `MTL4CommitOptions` feedback handler is enabled (`OXIL_M4_FEEDBACK!=0`).
+    /// Whether `MTL4CommitOptions` feedback handler is enabled (`--gpu-timing` or `OXIL_M4_FEEDBACK=1`).
     pub m4_feedback_enabled: bool,
     /// Live macOS thermal state (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
     pub thermal_state: String,
@@ -208,6 +208,12 @@ pub fn m5_health_payload(
     } else {
         "metal3_active"
     };
+    let mut diag = snapshot(backend, fb, None);
+    if diag.weight_residency_bytes == 0 {
+        diag.weight_residency_bytes = model
+            .mapped_weight_bytes()
+            .saturating_add(model.owned_weight_bytes());
+    }
     let mut body = serde_json::json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
@@ -238,7 +244,7 @@ pub fn m5_health_payload(
         "prefill_tokens_done": pool.prefill_tokens_done,
         "prefill_tokens_total": pool.prefill_tokens_total,
         "memory_pressure": vm_pressure,
-        "diag": snapshot(backend, fb, None),
+        "diag": diag,
     });
     if let Some(obj) = body.as_object_mut() {
         obj.extend(gpu_queue_fields());

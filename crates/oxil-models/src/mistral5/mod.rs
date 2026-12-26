@@ -218,7 +218,12 @@ impl Mistral5Model {
         let config = Mistral5Config::load(model_dir)?;
         let tokenizer = TekkenTokenizer::load(model_dir)?;
         let shards = Mistral5ShardSet::open(model_dir)?;
-        let vision = Mistral5VisionTower::try_from_shards(&config, &shards, opts.vision_mode)?;
+        let vision = Mistral5VisionTower::try_from_shards(
+            &config,
+            &shards,
+            opts.vision_mode,
+            Some(model_dir),
+        )?;
         let init_desc = builder::build_engine_init_desc(&config, &shards, opts)?;
         let mtp_enabled = init_desc.mtp.enabled;
         let model_fingerprint = compute_m5_model_fingerprint(

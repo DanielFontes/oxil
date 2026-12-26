@@ -39,7 +39,7 @@ use crate::anthropic::{
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::{CompatJson, cors_middleware};
 use crate::constraints::{resolve_anthropic_constraint, resolve_openai_constraint};
-use crate::openai::{convert_messages, enrich_messages_async};
+use crate::openai::{convert_messages, enrich_messages_async, reject_unsupported_visual_media};
 use crate::routes::{ApiError, ModelSummary, ModelsListResponse, ServerDefaults};
 use crate::schema::{
     AnthropicMessagesRequest, AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse,
@@ -85,6 +85,10 @@ pub fn build_universal_router(state: Arc<UniversalAppState>) -> Router {
         .route("/v1/models", get(univ_list_models))
         .route("/v1/models/{*id}", get(univ_get_model))
         .route("/v1/chat/completions", post(univ_chat_completions))
+        .route(
+            "/v1/responses",
+            post(crate::responses::univ_responses_handler),
+        )
         .route("/v1/messages", post(univ_anthropic_messages))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -335,7 +339,7 @@ fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn univ_chat_completions(
+pub(crate) async fn univ_chat_completions(
     State(state): State<Arc<UniversalAppState>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
@@ -345,6 +349,7 @@ async fn univ_chat_completions(
         )));
     }
     let messages = convert_messages(&req.messages)?;
+    reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
         messages,
         AudioEnrichOptions::text_only(state.allow_local_media),
@@ -646,6 +651,7 @@ async fn univ_anthropic_messages(
         &req.messages,
         &tool_split.deferred_schemas,
     )?;
+    reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
         messages,
         AudioEnrichOptions::text_only(state.allow_local_media),

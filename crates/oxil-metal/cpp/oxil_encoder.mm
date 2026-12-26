@@ -33,8 +33,13 @@ inline int m4_wait_secs() {
 }
 
 bool m4_feedback_enabled() {
+  const int ov = OxilPerfCounters::instance().m4_feedback_override();
+  if (ov != 0) return ov > 0;
+  // Opt-in by default (Issue #73): per-commit MTL4CommitOptions feedback handlers regress
+  // M5 Pro macOS 26.6 decode by 29-70% and cold TTFT by 4x. Enable via `--gpu-timing` or
+  // `OXIL_M4_FEEDBACK=1` when profiling per-CB GPU timing.
   const char* fb = std::getenv("OXIL_M4_FEEDBACK");
-  return !(fb && fb[0] == '0' && fb[1] == '\0');
+  return fb && fb[0] == '1' && fb[1] == '\0';
 }
 }  // namespace
 

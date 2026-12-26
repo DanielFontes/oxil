@@ -154,7 +154,36 @@ inline bool should_use_dedicated_slab_buffer(std::size_t aligned_bytes) noexcept
   return aligned_bytes >= kUnivDedicatedSlabThresholdBytes;
 }
 
-// Deterministic Universal engine Metal 4 admission check including actual transient arena footprint.
+// Default lossless BF16 KV eligibility for small all-full-attention dense models (e.g. Qwen3-4B/8B).
+// Keeps lossless BF16 KV on 16 GB Macs (`4 GiB` free headroom above weights) so 4B/8B models do not
+// drop to quantized `q4_asym` KV and lose eval accuracy while using < 1 GiB KV total.
+inline bool compute_small_dense_bf16_ok(
+    bool has_sliding,
+    std::uint64_t total_shard_bytes,
+    std::uint64_t ram_cap) noexcept {
+  return !has_sliding &&
+      (total_shard_bytes >= (256ULL << 20)) &&
+      (total_shard_bytes <= (8ULL << 30)) &&
+      (ram_cap >= total_shard_bytes + (4ULL << 30));
+}
+
+// Estimates transient GPU residency buffers attached alongside weights & primary arena on Universal
+// Metal 4 CBs (KV cache growth floor + DFlash2 tail arena, context ring, and tap buffers, Issue #74).
+inline std::uint64_t estimate_universal_runtime_residency_bytes(
+    bool dflash_enabled,
+    std::uint64_t dflash_ring_bytes,
+    std::uint64_t kv_floor_bytes) noexcept {
+  const std::uint64_t kv = std::max<std::uint64_t>(kv_floor_bytes, 256ULL << 20);
+  if (!dflash_enabled) {
+    return kv;
+  }
+  constexpr std::uint64_t kTailArenaBytes = 32ULL << 20;
+  constexpr std::uint64_t kDFlashTapsAndHeadBytes = 64ULL << 20;
+  return kv + kTailArenaBytes + dflash_ring_bytes + kDFlashTapsAndHeadBytes;
+}
+
+// Deterministic Universal engine Metal 4 admission check including actual transient arena, KV,
+// and optional DFlash2 residency footprint.
 struct Metal4AdmissionResult {
   bool use_metal4 = false;
   const char* fallback_reason = "none";
@@ -168,11 +197,12 @@ inline Metal4AdmissionResult decide_universal_metal4(
     bool residency_capped,
     std::uint64_t weight_bytes,
     std::uint64_t arena_bytes,
-    const OxilMemoryPolicyInput& in) noexcept {
+    const OxilMemoryPolicyInput& in,
+    std::uint64_t extra_transient_bytes = 0ULL) noexcept {
   Metal4AdmissionResult out{};
   const std::uint64_t eff_ws =
       effective_working_set_bytes(in.hw_working_set_bytes, in.cap_working_set_mb);
-  out.required_bytes = weight_bytes + arena_bytes;
+  out.required_bytes = weight_bytes + arena_bytes + extra_transient_bytes;
   out.budget_bytes = in.allow_over_ws ? compute_residency_ceiling(in) : eff_ws;
   if (!has_m4_queue) {
     out.use_metal4 = false;

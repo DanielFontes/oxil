@@ -123,4 +123,7 @@ M4WaitOutcome wait_m4_event_tracked(
 // Lock-free snapshot for `/health`; `stall_secs` is derived from the steady clock at read time.
 GpuQueueStatsRaw oxil_metal_gpu_queue_stats();
 
+// Explicit runtime override for per-commit Metal 4 GPU timing feedback (`--gpu-timing` flag).
+void oxil_metal_set_m4_feedback(bool enabled);
+
 }  // namespace oxil::metal

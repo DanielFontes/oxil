@@ -438,6 +438,10 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
         .route("/v1/models", get(m5_models_handler))
         .route("/v1/models/{*id}", get(m5_get_model_handler))
         .route("/v1/chat/completions", post(m5_chat_handler))
+        .route(
+            "/v1/responses",
+            post(crate::responses::m5_responses_handler),
+        )
         .route("/v1/messages", post(m5_anthropic_messages_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -512,7 +516,7 @@ async fn m5_get_model_handler(
     )))
 }
 
-async fn m5_chat_handler(
+pub(crate) async fn m5_chat_handler(
     State(state): State<Arc<Mistral5AppState>>,
     CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {

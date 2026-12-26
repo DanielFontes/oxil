@@ -292,6 +292,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models_handler))
         .route("/v1/models/{*id}", get(get_model_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route(
+            "/v1/responses",
+            post(crate::responses::qwen4_responses_handler),
+        )
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

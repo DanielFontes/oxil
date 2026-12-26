@@ -17,6 +17,7 @@ mod discover;
 mod doctor;
 mod mlx;
 mod models;
+mod pi_config;
 mod plan;
 mod profiles;
 mod quantize;
@@ -267,7 +268,7 @@ enum Commands {
         /// Print the resolved command and environment without launching the agent.
         #[arg(long)]
         dry_run: bool,
-        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
+        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `pi`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
         tool: String,
         /// Additional arguments forwarded verbatim to the launched agent.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -293,10 +294,20 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `openclaw`, `hermes`).
-    #[command(about = "Remove oxil from a configured tool (opencode, vibe, openclaw, hermes)")]
+    /// Shorthand for `oxil launch pi [args...]` (`Pi` coding agent CLI, Issue #70).
+    #[command(about = "Shorthand for: oxil launch pi [args...] (Pi coding agent CLI)")]
+    Pi {
+        /// Print the resolved command without launching `Pi`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Extra arguments forwarded verbatim to `Pi`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
+    #[command(about = "Remove oxil from a configured tool (opencode, vibe, pi, openclaw, hermes)")]
     Disconnect {
-        /// Tool name (`opencode`, `vibe`, `openclaw`, `hermes`).
+        /// Tool name (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
         tool: String,
     },
     /// View or modify persistent `oxil` settings (`~/.config/oxil/config.json`).
@@ -448,6 +459,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         Commands::Launch { dry_run: true, .. }
         | Commands::Code { .. }
         | Commands::Vibe { .. }
+        | Commands::Pi { .. }
         | Commands::Stop
         | Commands::Logs
         | Commands::Stats { .. }
@@ -620,6 +632,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         } => agents::cmd_launch(cfg, &tool, &rest, dry_run),
         Commands::Code { dry_run, rest } => agents::cmd_launch(cfg, "opencode", &rest, dry_run),
         Commands::Vibe { dry_run, rest } => agents::cmd_launch(cfg, "vibe", &rest, dry_run),
+        Commands::Pi { dry_run, rest } => agents::cmd_launch(cfg, "pi", &rest, dry_run),
         Commands::Disconnect { tool } => agents::cmd_disconnect(&tool),
         Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
             ConfigAction::Show => {
