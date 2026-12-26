@@ -4,6 +4,18 @@ use crate::MetalError;
 use crate::ffi_sampling::GpuSampleRowDescFfi;
 use crate::ffi_univ::raw_univ;
 
+static SPLASH_CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Opt in before model creation. `None` runs calibration without disk caching.
+pub fn enable_splash_m1(cache: Option<&std::path::Path>) {
+    SPLASH_CACHE.get_or_init(|| {
+        cache
+            .and_then(std::path::Path::to_str)
+            .unwrap_or_default()
+            .to_owned()
+    });
+}
+
 pub use crate::ffi_univ::raw_univ::{
     UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
     UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,
@@ -80,7 +92,9 @@ impl DirectUnivEngine {
 
     /// Maps zero-copy safetensors shards, compiles Metal pipelines, and allocates KV caches.
     pub fn create(desc: &UnivInitDesc) -> Result<Self, MetalError> {
-        let handle = raw_univ::oxil_metal_univ_create(desc)?;
+        let cache = SPLASH_CACHE.get().map(String::as_str);
+        let handle =
+            raw_univ::oxil_metal_univ_create(desc, cache.is_some(), cache.unwrap_or_default())?;
         let kv_mode = raw_univ::oxil_metal_univ_kv_mode(handle).unwrap_or(desc.kv_mode);
         Ok(Self {
             handle,
@@ -134,6 +148,14 @@ impl DirectUnivEngine {
     /// Resets KV cache position and `DFlash2` ring buffer to empty on the active slot.
     pub fn reset(&self) -> Result<(), MetalError> {
         raw_univ::oxil_metal_univ_reset(self.handle).map_err(MetalError::from)
+    }
+
+    /// Runs an isolated Metal 3 / ANE prefill comparison on an empty Glimmer
+    /// engine. Returns whether the last-token logits passed KL and greedy checks
+    /// and, in the default checked trial, matched the GPU bit for bit.
+    /// No experimental KV state is retained.
+    pub fn compare_ane_prefill(&mut self, tokens: &[u32]) -> Result<bool, MetalError> {
+        raw_univ::oxil_metal_univ_compare_ane(self.handle, tokens).map_err(MetalError::from)
     }
 
     /// Rewinds KV cache to `keep_pos` tokens (for `HotSession` prefix reuse & `Esc` rewind).

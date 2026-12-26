@@ -410,7 +410,7 @@ void UnivEngineImpl::ensure_logits_buf(std::uint32_t rows) {
   res_cache.clear();
 }
 
-std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
+std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust::Str cache) {
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
@@ -640,6 +640,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     if (eng->dflash.enabled) eng->ensure_tap_buf(512u);
     compile_univ_psos(*eng);
     warmup_univ_engine(*eng);
+    if (splash) eng->calibrate_splash(desc, std::string(cache.data(), cache.size()));
 
     std::lock_guard<std::mutex> lk(univ_mu());
     const std::uint64_t id = g_univ_next++;

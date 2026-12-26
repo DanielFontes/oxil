@@ -48,9 +48,16 @@ An already running server cannot inherit changes from your shell.
 
 ## Switches
 
+The [experimental Splash M1 prefill](GLIMMER_ANE_TRIAL.md) is off by default.
+`oxil restart --splash-m1` requests calibration of the complete W8A8 FFN
+split. The fastest candidate meeting both RMS limits is eligible. Approximate
+prefill can change generated tokens. Restart without the flag for GPU-only execution.
+The vectorized GPU kernel is independent of this switch.
+
 | Variable | Scope |
 |---|---|
 | `OXIL_UNIV_GLIMMER_OPTS` | Master switch. `0` disables every optimization below, even when individually enabled. Diagnostic replay is independent. |
+| `OXIL_UNIV_PREFILL_VEC` | On Apple7, load eight prescaled FP16 activations per lane in the 64×64 QGEMM kernel. Requires a 6,656-wide Universal projection, group size 64, Q4/Q6/Q8, at least 128 rows, complete tiles and 16-byte input alignment. Set to `0` to use the original kernel. |
 | `OXIL_UNIV_DFLASH_ADAPTIVE` | Solo Glimmer requests. Start at the native ceiling, count accepted proposals excluding the anchor over eight full steps, shrink below 40%, grow at 75%. A valid `OXIL_UNIV_DFLASH_BLOCK` wins. |
 | `OXIL_UNIV_DFLASH_TREE` | Build and verify a GPU tree with 4–16 rows including the anchor. Requires the 16-candidate selector, head dimension 128, 16 query heads per KV head and windows at least as large as the block. Includes GPU compaction of accepted paths. |
 | `OXIL_UNIV_DFLASH_PREDRAFT` | Overlap the next GPU draft with CPU token decoding, routing and stream delivery in solo generation. |
@@ -82,6 +89,25 @@ glimmer_prefix_and_branch_parity -- --ignored --nocapture`. This compares
 finite FP32 logits for a branched path against a linear replay of equal width.
 When comparing different block widths, check greedy output separately:
 width changes can select different numerical kernels.
+
+## Apple7 prefill
+
+The vector kernel follows the tiled GEMM approach in Volkov and Demmel,
+*Benchmarking GPUs to Tune Dense Linear Algebra* (SC 2008). Each lane copies
+two aligned 16-byte vectors into the activation tile instead of four 8-byte
+vectors. The tile layout, dequantization, FP32 accumulation order and output
+conversion are unchanged. Partial tiles use the original kernel.
+
+On Apple7, stop the server, set `GLIMMER_MODEL` and `GLIMMER_DRAFT`, then run
+`cargo test -p oxil-models --lib glimmer_prefill_vector_parity -- --ignored --nocapture`.
+Two sequential processes compare BLAKE3 digests of the finite FP32 logit
+bytes and greedy token IDs after chunks of 128, 512, 1,024 and 137 tokens.
+On other families both processes use the fallback.
+
+On an M1 Max with SpeedD3 Balanced, a warm server ABBA comparison (3,911
+prompt tokens, 138 cached, 98 generated, greedy) measured 39.14 and 40.16 s
+to first token with the switch off, 37.29 and 36.92 s with it on. All four
+responses matched. These measurements exclude first-use pipeline compilation.
 
 ## Device selection
 

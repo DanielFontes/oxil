@@ -306,11 +306,26 @@ struct UnivSampleCfg {
   UnivSampleOut* out = nullptr;
 };
 
+struct AneTrial;
+double logit_kl(const std::vector<float>& p, const std::vector<float>& q);
+struct SplashFfn;
+struct SplashCheck;
+struct UnivInitDesc;
 struct UnivEngineImpl {
   ~UnivEngineImpl();
 
   std::mutex mu;
   bool reference_forward = false;
+  std::shared_ptr<SplashFfn> splash;
+  SplashCheck* splash_check = nullptr;
+  void measure_splash(unsigned layer, const BufRef& full);
+  void calibrate_splash(const UnivInitDesc&, const std::string& cache);
+  void observe_splash(double seconds);
+  bool splash_ffn(unsigned layer, const BufRef& norm, const BufRef& px, const BufRef& pu,
+                  const BufRef& gate, const BufRef& up, const BufRef& out);
+  AneTrial* ane_trial = nullptr; // Only set under mu during an isolated comparison.
+  void split_up(const UnivGpuLayer&, const BufRef& norm, const BufRef& px, const BufRef& pu,
+                const BufRef& gate, const BufRef& up);
   std::uint32_t hidden_size = 0, intermediate_size = 0, vocab_size = 0, num_layers = 0;
   std::uint32_t num_heads = 0, num_kv_heads = 0, head_dim = 128;
   float rms_norm_eps = 1e-5f, post_norm_eps = 1e-8f, attn_scale = 0.08838835f;

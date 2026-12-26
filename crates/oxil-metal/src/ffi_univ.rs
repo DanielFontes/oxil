@@ -230,9 +230,10 @@ pub(crate) mod raw_univ {
         include!("oxil_univ.hpp");
         include!("oxil_univ_runtime.hpp");
 
-        fn oxil_metal_univ_create(desc: &UnivInitDesc) -> Result<u64>;
+        fn oxil_metal_univ_create(desc: &UnivInitDesc, splash: bool, cache: &str) -> Result<u64>;
         fn oxil_metal_univ_destroy(handle: u64);
         fn oxil_metal_univ_reset(handle: u64) -> Result<()>;
+        fn oxil_metal_univ_compare_ane(handle: u64, tokens: &[u32]) -> Result<bool>;
         fn oxil_metal_univ_truncate(handle: u64, keep_pos: u32) -> Result<()>;
         fn oxil_metal_univ_kv_pos(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_kv_bytes(handle: u64) -> Result<u64>;
