@@ -5,8 +5,8 @@ use std::time::Instant;
 use crate::ModelError;
 use crate::mistral5::hot_pool::{M5HotSlot, Mistral5SessionManager, metal_err};
 use crate::mistral5::{
-    M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits,
-    verify_sampled_draft,
+    M5AdaptiveMtp, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64,
+    sample_from_logits, verify_sampled_draft,
 };
 
 pub(crate) enum DecodeSlotResult {
@@ -159,7 +159,7 @@ impl Mistral5SessionManager {
             });
         }
 
-        let depth = u32::try_from(self.model.config.mtp_depth.min(3)).unwrap_or(3);
+        let mut mtp_gov = M5AdaptiveMtp::new(self.model.config.mtp_depth);
         let mut verify_logits = if need_logits {
             vec![0.0f32; 4 * v]
         } else {
@@ -167,16 +167,72 @@ impl Mistral5SessionManager {
         };
         let mut verify_buf = Vec::with_capacity(4);
         let mut prefetched_drafts: Option<Vec<u32>> = None;
+        let mut prev_commit_ms = 0.0f64;
 
         while generated.len() < max_tokens {
             let remaining = max_tokens - generated.len();
-            let d = depth.min(u32::try_from(remaining.saturating_sub(1)).unwrap_or(depth));
-            let drafts = if let Some(pf) = prefetched_drafts.take() {
+            let d = mtp_gov.next_depth(remaining);
+            if d == 0 && prefetched_drafts.is_none() {
+                let t_vf = Instant::now();
+                let step = eng
+                    .forward(
+                        &[cur_tok],
+                        need_logits,
+                        false,
+                        false,
+                        true,
+                        if need_logits {
+                            &mut verify_logits[..v]
+                        } else {
+                            &mut []
+                        },
+                    )
+                    .map_err(metal_err)?;
+                slot.tokens.push(cur_tok);
+                let l1_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+                stats.verify_ms += l1_ms;
+                stats.verify_steps += 1;
+                mtp_gov.observe(0, 0, 0, l1_ms);
+                prev_commit_ms = 0.0;
+
+                let next_tok = think_guard.filter_and_observe(
+                    if need_logits {
+                        sample_from_logits(&verify_logits[..v], sample, &mut rng)
+                    } else {
+                        step.argmax_tokens.first().copied().unwrap_or(eos)
+                    },
+                    generated.len(),
+                );
+                generated.push(next_tok);
+                stats.completion_tokens = generated.len();
+                if next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens {
+                    break;
+                }
+                cur_tok = next_tok;
+                if should_yield() {
+                    stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(DecodeSlotResult::Yielded {
+                        next_input_token: cur_tok,
+                        rng,
+                        think_guard,
+                        generated_count: generated.len(),
+                        stats,
+                    });
+                }
+                continue;
+            }
+
+            let mut draft_ms_step = 0.0f64;
+            let drafts = if let Some(mut pf) = prefetched_drafts.take() {
+                if pf.len() > d as usize {
+                    pf.truncate(d as usize);
+                }
                 pf
             } else if d > 0 {
                 let t_dr = Instant::now();
                 let dr = eng.mtp_draft(cur_tok, d).map_err(metal_err)?.draft_tokens;
-                stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                draft_ms_step = t_dr.elapsed().as_secs_f64() * 1000.0;
+                stats.draft_ms += draft_ms_step;
                 dr
             } else {
                 Vec::new()
@@ -203,7 +259,8 @@ impl Mistral5SessionManager {
                     },
                 )
                 .map_err(metal_err)?;
-            stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+            let vf_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_ms += vf_ms;
             stats.verify_steps += 1;
 
             let mut accepted_in_verify = 1usize;
@@ -267,6 +324,14 @@ impl Mistral5SessionManager {
                 };
             }
 
+            let used_d = u32::try_from(drafts.len()).unwrap_or(0);
+            mtp_gov.observe(
+                used_d,
+                drafts.len(),
+                accepted_in_verify.saturating_sub(1),
+                draft_ms_step + vf_ms + prev_commit_ms,
+            );
+
             slot.tokens
                 .extend_from_slice(&verify_buf[..accepted_in_verify]);
             if stopped {
@@ -287,8 +352,7 @@ impl Mistral5SessionManager {
             let next_d = if stop_after_next || yield_now {
                 0
             } else {
-                let rem_after = max_tokens - generated.len();
-                depth.min(u32::try_from(rem_after.saturating_sub(1)).unwrap_or(depth))
+                mtp_gov.next_depth(max_tokens - generated.len())
             };
 
             let t_cm = Instant::now();
@@ -297,10 +361,12 @@ impl Mistral5SessionManager {
                     .commit_spec_and_mtp_draft(&verify_buf[..accepted_in_verify], next_tok, next_d)
                     .map_err(metal_err)?;
                 prefetched_drafts = Some(fused.draft_tokens);
-                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                prev_commit_ms = t_cm.elapsed().as_secs_f64() * 1000.0;
+                stats.commit_ms += prev_commit_ms;
             } else {
                 eng.commit_spec(&verify_buf[..accepted_in_verify])
                     .map_err(metal_err)?;
+                prev_commit_ms = 0.0;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             }
 

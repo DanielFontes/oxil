@@ -9,9 +9,35 @@
 
 use std::time::Instant;
 
-use oxil_models::{M5SlotCheckpoint, Mistral5BatchSlotGuard, Mistral5Model, ModelError};
+use oxil_models::{
+    M5AdaptiveMtp, M5SlotCheckpoint, Mistral5BatchSlotGuard, Mistral5Model, ModelError,
+};
 
 use crate::mistral5_batch::{ActiveBatchStream, M5StreamEvent, finish_active_stream};
+
+/// Per-stream MTP prefetch + adaptive depth governor state carried inside [`ActiveBatchStream`].
+#[derive(Debug)]
+pub(crate) struct M5BatchMtpState {
+    pub(crate) prefetched_drafts: Option<Vec<u32>>,
+    pub(crate) gov: M5AdaptiveMtp,
+    pub(crate) prev_commit_ms: f64,
+}
+
+impl M5BatchMtpState {
+    #[must_use]
+    pub(crate) fn new(max_depth: usize) -> Self {
+        Self {
+            prefetched_drafts: None,
+            gov: M5AdaptiveMtp::new(max_depth),
+            prev_commit_ms: 0.0,
+        }
+    }
+
+    pub(crate) fn clear_prefetch(&mut self) {
+        self.prefetched_drafts = None;
+        self.prev_commit_ms = 0.0;
+    }
+}
 
 /// Returns `true` when every active stream (`1 <= B <= 2`) has synced MTP state (`mtp_kv_pos + 1 == kv_pos`)
 /// and at least one stream can benefit from speculative verification (`max_rem >= 2`).
@@ -150,8 +176,59 @@ fn verify_row_tokens<S>(
     }
 }
 
+fn run_solo_l1_sync_mtp_step<F>(
+    model: &Mistral5Model,
+    active: &mut Vec<ActiveBatchStream>,
+    logits_buf: &mut Vec<f32>,
+    vocab: usize,
+    eos: u32,
+    on_finish: &mut F,
+) -> Result<(), ModelError>
+where
+    F: FnMut(Mistral5BatchSlotGuard, Vec<u32>, Vec<(usize, [u8; 32])>, Option<M5SlotCheckpoint>),
+{
+    let st = &mut active[0];
+    st.stats.mtp_used = true;
+    let is_sampled = st.job.sample.temperature > 0.0;
+    let t_vf = Instant::now();
+    let argmax = model.slot_forward_l1_sync_mtp(
+        st.slot.slot_id(),
+        st.next_input_token,
+        is_sampled,
+        logits_buf,
+    )?;
+    let l1_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+    st.stats.verify_steps += 1;
+    st.stats.verify_ms += l1_ms;
+    st.mtp.gov.observe(0, 0, 0, l1_ms);
+    st.mtp.prev_commit_ms = 0.0;
+
+    let raw_next = if is_sampled {
+        Mistral5Model::sample_batch_row(argmax, logits_buf.get(..vocab), st.job.sample, &mut st.rng)
+    } else {
+        argmax
+    };
+    let next_tok = st
+        .think_guard
+        .filter_and_observe(raw_next, st.generated_count);
+    st.generated_count += 1;
+    st.stats.completion_tokens = st.generated_count;
+    let send_ok = st.job.event_tx.send(M5StreamEvent::Token(next_tok)).is_ok();
+    let stopped = !send_ok
+        || st.job.cancel.is_cancelled()
+        || next_tok == eos
+        || st.generated_count >= st.job.max_tokens;
+    if stopped {
+        let finished = active.remove(0);
+        finish_active_stream(finished, on_finish);
+    } else {
+        st.next_input_token = next_tok;
+    }
+    Ok(())
+}
+
 /// Runs ONE lockstep shared-weight speculative MTP step for `B = 1..=4` active streams.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn run_batch_mtp_step<F>(
     model: &Mistral5Model,
     active: &mut Vec<ActiveBatchStream>,
@@ -164,18 +241,35 @@ where
     F: FnMut(Mistral5BatchSlotGuard, Vec<u32>, Vec<(usize, [u8; 32])>, Option<M5SlotCheckpoint>),
 {
     let b = active.len();
+    // Solo survivor fast non-speculative `L = 1` path when adaptive MTP selects `d = 0`.
+    if b == 1 && active[0].mtp.prefetched_drafts.is_none() {
+        let rem = active[0]
+            .job
+            .max_tokens
+            .saturating_sub(active[0].generated_count);
+        if active[0].mtp.gov.next_depth(rem) == 0 {
+            return run_solo_l1_sync_mtp_step(model, active, logits_buf, vocab, eos, on_finish);
+        }
+    }
+
     let target_d = batch_mtp_target_depth(b, model.config.mtp_depth);
     let mut row_drafts: Vec<Vec<u32>> = Vec::with_capacity(b);
+    let mut row_draft_ms: Vec<f64> = Vec::with_capacity(b);
     let mut max_d = 0usize;
 
     for st in active.iter_mut() {
         st.stats.mtp_used = true;
         let rem = st.job.max_tokens.saturating_sub(st.generated_count);
-        let want_d = target_d.min(rem.saturating_sub(1));
+        let want_d = if b == 1 {
+            usize::try_from(st.mtp.gov.next_depth(rem)).unwrap_or(0)
+        } else {
+            target_d.min(rem.saturating_sub(1))
+        };
+        let mut draft_ms = 0.0f64;
         let drafts = if want_d == 0 {
-            st.prefetched_drafts = None;
+            st.mtp.clear_prefetch();
             Vec::new()
-        } else if let Some(mut pf) = st.prefetched_drafts.take() {
+        } else if let Some(mut pf) = st.mtp.prefetched_drafts.take() {
             if pf.len() > want_d {
                 pf.truncate(want_d);
             }
@@ -187,12 +281,14 @@ where
                 st.next_input_token,
                 u32::try_from(want_d).unwrap_or(3),
             )?;
-            st.stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+            draft_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
+            st.stats.draft_ms += draft_ms;
             dr
         };
         st.stats.draft_proposed += drafts.len();
         max_d = max_d.max(drafts.len());
         row_drafts.push(drafts);
+        row_draft_ms.push(draft_ms);
     }
 
     let verify_len = max_d + 1;
@@ -236,6 +332,15 @@ where
         st.stats.verify_steps += 1;
         st.stats.verify_ms += vf_ms;
         st.stats.draft_accepted += out.accepted_drafts;
+        if b == 1 {
+            let used_d = u32::try_from(row_drafts[r].len()).unwrap_or(0);
+            st.mtp.gov.observe(
+                used_d,
+                row_drafts[r].len(),
+                out.accepted_drafts,
+                row_draft_ms[r] + vf_ms + st.mtp.prev_commit_ms,
+            );
+        }
 
         let mut send_ok = true;
         for &tok in &out.emitted {
@@ -268,7 +373,7 @@ where
         if out.stopped {
             model.slot_commit_spec(slot_id, accepted_slice)?;
             active[i].stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
-            active[i].prefetched_drafts = None;
+            active[i].mtp.clear_prefetch();
             let finished = active.remove(i);
             finish_active_stream(finished, on_finish);
         } else {
@@ -276,7 +381,11 @@ where
                 .job
                 .max_tokens
                 .saturating_sub(active[i].generated_count);
-            let next_d = next_target_d.min(rem_after.saturating_sub(1));
+            let next_d = if survivors <= 1 {
+                usize::try_from(active[i].mtp.gov.next_depth(rem_after)).unwrap_or(0)
+            } else {
+                next_target_d.min(rem_after.saturating_sub(1))
+            };
             if next_d > 0 {
                 let pf = model.slot_commit_spec_and_mtp_draft(
                     slot_id,
@@ -284,12 +393,15 @@ where
                     out.next_tok,
                     u32::try_from(next_d).unwrap_or(3),
                 )?;
-                active[i].prefetched_drafts = Some(pf);
+                let cm_ms = t_cm.elapsed().as_secs_f64() * 1000.0;
+                active[i].mtp.prefetched_drafts = Some(pf);
+                active[i].mtp.prev_commit_ms = cm_ms;
+                active[i].stats.commit_ms += cm_ms;
             } else {
                 model.slot_commit_spec(slot_id, accepted_slice)?;
-                active[i].prefetched_drafts = None;
+                active[i].mtp.clear_prefetch();
+                active[i].stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             }
-            active[i].stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             active[i].next_input_token = out.next_tok;
             i += 1;
         }
@@ -333,7 +445,7 @@ mod tests {
             stats: Mistral5DecodeStats::default(),
             prefill: M5PrefillReport::default(),
             prefill_checkpoint: None,
-            prefetched_drafts: None,
+            mtp: M5BatchMtpState::new(3),
             decode_start: Instant::now(),
         }
     }

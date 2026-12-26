@@ -44,6 +44,8 @@ struct M5AffinePsos {
 // Shortcut MoE expert pipelines for one non-FITQ `expert_format`.
 struct M5MoePsos {
   id<MTLComputePipelineState> w1, w2_par, w1_dedup, w2_dedup, w1_grp, w2_grp;
+  id<MTLComputePipelineState> w1_grp_nax = nil;
+  id<MTLComputePipelineState> w2_grp_nax = nil;
 };
 
 M5MoePsos m5_moe_psos(

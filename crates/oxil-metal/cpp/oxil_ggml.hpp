@@ -87,6 +87,8 @@ struct M5GgmlTypePsos {
   id<MTLComputePipelineState> moe_w2_dedup = nil;
   id<MTLComputePipelineState> moe_w1_grp = nil;
   id<MTLComputePipelineState> moe_w2_grp = nil;
+  id<MTLComputePipelineState> moe_w1_grp_nax = nil;
+  id<MTLComputePipelineState> moe_w2_grp_nax = nil;
 };
 
 struct M5GgmlPsos {

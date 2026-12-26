@@ -4,6 +4,7 @@
 //! Megatron safetensors loading, native MXFP4/FP8/Q3-Mixed execution, chunked MMA prefill,
 //! FP8 & TQ4 DSA KV caches (up to 1M tokens), and lossless `MTP depth=3` (`L=4`) decode.
 
+mod adaptive_mtp;
 pub mod batch;
 mod batch_mtp;
 mod builder;
@@ -43,6 +44,7 @@ use crate::ModelError;
 use crate::media::MediaInput;
 use crate::qwen4::{ResolvedVisionMode, VisionMode};
 
+pub use adaptive_mtp::M5AdaptiveMtp;
 pub use batch::{
     M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5PreparedBatchSlot, M5SlotCheckpoint,
     M5YieldableOutcome, Mistral5BatchSlotGuard, default_m5_max_batch_size,
@@ -557,7 +559,7 @@ impl Mistral5Model {
         }
 
         let eos = self.tokenizer.eos_id().0;
-        let depth = u32::try_from(self.config.mtp_depth.min(3)).unwrap_or(3);
+        let mut mtp_gov = M5AdaptiveMtp::new(self.config.mtp_depth);
         let mut cur_tok = if need_logits {
             sample_from_logits(&first_logits, sample, &mut rng)
         } else {
@@ -581,10 +583,52 @@ impl Mistral5Model {
         let mut verify_buf = Vec::with_capacity(4);
 
         let mut prefetched_drafts: Option<Vec<u32>> = None;
+        let mut prev_commit_ms = 0.0f64;
         while generated.len() < max_tokens {
             let remaining = max_tokens - generated.len();
-            let d = depth.min(u32::try_from(remaining.saturating_sub(1)).unwrap_or(depth));
-            let drafts = if let Some(pf) = prefetched_drafts.take() {
+            let d = mtp_gov.next_depth(remaining);
+            if d == 0 && prefetched_drafts.is_none() {
+                let t_vf = Instant::now();
+                let step = self
+                    .engine
+                    .forward(
+                        &[cur_tok],
+                        need_logits,
+                        false,
+                        false,
+                        true,
+                        if need_logits {
+                            &mut verify_logits[..v]
+                        } else {
+                            &mut []
+                        },
+                    )
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                let l1_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+                stats.verify_ms += l1_ms;
+                stats.verify_steps += 1;
+                mtp_gov.observe(0, 0, 0, l1_ms);
+                prev_commit_ms = 0.0;
+
+                let next_tok = if need_logits {
+                    sample_from_logits(&verify_logits[..v], sample, &mut rng)
+                } else {
+                    step.argmax_tokens.first().copied().unwrap_or(eos)
+                };
+                generated.push(next_tok);
+                stats.completion_tokens = generated.len();
+                if next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens {
+                    break;
+                }
+                cur_tok = next_tok;
+                continue;
+            }
+
+            let mut draft_ms_step = 0.0f64;
+            let drafts = if let Some(mut pf) = prefetched_drafts.take() {
+                if pf.len() > d as usize {
+                    pf.truncate(d as usize);
+                }
                 pf
             } else if d > 0 {
                 let t_dr = Instant::now();
@@ -593,7 +637,8 @@ impl Mistral5Model {
                     .mtp_draft(cur_tok, d)
                     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?
                     .draft_tokens;
-                stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                draft_ms_step = t_dr.elapsed().as_secs_f64() * 1000.0;
+                stats.draft_ms += draft_ms_step;
                 dr
             } else {
                 Vec::new()
@@ -621,7 +666,8 @@ impl Mistral5Model {
                     },
                 )
                 .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
-            stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+            let vf_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_ms += vf_ms;
             stats.verify_steps += 1;
 
             let mut accepted_in_verify = 1usize; // cur_tok itself is always committed
@@ -678,6 +724,14 @@ impl Mistral5Model {
                 };
             }
 
+            let used_d = u32::try_from(drafts.len()).unwrap_or(0);
+            mtp_gov.observe(
+                used_d,
+                drafts.len(),
+                accepted_in_verify.saturating_sub(1),
+                draft_ms_step + vf_ms + prev_commit_ms,
+            );
+
             if stopped {
                 let t_cm = Instant::now();
                 self.engine
@@ -695,8 +749,7 @@ impl Mistral5Model {
             let next_d = if stop_after_next {
                 0
             } else {
-                let rem_after = max_tokens - generated.len();
-                depth.min(u32::try_from(rem_after.saturating_sub(1)).unwrap_or(depth))
+                mtp_gov.next_depth(max_tokens - generated.len())
             };
 
             let t_cm = Instant::now();
@@ -706,11 +759,13 @@ impl Mistral5Model {
                     .commit_spec_and_mtp_draft(&verify_buf[..accepted_in_verify], next_tok, next_d)
                     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
                 prefetched_drafts = Some(fused.draft_tokens);
-                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                prev_commit_ms = t_cm.elapsed().as_secs_f64() * 1000.0;
+                stats.commit_ms += prev_commit_ms;
             } else {
                 self.engine
                     .commit_spec(&verify_buf[..accepted_in_verify])
                     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                prev_commit_ms = 0.0;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             }
 

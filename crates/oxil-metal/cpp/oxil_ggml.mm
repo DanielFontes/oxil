@@ -8,9 +8,12 @@
 #include "shaders/ggml/ggml_gemv.hpp"
 #include "shaders/ggml/ggml_tile.hpp"
 #include "shaders/ggml/mistral5_moe_ggml.hpp"
+#include "shaders/ggml/mistral5_moe_ggml_nax.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -77,6 +80,11 @@ GgmlTypePsoCache& ggml_type_cache() {
   return *c;
 }
 
+bool ggml_moe_nax_env_disabled() {
+  const char* v = std::getenv("OXIL_GGML_MOE_NAX");
+  return v != nullptr && v[0] == '0';
+}
+
 }  // namespace
 
 std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols) {
@@ -141,6 +149,23 @@ const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
   e.moe_w2_dedup = get("m5_moe_w2_ggml_dedup", moe_dec_src, "oxil_m5_moe_w2_ggml_dedup");
   e.moe_w1_grp = get("m5_moe_w1_ggml_grp_c", moe_grp_src, "oxil_m5_moe_w1_ggml_grp");
   e.moe_w2_grp = get("m5_moe_w2_ggml_grp_c", moe_grp_src, "oxil_m5_moe_w2_ggml_grp");
+  if (ctx.caps().has_metal4_nax && !ggml_moe_nax_env_disabled()) {
+    try {
+      const std::string moe_nax_src = build_mistral5_moe_ggml_grp_nax_source(gt);
+      const std::string nsfx = "_v1_t" + std::to_string(ggml_type);
+      e.moe_w1_grp_nax = ctx.get_pipeline(
+          "m5_moe_w1_ggml_grp_nax" + nsfx, moe_nax_src.c_str(), "oxil_m5_moe_w1_ggml_grp_nax", 40u);
+      e.moe_w2_grp_nax = ctx.get_pipeline(
+          "m5_moe_w2_ggml_grp_nax" + nsfx, moe_nax_src.c_str(), "oxil_m5_moe_w2_ggml_grp_nax", 40u);
+    } catch (const std::exception& ex) {
+      std::fprintf(
+          stderr,
+          "[oxil-metal] ggml NAX MoE fallback to MMA for type=%u: %s\n",
+          ggml_type, ex.what());
+      e.moe_w1_grp_nax = nil;
+      e.moe_w2_grp_nax = nil;
+    }
+  }
   cache.ready[ggml_type].store(true, std::memory_order_release);
   return e;
 }

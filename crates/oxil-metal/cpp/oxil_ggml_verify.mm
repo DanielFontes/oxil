@@ -5,10 +5,14 @@
 
 #include "oxil_ggml.hpp"
 #include "oxil_mistral5_runtime.hpp"
+#include "shaders/ggml/mistral5_moe_ggml_nax.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace oxil::metal {
@@ -28,6 +32,41 @@ struct M5MoeParamsV {
   float clamp_scale, inv_clamp;
   std::uint32_t num_experts, pad1;
 };
+
+void verify_ggml_moe_nax_compile_once(id<MTLDevice> dev) {
+  static std::once_flag once;
+  std::call_once(once, [dev]() {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.2, *)) {
+      constexpr int kTypes[] = {0, 1, 8, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
+      MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+      opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
+#if OXIL_HAS_METAL32_SDK
+      if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeFast;
+#endif
+      for (int gt : kTypes) {
+        const std::string src = build_mistral5_moe_ggml_grp_nax_source(gt);
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
+                                               options:opts
+                                                 error:&err];
+        if (!lib) {
+          std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown";
+          throw std::runtime_error(
+              "oxil-metal ggml NAX MSL 4.0 compile failed (type=" + std::to_string(gt) + "): " + msg);
+        }
+        if (![lib newFunctionWithName:@"oxil_m5_moe_w1_ggml_grp_nax"] ||
+            ![lib newFunctionWithName:@"oxil_m5_moe_w2_ggml_grp_nax"]) {
+          throw std::runtime_error(
+              "oxil-metal ggml NAX missing kernel entrypoint for type=" + std::to_string(gt));
+        }
+      }
+    }
+#else
+    (void)dev;
+#endif
+  });
+}
 
 }  // namespace
 
@@ -271,6 +310,64 @@ void oxil_metal_ggml_eval_moe(
     s.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
     s.commit_and_wait();
     std::memcpy(out_bf16.data(), bout.contents, std::size_t(t) * latent_dim * 2u);
+
+    if (t >= 16u) {
+      verify_ggml_moe_nax_compile_once(dev);
+      if (ctx.caps().has_metal4_nax && tp1.moe_w1_grp_nax != nil && tp2.moe_w2_grp_nax != nil &&
+          (latent_dim % 64u) == 0u && (inter_dim % 64u) == 0u) {
+        id<MTLBuffer> bout_nax = [dev newBufferWithLength:std::size_t(t) * latent_dim * 2u
+                                                  options:MTLResourceStorageModeShared];
+        M5MoeParamsV mp_nax = mp;
+        mp_nax.pad1 = 64u;
+        OxilCommandStream sn(/*prefer_metal4=*/true, /*attach_weights=*/false);
+        sn.begin();
+        sn.use_resources({bw1, bw2}, MTLResourceUsageRead);
+        sn.set_pipeline(psos.moe_bucket_slots);
+        sn.set_buffer(mk_vbuf(bids), 0u); sn.set_buffer(mk_vbuf(btd), 1u);
+        sn.set_buffer(mk_vbuf(bss), 2u); sn.set_buffer(mk_vbuf(bind), 3u);
+        sn.set_bytes(&mp_nax, sizeof(mp_nax), 4u);
+        sn.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+        sn.barrier();
+        sn.set_pipeline(tp1.moe_w1_grp_nax);
+        sn.set_buffer(mk_vbuf(bx), 0u); sn.set_buffer(mk_vbuf(btd), 1u);
+        sn.set_buffer(mk_vbuf(bss), 2u); sn.set_buffer(mk_vbuf(beptrs), 3u);
+        sn.set_buffer(mk_vbuf(bmid), 4u); sn.set_bytes(&mp_nax, sizeof(mp_nax), 5u);
+        sn.dispatch_indirect(mk_vbuf(bind), MTLSizeMake(128u, 1u, 1u));
+        sn.barrier();
+        sn.set_pipeline(tp2.moe_w2_grp_nax);
+        sn.set_buffer(mk_vbuf(bmid), 0u); sn.set_buffer(mk_vbuf(bwts), 1u);
+        sn.set_buffer(mk_vbuf(btd), 2u); sn.set_buffer(mk_vbuf(bss), 3u);
+        sn.set_buffer(mk_vbuf(beptrs), 4u); sn.set_buffer(mk_vbuf(bslot), 5u);
+        sn.set_bytes(&mp_nax, sizeof(mp_nax), 6u);
+        sn.dispatch_indirect(mk_vbuf(bind, 16u), MTLSizeMake(128u, 1u, 1u));
+        sn.barrier();
+        sn.set_pipeline(psos.moe_w2_reduce);
+        sn.set_buffer(mk_vbuf(bslot), 0u);
+        sn.set_buffer(mk_vbuf(bout_nax), 1u);
+        sn.set_bytes(&mp_nax, sizeof(mp_nax), 2u);
+        sn.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
+        sn.commit_and_wait();
+        const auto* ref = static_cast<const std::uint16_t*>(bout.contents);
+        const auto* got = static_cast<const std::uint16_t*>(bout_nax.contents);
+        double dot_v = 0.0, na = 0.0, nb_v = 0.0;
+        const std::size_t n_el = std::size_t(t) * latent_dim;
+        for (std::size_t i = 0u; i < n_el; ++i) {
+          std::uint32_t ua = std::uint32_t(ref[i]) << 16u;
+          std::uint32_t ub = std::uint32_t(got[i]) << 16u;
+          float fa = 0.0f, fb = 0.0f;
+          std::memcpy(&fa, &ua, 4u);
+          std::memcpy(&fb, &ub, 4u);
+          dot_v += double(fa) * double(fb);
+          na += double(fa) * double(fa);
+          nb_v += double(fb) * double(fb);
+        }
+        const double cos = dot_v / std::max(std::sqrt(na * nb_v), 1e-12);
+        if (!(cos > 0.999)) {
+          throw std::runtime_error(
+              "oxil-metal ggml NAX MoE parity mismatch: cosine=" + std::to_string(cos));
+        }
+      }
+    }
   }
 }
 

@@ -16,6 +16,7 @@ use oxil_models::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::mistral5_batch_mtp::M5BatchMtpState;
 use crate::mistral5_constrained::run_constrained_job;
 use crate::mistral5_routes::M5PreparedPrompt;
 
@@ -66,7 +67,7 @@ pub(crate) struct ActiveBatchStream<S = Mistral5BatchSlotGuard> {
     pub(crate) stats: Mistral5DecodeStats,
     pub(crate) prefill: M5PrefillReport,
     pub(crate) prefill_checkpoint: Option<M5SlotCheckpoint>,
-    pub(crate) prefetched_drafts: Option<Vec<u32>>,
+    pub(crate) mtp: M5BatchMtpState,
     pub(crate) decode_start: Instant,
 }
 
@@ -459,7 +460,7 @@ fn run_worker_loop(
                         prefill,
                         // Yielded solo stream's original HotSlot already holds its pre-decode checkpoint.
                         prefill_checkpoint: None,
-                        prefetched_drafts: None,
+                        mtp: M5BatchMtpState::new(model.config.mtp_depth),
                         decode_start: Instant::now(),
                     });
                 }
@@ -569,7 +570,7 @@ fn run_worker_loop(
                             stats,
                             prefill: prep.prefill,
                             prefill_checkpoint: prep.prefill_checkpoint,
-                            prefetched_drafts: None,
+                            mtp: M5BatchMtpState::new(model.config.mtp_depth),
                             decode_start: Instant::now(),
                         });
                     }
@@ -625,7 +626,7 @@ fn run_worker_loop(
             continue;
         }
         for st in &mut active {
-            st.prefetched_drafts = None;
+            st.mtp.clear_prefetch();
         }
 
         // Execute ONE lockstep Direct Metal 4 batched decode step across all `B` active streams!
@@ -699,7 +700,7 @@ mod tests {
             stats: Mistral5DecodeStats::default(),
             prefill: M5PrefillReport::default(),
             prefill_checkpoint: None,
-            prefetched_drafts: None,
+            mtp: M5BatchMtpState::new(3),
             decode_start: Instant::now(),
         };
         (st, event_rx)

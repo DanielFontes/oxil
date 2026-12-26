@@ -566,3 +566,158 @@ fn mistral5_mlx_affine_all_widths_trunk_and_mixed_experts() {
         },
     );
 }
+
+/// Regression safety net for adaptive MTP: proves dynamic `d in {3, 0, 2, 1}` transitions keep
+/// `slot_mtp_kv_pos + 1 == slot_kv_pos` invariant at every step AND match `generate_l1` bit-for-bit
+/// across both standalone decode and HotSession Turn 1 -> Turn 2 prefix reuse.
+#[test]
+fn adaptive_mtp_dynamic_transitions_and_hot_session_match_l1_exact() {
+    use std::sync::Arc;
+
+    use crate::mistral5::{M5HotPoolConfig, Mistral5SampleParams, Mistral5SessionManager};
+
+    let base = std::env::temp_dir().join(format!("oxil_m5_adapt_mtp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let nat_dir = base.join("native");
+    let mlx_dir = base.join("mlx");
+    build_paired_synthetic_checkpoints(&nat_dir, &mlx_dir, None);
+
+    let opts = Mistral5LoadOptions {
+        kv_mode: Mistral5KvMode::Fp8,
+        enable_mtp: true,
+        quantize_trunk_fp8: false,
+        vision_mode: crate::qwen4::VisionMode::Off,
+    };
+    let model = Arc::new(Mistral5Model::load(&nat_dir, opts).expect("load mistral5"));
+    assert!(model.mtp_enabled());
+
+    let prompt: Vec<u32> = vec![1, 3, 20, 45, 77, 120, 260, 275, 4, 5];
+    let greedy = Mistral5SampleParams::default();
+    let n_gen = 20usize;
+
+    // 1. Ground truth L=1 vs adaptive `generate_mtp`.
+    let (toks_l1, _) = model
+        .generate_l1(&prompt, n_gen, greedy, 8, |_| true)
+        .expect("generate_l1");
+    let (toks_mtp, _) = model
+        .generate_mtp(&prompt, n_gen, greedy, 8, |_| true)
+        .expect("generate_mtp");
+    assert_eq!(toks_mtp, toks_l1, "adaptive generate_mtp drifted from L=1");
+
+    // 2. Explicit adversarial schedule forcing `d = 3 -> 0 -> 0 -> 2 -> 0 -> 1 -> 3 -> 0` transitions.
+    let eng = model.engine();
+    model.reset_cache().expect("reset");
+    let (first_tok, _, _) = model.prefill(&prompt, 8, false, true).expect("prefill");
+    let mut manual = vec![first_tok];
+    let mut cur = first_tok;
+    let schedule = [3u32, 0, 0, 2, 0, 1, 3, 0, 2, 0];
+    let mut step_idx = 0usize;
+    while manual.len() < n_gen {
+        let kv = eng.slot_kv_pos(0).expect("kv_pos");
+        let mtp = eng.slot_mtp_kv_pos(0).expect("mtp_kv_pos");
+        assert_eq!(
+            mtp + 1,
+            kv,
+            "MTP KV desync before step {step_idx}: mtp={mtp}, kv={kv}"
+        );
+        let rem = n_gen - manual.len();
+        let d = schedule[step_idx % schedule.len()]
+            .min(u32::try_from(rem.saturating_sub(1)).unwrap_or(0));
+        step_idx += 1;
+        if d == 0 {
+            let out = eng
+                .forward(&[cur], false, false, false, true, &mut [])
+                .expect("L=1 sync_mtp forward");
+            cur = out.argmax_tokens[0];
+            manual.push(cur);
+        } else {
+            let dr = eng.mtp_draft(cur, d).expect("mtp_draft").draft_tokens;
+            let mut vbuf = Vec::with_capacity(1 + dr.len());
+            vbuf.push(cur);
+            vbuf.extend_from_slice(&dr);
+            let out = eng
+                .forward(&vbuf, false, false, true, false, &mut [])
+                .expect("spec forward");
+            let mut acc = 1usize;
+            let mut next = out.argmax_tokens[dr.len()];
+            for (i, &cand) in dr.iter().enumerate() {
+                let tgt = out.argmax_tokens[i];
+                if tgt == cand {
+                    acc += 1;
+                    manual.push(cand);
+                    if manual.len() >= n_gen {
+                        break;
+                    }
+                } else {
+                    next = tgt;
+                    break;
+                }
+            }
+            eng.commit_spec(&vbuf[..acc]).expect("commit_spec");
+            if manual.len() < n_gen {
+                manual.push(next);
+                cur = next;
+            }
+        }
+    }
+    let kv_end = eng.slot_kv_pos(0).expect("kv_end");
+    let mtp_end = eng.slot_mtp_kv_pos(0).expect("mtp_end");
+    assert_eq!(mtp_end + 1, kv_end, "MTP KV desync at end of schedule");
+    assert_eq!(
+        manual, toks_l1,
+        "dynamic d=3/0/2/1 transition schedule drifted from L=1"
+    );
+
+    // 3. HotSession Turn 1 -> Turn 2 prefix reuse under adaptive MTP matches non-MTP HotSession
+    // bit-for-bit on both turns (same prefill chunking, proving zero MTP/GDP state drift).
+    let cfg = M5HotPoolConfig {
+        ssd_cache_dir: None,
+        ..M5HotPoolConfig::default()
+    };
+    let sessions_mtp =
+        Mistral5SessionManager::new(Arc::clone(&model), cfg.clone()).expect("session mgr mtp");
+    let (t1_toks, _, _) = sessions_mtp
+        .generate_session(&prompt, n_gen, greedy, |_| true, || false)
+        .expect("turn 1 mtp");
+    assert_eq!(t1_toks, toks_l1, "HotSession Turn 1 drifted from L=1");
+
+    let mut prompt_t2 = prompt.clone();
+    prompt_t2.extend_from_slice(&t1_toks);
+    prompt_t2.extend_from_slice(&[9, 42, 88, 13]);
+    let (t2_toks, _, t2_rep) = sessions_mtp
+        .generate_session(&prompt_t2, 12, greedy, |_| true, || false)
+        .expect("turn 2 mtp");
+    assert!(
+        t2_rep.prefix_reused_tokens >= prompt.len(),
+        "expected HotSession Turn 2 prefix reuse, got {:?}",
+        t2_rep.cache_mode
+    );
+
+    let model_nomtp = Arc::new(
+        Mistral5Model::load(
+            &nat_dir,
+            Mistral5LoadOptions {
+                enable_mtp: false,
+                ..opts
+            },
+        )
+        .expect("load nomtp"),
+    );
+    let sessions_nomtp = Mistral5SessionManager::new(model_nomtp, cfg).expect("session mgr nomtp");
+    let (nomtp_turn1, _, _) = sessions_nomtp
+        .generate_session(&prompt, n_gen, greedy, |_| true, || false)
+        .expect("turn 1 nomtp");
+    assert_eq!(
+        t1_toks, nomtp_turn1,
+        "HotSession Turn 1 drifted from no-MTP"
+    );
+    let (nomtp_turn2, _, _) = sessions_nomtp
+        .generate_session(&prompt_t2, 12, greedy, |_| true, || false)
+        .expect("turn 2 nomtp");
+    assert_eq!(
+        t2_toks, nomtp_turn2,
+        "HotSession Turn 2 drifted from no-MTP"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

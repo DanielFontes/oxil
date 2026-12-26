@@ -56,7 +56,7 @@ pub use media_audio::{
 };
 pub use media_video::MediaExpansion;
 pub use mistral5::{
-    M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5CacheMode, M5EncodedImage,
+    M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5AdaptiveMtp, M5CacheMode, M5EncodedImage,
     M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, M5PoolStats, M5PrefillReport,
     M5PreparedBatchSlot, M5SlotCheckpoint, M5ThinkBudgetGuard, M5VisionEncodeStats,
     M5YieldableOutcome, Mistral5BatchSlotGuard, Mistral5Config, Mistral5DecodeStats,

@@ -32,17 +32,18 @@ M5MoePsos m5_moe_psos(
     const auto& tp1 = m5_ggml_type_psos(static_cast<std::uint32_t>(w1_code));
     const auto& tp2 = m5_ggml_type_psos(static_cast<std::uint32_t>(w2_code));
     return {tp1.moe_w1, tp2.moe_w2_par, tp1.moe_w1_dedup, tp2.moe_w2_dedup,
-            tp1.moe_w1_grp, tp2.moe_w2_grp};
+            tp1.moe_w1_grp, tp2.moe_w2_grp, tp1.moe_w1_grp_nax, tp2.moe_w2_grp_nax};
   }
   if (expert_format == kM5ExpertAffine) {
-    return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup, p.aff.w1_grp, p.aff.w2_grp};
+    return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup,
+            p.aff.w1_grp, p.aff.w2_grp, nil, nil};
   }
   if (expert_format == 1u) {
     return {p.moe_w1_q3, p.moe_w2_q3_par, p.moe_w1_q3_dedup, p.moe_w2_q3_dedup,
-            p.moe_w1_q3_grp, p.moe_w2_q3_grp};
+            p.moe_w1_q3_grp, p.moe_w2_q3_grp, p.moe_w1_q3_grp_nax, p.moe_w2_q3_grp_nax};
   }
   return {p.moe_w1_mxfp4, p.moe_w2_mxfp4_par, p.moe_w1_mxfp4_dedup, p.moe_w2_mxfp4_dedup,
-          p.moe_w1_mxfp4_grp, p.moe_w2_mxfp4_grp};
+          p.moe_w1_mxfp4_grp, p.moe_w2_mxfp4_grp, p.moe_w1_mxfp4_grp_nax, p.moe_w2_mxfp4_grp_nax};
 }
 
 void m5_init_affine_psos(Mistral5PsoTable& tbl) {

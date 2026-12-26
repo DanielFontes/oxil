@@ -174,6 +174,11 @@ fn real_gguf_nemochonk_parity_against_llama_cpp() -> Result<(), Box<dyn Error>> 
             "MTP lossless prefix match vs trunk: {prefix_match}/{}",
             generated.len()
         );
+        assert_eq!(
+            prefix_match,
+            generated.len(),
+            "adaptive MTP must remain 100% bit-identical to trunk greedy generation"
+        );
     }
     Ok(())
 }
