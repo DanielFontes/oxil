@@ -547,7 +547,7 @@ pub(crate) async fn m5_chat_handler(
     } else {
         state.defaults.resolve_effort(enable_thinking, req_effort)
     };
-    let max_tokens = req.effective_max_tokens().clamp(1, 32_768);
+    let max_tokens = req.effective_max_tokens().clamp(1, 65_536);
     let temp = req
         .temperature
         .or(state.defaults.temperature)

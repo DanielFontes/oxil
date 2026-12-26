@@ -189,12 +189,16 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
-    /// Resolves effective max completion tokens (`max_completion_tokens` -> `max_tokens` -> `16_384`).
+    /// Resolves effective max completion tokens (`max_completion_tokens` -> `max_tokens` -> `32_768`).
+    ///
+    /// Reasoning models (Mistral 5, Qwen4, Muse Glimmer) count internal thinking tokens against
+    /// `max_tokens`; a `16_384` default truncates `reasoning_effort = "max"` / `"high"` agent turns
+    /// mid-`write_file` when clients omit `max_tokens`.
     #[must_use]
     pub fn effective_max_tokens(&self) -> usize {
         self.max_completion_tokens
             .or(self.max_tokens)
-            .unwrap_or(16_384)
+            .unwrap_or(32_768)
     }
 
     /// Resolves `(enable_thinking, reasoning_effort)` using strict tier precedence:

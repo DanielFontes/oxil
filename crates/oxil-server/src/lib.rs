@@ -418,6 +418,9 @@ mod tests {
         }"#;
         let oa: ChatCompletionRequest = serde_json::from_str(oa_json)?;
         assert_eq!(oa.effective_max_tokens(), 1024);
+        let oa_default: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#)?;
+        assert_eq!(oa_default.effective_max_tokens(), 32_768);
         assert!(!oa.stream);
         assert_eq!(oa.tools.len(), 0);
         assert_eq!(oa.messages[1].reasoning_content.as_deref(), Some("primary"));
