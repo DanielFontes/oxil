@@ -71,6 +71,8 @@ id<MTLBuffer> share(IOSurfaceRef surface) {
   return b;
 }
 
+} // namespace
+
 double logit_kl(const std::vector<float>& p, const std::vector<float>& q) {
   const double a = *std::max_element(p.begin(), p.end()), b = *std::max_element(q.begin(), q.end());
   double sp = 0, sq = 0, delta = 0;
@@ -83,8 +85,6 @@ double logit_kl(const std::vector<float>& p, const std::vector<float>& q) {
   }
   return delta / sp + std::log(sq / sp);
 }
-} // namespace
-
 struct AneTrial {
   A ane;
   id<MTLBuffer> x, w, y, reference, counts;

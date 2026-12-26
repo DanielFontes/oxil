@@ -1,5 +1,65 @@
 # SpeedD3 GPU / Neural Engine prefill experiment
 
+## Opt-in W8A8 FFN prefill
+
+`oxil start --splash-m1`, `oxil restart --splash-m1`, `oxil serve --splash-m1`
+and `oxil-server --splash-m1` request the same experimental mode. The switch
+is process-local. Restart without it to skip all ANE setup. The default path
+never loads AppleNeuralEngine. `OXIL_UNIV_GLIMMER_OPTS=0` also disables the split.
+
+The target is Apple7 Metal 3 with Glimmer 30B, DFlash2, a 256 MiB scratch
+arena and affine Q4/Q6/Q8 FFN weights in groups of 64. Only 512-row prefill
+blocks qualify. The server uses private Apple APIs, which can change with
+macOS. An incompatible model, layout, compiler or ANE evaluation leaves
+the GPU responsible for the FFN. Check stderr for `Splash: selected ...`;
+zero channels means GPU-only for the rest of the process.
+
+Before accepting requests the engine warms up and measures the GPU, then
+measures two candidate channel counts on 512 synthetic tokens, with all
+52 layers and DFlash2 taps. It resets the slot between runs and on exit.
+This adds about 15–20 seconds of startup work on the test machine.
+Only a faster candidate with finite KL ≤ 1e-6 and matching argmax can win.
+This compares the final position of one block. It cannot certify arbitrary
+inputs. An earlier trial on a 512-token code prefix changed the greedy
+token with both splits, so there is no force-enable option.
+
+| M1 Max 64 GB, macOS 15.8.4, SpeedD3 Balanced | tok/s | KL | Greedy match |
+|---|---:|---:|---|
+| GPU | 112.80 | 0 | yes |
+| ANE 4,096 of 19,968 | 136.60 | 0.005033 | yes |
+| ANE 6,144 of 19,968 | 131.99 | 0.003071 | yes |
+
+These are individual calibration timings. **Both candidates were rejected.**
+The served workload on this system therefore gets no ANE speedup.
+With the environment variables below, run `cargo test --release -p oxil-models
+--lib glimmer_splash_fallback_parity -- --ignored --nocapture` with the server
+stopped. This SpeedD3 regression checks that both candidates ran, that the
+guard rejected them and that the resulting GPU FP32 logit digests, greedy
+IDs and KV positions match the default across 128/512/1024/137-token chunks.
+
+### Execution
+
+Metal applies the same signed 32-wide Walsh–Hadamard rotation to each pair of
+matrix operands and computes per-row symmetric INT8 scales. The ANE programs
+take dynamic INT8 inputs, dequantize in MIL and return FP16 products. This
+describes the interfaces; the compiler chooses the hardware instructions.
+One matrix computes the offloaded gate and up rows together. Metal restores
+their scales, applies the model's gated activation, rotates and requantizes
+the intermediate rows. The second ANE matrix computes their partial down
+projection. The GPU computes the complementary channels of all three
+projections. Metal joins the partial outputs before residual normalization.
+Two banks of weights and scales allow the next layer to be packed while the
+ANE consumes the current one. Metal events order command buffers; the host
+checks completion at cross-device boundaries. If evaluation fails or outputs
+are nonfinite, the original inputs are still available for GPU replay of
+that layer and the split is retired.
+
+References: [QuaRot](https://arxiv.org/abs/2404.00456),
+[HeteroLLM](https://arxiv.org/abs/2501.14794) and
+[Splash M1](https://github.com/timlikesai/splash-m1/blob/apple7-m1-1.5/runtime/ops/AneFfn.cpp).
+
+## Earlier FP16 up-projection experiment
+
 The comparison is isolated from server inference. It uses private macOS
 interfaces and was built for the M1 Max (Apple7), Metal 3, macOS 15.8.4.
 Compilation, port layout or execution failures abort the trial. A new macOS

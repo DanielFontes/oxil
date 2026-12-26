@@ -461,41 +461,46 @@ void UnivEngineImpl::run_target_forward(
           step_m, hidden_size, post_norm_eps, rms_norm_eps, zc, zc, step_emit_pre, m_pad);
       if (!last_only) std::swap(cur_h, tmp_h);
 
-      const bool mlp_a8 = step_a8 &&
-          oxil_a8_nax_prefill_enabled(step_m, ly.gate_proj.rows, ly.gate_proj.cols, ly.gate_proj.bits, ly.gate_proj.gs, ly.gate_proj.w.offset) &&
-          oxil_a8_nax_prefill_enabled(step_m, ly.up_proj.rows, ly.up_proj.cols, ly.up_proj.bits, ly.up_proj.gs, ly.up_proj.w.offset);
-      const std::uint32_t f_flags = (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
-      const bool fused_mlp = !reference_forward && !mlp_a8 && ly.gate_proj.bits > 0u &&
-          ly.gate_proj.bits == ly.up_proj.bits && ly.gate_proj.gs == ly.up_proj.gs &&
-          ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
-          (encode_qgemm_swiglu_auto(
-              *stream, *arena, x_norm, ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
-              ly.up_proj.w, ly.up_proj.s, ly.up_proj.b, mlp_gate, step_m, intermediate_size, hidden_size,
-              ly.gate_proj.bits, ly.gate_proj.gs, f_flags, step_px, step_pu) ||
-           (!use_gelu_tanh && !use_a9_t16 && encode_univ_swiglu(
-               *this, x_norm, step_m, step_px, step_pu, ly.gate_proj, ly.up_proj, mlp_gate)));
-      if (fused_mlp) {
-        stream->barrier();
-        if (step_emit_pre == 2u) { encode_table16_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
-        else if (step_emit_pre == 1u) { encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
-      } else {
-        if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
-        if (ane_trial && step_m == 512 && step_emit_pre == 1u) {
-          split_up(ly, x_norm, *step_px, *step_pu, mlp_gate, mlp_up);
+      // Keep short blocks, verification and rejected ANE work on the original path.
+      if (!splash || ane_trial || reference_forward || tree_active ||
+          step_m != 512 || step_emit_pre != 1u ||
+          !splash_ffn(li, x_norm, *step_px, *step_pu, mlp_gate, mlp_up, proj_out)) {
+        const bool mlp_a8 = step_a8 &&
+            oxil_a8_nax_prefill_enabled(step_m, ly.gate_proj.rows, ly.gate_proj.cols, ly.gate_proj.bits, ly.gate_proj.gs, ly.gate_proj.w.offset) &&
+            oxil_a8_nax_prefill_enabled(step_m, ly.up_proj.rows, ly.up_proj.cols, ly.up_proj.bits, ly.up_proj.gs, ly.up_proj.w.offset);
+        const std::uint32_t f_flags = (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
+        const bool fused_mlp = !reference_forward && !mlp_a8 && ly.gate_proj.bits > 0u &&
+            ly.gate_proj.bits == ly.up_proj.bits && ly.gate_proj.gs == ly.up_proj.gs &&
+            ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
+            (encode_qgemm_swiglu_auto(
+                *stream, *arena, x_norm, ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
+                ly.up_proj.w, ly.up_proj.s, ly.up_proj.b, mlp_gate, step_m, intermediate_size, hidden_size,
+                ly.gate_proj.bits, ly.gate_proj.gs, f_flags, step_px, step_pu) ||
+             (!use_gelu_tanh && !use_a9_t16 && encode_univ_swiglu(
+                 *this, x_norm, step_m, step_px, step_pu, ly.gate_proj, ly.up_proj, mlp_gate)));
+        if (fused_mlp) {
+          stream->barrier();
+          if (step_emit_pre == 2u) { encode_table16_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
+          else if (step_emit_pre == 1u) { encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
         } else {
-          run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
-          run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+          if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
+          if (ane_trial && step_m == 512 && step_emit_pre == 1u) {
+            split_up(ly, x_norm, *step_px, *step_pu, mlp_gate, mlp_up);
+          } else {
+            run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
+            run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+          }
+          stream->barrier();
+          encode_gated_elem(*stream, psos.gated_elem, mlp_gate, mlp_up, mlp_gate, x_mma, x_unscale,
+                            step_m, intermediate_size, use_gelu_tanh ? 2u : 1u, step_emit_pre, step_dispatch_m);
         }
-        stream->barrier();
-        encode_gated_elem(*stream, psos.gated_elem, mlp_gate, mlp_up, mlp_gate, x_mma, x_unscale,
-                          step_m, intermediate_size, use_gelu_tanh ? 2u : 1u, step_emit_pre, step_dispatch_m);
-      }
-      if (step_a8 && oxil_a8_nax_prefill_enabled(step_m, ly.down_proj.rows, ly.down_proj.cols, ly.down_proj.bits, ly.down_proj.gs, ly.down_proj.w.offset)) {
-        encode_quantize_x_i8_blk64(*stream, mlp_gate, a8_x, a8_sc, a8_sum, step_m, intermediate_size, false);
-        stream->barrier();
-        run_lin_a8(mlp_gate, ly.down_proj, proj_out, step_m, step_px, step_pu, true);
-      } else {
-        encode_univ_linear(*stream, *arena, mlp_gate, ly.down_proj, proj_out, step_m, step_px, step_pu);
+        if (step_a8 && oxil_a8_nax_prefill_enabled(step_m, ly.down_proj.rows, ly.down_proj.cols, ly.down_proj.bits, ly.down_proj.gs, ly.down_proj.w.offset)) {
+          encode_quantize_x_i8_blk64(*stream, mlp_gate, a8_x, a8_sc, a8_sum, step_m, intermediate_size, false);
+          stream->barrier();
+          run_lin_a8(mlp_gate, ly.down_proj, proj_out, step_m, step_px, step_pu, true);
+        } else {
+          encode_univ_linear(*stream, *arena, mlp_gate, ly.down_proj, proj_out, step_m, step_px, step_pu);
+        }
       }
       stream->barrier();
       {

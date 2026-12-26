@@ -4,6 +4,11 @@ use crate::MetalError;
 use crate::ffi_sampling::GpuSampleRowDescFfi;
 use crate::ffi_univ::raw_univ;
 
+/// Opt in before the first prefill. Each compatible engine calibrates once.
+pub fn enable_splash_m1() {
+    raw_univ::oxil_metal_splash_enable();
+}
+
 pub use crate::ffi_univ::raw_univ::{
     UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
     UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,

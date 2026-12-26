@@ -307,11 +307,17 @@ struct UnivSampleCfg {
 };
 
 struct AneTrial;
+double logit_kl(const std::vector<float>& p, const std::vector<float>& q);
+struct SplashFfn;
 struct UnivEngineImpl {
   ~UnivEngineImpl();
 
   std::mutex mu;
   bool reference_forward = false;
+  std::shared_ptr<SplashFfn> splash;
+  void calibrate_splash();
+  bool splash_ffn(unsigned layer, const BufRef& norm, const BufRef& px, const BufRef& pu,
+                  const BufRef& gate, const BufRef& up, const BufRef& out);
   AneTrial* ane_trial = nullptr; // Only set under mu during an isolated comparison.
   void split_up(const UnivGpuLayer&, const BufRef& norm, const BufRef& px, const BufRef& pu,
                 const BufRef& gate, const BufRef& up);

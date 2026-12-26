@@ -48,6 +48,11 @@ An already running server cannot inherit changes from your shell.
 
 ## Switches
 
+The [experimental Splash M1 prefill](GLIMMER_ANE_TRIAL.md) is off by default.
+`oxil restart --splash-m1` requests calibration of the complete W8A8 FFN
+split. The current SpeedD3 checkpoint falls back to the GPU after calibration.
+The vectorized GPU kernel is independent of this switch.
+
 | Variable | Scope |
 |---|---|
 | `OXIL_UNIV_GLIMMER_OPTS` | Master switch. `0` disables every optimization below, even when individually enabled. Diagnostic replay is independent. |

@@ -640,6 +640,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     if (eng->dflash.enabled) eng->ensure_tap_buf(512u);
     compile_univ_psos(*eng);
     warmup_univ_engine(*eng);
+    eng->calibrate_splash();
 
     std::lock_guard<std::mutex> lk(univ_mu());
     const std::uint64_t id = g_univ_next++;

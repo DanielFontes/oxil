@@ -502,19 +502,37 @@ mod tests {
     #[test]
     #[ignore = "requires local Glimmer weights and exclusive GPU memory"]
     fn glimmer_prefill_vector_parity() -> Result<(), Box<dyn std::error::Error>> {
+        check_prefill("glimmer_prefill_vector_parity", false)
+    }
+
+    #[test]
+    #[ignore = "requires M1, SpeedD3, Q4 DFlash2 and exclusive GPU memory"]
+    fn glimmer_splash_fallback_parity() -> Result<(), Box<dyn std::error::Error>> {
+        check_prefill("glimmer_splash_fallback_parity", true)
+    }
+
+    fn check_prefill(filter: &str, splash: bool) -> Result<(), Box<dyn std::error::Error>> {
         // The Metal dispatch switches are latched at process startup. Run each
         // variant in isolation so only one copy of the model is ever resident.
         if std::env::var_os("GLIMMER_PREFILL_CHILD").is_none() {
             let mut reference = None;
             for enabled in ["0", "1"] {
                 let result = std::process::Command::new(std::env::current_exe()?)
-                    .args(["glimmer_prefill_vector_parity", "--ignored", "--nocapture"])
-                    .env("GLIMMER_PREFILL_CHILD", "1")
+                    .args([filter, "--ignored", "--nocapture"])
+                    .env("GLIMMER_PREFILL_CHILD", enabled)
                     .env("OXIL_UNIV_GLIMMER_OPTS", "1")
-                    .env("OXIL_UNIV_PREFILL_VEC", enabled)
-                    .stderr(std::process::Stdio::inherit())
+                    .env("OXIL_UNIV_PREFILL_VEC", if splash { "1" } else { enabled })
                     .output()?;
+                let log = String::from_utf8_lossy(&result.stderr);
+                eprint!("{log}");
                 assert!(result.status.success());
+                if splash && enabled == "1" {
+                    assert!(log.contains("Splash: 4096/19968 GPU"));
+                    assert!(log.contains("Splash: 6144/19968 GPU"));
+                    assert!(log.contains("selected 0/19968 ANE channels"));
+                } else {
+                    assert!(!log.contains("Splash:"));
+                }
                 let text = String::from_utf8(result.stdout)?;
                 let digest = text
                     .lines()
@@ -524,17 +542,24 @@ mod tests {
             }
             return Ok(());
         }
+        if splash && std::env::var("GLIMMER_PREFILL_CHILD")? == "1" {
+            oxil_metal::univ::enable_splash_m1();
+        }
         let dir = std::path::PathBuf::from(std::env::var("GLIMMER_MODEL")?);
         let draft = std::path::PathBuf::from(std::env::var("GLIMMER_DRAFT")?);
         let cfg = UniversalConfig::from_dir(&dir)?;
         let desc = build_univ_init_desc(&dir, &cfg, Some(&draft), 2)?;
         let engine = oxil_metal::univ::DirectUnivEngine::create(&desc)?;
+        assert_eq!(engine.kv_pos()?, 0);
         let ids: Vec<_> = (0..1024).map(|i| 100 + i * 31 % 997).collect();
         let mut logits = vec![0.0; cfg.vocab_size];
         let mut hash = blake3::Hasher::new();
+        let mut position = 0;
         for n in [128, 512, 1024, 137] {
             let start = std::time::Instant::now();
             let token = engine.prefill_chunk(&ids[..n], true, Some(&mut logits))?;
+            position += u32::try_from(n)?;
+            assert_eq!(engine.kv_pos()?, position);
             eprintln!(
                 "vec={} n={n}: {:?}",
                 std::env::var("OXIL_UNIV_PREFILL_VEC")?,

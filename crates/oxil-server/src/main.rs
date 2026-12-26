@@ -112,6 +112,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_mtp: bool,
 
+    /// Try calibrated GPU + Neural Engine W8A8 prefill on M1 Glimmer 30B (experimental).
+    #[arg(long = "splash-m1")]
+    splash_m1: bool,
+
     /// Optional `DFlash2` companion draft checkpoint directory (auto-discovered in sibling/`~/models`/`~/.lmstudio/models` if omitted).
     #[arg(long)]
     dflash_dir: Option<PathBuf>,
@@ -218,6 +222,9 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
+    if cli.splash_m1 {
+        oxil_metal::univ::enable_splash_m1();
+    }
     if cli.gpu_timing {
         oxil_backend::oxil_metal::set_m4_feedback_enabled(true);
     }
@@ -585,6 +592,12 @@ mod tests {
 
     use super::*;
     use oxil_server::discovery::is_broad_or_system_dir;
+
+    #[test]
+    fn splash_is_opt_in() {
+        assert!(!Cli::parse_from(["oxil-server"]).splash_m1);
+        assert!(Cli::parse_from(["oxil-server", "--splash-m1"]).splash_m1);
+    }
 
     #[test]
     fn resolves_default_and_opt_out_ssd_cache_dir() {
