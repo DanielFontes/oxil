@@ -1,5 +1,6 @@
 //! Speculative `MTP depth=3` and `L=1` decode loop for [`Mistral5SessionManager`].
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::ModelError;
@@ -8,6 +9,21 @@ use crate::mistral5::{
     M5AdaptiveMtp, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64,
     sample_from_logits, verify_sampled_draft,
 };
+use crate::qwen4::prompt_lookup::SuffixLookup;
+
+/// Maximum trailing prompt tokens indexed into Mistral 5's online `SAM` prompt-copy drafter
+/// (`< 0.5 ms` build, `~2.5 MB` transient RAM, `0.0 ms` GPU draft cost on code edits / JSON).
+const M5_SAM_MAX_SEED_TOKENS: usize = 32_768;
+
+fn m5_sam_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXIL_M5_SAM").map_or(true, |v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+    })
+}
 
 pub(crate) enum DecodeSlotResult {
     Finished {
@@ -187,6 +203,18 @@ impl Mistral5SessionManager {
         }
 
         let mut mtp_gov = M5AdaptiveMtp::new(self.model.config.mtp_depth);
+        let mut sam = if m5_sam_enabled() {
+            let seed_start = slot.tokens.len().saturating_sub(M5_SAM_MAX_SEED_TOKENS);
+            let seed = &slot.tokens[seed_start..];
+            let mut s = SuffixLookup::with_capacity(seed.len() + max_tokens.min(4096) + 1);
+            for &tok in seed {
+                s.extend(tok);
+            }
+            s.extend(cur_tok);
+            Some(s)
+        } else {
+            None
+        };
         let mut verify_logits = if need_logits {
             vec![0.0f32; 4 * v]
         } else {
@@ -194,6 +222,7 @@ impl Mistral5SessionManager {
         };
         let mut verify_buf = Vec::with_capacity(4);
         let mut prefetched_drafts: Option<Vec<u32>> = None;
+        let mut prefetched_is_sam = false;
         let mut prev_commit_ms = 0.0f64;
 
         while generated.len() < max_tokens {
@@ -205,6 +234,16 @@ impl Mistral5SessionManager {
             } else {
                 mtp_gov.next_depth(remaining)
             };
+            if prefetched_drafts.is_none()
+                && !force_think_l1
+                && remaining > 1
+                && let Some(ref mut s) = sam
+                && let Some(sam_drafts) = s.try_propose_short(3.min(remaining - 1))
+            {
+                prefetched_drafts = Some(sam_drafts);
+                prefetched_is_sam = true;
+                prev_commit_ms = 0.0;
+            }
             if d == 0 && prefetched_drafts.is_none() {
                 let t_vf = Instant::now();
                 let step = eng
@@ -247,6 +286,9 @@ impl Mistral5SessionManager {
                 );
                 generated.push(next_tok);
                 stats.completion_tokens = generated.len();
+                if let Some(ref mut s) = sam {
+                    s.extend(next_tok);
+                }
                 if next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens {
                     break;
                 }
@@ -265,9 +307,15 @@ impl Mistral5SessionManager {
             }
 
             let mut draft_ms_step = 0.0f64;
+            let used_sam = prefetched_drafts.is_some() && prefetched_is_sam;
             let drafts = if let Some(mut pf) = prefetched_drafts.take() {
-                if pf.len() > d as usize {
-                    pf.truncate(d as usize);
+                let cap = if used_sam {
+                    3.min(remaining.saturating_sub(1))
+                } else {
+                    d as usize
+                };
+                if pf.len() > cap {
+                    pf.truncate(cap);
                 }
                 pf
             } else if d > 0 {
@@ -378,17 +426,29 @@ impl Mistral5SessionManager {
                 };
             }
 
-            let used_d = u32::try_from(drafts.len()).unwrap_or(0);
-            mtp_gov.observe(
-                used_d,
-                drafts.len(),
-                accepted_in_verify.saturating_sub(1),
-                draft_ms_step + vf_ms + prev_commit_ms,
-            );
+            let accepted_drafts = accepted_in_verify.saturating_sub(1);
+            if used_sam {
+                if let Some(ref mut s) = sam {
+                    s.observe_outcome_short(accepted_drafts, drafts.len(), need_logits);
+                }
+            } else {
+                let used_d = u32::try_from(drafts.len()).unwrap_or(0);
+                mtp_gov.observe(
+                    used_d,
+                    drafts.len(),
+                    accepted_drafts,
+                    draft_ms_step + vf_ms + prev_commit_ms,
+                );
+            }
 
             let committed_slice = &verify_buf[..accepted_in_verify];
             let just_committed_think_close = committed_slice.last() == Some(&think_close);
             slot.tokens.extend_from_slice(committed_slice);
+            if let Some(ref mut s) = sam {
+                for &tok in &committed_slice[1..] {
+                    s.extend(tok);
+                }
+            }
             if stopped {
                 let t_cm = Instant::now();
                 eng.commit_spec(committed_slice).map_err(metal_err)?;
@@ -407,28 +467,51 @@ impl Mistral5SessionManager {
             next_tok = think_guard.filter_and_observe(next_tok, generated.len());
             generated.push(next_tok);
             stats.completion_tokens = generated.len();
+            if let Some(ref mut s) = sam {
+                s.extend(next_tok);
+            }
             let stop_after_next =
                 next_tok == eos || !on_token(next_tok) || generated.len() >= max_tokens;
             let yield_now = !stop_after_next && should_yield();
             let hold_for_think_cp = allow_checkpoints
                 && !captured_think_close_cp
                 && (just_committed_think_close || next_tok == think_close);
-            let next_d = if stop_after_next || yield_now || hold_for_think_cp {
+            let sam_next = if stop_after_next || yield_now || hold_for_think_cp {
+                None
+            } else {
+                let rem_after = max_tokens - generated.len();
+                if rem_after > 1 {
+                    sam.as_mut()
+                        .and_then(|s| s.try_propose_short(3.min(rem_after - 1)))
+                } else {
+                    None
+                }
+            };
+            let next_d = if stop_after_next || yield_now || hold_for_think_cp || sam_next.is_some()
+            {
                 0
             } else {
                 mtp_gov.next_depth(max_tokens - generated.len())
             };
 
             let t_cm = Instant::now();
-            if next_d > 0 {
+            if let Some(sam_drafts) = sam_next {
+                eng.commit_spec(committed_slice).map_err(metal_err)?;
+                prefetched_drafts = Some(sam_drafts);
+                prefetched_is_sam = true;
+                prev_commit_ms = 0.0;
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            } else if next_d > 0 {
                 let fused = eng
                     .commit_spec_and_mtp_draft(committed_slice, next_tok, next_d)
                     .map_err(metal_err)?;
                 prefetched_drafts = Some(fused.draft_tokens);
+                prefetched_is_sam = false;
                 prev_commit_ms = t_cm.elapsed().as_secs_f64() * 1000.0;
                 stats.commit_ms += prev_commit_ms;
             } else {
                 eng.commit_spec(committed_slice).map_err(metal_err)?;
+                prefetched_is_sam = false;
                 prev_commit_ms = 0.0;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             }

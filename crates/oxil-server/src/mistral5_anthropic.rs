@@ -348,7 +348,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
                 .unwrap_or(oxil_models::ReasoningEffort::High),
         ),
     );
-    let max_tokens = req.max_tokens.clamp(1, 32_768);
+    let max_tokens = req.max_tokens.clamp(1, 65_536);
     let temp = req
         .temperature
         .or(state.defaults.temperature)

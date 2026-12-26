@@ -203,4 +203,107 @@ UnivSampleOut oxil_metal_univ_decode_step_sampled(
   return out;
 }
 
+UnivTreeKickOut oxil_metal_univ_decode_tree_step_sampled_and_kick_ahead(
+    std::uint64_t handle, rust::Slice<const std::uint32_t> token_ids,
+    rust::Slice<const std::int8_t> parents, rust::Slice<const UnivSampleRowDesc> rows,
+    rust::Slice<const std::uint32_t> penalty_words, std::uint32_t penalty_stride,
+    rust::Slice<const std::uint32_t> constraint_mask, std::uint32_t mask_words_per_row,
+    std::uint32_t remaining_budget, rust::Slice<const std::uint32_t> eos_ids,
+    std::uint32_t draft_block_size, bool sampled_chain) {
+  auto& eng = require_univ_engine(handle);
+  std::lock_guard<std::mutex> lk(eng.mu);
+  const std::uint32_t m = static_cast<std::uint32_t>(token_ids.size());
+  if (m == 0u || m > 16u || rows.size() != m || parents.size() != m) {
+    throw std::runtime_error("oxil-metal univ: decode_tree_step_sampled_and_kick_ahead invalid dimensions");
+  }
+  GpuSampleRowDesc host_rows[16] = {};
+  for (std::uint32_t r = 0u; r < m; ++r) {
+    const auto& s = rows[r];
+    auto& d = host_rows[r];
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask; d.mask_row_idx = s.mask_row_idx;
+    for (int e = 0; e < 4; ++e) d.exclude_eos[e] = s.exclude_eos[e];
+  }
+  bool grew = false;
+  id<MTLBuffer> pen_b = ensure_shared_u32_buf(eng.sample_pen_buf, penalty_words.data(), penalty_words.size(), grew);
+  id<MTLBuffer> msk_b = ensure_shared_u32_buf(eng.sample_mask_buf, constraint_mask.data(), constraint_mask.size(), grew);
+  if (grew) eng.res_cache.clear();
+
+  UnivTreeKickOut out{};
+  if (eng.dflash.enabled) {
+    UnivSampleCfg scfg{
+        host_rows, m,
+        pen_b ? OxilArena::wrap(pen_b, 0u, pen_b.length) : BufRef{}, pen_b ? penalty_stride : 0u,
+        msk_b ? OxilArena::wrap(msk_b, 0u, msk_b.length) : BufRef{}, msk_b ? mask_words_per_row : 0u,
+        nullptr};
+    UnivTreeKickCfg kcfg{};
+    kcfg.remaining_budget = remaining_budget;
+    kcfg.n_eos = static_cast<std::uint32_t>(std::min<std::size_t>(eos_ids.size(), 4u));
+    for (std::uint32_t i = 0u; i < kcfg.n_eos; ++i) kcfg.eos_ids[i] = eos_ids[i];
+    kcfg.draft_block_size = draft_block_size;
+    kcfg.sampled_chain = sampled_chain;
+    kcfg.out = &out;
+    eng.run_target_forward(
+        token_ids.data(), m, true, false, false, nullptr, nullptr, false,
+        parents.data(), &kcfg, &scfg);
+    return out;
+  }
+
+  UnivSampleOut sout{};
+  UnivSampleCfg scfg{
+      host_rows, m,
+      pen_b ? OxilArena::wrap(pen_b, 0u, pen_b.length) : BufRef{}, pen_b ? penalty_stride : 0u,
+      msk_b ? OxilArena::wrap(msk_b, 0u, msk_b.length) : BufRef{}, msk_b ? mask_words_per_row : 0u,
+      &sout};
+  const std::uint32_t pos_base = eng.active_slot().kv_pos;
+  eng.run_target_forward(
+      token_ids.data(), m, false, false, false, nullptr, nullptr, false,
+      parents.data(), nullptr, &scfg);
+  std::uint32_t cidx[16] = {}, keep = (remaining_budget > 0u) ? 1u : 0u, acc = 0u, next_a = 0u, hit_eos = 0u;
+  if (keep > 0u) {
+    cidx[0] = 0u;
+    const std::size_t n_eos = std::min<std::size_t>(eos_ids.size(), 4u);
+    if (sampled_chain) {
+      for (std::uint32_t u = 0u; u < m; ++u) {
+        const bool ea = (u + 1u < m) && (u < sout.accepted.size()) && (sout.accepted[u] != 0u);
+        next_a = ea ? token_ids[u + 1u] : (u < sout.tokens.size() ? sout.tokens[u] : 0u);
+        bool is_eos = false;
+        for (std::size_t e = 0u; e < n_eos; ++e) if (next_a == eos_ids[e]) is_eos = true;
+        if (is_eos) { hit_eos |= 1u; break; }
+        if (keep >= remaining_budget) { hit_eos |= 2u; break; }
+        if (ea && keep < 16u) { cidx[keep++] = u + 1u; ++acc; } else break;
+      }
+    } else {
+      std::uint32_t u = 0u;
+      for (std::uint32_t step = 0u; step < 16u; ++step) {
+        next_a = (u < sout.tokens.size()) ? sout.tokens[u] : 0u;
+        bool is_eos = false;
+        for (std::size_t e = 0u; e < n_eos; ++e) if (next_a == eos_ids[e]) is_eos = true;
+        if (is_eos) { hit_eos |= 1u; break; }
+        if (keep >= remaining_budget) { hit_eos |= 2u; break; }
+        std::uint32_t matched = 16u;
+        for (std::uint32_t c = u + 1u; c < m; ++c) {
+          if (parents[c] == static_cast<std::int8_t>(u) && token_ids[c] == next_a) { matched = c; break; }
+        }
+        if (matched < m && keep < 16u) { cidx[keep++] = matched; ++acc; u = matched; } else break;
+      }
+    }
+  } else { hit_eos = 2u; }
+  auto& sl = eng.active_slot();
+  if (keep > 0u) {
+    eng.stream->begin(); eng.attach_residency(false);
+    encode_kv_path_commit(*eng.stream, eng, sl, pos_base, cidx, keep);
+    eng.stream->commit_and_wait();
+  }
+  sl.kv_pos = pos_base + keep;
+  for (std::uint32_t i = 0u; i < keep; ++i) sl.vocab_win.observe(token_ids[cidx[i]]);
+  if (hit_eos == 0u && keep > 0u) sl.vocab_win.observe(next_a);
+  out.keep = keep; out.accepted = acc; out.next_anchor_id = next_a; out.hit_eos = hit_eos; out.kicked_ahead = false;
+  for (std::uint32_t i = 0u; i < keep; ++i) out.commit_idx.push_back(cidx[i]);
+  return out;
+}
+
 }  // namespace oxil::metal

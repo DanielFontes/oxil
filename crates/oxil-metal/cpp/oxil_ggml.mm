@@ -5,6 +5,7 @@
 #include "oxil_mistral5_runtime.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
+#include "shaders/ggml/ggml_gemm.hpp"
 #include "shaders/ggml/ggml_gemv.hpp"
 #include "shaders/ggml/ggml_tile.hpp"
 #include "shaders/ggml/mistral5_moe_ggml.hpp"
@@ -111,6 +112,14 @@ bool ggml_moe_nax_env_disabled() {
   return v != nullptr && v[0] == '0';
 }
 
+bool ggml_fused_gemm_env_disabled() {
+  static const bool disabled = []() {
+    const char* v = std::getenv("OXIL_GGML_FUSED_GEMM");
+    return v != nullptr && v[0] == '0';
+  }();
+  return disabled;
+}
+
 }  // namespace
 
 std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols) {
@@ -155,6 +164,7 @@ const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
   const int gt = static_cast<int>(ggml_type);
   const std::string sfx = "_v3_t" + std::to_string(ggml_type);
   const std::string gemv_src = build_ggml_gemv_source(gt);
+  const std::string gemm_src = build_ggml_gemm_source(gt);
   const std::string tile_src = build_ggml_tile_source(gt);
   const std::string moe_dec_src = build_mistral5_moe_ggml_decode_source(gt);
   const std::string moe_grp_src = build_mistral5_moe_ggml_grp_source(gt);
@@ -169,6 +179,7 @@ const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
   e.lm_head_argmax_t1 = get("ggml_lm_head_argmax_t1", gemv_src, "oxil_ggml_lm_head_argmax_t1");
   e.lm_head_argmax_t4 = get("ggml_lm_head_argmax_t4", gemv_src, "oxil_ggml_lm_head_argmax_t4");
   e.dequant_to_bf16 = get("ggml_dequant_to_bf16", tile_src, "oxil_ggml_dequant_to_bf16");
+  e.gemm_mma = get("ggml_gemm_mma_v1", gemm_src, "oxil_ggml_gemm_mma");
   e.moe_w1 = get("m5_moe_w1_ggml", moe_dec_src, "oxil_m5_moe_w1_ggml");
   e.moe_w2_par = get("m5_moe_w2_ggml_par", moe_dec_src, "oxil_m5_moe_w2_ggml_par");
   e.moe_w1_dedup = get("m5_moe_w1_ggml_dedup", moe_dec_src, "oxil_m5_moe_w1_ggml_dedup");
@@ -295,6 +306,32 @@ void m5_encode_ggml_linear(
     float clamp_scale) {
   const std::uint32_t ggml_type = lin.meta;
   const auto& tp = m5_ggml_type_psos(ggml_type);
+  const bool use_nax_tile =
+      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+      psos.bf16_gemm_nax != nil;
+  // Fused on-the-fly MMA (`BM=32, BN=64`) wins big (-22% to -27%) for `T in 8..=192` (1..6 M-tiles:
+  // eliminates 24 MiB BF16 DRAM round-trip, `scatter_cols`, and shared-tile barriers so Q/K/V/Gate
+  // run concurrently). For `T > 192` (e.g. T=512..1024 cold prefill), dequantizing `W` once into
+  // `ggml_tile_w_buf` amortizes ALU bit-unpacking across 16..32 M-tiles and stays faster.
+  const bool use_fused_mma =
+      !use_nax_tile && !ggml_fused_gemm_env_disabled() &&
+      (T >= 8u) && (T <= 192u) && ((lin.in_dim % 64u) == 0u) && (tp.gemm_mma != nil);
+  if (use_fused_mma) {
+    const GgmlLinearParamsHost gp{
+        T, lin.out_dim, lin.in_dim, ggml_type,
+        apply_relu2 ? 1u : 0u, out_f32 ? 1u : 0u,
+        clamp_scale, (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f};
+    s.set_pipeline(tp.gemm_mma);
+    s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
+    s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
+    s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
+    s.set_bytes(&gp, sizeof(gp), 3u);
+    s.dispatch(
+        MTLSizeMake((lin.out_dim + 63u) / 64u, (T + 31u) / 32u, 1u),
+        MTLSizeMake(128u, 1u, 1u));
+    return;
+  }
+
   const bool use_tile_gemm =
       (T >= 16u) && (lin.out_dim >= 64u) && ((lin.in_dim % 64u) == 0u) &&
       (lin.s_buf != nil) && (lin.b_buf != nil);

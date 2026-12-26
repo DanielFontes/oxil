@@ -282,7 +282,7 @@ struct UnivPsos {
   id<MTLComputePipelineState> df_ctx_scatter = nil, df_qk_prep = nil;
   id<MTLComputePipelineState> df_ring_attn = nil, df_ring_attn_mma = nil;
   id<MTLComputePipelineState> df_topk16_s1 = nil, df_topk16_s2 = nil, df_pair_scores = nil;
-  id<MTLComputePipelineState> accept_tree_greedy = nil, df_ahead_prep = nil;
+  id<MTLComputePipelineState> accept_tree_greedy = nil, accept_chain_sampled = nil, df_ahead_prep = nil;
   id<MTLComputePipelineState> df_gather_taps = nil, df_gather_taps_indirect = nil;
   id<MTLComputePipelineState> df_ctx_kv_scatter_indirect = nil, df_embed_indirect = nil;
   id<MTLComputePipelineState> df_qk_prep_indirect = nil, df_ring_attn_mma_indirect = nil;
@@ -293,6 +293,7 @@ struct UnivTreeKickCfg {
   std::uint32_t n_eos = 0u;
   std::uint32_t eos_ids[4] = {};
   std::uint32_t draft_block_size = 16u;
+  bool sampled_chain = false;
   UnivTreeKickOut* out = nullptr;
 };
 

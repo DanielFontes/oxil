@@ -250,6 +250,42 @@ impl DirectUnivEngine {
         .map_err(MetalError::from)
     }
 
+    /// Stage 1 + async Stage 2 kick for sampled (`temp > 0`) and/or penalized (`presence_penalty`)
+    /// decoding: zero-readback GPU exact sampling (`encode_gpu_sampling`) + GPU acceptance + async
+    /// KV compaction and 5L `DFlash2` lookahead on `stream_tail`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_tree_step_sampled_and_kick_ahead(
+        &self,
+        token_ids: &[u32],
+        parents: &[i8],
+        rows: &[GpuSampleRowDescFfi],
+        penalty_words: &[u32],
+        penalty_stride: u32,
+        constraint_mask: &[u32],
+        mask_words_per_row: u32,
+        remaining_budget: u32,
+        eos_ids: &[u32],
+        draft_block_size: u32,
+        sampled_chain: bool,
+    ) -> Result<UnivTreeKickOut, MetalError> {
+        let converted = convert_sample_rows(rows);
+        raw_univ::oxil_metal_univ_decode_tree_step_sampled_and_kick_ahead(
+            self.handle,
+            token_ids,
+            parents,
+            &converted,
+            penalty_words,
+            penalty_stride,
+            constraint_mask,
+            mask_words_per_row,
+            remaining_budget,
+            eos_ids,
+            draft_block_size,
+            sampled_chain,
+        )
+        .map_err(MetalError::from)
+    }
+
     /// Zero-readback GPU-sampled decode/verify step (optional tree `parents`, exact GPU Top-K/P/Min-P).
     #[allow(clippy::too_many_arguments)]
     pub fn decode_step_sampled(
