@@ -6,6 +6,7 @@ pub mod cohere_asr;
 pub mod diag;
 mod ffi;
 mod ffi_asr;
+mod ffi_gpu;
 mod ffi_m5;
 mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
@@ -22,7 +23,9 @@ pub mod qgemm;
 /// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
 pub mod univ;
 
-pub use diag::{PerfDiagSnapshot, perf_diag_snapshot, verify_offset8_parity};
+pub use diag::{
+    PerfDiagSnapshot, perf_diag_snapshot, set_m4_feedback_enabled, verify_offset8_parity,
+};
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
     Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,
@@ -174,6 +177,49 @@ pub fn probe_caps() -> MetalCaps {
 #[must_use]
 pub fn free_ram_headroom_bytes() -> u64 {
     ffi::raw::oxil_metal_free_ram_headroom_bytes()
+}
+
+/// Lock-free snapshot of Metal 4 GPU queue-wait / stall telemetry for `/health` and supervisors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuQueueStats {
+    /// Duration in whole seconds of the most recent Metal 4 completion wait.
+    pub last_wait_secs: u64,
+    /// Longest Metal 4 completion wait observed since process start, in whole seconds.
+    pub max_wait_secs: u64,
+    /// Waits that crossed the 30 s warning threshold (`[oxil-metal] warn: Metal 4 GPU wait ...`).
+    pub stalls_total: u64,
+    /// Stalls that eventually signalled within the configured wait cap.
+    pub stalls_survived: u64,
+    /// Waits that hit the `OXIL_M4_WAIT_TIMEOUT_SECS` cap (default 180 s) and threw.
+    pub wait_timeouts: u64,
+    /// Successful re-initialisations of a poisoned Metal 4 stream (fresh allocators + event).
+    pub recoveries: u64,
+    /// Metal 4 command buffers committed to the queue whose completion has not been observed yet.
+    pub inflight_commits: u64,
+    /// Configured wait cap in seconds (`0` until the first Metal 4 completion wait).
+    pub timeout_cap_secs: u64,
+    /// `true` while a Metal 4 wait is currently blocked past the 30 s warning threshold.
+    pub stall_active: bool,
+    /// Seconds the active stall has lasted (`0` when `stall_active` is `false`).
+    pub stall_secs: u64,
+}
+
+/// Reads the live Metal 4 GPU queue-wait / stall counters without taking any lock.
+#[must_use]
+pub fn gpu_queue_stats() -> GpuQueueStats {
+    let r = ffi_gpu::raw_gpu::oxil_metal_gpu_queue_stats();
+    GpuQueueStats {
+        last_wait_secs: r.last_wait_secs,
+        max_wait_secs: r.max_wait_secs,
+        stalls_total: r.stalls_total,
+        stalls_survived: r.stalls_survived,
+        wait_timeouts: r.wait_timeouts,
+        recoveries: r.recoveries,
+        inflight_commits: r.inflight_commits,
+        timeout_cap_secs: r.timeout_cap_secs,
+        stall_active: r.stall_active,
+        stall_secs: r.stall_secs,
+    }
 }
 
 /// Compiles core pipelines and flushes the persistent `MTLBinaryArchive`.
@@ -661,6 +707,16 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn gpu_queue_stats_snapshot_is_consistent() {
+        let stats = gpu_queue_stats();
+        assert!(stats.stalls_survived <= stats.stalls_total);
+        assert!(stats.wait_timeouts <= stats.stalls_total);
+        if !stats.stall_active {
+            assert_eq!(stats.stall_secs, 0);
+        }
     }
 
     #[test]

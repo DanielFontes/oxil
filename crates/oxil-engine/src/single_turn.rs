@@ -400,6 +400,8 @@ pub(crate) fn run_single_turn(
         let has_tools = !job.req.tools.is_empty();
         let mut spec_emitted = Vec::new();
         let mut empty_eos_triggered = false;
+        let mut think_loop_guard = crate::think_loop_guard::ThinkLoopGuard::new();
+        let mut think_loop_triggered = false;
         let outcome = match run_decode_loop_yieldable(
             &rt.backend,
             &rt.model,
@@ -423,6 +425,10 @@ pub(crate) fn run_single_turn(
                 if keep && track_seen {
                     spec_emitted.push(tok);
                 }
+                if keep && think_loop_guard.observe(tok, emitter.is_in_think()) {
+                    think_loop_triggered = true;
+                    return false;
+                }
                 keep
             },
             || job.req.cancel.is_cancelled(),
@@ -439,7 +445,7 @@ pub(crate) fn run_single_turn(
         }
         if outcome.yielded && max_tokens > emitter.completion_tokens {
             promoted_next_tok = Some(outcome.next_input_token);
-        } else if empty_eos_triggered
+        } else if (empty_eos_triggered || think_loop_triggered)
             && !job.req.cancel.is_cancelled()
             && emitter.finish_reason.is_none()
             && max_tokens > emitter.completion_tokens + 1
@@ -458,12 +464,23 @@ pub(crate) fn run_single_turn(
                 tracing::warn!(
                     req_id = job.req.id.0,
                     was_in_think,
+                    think_loop_triggered,
                     completion_tokens = emitter.completion_tokens,
-                    "recovered from premature empty EOS on tool-enabled turn"
+                    "recovered from premature empty EOS or <think> repetition loop"
                 );
                 if max_tokens > emitter.completion_tokens {
+                    let bridge_seq = if think_loop_triggered
+                        && committed_tokens.last() != Some(&outcome.next_input_token)
+                    {
+                        vec![outcome.next_input_token, bridge]
+                    } else {
+                        vec![bridge]
+                    };
                     let rec_logits =
-                        match rt.model.forward(&rt.backend, &[bridge], &mut prefill.cache) {
+                        match rt
+                            .model
+                            .forward(&rt.backend, &bridge_seq, &mut prefill.cache)
+                        {
                             Ok(l) => l,
                             Err(e) => {
                                 return Err((
@@ -475,7 +492,7 @@ pub(crate) fn run_single_turn(
                                 ));
                             }
                         };
-                    committed_tokens.push(bridge);
+                    committed_tokens.extend_from_slice(&bridge_seq);
                     let rec_tok =
                         match sampler.sample_logits_excluding_eos(&rec_logits, &rt.tokenizer) {
                             Ok(t) => t,

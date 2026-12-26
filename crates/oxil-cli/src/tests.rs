@@ -650,6 +650,8 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
         share,
         dry_run,
         yes,
+        with_diag,
+        no_diag,
         leaderboard_url,
         markdown,
         out_json,
@@ -657,7 +659,9 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
     else {
         return Err("expected Bench command".to_owned());
     };
-    assert!(!quick && long && markdown && !eval && !share && !dry_run && !yes);
+    assert!(
+        !quick && long && markdown && !eval && !share && !dry_run && !yes && !with_diag && !no_diag
+    );
     assert!(leaderboard_url.is_none());
     assert_eq!(context.as_deref(), Some("128k"));
     assert_eq!(out_json.as_deref(), Some(Path::new("/tmp/long.json")));
@@ -740,23 +744,12 @@ fn vibe_launch_plan_disables_oidc_login_modal_and_strips_cloud_key() {
 fn bench_warnings_surface_flight_recorder_bottlenecks() {
     let h = crate::client::HealthInfo {
         version: Some("0.2.10".to_owned()),
-        mlx_version: None,
         loaded_model: Some("Muse-Glimmer-1.5-30B-MLX-4bit".to_owned()),
         architecture: Some("muse_glimmer".to_owned()),
-        mtp_loaded: false,
         dflash_loaded: true,
-        vision_loaded: false,
-        vision_mode: None,
-        vision_resident: None,
         kv_mode: Some("q4_asym".to_owned()),
-        ple_offload: None,
         decode_backend: Some("direct-metal3".to_owned()),
         max_context_tokens: Some(131_072),
-        phys_footprint_bytes: 0,
-        gpu_active_bytes: 0,
-        disk_read_bytes: 0,
-        mapped_weight_bytes: 0,
-        kv_cache_bytes: 0,
         memory_pressure: Some("ok".to_owned()),
         diag: Some(crate::client::HealthDiag {
             working_set_bytes: 16u64 << 30,
@@ -772,6 +765,7 @@ fn bench_warnings_surface_flight_recorder_bottlenecks() {
             active_oxil_envs: vec!["OXIL_M4_FEEDBACK".to_owned()],
             ..crate::client::HealthDiag::default()
         }),
+        ..crate::client::HealthInfo::default()
     };
     let warns = crate::bench_helpers::collect_bench_warnings(&h, 24, true);
     assert!(warns.iter().any(|w| w.contains("Low Power Mode")));

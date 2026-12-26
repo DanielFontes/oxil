@@ -46,7 +46,7 @@ struct HfAddedToken {
 }
 
 /// Builds the inverse GPT-2 `ByteLevel` mapping (`char -> raw u8`) matching `tokenizers` / `tiktoken`.
-fn build_gpt2_unicode_to_byte() -> HashMap<char, u8> {
+pub(crate) fn build_gpt2_unicode_to_byte() -> HashMap<char, u8> {
     let mut direct: Vec<u8> = Vec::with_capacity(256);
     direct.extend(b'!'..=b'~');
     direct.extend(0xA1_u8..=0xAC_u8);
@@ -73,7 +73,10 @@ fn build_gpt2_unicode_to_byte() -> HashMap<char, u8> {
     map
 }
 
-fn decode_gpt2_byte_level(token: &str, u2b: &HashMap<char, u8>) -> Result<Vec<u8>, ModelError> {
+pub(crate) fn decode_gpt2_byte_level(
+    token: &str,
+    u2b: &HashMap<char, u8>,
+) -> Result<Vec<u8>, ModelError> {
     let mut out = Vec::with_capacity(token.len());
     for ch in token.chars() {
         let Some(&b) = u2b.get(&ch) else {

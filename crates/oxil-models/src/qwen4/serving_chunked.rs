@@ -24,6 +24,7 @@ use crate::qwen4::hypic_probe::{
     compress_qsa_layers, extract_ple_state, finalize_prefix_only_gdn, push_qsa_eval,
 };
 use crate::qwen4::mtp::to_i32;
+use crate::qwen4::serving::{allow_hypic_cache_chunk, hypic_ram_budget_for_ws};
 use crate::qwen4::{CaptureOptions, Qwen4MoeModel};
 
 /// Minimum chunk length worth computing GDN affine transition matrices for mid-context stitching.
@@ -122,11 +123,7 @@ impl ChunkedPrefillDriver {
         let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
         let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
         store.begin_request(planned_tokens);
-        let hypic_ram_budget = if tight_ws {
-            64 * 1024 * 1024
-        } else {
-            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
-        };
+        let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
         let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
         let mut plan = store.plan(model_id, &chunk_refs);
         if let Some(last) = plan.last_mut()
@@ -316,11 +313,7 @@ impl ChunkedPrefillDriver {
 
         let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
         let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
-        let hypic_ram_budget = if tight_ws {
-            64 * 1024 * 1024
-        } else {
-            store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
-        };
+        let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
         if store.has_ssd_tier() {
             let _ = store.evict_ram_to_budget(hypic_ram_budget);
         }
@@ -383,11 +376,7 @@ impl ChunkedPrefillDriver {
                 cache.materialize(backend)?;
                 let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
                 let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
-                let hypic_ram_budget = if tight_ws {
-                    64 * 1024 * 1024
-                } else {
-                    store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
-                };
+                let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 }
@@ -429,16 +418,15 @@ impl ChunkedPrefillDriver {
             } => {
                 let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
                 let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
-                let hypic_ram_budget = if tight_ws {
-                    64 * 1024 * 1024
-                } else {
-                    store.ram_budget(256 * 1024 * 1024, pure_ram_hypic_cap_bytes(ws_bytes))
-                };
+                let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
                 let chunk_tokens = &self.chunks[chunk_idx];
                 let is_last = chunk_idx + 1 == self.chunks.len();
-                let allow_ram_only = store.records_to_ssd()
-                    || !tight_ws
-                    || running_tokens.saturating_add(chunk_tokens.len() - sub_offset) <= 4_096;
+                let allow_ram_only = allow_hypic_cache_chunk(
+                    store.records_to_ssd(),
+                    store.has_ssd_tier(),
+                    tight_ws,
+                    running_tokens.saturating_add(chunk_tokens.len() - sub_offset),
+                );
                 let worth_hypic_ram =
                     store.records_to_ssd() || chunk_idx == 0 || chunk_tokens.len() >= 128;
                 let should_cache = allow_ram_only

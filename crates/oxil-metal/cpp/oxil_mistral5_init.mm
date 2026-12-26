@@ -29,8 +29,12 @@ namespace {
 
 constexpr std::size_t kWinBytes = 128ULL << 20;
 
-std::mutex g_m5_engines_mu;
-std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5EngineImpl>> g_m5_engines;
+// Immortal heap-allocated registry avoids C++ static destruction order races at `exit()`.
+std::mutex& m5_engines_mu() { static auto* m = new std::mutex(); return *m; }
+auto& m5_engines_map() {
+  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<Mistral5EngineImpl>>();
+  return *m;
+}
 std::uint64_t g_m5_next_handle = 1u;
 
 inline std::size_t align_page(std::size_t n) {
@@ -86,10 +90,8 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     final_norm = M5BufRef{};
     mtp_weight_bufs.clear();
     slots.clear();
-    active_small_slab = nil;
-    staged_experts_buf = nil;
-    staged_eptrs_buf = nil;
-    owned_weight_bufs.clear();
+    active_small_slab = nil; staged_experts_buf = nil; staged_eptrs_buf = nil;
+    ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear();
       sh.straddle_bufs.clear();
@@ -173,9 +175,10 @@ void Mistral5EngineImpl::ensure_scratch(std::uint32_t T, std::uint32_t total_kv)
 }
 
 Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_m5_engines_mu);
-  auto it = g_m5_engines.find(handle);
-  if (it == g_m5_engines.end()) {
+  std::lock_guard<std::mutex> lk(m5_engines_mu());
+  auto& map = m5_engines_map();
+  auto it = map.find(handle);
+  if (it == map.end()) {
     throw std::runtime_error("oxil-metal m5: invalid engine handle");
   }
   return it->second.get();
@@ -288,6 +291,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           eng->tok_emb_b_off + sb_bytes > eng->shards[eng->tok_emb_b_shard].mmap_len) {
         throw std::runtime_error("oxil-metal m5: affine tok_embeddings range exceeds mapped shard");
       }
+    } else if ((eng->tok_emb_bits & kM5LinearGgmlFlag) != 0u) {
+      const std::size_t rb = oxil_ggml_row_bytes_cpu(eng->tok_emb_bits & 0xFFu, eng->dim);
+      if (rb == 0u || eng->tok_emb_file_off + std::size_t(eng->vocab_size) * rb > eng->shards[eng->tok_emb_shard].mmap_len) {
+        throw std::runtime_error("oxil-metal m5: GGML tok_embeddings invalid or out of shard bounds");
+      }
     } else {
       throw std::runtime_error("oxil-metal m5: unsupported tok_emb_bits");
     }
@@ -374,11 +382,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
                 *eng, dev, bd.fitq_experts, ebufs,
                 gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
           } else if (bd.expert_format == kM5ExpertAffine) {
-            gb.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
-                *eng, dev, bd.experts, bd.expert_meta, ebufs);
+            gb.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_meta, ebufs);
+          } else if (bd.expert_format == kM5ExpertGgml) {
+            gb.expert_ptrs_buf = m5_build_ggml_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_meta, ebufs, gb.fitq_w1_code, gb.fitq_w2_code);
           } else {
-            gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(
-                *eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
+            gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
           }
           eng->owned_weight_bufs.push_back(gb.expert_ptrs_buf);
           if (bd.expert_format == 0u) {
@@ -439,11 +447,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
             *eng, dev, init.mtp.fitq_experts, mb,
             m.fitq_w1_code, m.fitq_w2_code, m.fitq_shared_w1_isign);
       } else if (init.mtp.expert_format == kM5ExpertAffine) {
-        m.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(
-            *eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
+        m.expert_ptrs_buf = m5_build_affine_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_meta, mb);
+      } else if (init.mtp.expert_format == kM5ExpertGgml) {
+        m.expert_ptrs_buf = m5_build_ggml_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_meta, mb, m.fitq_w1_code, m.fitq_w2_code);
       } else {
-        m.expert_ptrs_buf = m5_build_expert_ptrs_buf(
-            *eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
+        m.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
       }
       eng->owned_weight_bufs.push_back(m.expert_ptrs_buf);
       m5_dedup_bufs(mb);
@@ -503,7 +511,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
-        eng->lm_head.format != kM5GpuLinearAffine &&
+        eng->lm_head.format != kM5GpuLinearAffine && eng->lm_head.format != kM5GpuLinearGgml &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
         ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));
@@ -635,23 +643,24 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       }
     }
 
-    std::lock_guard<std::mutex> lk(g_m5_engines_mu);
+    std::lock_guard<std::mutex> lk(m5_engines_mu());
     const std::uint64_t h = g_m5_next_handle++;
-    g_m5_engines.emplace(h, std::move(eng));
+    m5_engines_map().emplace(h, std::move(eng));
     return h;
   }
 }
 
 void oxil_metal_m5_destroy(std::uint64_t handle) {
-  std::unique_ptr<Mistral5EngineImpl> doomed;
-  {
-    std::lock_guard<std::mutex> lk(g_m5_engines_mu);
-    auto it = g_m5_engines.find(handle);
-    if (it != g_m5_engines.end()) {
-      doomed = std::move(it->second);
-      g_m5_engines.erase(it);
+  try {
+    std::unique_ptr<Mistral5EngineImpl> doomed;
+    {
+      std::lock_guard<std::mutex> lk(m5_engines_mu());
+      auto& map = m5_engines_map();
+      auto it = map.find(handle);
+      if (it != map.end()) { doomed = std::move(it->second); map.erase(it); }
     }
-  }
+    if (doomed) { std::lock_guard<std::mutex> elk(doomed->mu); doomed->stream.reset(); }
+  } catch (...) {}
 }
 
 void oxil_metal_m5_reset_cache(std::uint64_t handle) {
@@ -704,8 +713,8 @@ M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
 }
 
 Mistral5PsoTable& mistral5_psos() {
-  static Mistral5PsoTable tbl;
-  static std::mutex mu;
+  static auto& tbl = *new Mistral5PsoTable();
+  static auto& mu = *new std::mutex();
   std::lock_guard<std::mutex> lk(mu);
   if (tbl.initialized) return tbl;
   auto& ctx = OxilContext::instance();

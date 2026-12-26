@@ -85,19 +85,24 @@ kernel void oxil_m5_gdp_prep_batch(
 
   if (tg == gate_tg) {
     for (uint h = lane; h < H; h += 32u) {
-      const float al = m5_bf16_ld(a_log[h]);
       const float dtb = m5_bf16_ld(dt_bias[h]);
-      const float neg_exp_a = -metal::precise::exp(al);
+      const float neg_exp_a = ((p.has_lower_bound & 2u) != 0u)
+          ? reinterpret_cast<const device float*>(a_log)[h]
+          : -metal::precise::exp(m5_bf16_ld(a_log[h]));
       const float d_in = m5_bf16_ld(decay_raw[size_t(b) * size_t(H) + size_t(h)]) + dtb;
       const float sp = (d_in <= 20.0f)
           ? metal::precise::log(1.0f + metal::precise::exp(d_in))
           : d_in;
       float log_g = neg_exp_a * sp;
-      if (p.has_lower_bound != 0u) log_g = metal::max(log_g, p.lower_bound);
+      if ((p.has_lower_bound & 1u) != 0u) log_g = metal::max(log_g, p.lower_bound);
       g_out[size_t(b) * size_t(H) + size_t(h)] = metal::precise::exp(log_g);
+      const bool is_gguf = (p.has_lower_bound & 2u) != 0u;
       for (uint hh = 0u; hh < HH; ++hh) {
-        const size_t bi = (size_t(b) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
-        beta_out[bi] = m5_sigmoid(m5_bf16_ld(beta_raw[bi]));
+        const size_t dst_bi = (size_t(b) * size_t(H) + size_t(h)) * size_t(HH) + size_t(hh);
+        const size_t src_bi = is_gguf
+            ? ((size_t(b) * size_t(HH) + size_t(hh)) * size_t(H) + size_t(h))
+            : dst_bi;
+        beta_out[dst_bi] = m5_sigmoid(m5_bf16_ld(beta_raw[src_bi]));
       }
     }
     return;
@@ -105,7 +110,9 @@ kernel void oxil_m5_gdp_prep_batch(
 
   const uint is_q = (tg < H) ? 1u : 0u;
   const uint is_k = (tg >= H && tg < H + k_tgs) ? 1u : 0u;
+  const bool is_gguf = (p.has_lower_bound & 2u) != 0u;
   uint local_off = 0u;
+  uint dst_off = 0u;
   uint conv_off = 0u;
   uint raw_stride = 0u;
   const device ushort* src_buf = q_raw;
@@ -114,20 +121,30 @@ kernel void oxil_m5_gdp_prep_batch(
 
   if (is_q != 0u) {
     local_off = tg * 128u + lane * 4u;
+    dst_off = local_off;
     conv_off = local_off;
     raw_stride = q_dim;
     src_buf = q_raw;
     cw_buf = q_cw;
     dst_buf = q_out;
   } else if (is_k != 0u) {
-    local_off = (tg - H) * 128u + lane * 4u;
+    const uint c = tg - H;
+    local_off = c * 128u + lane * 4u;
+    dst_off = is_gguf ? (((c % H) * HH + (c / H)) * 128u + lane * 4u) : local_off;
     conv_off = q_dim + local_off;
     raw_stride = k_dim;
     src_buf = k_raw;
     cw_buf = k_cw;
     dst_buf = k_out;
   } else {
-    local_off = (tg - H - k_tgs) * 128u + lane * 4u;
+    const uint v_tg = tg - H - k_tgs;
+    local_off = v_tg * 128u + lane * 4u;
+    if (is_gguf) {
+      const uint c = v_tg * 2u + (lane >> 4u);
+      dst_off = ((c % H) * HH + (c / H)) * 64u + (lane & 15u) * 4u;
+    } else {
+      dst_off = local_off;
+    }
     conv_off = q_dim + k_dim + local_off;
     raw_stride = v_dim;
     src_buf = v_raw;
@@ -157,12 +174,12 @@ kernel void oxil_m5_gdp_prep_batch(
 
   if (is_q != 0u) {
     const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f) * kInvSqrt128;
-    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(local_off), yt * inv);
+    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(dst_off), yt * inv);
   } else if (is_k != 0u) {
     const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
-    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(local_off), yt * inv);
+    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(dst_off), yt * inv);
   } else {
-    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(local_off), yt);
+    m5_bgdp_st4(dst_buf + size_t(b) * size_t(raw_stride) + size_t(dst_off), yt);
   }
 }
 

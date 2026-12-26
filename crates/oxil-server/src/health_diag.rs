@@ -80,7 +80,7 @@ pub struct PerfDiagJson {
     pub metal4_fallback_reason: String,
     /// Active prefill backend (`"libmlx"`, `"direct-metal4"`, `"direct-metal3"`).
     pub prefill_backend: String,
-    /// Whether `MTL4CommitOptions` feedback handler is enabled (`OXIL_M4_FEEDBACK!=0`).
+    /// Whether `MTL4CommitOptions` feedback handler is enabled (`--gpu-timing` or `OXIL_M4_FEEDBACK=1`).
     pub m4_feedback_enabled: bool,
     /// Live macOS thermal state (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
     pub thermal_state: String,
@@ -112,6 +112,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
 /// Captures a live performance flight-recorder snapshot for `/health`.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -140,14 +144,36 @@ pub fn snapshot(
         low_power_mode: m.low_power_mode,
         cb_commits: m.cb_commits,
         cb_gpu_timed_commits: m.cb_gpu_timed_commits,
-        cb_mean_wait_ms: round2(m.cb_mean_wait_ms),
-        cb_mean_gpu_ms: round2(m.cb_mean_gpu_ms),
-        cb_overhead_ms: round2(m.cb_overhead_ms),
+        cb_mean_wait_ms: round3(m.cb_mean_wait_ms),
+        cb_mean_gpu_ms: round3(m.cb_mean_gpu_ms),
+        cb_overhead_ms: round3(m.cb_overhead_ms),
         cb_max_wait_ms: round2(m.cb_max_wait_ms),
         spec_mean_accept_len: (spec_raw != UNSET_U64).then(|| round2(spec_raw as f64 / 1000.0)),
         last_prompt_cache_reuse: (reuse_raw != UNSET_U64)
             .then(|| round2(reuse_raw as f64 / 1000.0)),
         active_oxil_envs: active_oxil_env_names(),
+    }
+}
+
+/// Additive Metal 4 GPU queue-wait / stall fields merged into untyped `/health` JSON objects.
+#[must_use]
+pub fn gpu_queue_fields() -> serde_json::Map<String, serde_json::Value> {
+    let g = oxil_backend::oxil_metal::gpu_queue_stats();
+    let v = serde_json::json!({
+        "gpu_wait_last_secs": g.last_wait_secs,
+        "gpu_wait_max_secs": g.max_wait_secs,
+        "gpu_wait_timeout_secs": g.timeout_cap_secs,
+        "gpu_wait_stalled": g.stall_active,
+        "gpu_stall_secs": g.stall_secs,
+        "gpu_stalls_total": g.stalls_total,
+        "gpu_stalls_survived": g.stalls_survived,
+        "gpu_wait_timeouts": g.wait_timeouts,
+        "gpu_recoveries": g.recoveries,
+        "gpu_inflight_commits": g.inflight_commits,
+    });
+    match v {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
     }
 }
 
@@ -177,16 +203,41 @@ pub fn m5_health_payload(
         oxil_models::Mistral5KvMode::Fp8 => "fp8",
         oxil_models::Mistral5KvMode::Tq4 => "tq4",
     };
+    let model_format = match model.config.expert_format {
+        oxil_models::Mistral5ExpertFormat::Gguf => "gguf",
+        oxil_models::Mistral5ExpertFormat::FitqOqhV2 => "fitq",
+        oxil_models::Mistral5ExpertFormat::AffineQ3Gs64 => "mlx",
+        oxil_models::Mistral5ExpertFormat::Mxfp4 => {
+            let low = model_id.to_ascii_lowercase();
+            if low.contains("mlx")
+                || low.contains("4bit")
+                || low.contains("6bit")
+                || low.contains("8bit")
+                || low.contains("oq3")
+            {
+                "mlx"
+            } else {
+                "native"
+            }
+        }
+    };
     let fb = if model.used_metal4() {
         "none"
     } else {
         "metal3_active"
     };
-    serde_json::json!({
+    let mut diag = snapshot(backend, fb, None);
+    if diag.weight_residency_bytes == 0 {
+        diag.weight_residency_bytes = model
+            .mapped_weight_bytes()
+            .saturating_add(model.owned_weight_bytes());
+    }
+    let mut body = serde_json::json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": model_id,
         "architecture": "mistral5_nemochonk",
+        "model_format": model_format,
         "decode_backend": backend,
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),
@@ -212,6 +263,10 @@ pub fn m5_health_payload(
         "prefill_tokens_done": pool.prefill_tokens_done,
         "prefill_tokens_total": pool.prefill_tokens_total,
         "memory_pressure": vm_pressure,
-        "diag": snapshot(backend, fb, None),
-    })
+        "diag": diag,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        obj.extend(gpu_queue_fields());
+    }
+    body
 }

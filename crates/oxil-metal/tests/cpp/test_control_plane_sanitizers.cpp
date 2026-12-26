@@ -11,8 +11,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -88,7 +91,42 @@ void test_simulated_mac_matrix() {
     auto over = m4_24g;
     over.allow_over_ws = true;
     assert(compute_residency_ceiling(over) == 21ULL * kGiB);
+
+    // Issue #74 exact reproduction: M4 Pro 24 GB (ws = 17.76 GiB = 18186 MiB):
+    // - Glimmer + DFlash2 weights = 17.231 GiB (17644 MiB), arena = 256 MiB, plus KV (256 MiB)
+    //   + tail_arena (32 MiB) + DFlash2 ring (128 MiB) + taps (64 MiB) = 18380 MiB > 18186 MiB
+    //   -> MUST cleanly fall back to Metal 3 (`working_set_transient_cap`) instead of overflowing!
+    // - Glimmer no_dflash weights = 15.61 GiB (15985 MiB) + arena (256 MiB) + KV (256 MiB)
+    //   = 16497 MiB <= 18186 MiB -> stays on direct-metal4!
+    auto m4_24g_real = m4_24g;
+    m4_24g_real.hw_working_set_bytes = 18186ULL * kMiB;
+    const std::uint64_t df_extra =
+        estimate_universal_runtime_residency_bytes(true, 128ULL * kMiB, 256ULL * kMiB);
+    const auto glimmer_df = decide_universal_metal4(
+        true, true, false, 17644ULL * kMiB, 256ULL * kMiB, m4_24g_real, df_extra);
+    assert(!glimmer_df.use_metal4);
+    assert(std::strcmp(glimmer_df.fallback_reason, "working_set_transient_cap") == 0);
+
+    const std::uint64_t solo_extra =
+        estimate_universal_runtime_residency_bytes(false, 0ULL, 256ULL * kMiB);
+    const auto glimmer_solo = decide_universal_metal4(
+        true, true, false, 15985ULL * kMiB, 256ULL * kMiB, m4_24g_real, solo_extra);
+    assert(glimmer_solo.use_metal4);
+    assert(std::strcmp(glimmer_solo.fallback_reason, "none") == 0);
+
+    // Same Glimmer + DFlash2 on 36 GB+ Mac (ws = 27 GiB) keeps Metal 4.
+    const auto m4_36g_df = decide_universal_metal4(
+        true, true, false, 17644ULL * kMiB, 256ULL * kMiB, from_profile("m4-max-36g"), df_extra);
+    assert(m4_36g_df.use_metal4);
   }
+
+  // Mac 16 GB lossless BF16 KV threshold (`4 GiB` headroom): Qwen3-4B (2.3 GiB) on 16 GB Mac
+  // (~11 GiB avail RAM) keeps lossless BF16 KV; sliding-window or tight RAM stays quantized.
+  assert(compute_small_dense_bf16_ok(false, 2355ULL * kMiB, 11ULL * kGiB));
+  assert(compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 11ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 6ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(true, 2355ULL * kMiB, 11ULL * kGiB));
+  assert(!compute_small_dense_bf16_ok(false, 10ULL * kGiB, 48ULL * kGiB));
 
   // Simulate 24 GB cap ON a 64 GB M1 Max host (exact live-gate path).
   {
@@ -134,6 +172,39 @@ void test_simulated_mac_matrix() {
   assert(compute_min_nocopy_align(false, 16ULL * kGiB, 20ULL * kGiB) == 8u);
   assert(compute_min_nocopy_align(true, 17ULL * kGiB, 20ULL * kGiB) == 8u);
   assert(compute_min_nocopy_align(true, 17ULL * kGiB, 56ULL * kGiB) == 16u);
+
+  // Issue #67 follow-up (M4 Pro 24 GB, Glimmer no_dflash = 14.93 GiB, avail_ram ~ 20 GiB,
+  // ws = 17.76 GiB or wired_limit=18.50 GiB): MUST stay align=8 so 9.8 GiB of offset%16==8
+  // shards are never copied into anonymous GPU slabs!
+  const std::uint64_t glimmer_shards = 15288ULL * kMiB;  // ~14.93 GiB
+  assert(compute_min_nocopy_align(true, glimmer_shards, 20ULL * kGiB, 18186ULL * kMiB) == 8u);
+  assert(compute_min_nocopy_align(true, glimmer_shards, 20ULL * kGiB, 18944ULL * kMiB) == 8u);
+  // 36 GB+ Mac (ws = 27 GiB, ram = 30 GiB): 14.93 GiB <= 80% of 27 GiB (21.6 GiB) -> align=16.
+  assert(compute_min_nocopy_align(true, glimmer_shards, 30ULL * kGiB, 27ULL * kGiB) == 16u);
+
+  // Slab fragmentation regression guard (#67 follow-up): simulating 150 x 52 MiB MLP weights
+  // interleaved with 2 MiB scales must waste < 32 MiB total (vs > 4 GiB with a 64 MiB bump slab!).
+  {
+    auto align_page = [](std::size_t n) { return (n + 16383u) & ~std::size_t(16383u); };
+    std::size_t payload = 0u, alloc_total = 0u, cur_used = 0u, cur_cap = 0u;
+    for (int i = 0; i < 150; ++i) {
+      for (std::size_t sz : {std::size_t(52ULL * kMiB), std::size_t(2ULL * kMiB)}) {
+        payload += sz;
+        if (should_use_dedicated_slab_buffer(sz)) {
+          alloc_total += align_page(sz);
+        } else {
+          if (cur_used + sz > cur_cap) {
+            cur_cap = std::max(kUnivSmallSlabBytes, align_page(sz));
+            alloc_total += cur_cap;
+            cur_used = 0u;
+          }
+          cur_used += sz;
+        }
+      }
+    }
+    const std::size_t waste = alloc_total - payload;
+    assert(waste < 32ULL * kMiB);
+  }
 }
 
 void test_residency_state_tsan_stress() {
@@ -213,6 +284,16 @@ void test_perf_counters_tsan_stress() {
   assert(std::abs(final_snap.cb_overhead_ms - 9.5) < 0.01);
   assert(std::abs(final_snap.cb_max_wait_ms - 17.0) < 0.01);
 
+  // Issue #73: Metal 4 commit feedback defaults to opt-in (`false`) unless explicitly enabled.
+  OxilPerfCounters fb_check;
+  assert(!fb_check.snapshot().m4_feedback_enabled);
+  assert(fb_check.m4_feedback_override() == 0);
+  fb_check.set_m4_feedback_override(1);
+  assert(fb_check.snapshot().m4_feedback_enabled);
+  assert(fb_check.m4_feedback_override() == 1);
+  fb_check.set_m4_feedback_override(-1);
+  assert(!fb_check.snapshot().m4_feedback_enabled);
+
   // Partial async GPU timing (<95% timed) must report 0.0 overhead instead of skewed prefill bias!
   OxilPerfCounters mixed;
   mixed.record_cb(10000ULL * 1000000ULL, 0.0);  // 10s prefill CB not yet timed
@@ -239,6 +320,92 @@ void test_arena_alignment_and_overflow_math() {
   assert(cursor + align256(cap) > cap);
 }
 
+// Mirrors the immortal heap-allocated handle registry + slot teardown pattern used in
+// oxil_mistral5_init.mm, oxil_mistral5_vision.mm, oxil_univ_init.mm, and oxil_cohere_asr.mm.
+// Under ASan+UBSan and TSan this proves zero UAF, zero data race, and zero exception escape
+// when slot_destroy / destroy race across threads during server shutdown.
+void test_immortal_registry_shutdown_tsan_stress() {
+  struct FakeEngine {
+    std::mutex mu;
+    std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> slots;
+    std::atomic<bool> drained{false};
+    ~FakeEngine() { drained.store(true, std::memory_order_release); }
+  };
+
+  auto& reg_mu = *new std::mutex();
+  auto& reg_map = *new std::unordered_map<std::uint64_t, std::shared_ptr<FakeEngine>>();
+  std::atomic<std::uint64_t> next_id{1u};
+
+  auto lookup = [&](std::uint64_t h) -> std::shared_ptr<FakeEngine> {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    auto it = reg_map.find(h);
+    return (it == reg_map.end()) ? nullptr : it->second;
+  };
+  auto slot_destroy_safe = [&](std::uint64_t h, std::uint32_t sid) noexcept {
+    try {
+      auto eng = lookup(h);
+      if (!eng) return;
+      std::lock_guard<std::mutex> elk(eng->mu);
+      eng->slots.erase(sid);
+    } catch (...) {
+    }
+  };
+  auto engine_destroy_safe = [&](std::uint64_t h) noexcept {
+    try {
+      std::shared_ptr<FakeEngine> doomed;
+      {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        auto it = reg_map.find(h);
+        if (it != reg_map.end()) {
+          doomed = std::move(it->second);
+          reg_map.erase(it);
+        }
+      }
+      if (doomed) {
+        std::lock_guard<std::mutex> elk(doomed->mu);
+        doomed->slots.clear();
+      }
+    } catch (...) {
+    }
+  };
+
+  constexpr int kThreads = 8;
+  constexpr int kCycles = 1200;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int c = 0; c < kCycles; ++c) {
+        const std::uint64_t h = next_id.fetch_add(1u, std::memory_order_relaxed);
+        auto eng = std::make_shared<FakeEngine>();
+        {
+          std::lock_guard<std::mutex> elk(eng->mu);
+          eng->slots.emplace(1u, std::vector<std::uint8_t>(64u, static_cast<std::uint8_t>(t)));
+          eng->slots.emplace(2u, std::vector<std::uint8_t>(64u, static_cast<std::uint8_t>(c & 0xFF)));
+        }
+        {
+          std::lock_guard<std::mutex> lk(reg_mu);
+          reg_map.emplace(h, std::move(eng));
+        }
+        slot_destroy_safe(h, 1u);
+        engine_destroy_safe(h);
+        // Teardown after destroy (simulates late Drop ordering) must be a clean no-op.
+        slot_destroy_safe(h, 2u);
+        engine_destroy_safe(h);
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    assert(reg_map.empty());
+  }
+  // Free test-local allocations cleanly so LeakSanitizer stays spotless too.
+  delete &reg_map;
+  delete &reg_mu;
+}
+
 }  // namespace
 
 int main() {
@@ -246,6 +413,7 @@ int main() {
   test_residency_state_tsan_stress();
   test_perf_counters_tsan_stress();
   test_arena_alignment_and_overflow_math();
-  std::printf("PASS: oxil-metal control-plane sanitizer suite (8 Mac profiles + TSan stress)\n");
+  test_immortal_registry_shutdown_tsan_stress();
+  std::printf("PASS: oxil-metal control-plane sanitizer suite (8 Mac profiles + TSan + shutdown registry)\n");
   return 0;
 }

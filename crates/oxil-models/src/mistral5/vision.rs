@@ -35,6 +35,13 @@ const M5_MEDIA_CACHE_CAPACITY: usize = 16;
 /// `~/models/mistral5-vision-fp8`.
 #[must_use]
 pub fn discover_mistral5_vision_dir() -> Option<PathBuf> {
+    discover_mistral5_vision_dir_for(None)
+}
+
+/// Discovers a standalone `Mistral5-Vision-FP8` add-on directory, checking sibling folders next to
+/// `model_dir` (`<model-dir>/../Mistral5-Vision-FP8`, Issue #73) before standard `HOME` locations.
+#[must_use]
+pub fn discover_mistral5_vision_dir_for(model_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("OXIL_M5_VISION_MODEL") {
         let trimmed = explicit.trim();
         if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
@@ -45,6 +52,15 @@ pub fn discover_mistral5_vision_dir() -> Option<PathBuf> {
             if is_mistral5_vision_dir(&p) {
                 return Some(p);
             }
+        }
+    }
+    if let Some(parent) = model_dir.and_then(Path::parent) {
+        let siblings = [
+            parent.join("Mistral5-Vision-FP8"),
+            parent.join("mistral5-vision-fp8"),
+        ];
+        if let Some(found) = siblings.into_iter().find(|p| is_mistral5_vision_dir(p)) {
+            return Some(found);
         }
     }
     let home = env::var("HOME").ok().map(PathBuf::from)?;
@@ -178,6 +194,7 @@ impl Mistral5VisionTower {
         cfg: &Mistral5Config,
         shards: &Mistral5ShardSet,
         mode: VisionMode,
+        model_dir: Option<&Path>,
     ) -> Result<Option<Self>, ModelError> {
         if matches!(mode, VisionMode::Off) {
             return Ok(None);
@@ -187,7 +204,7 @@ impl Mistral5VisionTower {
         };
         let init = if shards.get("vision_encoder.patch_conv.weight").is_some() {
             build_vision_init_desc(cfg.dim, vcfg, shards)?
-        } else if let Some(addon_dir) = discover_mistral5_vision_dir() {
+        } else if let Some(addon_dir) = discover_mistral5_vision_dir_for(model_dir) {
             let addon_shards = Mistral5ShardSet::open(&addon_dir)?;
             if addon_shards
                 .get("vision_encoder.patch_conv.weight")
@@ -745,6 +762,31 @@ mod tests {
         assert!(!engine.is_resident()?);
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn discovers_sibling_mistral5_vision_dir_for_custom_model_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = env::temp_dir().join(format!("oxil-m5-sibling-vis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("Mistral-5-OXIL-Lite");
+        let vis_dir = root.join("Mistral5-Vision-FP8");
+        fs::create_dir_all(&model_dir)?;
+        fs::create_dir_all(&vis_dir)?;
+        fs::write(
+            vis_dir.join("vision_config.json"),
+            r#"{"model_type":"mistral5_vision_fp8"}"#,
+        )?;
+        fs::write(vis_dir.join("model.safetensors"), b"stub")?;
+
+        // When OXIL_M5_VISION_MODEL is not overriding, sibling discovery finds `<model-dir>/../Mistral5-Vision-FP8`.
+        if env::var("OXIL_M5_VISION_MODEL").is_err() {
+            let found = discover_mistral5_vision_dir_for(Some(&model_dir));
+            assert_eq!(found.as_deref(), Some(vis_dir.as_path()));
+        }
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

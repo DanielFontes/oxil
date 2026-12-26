@@ -15,8 +15,10 @@ mod configs;
 mod configs_extra;
 mod discover;
 mod doctor;
+mod gguf_pull;
 mod mlx;
 mod models;
+mod pi_config;
 mod plan;
 mod profiles;
 mod quantize;
@@ -214,6 +216,12 @@ enum Commands {
         /// Skip interactive `[y/N]` confirmation prompt when publishing with `--share`.
         #[arg(long)]
         yes: bool,
+        /// Include privacy-safe Metal/hardware diagnostics in `--share` (required to attach `diag` with `--yes`).
+        #[arg(long, conflicts_with = "no_diag")]
+        with_diag: bool,
+        /// Omit hardware/Metal diagnostics from `--share` (publish benchmark metrics only).
+        #[arg(long, conflicts_with = "with_diag")]
+        no_diag: bool,
         /// Custom leaderboard submission URL override (defaults to `https://oxil.dev/api/leaderboard`).
         #[arg(long, value_name = "URL")]
         leaderboard_url: Option<String>,
@@ -261,7 +269,7 @@ enum Commands {
         /// Print the resolved command and environment without launching the agent.
         #[arg(long)]
         dry_run: bool,
-        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
+        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `pi`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
         tool: String,
         /// Additional arguments forwarded verbatim to the launched agent.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -287,10 +295,20 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `openclaw`, `hermes`).
-    #[command(about = "Remove oxil from a configured tool (opencode, vibe, openclaw, hermes)")]
+    /// Shorthand for `oxil launch pi [args...]` (`Pi` coding agent CLI, Issue #70).
+    #[command(about = "Shorthand for: oxil launch pi [args...] (Pi coding agent CLI)")]
+    Pi {
+        /// Print the resolved command without launching `Pi`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Extra arguments forwarded verbatim to `Pi`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
+    #[command(about = "Remove oxil from a configured tool (opencode, vibe, pi, openclaw, hermes)")]
     Disconnect {
-        /// Tool name (`opencode`, `vibe`, `openclaw`, `hermes`).
+        /// Tool name (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
         tool: String,
     },
     /// View or modify persistent `oxil` settings (`~/.config/oxil/config.json`).
@@ -442,6 +460,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         Commands::Launch { dry_run: true, .. }
         | Commands::Code { .. }
         | Commands::Vibe { .. }
+        | Commands::Pi { .. }
         | Commands::Stop
         | Commands::Logs
         | Commands::Stats { .. }
@@ -551,6 +570,8 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             share,
             dry_run,
             yes,
+            with_diag,
+            no_diag,
             leaderboard_url,
             markdown,
             out_json,
@@ -564,6 +585,9 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             if dry_run && !share {
                 return Err("`--dry-run` is only valid with `--share`".to_owned());
             }
+            if (with_diag || no_diag) && !share {
+                return Err("`--with-diag` / `--no-diag` are only valid with `--share`".to_owned());
+            }
             let opts = BenchRunOpts {
                 markdown,
                 out_json: out_json.as_deref(),
@@ -571,6 +595,8 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 share,
                 dry_run,
                 yes,
+                with_diag,
+                no_diag,
                 leaderboard_url: leaderboard_url.as_deref(),
             };
             if long || context.is_some() {
@@ -607,6 +633,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         } => agents::cmd_launch(cfg, &tool, &rest, dry_run),
         Commands::Code { dry_run, rest } => agents::cmd_launch(cfg, "opencode", &rest, dry_run),
         Commands::Vibe { dry_run, rest } => agents::cmd_launch(cfg, "vibe", &rest, dry_run),
+        Commands::Pi { dry_run, rest } => agents::cmd_launch(cfg, "pi", &rest, dry_run),
         Commands::Disconnect { tool } => agents::cmd_disconnect(&tool),
         Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
             ConfigAction::Show => {

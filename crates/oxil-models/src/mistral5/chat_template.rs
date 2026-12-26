@@ -6,6 +6,7 @@ use oxil_backend::TokenId;
 use crate::chat_template::{ChatMessage, ChatRole, ReasoningEffort};
 use crate::media::ContentPart;
 use crate::mistral5::config::Mistral5VisionConfig;
+use crate::mistral5::span_cache::M5ExactSpanCache;
 use crate::mistral5::tekken::TekkenTokenizer;
 use crate::tool_call::{ParsedToolCall, has_declared_tool, reorder_tool_results};
 
@@ -71,7 +72,29 @@ pub fn encode_mistral5_chat(
     tools_json: Option<&[serde_json::Value]>,
     effort: ReasoningEffort,
 ) -> Vec<TokenId> {
-    encode_mistral5_chat_multimodal(tok, messages, tools_json, effort, None, &[]).0
+    encode_mistral5_chat_with_span_cache(tok, messages, tools_json, effort, None)
+}
+
+/// Encodes a Mistral v15 chat conversation, replaying exact sampled [`TokenId`]s from
+/// `span_cache` for previously generated assistant spans to avoid `temp > 0` BPE drift.
+#[must_use]
+pub fn encode_mistral5_chat_with_span_cache(
+    tok: &TekkenTokenizer,
+    messages: &[ChatMessage],
+    tools_json: Option<&[serde_json::Value]>,
+    effort: ReasoningEffort,
+    span_cache: Option<&M5ExactSpanCache>,
+) -> Vec<TokenId> {
+    encode_mistral5_chat_multimodal_with_span_cache(
+        tok,
+        messages,
+        tools_json,
+        effort,
+        None,
+        &[],
+        span_cache,
+    )
+    .0
 }
 
 /// Encodes a multimodal Mistral v15 chat conversation, expanding each image part into
@@ -85,6 +108,28 @@ pub fn encode_mistral5_chat_multimodal(
     effort: ReasoningEffort,
     vcfg: Option<&Mistral5VisionConfig>,
     image_grids: &[M5ImageGrid],
+) -> (Vec<TokenId>, Vec<(usize, [u8; 32])>) {
+    encode_mistral5_chat_multimodal_with_span_cache(
+        tok,
+        messages,
+        tools_json,
+        effort,
+        vcfg,
+        image_grids,
+        None,
+    )
+}
+
+/// Multimodal Mistral v15 chat encoder with optional [`M5ExactSpanCache`] exact-token replay.
+#[must_use]
+pub fn encode_mistral5_chat_multimodal_with_span_cache(
+    tok: &TekkenTokenizer,
+    messages: &[ChatMessage],
+    tools_json: Option<&[serde_json::Value]>,
+    effort: ReasoningEffort,
+    vcfg: Option<&Mistral5VisionConfig>,
+    image_grids: &[M5ImageGrid],
+    span_cache: Option<&M5ExactSpanCache>,
 ) -> (Vec<TokenId>, Vec<(usize, [u8; 32])>) {
     let bos = tok.bos_id();
     let eos = tok.eos_id();
@@ -208,24 +253,33 @@ pub fn encode_mistral5_chat_multimodal(
                 ids.push(inst_close);
             }
             ChatRole::Assistant => {
+                let push_cached = |ids: &mut Vec<TokenId>, text: &str| {
+                    if let Some(exact) = span_cache.and_then(|c| c.lookup(text)) {
+                        ids.extend(exact);
+                    } else {
+                        ids.extend(tok.encode_ordinary(text));
+                    }
+                };
                 if let Some(ref think) = msg.reasoning_content
                     && !think.is_empty()
                 {
                     ids.push(think_open);
-                    ids.extend(tok.encode_ordinary(think));
+                    push_cached(&mut ids, think);
                     ids.push(think_close);
                 } else if effort == ReasoningEffort::Off {
                     ids.push(think_open);
                     ids.push(think_close);
                 }
-                if !msg.parts.is_empty() || !msg.content.is_empty() {
+                if !msg.parts.is_empty() {
                     push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
+                } else if !msg.content.is_empty() {
+                    push_cached(&mut ids, &msg.content);
                 }
                 for tc in &msg.tool_calls {
                     ids.push(tool_calls_tok);
                     ids.extend(tok.encode_ordinary(&tc.name));
                     ids.push(args_tok);
-                    ids.extend(tok.encode_ordinary(&tc.arguments));
+                    push_cached(&mut ids, &tc.arguments);
                 }
                 let is_trailing_prefill = idx == last_idx && msg.tool_calls.is_empty();
                 if !is_trailing_prefill {
@@ -318,8 +372,14 @@ pub fn parse_mistral5_completion(
             && let Some(Ok(val)) = stream.next()
             && val.is_object()
         {
-            let consumed = trimmed_lead + stream.byte_offset();
-            let arguments_json = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+            let json_end = stream.byte_offset();
+            let consumed = trimmed_lead + json_end;
+            let raw_json = json_slice[..json_end].trim_end();
+            let arguments_json = if raw_json.is_empty() {
+                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned())
+            } else {
+                raw_json.to_owned()
+            };
             let call_idx = calls.len();
             calls.push(ParsedToolCall {
                 id: format!("call_oxil_m5_{call_idx}"),
@@ -581,5 +641,133 @@ mod tests {
         let (_, prose_text, prose_calls) = parse_mistral5_completion(prose, &tools);
         assert_eq!(prose_calls.len(), 0);
         assert_eq!(prose_text, prose);
+    }
+
+    #[test]
+    fn preserves_raw_tool_json_key_order_and_spacing_for_hot_live() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "write_file"}
+        })];
+        let raw_args = r#"{"z_key": 1, "a_key": "hello world"}"#;
+        let raw = format!("[THINK]Check[/THINK][TOOL_CALLS]write_file[ARGS]{raw_args}</s>");
+        let (_, _, calls) = parse_mistral5_completion(&raw, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments_json, raw_args);
+        assert_eq!(calls[0].arguments["z_key"], 1);
+        assert_eq!(calls[0].arguments["a_key"], "hello world");
+    }
+
+    #[test]
+    fn span_cache_replays_non_canonical_assistant_tokens_across_turns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let dir = std::env::temp_dir().join(format!(
+            "oxil_m5_span_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let specials: Vec<serde_json::Value> = (0u32..40u32)
+            .map(|rank| {
+                let s = match rank {
+                    1 => "<s>",
+                    2 => "</s>",
+                    3 => "[INST]",
+                    4 => "[/INST]",
+                    9 => "[TOOL_CALLS]",
+                    32 => "[ARGS]",
+                    34 => "[THINK]",
+                    35 => "[/THINK]",
+                    36 => "[MODEL_SETTINGS]",
+                    37 => "[/MODEL_SETTINGS]",
+                    _ => "<ctrl>",
+                };
+                serde_json::json!({"rank": rank, "token_str": s, "is_control": true})
+            })
+            .collect();
+        let mut vocab: Vec<serde_json::Value> = (0u8..128u8)
+            .map(|b| {
+                let enc = format!(
+                    "{}{}==",
+                    B64[usize::from(b >> 2)] as char,
+                    B64[usize::from((b & 0x03) << 4)] as char
+                );
+                serde_json::json!({"rank": u32::from(b), "token_bytes": enc})
+            })
+            .collect();
+        // Add merged token "ab" (rank 128 => TokenId(168)) so greedy BPE merges "ab", while
+        // temp>0 sampling can emit split tokens ['a' (40+97=137), 'b' (40+98=138)].
+        vocab.push(serde_json::json!({"rank": 128u32, "token_bytes": "YWI="}));
+        std::fs::write(
+            dir.join("tekken.json"),
+            serde_json::json!({
+                "config": {
+                    "pattern": ".*",
+                    "default_vocab_size": 169,
+                    "default_num_special_tokens": 40
+                },
+                "special_tokens": specials,
+                "vocab": vocab
+            })
+            .to_string(),
+        )?;
+        let tok = TekkenTokenizer::load(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Greedy BPE produces merged TokenId(168) for "ab".
+        assert_eq!(tok.encode_ordinary("ab"), vec![TokenId(168)]);
+        // Simulated temp>0 completion emitted split [137, 138] inside [THINK] and [ARGS].
+        let raw_completion: Vec<u32> = vec![
+            34,
+            137,
+            138,
+            35, // [THINK]ab[/THINK]
+            9,
+            137,
+            32, // [TOOL_CALLS]a[ARGS]
+            40 + u32::from(b'{'),
+            40 + u32::from(b'"'),
+            137,
+            138,
+            40 + u32::from(b'"'),
+            40 + u32::from(b':'),
+            40 + u32::from(b'1'),
+            40 + u32::from(b'}'),
+            2, // </s>
+        ];
+        let cache = M5ExactSpanCache::new();
+        cache.record_completion(&tok, &raw_completion);
+
+        let mut asst = ChatMessage::text(ChatRole::Assistant, "");
+        asst.reasoning_content = Some("ab".to_owned());
+        asst.tool_calls = vec![crate::ChatToolCall {
+            id: "c0".to_owned(),
+            name: "a".to_owned(),
+            arguments: r#"{"ab":1}"#.to_owned(),
+        }];
+        let msgs = vec![
+            ChatMessage::text(ChatRole::User, "hi"),
+            asst,
+            ChatMessage::text(ChatRole::Tool, "ok"),
+        ];
+        let without_cache = encode_mistral5_chat(&tok, &msgs, None, ReasoningEffort::High);
+        let with_cache = encode_mistral5_chat_with_span_cache(
+            &tok,
+            &msgs,
+            None,
+            ReasoningEffort::High,
+            Some(&cache),
+        );
+        assert!(without_cache.contains(&TokenId(168)));
+        assert!(!with_cache.contains(&TokenId(168)));
+        assert!(
+            with_cache
+                .windows(4)
+                .any(|w| w == [TokenId(34), TokenId(137), TokenId(138), TokenId(35)])
+        );
+        Ok(())
     }
 }

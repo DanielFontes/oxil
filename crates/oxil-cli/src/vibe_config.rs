@@ -204,7 +204,11 @@ fn model_tuning(ep: &ServerEndpoint) -> (bool, f32, usize) {
     } else {
         (false, 0.2)
     };
-    let compact = if ep.context_length >= 262_144 {
+    let compact = if ep.context_length >= 1_000_000 {
+        800_000
+    } else if ep.context_length >= 500_000 {
+        400_000
+    } else if ep.context_length >= 262_144 {
         200_000
     } else if ep.context_length >= 131_072 {
         96_000
@@ -482,7 +486,7 @@ allowlist = [
         assert!(rendered.contains(r#"thinking_levels = ["off", "low", "high", "max"]"#));
         assert!(rendered.contains("supports_images = true"));
         assert!(rendered.contains("max_context_length = 1048576"));
-        assert!(rendered.contains("auto_compact_threshold = 200000"));
+        assert!(rendered.contains("auto_compact_threshold = 800000"));
         assert!(rendered.contains("[tools.bash]"));
         assert!(rendered.contains(r#""git status""#));
 

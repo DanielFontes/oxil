@@ -9,6 +9,7 @@ use crate::client::{self, ServerEndpoint};
 use crate::configs;
 use crate::configs_extra;
 use crate::discover::{find_macos_app, find_tool_bin};
+use crate::pi_config;
 use crate::plan::{IsolatedConfig, LaunchPlan, build_launch_plan};
 use crate::server::{self, ServerConfig};
 use crate::vibe_config;
@@ -35,7 +36,7 @@ pub fn cmd_launch_list(cfg: &ServerConfig) {
         );
     }
     println!(
-        "\nRun `oxil launch <tool>` to start, or `oxil disconnect <opencode|vibe|openclaw|hermes>` to restore config."
+        "\nRun `oxil launch <tool>` to start, or `oxil disconnect <opencode|vibe|pi|openclaw|hermes>` to restore config."
     );
 }
 
@@ -110,11 +111,12 @@ pub fn cmd_launch(
     Err(format!("failed to exec {}: {err}", plan.program.display()))
 }
 
-/// Restores the original user config for a config-backed agent (`opencode`, `vibe`, `openclaw`, `hermes`).
+/// Restores the original user config for a config-backed agent (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
 pub fn cmd_disconnect(tool: &str) -> Result<(), String> {
     let changed = match tool.to_ascii_lowercase().as_str() {
         "opencode" | "opencode-desktop" | "openwork" => configs::disconnect_opencode()?,
         "vibe" | "mistral-vibe" | "mistralvibe" => vibe_config::disconnect_vibe()?,
+        "pi" | "pi-coding-agent" => pi_config::disconnect_pi()?,
         "openclaw" => {
             let bin = find_tool_bin("openclaw", Some("OPENCLAW_BIN"))
                 .ok_or_else(|| "openclaw is not installed on PATH".to_owned())?;
@@ -128,7 +130,7 @@ pub fn cmd_disconnect(tool: &str) -> Result<(), String> {
         other => {
             return Err(format!(
                 "'{other}' does not modify user config files (or is unknown). \
-                 Disconnect applies to: opencode, vibe, openclaw, hermes."
+                 Disconnect applies to: opencode, vibe, pi, openclaw, hermes."
             ));
         }
     };
@@ -159,6 +161,7 @@ fn inspect_agent(
             configs::inspect_opencode(base, running_model)
         }
         AgentKind::Vibe => vibe_config::inspect_vibe(base, running_model),
+        AgentKind::Pi => pi_config::inspect_pi(base, running_model),
         AgentKind::Openclaw => configs_extra::inspect_openclaw(base, running_model),
         AgentKind::Hermes => configs_extra::inspect_hermes(base, running_model),
         _ => ("ready", format!("oxil launch {}", kind.slug())),
@@ -217,6 +220,7 @@ fn prepare_agent_config(
             configs::setup_opencode(ep).map(|()| None)
         }
         AgentKind::Vibe => vibe_config::setup_vibe(ep).map(|()| None),
+        AgentKind::Pi => pi_config::setup_pi(ep).map(|()| None),
         AgentKind::Kilo => configs::setup_kilo(ep).map(|p| Some(IsolatedConfig::KiloFile(p))),
         AgentKind::Cline => configs::setup_cline(exe, ep).map(|i| Some(IsolatedConfig::Cline(i))),
         AgentKind::Openclaw => configs_extra::setup_openclaw(exe, ep).map(|()| None),

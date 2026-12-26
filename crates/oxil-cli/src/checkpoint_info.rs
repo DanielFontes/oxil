@@ -28,6 +28,8 @@ pub enum CheckpointFormat {
     Mistral5Q3Mixed,
     /// OXIL Mistral 5 `FITQ` / `oQh v2` trellis-quantized checkpoint.
     Mistral5Fitq,
+    /// Native zero-copy GGUF v3 Mistral 5 (`NemoChonk` / GSQ-RCO) checkpoint.
+    Mistral5Gguf,
     /// Universal Direct Metal 4 Transformer checkpoint (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
     UniversalAffine,
 }
@@ -46,6 +48,7 @@ impl CheckpointFormat {
             Self::Mistral5Mxfp4 => "M5 MXFP4+FP8",
             Self::Mistral5Q3Mixed => "M5 Q3-Mixed",
             Self::Mistral5Fitq => "M5 FITQ",
+            Self::Mistral5Gguf => "M5 GGUF",
             Self::UniversalAffine => "universal",
         }
     }
@@ -55,7 +58,7 @@ impl CheckpointFormat {
     pub const fn is_mistral5(self) -> bool {
         matches!(
             self,
-            Self::Mistral5Mxfp4 | Self::Mistral5Q3Mixed | Self::Mistral5Fitq
+            Self::Mistral5Mxfp4 | Self::Mistral5Q3Mixed | Self::Mistral5Fitq | Self::Mistral5Gguf
         )
     }
 
@@ -107,6 +110,23 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
+    if crate::gguf_pull::is_gguf_nemochonk(dir) {
+        let lower = folder_name.to_ascii_lowercase();
+        let quant = [
+            "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq4_xs", "iq4_nl", "q4_k", "q6_k",
+            "q8_0",
+        ]
+        .into_iter()
+        .find(|q| lower.contains(q))
+        .map(str::to_ascii_uppercase);
+        return CheckpointProbe {
+            format: CheckpointFormat::Mistral5Gguf,
+            bits_label: quant.or_else(|| Some("GGUF".to_owned())),
+            has_vision: crate::gguf_pull::has_companion_mmproj_gguf(dir),
+            has_mtp: crate::gguf_pull::has_companion_mtp_gguf(dir),
+            has_unquantized_ple: false,
+        };
+    }
     if (dir.join("params.json").is_file() && dir.join("tekken.json").is_file())
         || fs::read_to_string(dir.join("config.json"))
             .ok()

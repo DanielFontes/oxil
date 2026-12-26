@@ -26,16 +26,24 @@ void check_affine_meta(std::uint32_t meta, std::uint32_t cols) {
 
 }  // namespace
 
-M5MoePsos m5_moe_psos(const Mistral5PsoTable& p, std::uint8_t expert_format) {
+M5MoePsos m5_moe_psos(
+    const Mistral5PsoTable& p, std::uint8_t expert_format, int w1_code, int w2_code) {
+  if (expert_format == kM5ExpertGgml) {
+    const auto& tp1 = m5_ggml_type_psos(static_cast<std::uint32_t>(w1_code));
+    const auto& tp2 = m5_ggml_type_psos(static_cast<std::uint32_t>(w2_code));
+    return {tp1.moe_w1, tp2.moe_w2_par, tp1.moe_w1_dedup, tp2.moe_w2_dedup,
+            tp1.moe_w1_grp, tp2.moe_w2_grp, tp1.moe_w1_grp_nax, tp2.moe_w2_grp_nax};
+  }
   if (expert_format == kM5ExpertAffine) {
-    return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup, p.aff.w1_grp, p.aff.w2_grp};
+    return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup,
+            p.aff.w1_grp, p.aff.w2_grp, nil, nil};
   }
   if (expert_format == 1u) {
     return {p.moe_w1_q3, p.moe_w2_q3_par, p.moe_w1_q3_dedup, p.moe_w2_q3_dedup,
-            p.moe_w1_q3_grp, p.moe_w2_q3_grp};
+            p.moe_w1_q3_grp, p.moe_w2_q3_grp, p.moe_w1_q3_grp_nax, p.moe_w2_q3_grp_nax};
   }
   return {p.moe_w1_mxfp4, p.moe_w2_mxfp4_par, p.moe_w1_mxfp4_dedup, p.moe_w2_mxfp4_dedup,
-          p.moe_w1_mxfp4_grp, p.moe_w2_mxfp4_grp};
+          p.moe_w1_mxfp4_grp, p.moe_w2_mxfp4_grp, p.moe_w1_mxfp4_grp_nax, p.moe_w2_mxfp4_grp_nax};
 }
 
 void m5_init_affine_psos(Mistral5PsoTable& tbl) {
@@ -71,10 +79,11 @@ void m5_encode_affine_qgemm(
     return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
   };
   const std::uint32_t variant = (T >= 3u && T <= 32u) ? 1u : 0u;
-  encode_qgemm_auto(
+  encode_qgemm_impl(
       s, arena, x, ref(lin.w_buf, lin.w_off), ref(lin.s_buf, lin.s_off),
       ref(lin.b_buf, lin.b_off), y, T, lin.out_dim, lin.in_dim, lin.meta & 15u,
-      1u << ((lin.meta >> 4u) & 15u), 0u, variant, nullptr, nullptr, lin.sb_is_f16 ? 2u : 0u);
+      1u << ((lin.meta >> 4u) & 15u), 0u, 0u, variant, nullptr, nullptr,
+      lin.sb_is_f16 ? 2u : 0u, 0u, 0u, nullptr, 0u);
   if (apply_relu2) {
     s.barrier();
     s.set_pipeline(psos.aff.relu2);
@@ -91,6 +100,9 @@ M5GpuLinear m5_resolve_linear_any(
     const M5LinearDesc& d,
     bool quantize_bf16_to_fp8,
     std::vector<id<MTLBuffer>>& used_bufs) {
+  if ((d.format & kM5LinearGgmlFlag) != 0u) {
+    return m5_resolve_ggml_linear(eng, dev, d, used_bufs);
+  }
   if ((d.format & kM5LinearAffineFlag) == 0u) {
     return m5_resolve_linear(eng, dev, d, quantize_bf16_to_fp8, used_bufs);
   }

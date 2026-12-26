@@ -407,8 +407,8 @@ pub fn run_mistral5_ppl_kl(
             mean_kl: (!dom_kls.is_empty())
                 .then(|| dom_kls.iter().sum::<f64>() / dom_kls.len() as f64),
             max_kl: dom_kls.iter().copied().reduce(f64::max),
-            top1_agreement: (!dom_kls.is_empty()).then(|| dom_t1 as f64 / n),
-            top5_agreement: (!dom_kls.is_empty()).then(|| dom_t5 as f64 / n),
+            top1_agreement: (!dom_kls.is_empty()).then_some(dom_t1 as f64 / n),
+            top5_agreement: (!dom_kls.is_empty()).then_some(dom_t5 as f64 / n),
         });
     }
 

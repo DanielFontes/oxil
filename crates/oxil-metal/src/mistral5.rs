@@ -34,6 +34,84 @@ pub fn verify_affine() -> f32 {
     raw_m5::oxil_metal_m5_verify_affine()
 }
 
+/// Runs the production Metal `oxil_ggml_dequant_to_bf16` kernel on raw GGML blocks for parity testing.
+pub fn ggml_eval_dequant(
+    ggml_type: u32,
+    rows: u32,
+    cols: u32,
+    w_raw: &[u8],
+    out_bf16: &mut [u16],
+) -> Result<(), MetalError> {
+    raw_m5::oxil_metal_ggml_eval_dequant(ggml_type, rows, cols, w_raw, out_bf16)?;
+    Ok(())
+}
+
+/// Runs the production Metal GGML linear (`T=1`, `T=4`, `T>=16` tile->MMA) and optional `lm_head_argmax`.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_eval_linear(
+    ggml_type: u32,
+    t: u32,
+    n: u32,
+    k: u32,
+    apply_relu2: bool,
+    clamp_scale: f32,
+    x_bf16: &[u16],
+    w_raw: &[u8],
+    out_f32: &mut [f32],
+    out_argmax: &mut [u32],
+) -> Result<(), MetalError> {
+    raw_m5::oxil_metal_ggml_eval_linear(
+        ggml_type,
+        t,
+        n,
+        k,
+        apply_relu2,
+        clamp_scale,
+        x_bf16,
+        w_raw,
+        out_f32,
+        out_argmax,
+    )?;
+    Ok(())
+}
+
+/// Runs the production Metal GGML MoE pipeline (`T=1`, `T=2..15` dedup, `T>=16` grouped MMA).
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn ggml_eval_moe(
+    t: u32,
+    num_experts: u32,
+    top_k: u32,
+    latent_dim: u32,
+    inter_dim: u32,
+    w1_type: u32,
+    w2_type: u32,
+    clamp_scale: f32,
+    x_bf16: &[u16],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    w1_raw: &[u8],
+    w2_raw: &[u8],
+    out_bf16: &mut [u16],
+) -> Result<(), MetalError> {
+    raw_m5::oxil_metal_ggml_eval_moe(
+        t,
+        num_experts,
+        top_k,
+        latent_dim,
+        inter_dim,
+        w1_type,
+        w2_type,
+        clamp_scale,
+        x_bf16,
+        topk_ids,
+        topk_weights,
+        w1_raw,
+        w2_raw,
+        out_bf16,
+    )?;
+    Ok(())
+}
+
 /// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
 /// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]

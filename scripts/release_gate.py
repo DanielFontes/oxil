@@ -13,6 +13,7 @@ Directly inspired by `incoai/splash`'s `release-check`:
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -36,6 +37,13 @@ import abba  # noqa: E402
 
 
 HOME = Path.home()
+DIAG_REPORTS_DIR = HOME / "Library/Logs/DiagnosticReports"
+
+
+def snapshot_oxil_ips() -> set[str]:
+    if not DIAG_REPORTS_DIR.is_dir():
+        return set()
+    return {os.path.basename(p) for p in glob.glob(str(DIAG_REPORTS_DIR / "*oxil*.ips"))}
 
 SHORT_CODING_PROMPT = (
     "Write a concise Python function `merge_intervals(intervals)` that merges overlapping "
@@ -254,8 +262,12 @@ class ManagedServer:
         self.log_path = log_path or Path(tempfile.mkstemp(prefix="oxil-gate-", suffix=".log")[1])
         self.proc: subprocess.Popen[str] | None = None
         self.log_fh = None
+        self.ips_before: set[str] = set()
+        self.exit_code: int = 0
+        self.new_ips: list[str] = []
 
     def __enter__(self) -> tuple[str, dict[str, Any]]:
+        self.ips_before = snapshot_oxil_ips()
         cmd = [
             str(self.server_bin),
             "--model-dir",
@@ -295,13 +307,16 @@ class ManagedServer:
         if self.proc is not None and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
             try:
-                self.proc.wait(timeout=10.0)
+                self.proc.wait(timeout=15.0)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5.0)
+        if self.proc is not None:
+            self.exit_code = int(self.proc.returncode or 0)
         if self.log_fh is not None:
             self.log_fh.close()
-        time.sleep(1.5)  # allow macOS VM / GPU residency to reclaim cleanly
+        time.sleep(1.5)  # allow macOS VM / GPU residency & DiagnosticReports to flush cleanly
+        self.new_ips = sorted(snapshot_oxil_ips() - self.ips_before)
 
 
 def run_single_round(
@@ -311,10 +326,8 @@ def run_single_round(
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     swap_before = read_swap_mb()
-    with ManagedServer(server_bin, model_dir, dflash_dir=dflash_dir, extra_args=extra_args) as (
-        url,
-        health0,
-    ):
+    srv = ManagedServer(server_bin, model_dir, dflash_dir=dflash_dir, extra_args=extra_args)
+    with srv as (url, health0):
         model_id = str(health0["loaded_model"])
         # Warmup 2 short turns to hydrate OS mmap pages & Metal caches equally for base and cand.
         for _ in range(2):
@@ -367,6 +380,8 @@ def run_single_round(
         "hot_decode_tok_s": long_hot["decode_tok_s"],
         "hot_prompt_tokens": long_hot["prompt_tokens"],
         "hot_cached_tokens": long_hot["cached_tokens"],
+        "shutdown_exit_code": srv.exit_code,
+        "shutdown_new_ips": srv.new_ips,
     }
 
 
@@ -437,7 +452,18 @@ def run_abba_model(
     parity_ok = expect_output_change or bool(base_shas & cand_shas)
     eval_ok = all(r["short_eval_ok"] for r in rounds[1:3])
     reuse_ok = all(r["hot_cached_tokens"] > 0 for r in rounds[1:3])
+    # Zero-Crash Shutdown Gate on candidate rounds (R2 & R3): must exit 0 and emit zero .ips!
+    shutdown_ok = all(
+        r["shutdown_exit_code"] == 0 and not r["shutdown_new_ips"] for r in rounds[1:3]
+    )
     cand_diag = (rounds[2]["health"] or {}).get("diag") or {}
+    if not shutdown_ok:
+        for idx, r in enumerate(rounds[1:3], 2):
+            if r["shutdown_exit_code"] != 0 or r["shutdown_new_ips"]:
+                print(
+                    f"    FAIL [ZERO-CRASH GATE] R{idx} exit_code={r['shutdown_exit_code']} "
+                    f"new_ips={r['shutdown_new_ips']}"
+                )
     if cand_diag:
         print(
             f"    /health.diag: backend={rounds[2]['health'].get('decode_backend')} "
@@ -453,11 +479,12 @@ def run_abba_model(
         and parity_ok
         and eval_ok
         and reuse_ok
+        and shutdown_ok
     )
     print(
         f"  => {name}: {'PASS' if passed else 'FAIL'} "
         f"(parity={'OK' if parity_ok else 'DRIFT'}, eval={'OK' if eval_ok else 'FAIL'}, "
-        f"kv_reuse={'OK' if reuse_ok else 'MISS'})"
+        f"kv_reuse={'OK' if reuse_ok else 'MISS'}, shutdown={'OK' if shutdown_ok else 'CRASH'})"
     )
     return {
         "model": name,
@@ -465,6 +492,7 @@ def run_abba_model(
         "parity_ok": parity_ok,
         "eval_ok": eval_ok,
         "reuse_ok": reuse_ok,
+        "shutdown_ok": shutdown_ok,
         "base_shas": sorted(base_shas),
         "cand_shas": sorted(cand_shas),
         "metrics": metrics,
@@ -516,13 +544,14 @@ def run_sim_profile(
         return {"profile": profile_key, "pass": False, "error": "model not cached locally"}
     dflash_dir = mp["dflash"] if spec["use_dflash"] else None
     print(f"\n=== CONSTRAINED MAC SIMULATION: {profile_key} (OXIL_MAX_WORKING_SET_MB={spec['ws_mb']}) ===")
-    with ManagedServer(
+    srv = ManagedServer(
         candidate_srv,
         model_dir,
         dflash_dir=dflash_dir,
         extra_args=spec["extra_args"],
         extra_env={"OXIL_MAX_WORKING_SET_MB": spec["ws_mb"]},
-    ) as (url, health0):
+    )
+    with srv as (url, health0):
         model_id = str(health0["loaded_model"])
         out = stream_chat(
             url, model_id, [{"role": "user", "content": SHORT_CODING_PROMPT}], max_tokens=160
@@ -535,12 +564,15 @@ def run_sim_profile(
     fb = str(diag.get("metal4_fallback_reason") or "")
     backend_ok = spec["expect_backend"] in backend
     fb_ok = (fb != "none" and fb != "") if spec["expect_fallback_nonempty"] else (fb == "none")
-    passed = backend_ok and fb_ok and py_ok
+    shutdown_ok = srv.exit_code == 0 and not srv.new_ips
+    passed = backend_ok and fb_ok and py_ok and shutdown_ok
     print(
         f"  => {profile_key}: {'PASS' if passed else 'FAIL'} | "
         f"backend={backend} (want {spec['expect_backend']}) | fb={fb} | "
         f"ws={diag.get('working_set_bytes', 0) / (1024**3):.2f}GiB | "
-        f"eval={'PASS' if py_ok else 'FAIL'} ({py_msg}) | dec={out['decode_tok_s']:.1f} t/s"
+        f"eval={'PASS' if py_ok else 'FAIL'} ({py_msg}) | "
+        f"shutdown={'OK' if shutdown_ok else f'CRASH(rc={srv.exit_code},ips={srv.new_ips})'} | "
+        f"dec={out['decode_tok_s']:.1f} t/s"
     )
     return {
         "profile": profile_key,
@@ -549,6 +581,9 @@ def run_sim_profile(
         "fallback_reason": fb,
         "eval_ok": py_ok,
         "eval_msg": py_msg,
+        "shutdown_ok": shutdown_ok,
+        "shutdown_exit_code": srv.exit_code,
+        "shutdown_new_ips": srv.new_ips,
         "decode_tok_s": out["decode_tok_s"],
         "diag": diag,
     }
@@ -636,6 +671,7 @@ def main() -> int:
     ap.add_argument("--models", default="swift-qwen4,mistral5-lite,muse-glimmer")
     ap.add_argument("--sim-profiles", default="24g-glimmer,24g-glimmer-nodf,32g-qwen4,36g-m5lite")
     ap.add_argument("--vibe-pty", action="store_true")
+    ap.add_argument("--tq4-parity", action="store_true", help="Run B3 multi-request TQ4/BF16 parity & Class-A loop gate")
     ap.add_argument("--expect-output-change", action="store_true")
     ap.add_argument("--floor", type=float, default=0.03)
     ap.add_argument("--noise-limit", type=float, default=0.05)
@@ -685,6 +721,34 @@ def main() -> int:
         report["agent_checks"].append(res)
         if not res["pass"]:
             all_ok = False
+
+    if args.tq4_parity:
+        qw = model_paths.get("swift-qwen4") or {}
+        if qw.get("model") is not None:
+            print("\n=== B3 MULTI-REQUEST TQ4/BF16 PARITY & CLASS-A LOOP GATE ===")
+            parity_cmd = [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "tq4_parity_gate.py"),
+                "--server-bin", str(args.candidate_server),
+                "--model-dir", str(qw["model"]),
+                "--modes", "tq4,bf16",
+                "--check-class-a",
+                "--check-determinism",
+            ]
+            if qw.get("dflash") is not None:
+                parity_cmd += ["--dflash-dir", str(qw["dflash"])]
+            p_res = subprocess.run(parity_cmd, check=False)
+            p_ok = p_res.returncode == 0
+            report["agent_checks"].append({"check": "tq4-parity-b3", "pass": p_ok})
+            if not p_ok:
+                all_ok = False
+
+    # Optional local Private Field KB cross-check (never committed to repo; runs only if installed locally).
+    field_kb = HOME / ".oxil-field-kb/kb.py"
+    if field_kb.is_file():
+        print("\n=== LOCAL FIELD KB PRE-RELEASE CROSS-CHECK ===")
+        repo_root = Path(__file__).resolve().parent.parent
+        subprocess.run([sys.executable, str(field_kb), "check-diff", str(repo_root), "HEAD~1"], check=False)
 
     report["overall_pass"] = all_ok
     args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")

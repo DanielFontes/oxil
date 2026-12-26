@@ -128,13 +128,62 @@ inline bool compute_allow_weight_pin(
                                : (auto_arch_ok && weight_bytes <= auto_budget);
 }
 
-// Minimum buffer byte alignment for zero-copy mmap weight windows (8B on tight RAM, 16B otherwise).
+// Minimum buffer byte alignment for zero-copy mmap weight windows (8B on tight RAM or tight
+// GPU working set, 16B only when weights fit <= 80% of BOTH available RAM and working set).
+// Prevents copying multi-GiB `offset%16==8` shards into anonymous GPU slabs on 24 GB Macs (#67).
 inline std::uint32_t compute_min_nocopy_align(
-    bool advise_willneed, std::uint64_t total_shard_bytes, std::uint64_t ram_cap) noexcept {
-  return (!advise_willneed || total_shard_bytes * 5ULL > ram_cap * 4ULL) ? 8u : 16u;
+    bool advise_willneed,
+    std::uint64_t total_shard_bytes,
+    std::uint64_t ram_cap,
+    std::uint64_t eff_ws = 0ULL) noexcept {
+  const std::uint64_t budget =
+      (eff_ws > 0ULL && ram_cap > 0ULL) ? std::min(ram_cap, eff_ws)
+                                        : (ram_cap > 0ULL ? ram_cap : eff_ws);
+  return (!advise_willneed || budget == 0ULL || total_shard_bytes * 5ULL > budget * 4ULL)
+      ? 8u
+      : 16u;
 }
 
-// Deterministic Universal engine Metal 4 admission check including actual transient arena footprint.
+// Aligned copy-slab thresholds for Universal weight loading (#67 follow-up):
+// Large weight tensors (>= 8 MiB) receive exact page-aligned buffers without discarding the
+// active small-tensor bump slab (16 MiB), eliminating multi-GiB tail fragmentation on 30B models.
+inline constexpr std::size_t kUnivSmallSlabBytes = 16ULL << 20;
+inline constexpr std::size_t kUnivDedicatedSlabThresholdBytes = 8ULL << 20;
+
+inline bool should_use_dedicated_slab_buffer(std::size_t aligned_bytes) noexcept {
+  return aligned_bytes >= kUnivDedicatedSlabThresholdBytes;
+}
+
+// Default lossless BF16 KV eligibility for small all-full-attention dense models (e.g. Qwen3-4B/8B).
+// Keeps lossless BF16 KV on 16 GB Macs (`4 GiB` free headroom above weights) so 4B/8B models do not
+// drop to quantized `q4_asym` KV and lose eval accuracy while using < 1 GiB KV total.
+inline bool compute_small_dense_bf16_ok(
+    bool has_sliding,
+    std::uint64_t total_shard_bytes,
+    std::uint64_t ram_cap) noexcept {
+  return !has_sliding &&
+      (total_shard_bytes >= (256ULL << 20)) &&
+      (total_shard_bytes <= (8ULL << 30)) &&
+      (ram_cap >= total_shard_bytes + (4ULL << 30));
+}
+
+// Estimates transient GPU residency buffers attached alongside weights & primary arena on Universal
+// Metal 4 CBs (KV cache growth floor + DFlash2 tail arena, context ring, and tap buffers, Issue #74).
+inline std::uint64_t estimate_universal_runtime_residency_bytes(
+    bool dflash_enabled,
+    std::uint64_t dflash_ring_bytes,
+    std::uint64_t kv_floor_bytes) noexcept {
+  const std::uint64_t kv = std::max<std::uint64_t>(kv_floor_bytes, 256ULL << 20);
+  if (!dflash_enabled) {
+    return kv;
+  }
+  constexpr std::uint64_t kTailArenaBytes = 32ULL << 20;
+  constexpr std::uint64_t kDFlashTapsAndHeadBytes = 64ULL << 20;
+  return kv + kTailArenaBytes + dflash_ring_bytes + kDFlashTapsAndHeadBytes;
+}
+
+// Deterministic Universal engine Metal 4 admission check including actual transient arena, KV,
+// and optional DFlash2 residency footprint.
 struct Metal4AdmissionResult {
   bool use_metal4 = false;
   const char* fallback_reason = "none";
@@ -148,11 +197,12 @@ inline Metal4AdmissionResult decide_universal_metal4(
     bool residency_capped,
     std::uint64_t weight_bytes,
     std::uint64_t arena_bytes,
-    const OxilMemoryPolicyInput& in) noexcept {
+    const OxilMemoryPolicyInput& in,
+    std::uint64_t extra_transient_bytes = 0ULL) noexcept {
   Metal4AdmissionResult out{};
   const std::uint64_t eff_ws =
       effective_working_set_bytes(in.hw_working_set_bytes, in.cap_working_set_mb);
-  out.required_bytes = weight_bytes + arena_bytes;
+  out.required_bytes = weight_bytes + arena_bytes + extra_transient_bytes;
   out.budget_bytes = in.allow_over_ws ? compute_residency_ceiling(in) : eff_ws;
   if (!has_m4_queue) {
     out.use_metal4 = false;

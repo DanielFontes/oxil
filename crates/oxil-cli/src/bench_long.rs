@@ -10,12 +10,13 @@ use serde_json::json;
 
 use crate::bench_eval::{self, EvalReport};
 use crate::bench_helpers::{
-    BenchRunOpts, HostMeta, chat_req, collect_bench_warnings, format_commas, format_ctx_k_precise,
-    format_ctx_label, format_disk_thrash_warning, format_swap_warning, read_swap_used_mb,
+    BenchRunOpts, HostMeta, chat_req, collect_bench_warnings, emit_post_bench_notices,
+    format_commas, format_ctx_k_precise, format_ctx_label, read_on_ac_power, read_swap_used_mb,
     resolve_kv_cache_bytes, round1, unix_nonce, unix_now_ms,
 };
 use crate::bench_share::{
-    self, ShareOpts, base_submission, eval_summary_from, fingerprint_checkpoint_dir,
+    self, ShareOpts, base_submission, build_share_diag, eval_summary_from,
+    fingerprint_checkpoint_dir, should_include_diag,
 };
 use crate::client;
 use crate::discover::{list_dflash_checkpoints, resolve_model_dir};
@@ -36,6 +37,8 @@ struct LongBenchReport {
     loaded_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_format: Option<String>,
     decode_backend: String,
     kv_mode: String,
     ple_offload: String,
@@ -153,6 +156,7 @@ pub fn cmd_bench_long(
         macos: meta.macos,
         loaded_model: ep.model_id,
         architecture: health.architecture.clone(),
+        model_format: health.model_format.clone(),
         decode_backend: meta.decode_backend,
         kv_mode: meta.kv_mode,
         ple_offload: meta.ple_offload,
@@ -176,7 +180,7 @@ pub fn cmd_bench_long(
         pressure_critical,
         eval: eval_report,
     };
-    emit_long_report(cfg, &report, opts)
+    emit_long_report(cfg, &report, opts, &health, health_after.as_ref())
 }
 
 fn print_long_header(
@@ -326,6 +330,8 @@ fn emit_long_report(
     cfg: &ServerConfig,
     report: &LongBenchReport,
     opts: &BenchRunOpts<'_>,
+    health_before: &client::HealthInfo,
+    health_after: Option<&client::HealthInfo>,
 ) -> Result<(), String> {
     println!();
     print!("{}", format_long_tui_card(report));
@@ -333,24 +339,15 @@ fn emit_long_report(
         print!("{}", bench_eval::format_eval_tui(ev));
     }
     let _ = io::stdout().flush();
-    if let Some(delta) = report.swap_delta_mb
-        && delta > 128.0
-    {
-        eprintln!(
-            "\n[!] {}",
-            format_swap_warning(
-                delta,
-                &report.ple_offload,
-                report.ram_gb,
-                report.dflash_loaded && report.mtp_loaded
-            )
-        );
-    }
-    if let Some(disk_mb) = report.disk_read_delta_mb
-        && disk_mb > 512.0
-    {
-        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
-    }
+    emit_post_bench_notices(
+        report.swap_delta_mb,
+        report.disk_read_delta_mb,
+        &report.ple_offload,
+        report.ram_gb,
+        report.dflash_loaded && report.mtp_loaded,
+        health_before,
+        health_after,
+    );
     if opts.markdown {
         println!("\n{}", format_long_markdown_card(report));
         if let Some(ref ev) = report.eval {
@@ -375,6 +372,7 @@ fn emit_long_report(
             report.loaded_model.clone(),
         );
         sub.architecture.clone_from(&report.architecture);
+        sub.model_format.clone_from(&report.model_format);
         sub.model_fingerprint_sha256 = ckpt_dir.as_deref().and_then(fingerprint_checkpoint_dir);
         sub.decode_backend.clone_from(&report.decode_backend);
         sub.kv_mode.clone_from(&report.kv_mode);
@@ -398,6 +396,14 @@ fn emit_long_report(
         };
         if let Some(ref ev) = report.eval {
             sub.eval = Some(eval_summary_from(ev));
+        }
+        if should_include_diag(opts.yes, opts.with_diag, opts.no_diag) {
+            sub.diag = build_share_diag(
+                health_before,
+                health_after,
+                report.disk_read_delta_mb,
+                read_on_ac_power(),
+            );
         }
         bench_share::submit_to_leaderboard(
             sub,
