@@ -63,6 +63,19 @@ UnivTreeKickOut oxil_metal_univ_decode_tree_step_and_kick_ahead(
     std::uint32_t remaining_budget,
     rust::Slice<const std::uint32_t> eos_ids,
     std::uint32_t draft_block_size);
+UnivTreeKickOut oxil_metal_univ_decode_tree_step_sampled_and_kick_ahead(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> token_ids,
+    rust::Slice<const std::int8_t> parents,
+    rust::Slice<const UnivSampleRowDesc> rows,
+    rust::Slice<const std::uint32_t> penalty_words,
+    std::uint32_t penalty_stride,
+    rust::Slice<const std::uint32_t> constraint_mask,
+    std::uint32_t mask_words_per_row,
+    std::uint32_t remaining_budget,
+    rust::Slice<const std::uint32_t> eos_ids,
+    std::uint32_t draft_block_size,
+    bool sampled_chain);
 UnivSampleOut oxil_metal_univ_decode_step_sampled(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> token_ids,

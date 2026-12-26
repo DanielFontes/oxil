@@ -36,10 +36,17 @@ void UnivEngineImpl::finish_kick_stage1_locked(
       {cfg.eos_ids[0], cfg.eos_ids[1], cfg.eos_ids[2], cfg.eos_ids[3]}};
   const BufRef acc_res = OxilArena::wrap(dflash.accept_res_buf, 0u, 256u);
   const BufRef ah_state = OxilArena::wrap(dflash.ahead_state_buf, 0u, 256u);
-  stream->set_pipeline(psos.accept_tree_greedy);
-  stream->set_buffer(tok_ref, 0); stream->set_buffer(arena->shared_ref(256u, 64u), 1);
-  stream->set_buffer(argmax_shared, 2); stream->set_buffer(acc_res, 3);
-  stream->set_bytes(&acp, sizeof(acp), 4);
+  if (cfg.sampled_chain) {
+    stream->set_pipeline(psos.accept_chain_sampled);
+    stream->set_buffer(tok_ref, 0); stream->set_buffer(argmax_shared, 1);
+    stream->set_buffer(arena->shared_ref(128u, std::uint64_t(m) * 4ULL), 2);
+    stream->set_buffer(acc_res, 3); stream->set_bytes(&acp, sizeof(acp), 4);
+  } else {
+    stream->set_pipeline(psos.accept_tree_greedy);
+    stream->set_buffer(tok_ref, 0); stream->set_buffer(arena->shared_ref(256u, 64u), 1);
+    stream->set_buffer(argmax_shared, 2); stream->set_buffer(acc_res, 3);
+    stream->set_bytes(&acp, sizeof(acp), 4);
+  }
   stream->dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
   stream->barrier();
 

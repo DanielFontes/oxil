@@ -121,8 +121,10 @@ void UnivEngineImpl::run_target_forward(
 
     std::uint32_t depth_packed[2] = {}, tree_mask_packed[8] = {};
     const bool tree_active = pack_univ_tree(parents, m, depth_packed, tree_mask_packed);
-    const bool want_kick = (kick_cfg != nullptr && kick_cfg->out != nullptr && dflash.enabled && lm_head.bits > 0u);
-    const bool want_sample = (sample_cfg != nullptr && sample_cfg->out != nullptr);
+    const bool want_sample =
+        (sample_cfg != nullptr && sample_cfg->rows != nullptr && sample_cfg->num_rows > 0u);
+    const bool want_kick =
+        (kick_cfg != nullptr && kick_cfg->out != nullptr && dflash.enabled && (lm_head.bits > 0u || want_sample));
     const bool cap_taps = (capture_taps || want_kick) && dflash.enabled;
 
     auto& sl = active_slot();
@@ -542,7 +544,7 @@ void UnivEngineImpl::run_target_forward(
             output_multiplier, final_logit_softcap, sample_cfg->rows, sample_cfg->penalty_words,
             sample_cfg->penalty_stride, tokens, m, sample_cfg->constraint_mask, sample_cfg->mask_words_per_row};
         GpuSampleOutputs gs_out{arena->shared_ref(0u, std::uint64_t(head_m) * 4ULL),
-                                arena->shared_ref(256u, std::uint64_t(head_m) * 4ULL)};
+                                arena->shared_ref(128u, std::uint64_t(head_m) * 4ULL)};
         encode_gpu_sampling(*stream, *arena, 512u, gs_in, gs_out);
       } else if (!return_logits && lm_head.bits > 0u) {
         encode_lm_head_argmax(
@@ -587,9 +589,9 @@ void UnivEngineImpl::run_target_forward(
       dflash.last_tap_start_pos = static_cast<std::int32_t>(pos_base);
     }
 
-    if (want_sample) {
+    if (want_sample && sample_cfg->out != nullptr) {
       const auto* toks = static_cast<const std::uint32_t*>(arena->shared_ptr(0u));
-      const auto* accs = static_cast<const std::uint32_t*>(arena->shared_ptr(256u));
+      const auto* accs = static_cast<const std::uint32_t*>(arena->shared_ptr(128u));
       sample_cfg->out->tokens.clear(); sample_cfg->out->accepted.clear();
       sample_cfg->out->tokens.reserve(head_m); sample_cfg->out->accepted.reserve(head_m);
       for (std::uint32_t r = 0u; r < head_m; ++r) {

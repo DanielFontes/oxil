@@ -315,6 +315,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
     eng.psos.df_ring_attn = gp("univ_df_ring_attn", df_src, "univ_df_ring_attn");
     eng.psos.df_ring_attn_mma = gp("univ_df_ring_attn_mma_v3", df_src, "univ_df_ring_attn_mma");
     eng.psos.accept_tree_greedy = gp("univ_accept_tree_greedy_v1", df_src, "univ_accept_tree_greedy");
+    eng.psos.accept_chain_sampled = gp("univ_accept_chain_sampled_v1", df_src, "univ_accept_chain_sampled");
     eng.psos.df_ahead_prep = gp("univ_df_ahead_prep_v1", df_src, "univ_df_ahead_prep");
     eng.psos.df_gather_taps = gp("univ_df_gather_taps_v1", df_src, "univ_df_gather_taps");
     eng.psos.df_gather_taps_indirect = gp("univ_df_gather_taps_ind_v1", df_src, "univ_df_gather_taps_indirect");

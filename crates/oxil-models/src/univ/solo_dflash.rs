@@ -6,13 +6,18 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use oxil_backend::TokenId;
+use oxil_metal::ffi_sampling::{
+    GpuSampleRowDescFfi, NO_INDEX, ROW_FLAG_HAS_ANCESTORS, ROW_FLAG_HAS_PENALTY,
+    ROW_FLAG_SPEC_VERIFY,
+};
 use oxil_metal::univ::{DirectUnivEngine, UnivDraftLatticeOut};
 
 use crate::qwen4::prompt_lookup::SuffixLookup;
 use crate::univ::hot_pool::metal_err;
 use crate::univ::solo::{SoloLoopStop, UnivDecodeState};
 use crate::univ::spec_calibrator::{
-    UnivEdgeObs, UnivEdgeSource, UnivStepCosts, UnivVerifyBudget, univ_sam_match_bucket,
+    UnivEdgeObs, UnivEdgeSource, UnivStepCosts, UnivVerifyBudget, univ_dflash_depth_bucket,
+    univ_sam_match_bucket,
 };
 use crate::univ::spec_tree::{
     MAX_TREE_NODES, UnivAdaptiveTree, UnivDraftLattice, UnivSpecTreePlan, UnivTreeNodeMeta,
@@ -65,6 +70,166 @@ fn linear_tree(anchor: u32, props: &[TokenId], ml: usize) -> UnivAdaptiveTree {
         .collect();
     let plan = UnivSpecTreePlan::linear(tokens);
     UnivAdaptiveTree { plan, meta }
+}
+
+fn linear_chain_from_lattice(
+    anchor: u32,
+    lat: &UnivDraftLattice,
+    sam: &SuffixLookup,
+    budget: &UnivVerifyBudget,
+    costs: &UnivStepCosts,
+    cap: usize,
+    max_depth: usize,
+) -> UnivAdaptiveTree {
+    let lim = cap.min(max_depth + 1).clamp(1, MAX_TREE_NODES);
+    let mut tokens = Vec::with_capacity(lim);
+    let mut meta = Vec::with_capacity(lim);
+    let mut cum_probs = Vec::with_capacity(lim);
+    tokens.push(anchor);
+    meta.push(UnivTreeNodeMeta {
+        draft_rank: 0,
+        draft_dist: None,
+        source: None,
+    });
+    cum_probs.push(1.0_f32);
+
+    let sam_cont = sam.peek_continuation(lim.saturating_sub(1));
+    let mut cur_prob = 1.0_f64;
+    for depth in 0..lim.saturating_sub(1) {
+        let sam_cand = sam_cont
+            .as_ref()
+            .and_then(|(ml, toks)| toks.get(depth).map(|t| (*ml, t.0)));
+        let df_cand = if depth < lat.n_slots && lat.k_cand > 0 {
+            let off = depth * lat.k_cand;
+            let id = lat.cand_ids.get(off).copied();
+            let p = lat.cand_probs.get(off).copied().unwrap_or(0.0);
+            id.map(|cid| (cid, p))
+        } else {
+            None
+        };
+        let picked = match (sam_cand, df_cand) {
+            (Some((ml, sid)), Some((did, dp))) => {
+                let sp = f64::from(budget.predict_sam(univ_sam_match_bucket(ml)));
+                let db = univ_dflash_depth_bucket(depth);
+                let df_p = f64::from(budget.predict_dflash(db, dp));
+                if sp >= df_p && sp >= 0.04 {
+                    Some((sid, sp, UnivEdgeSource::Sam(univ_sam_match_bucket(ml))))
+                } else if df_p >= 0.04 {
+                    Some((did, df_p, UnivEdgeSource::DFlash(db, 0.0)))
+                } else {
+                    None
+                }
+            }
+            (Some((ml, sid)), None) => {
+                let sp = f64::from(budget.predict_sam(univ_sam_match_bucket(ml)));
+                (sp >= 0.04).then_some((sid, sp, UnivEdgeSource::Sam(univ_sam_match_bucket(ml))))
+            }
+            (None, Some((did, dp))) => {
+                let db = univ_dflash_depth_bucket(depth);
+                let df_p = f64::from(budget.predict_dflash(db, dp));
+                (df_p >= 0.04).then_some((did, df_p, UnivEdgeSource::DFlash(db, 0.0)))
+            }
+            (None, None) => None,
+        };
+        let Some((cid, edge_p, src)) = picked else {
+            break;
+        };
+        cur_prob *= edge_p.clamp(0.0, 1.0);
+        if cur_prob < 0.025 {
+            break;
+        }
+        tokens.push(cid);
+        meta.push(UnivTreeNodeMeta {
+            draft_rank: 0,
+            draft_dist: None,
+            source: Some(src),
+        });
+        #[allow(clippy::cast_possible_truncation)]
+        cum_probs.push(cur_prob as f32);
+    }
+
+    let opt = costs
+        .select_optimal_tree_size(&cum_probs)
+        .clamp(1, tokens.len());
+    tokens.truncate(opt);
+    meta.truncate(opt);
+    let plan = UnivSpecTreePlan::linear(tokens);
+    UnivAdaptiveTree { plan, meta }
+}
+
+fn ancestor_bitmask(parents: &[i8], node: usize) -> u32 {
+    let mut mask = 0u32;
+    let mut cur = node;
+    while cur > 0 && cur < parents.len() {
+        mask |= 1u32 << cur;
+        let par = parents[cur];
+        if par < 0 {
+            break;
+        }
+        cur = usize::try_from(par).unwrap_or(0);
+    }
+    mask
+}
+
+fn build_solo_sample_rows(
+    p: &UniversalGenParams,
+    plan: &UnivSpecTreePlan,
+    stoch: bool,
+    has_pen: bool,
+    rng: &mut crate::SplitMix64,
+) -> Vec<GpuSampleRowDescFfi> {
+    let m = plan.tokens.len();
+    let temp = if stoch { p.temperature } else { 0.0 };
+    let top_p = if p.top_p.is_finite() && p.top_p > 0.0 {
+        p.top_p.min(1.0)
+    } else {
+        1.0
+    };
+    let min_p = if p.min_p.is_finite() && p.min_p > 0.0 {
+        p.min_p
+    } else {
+        0.0
+    };
+    let top_k = u32::try_from(p.top_k).unwrap_or(0);
+    let pres_pen = if has_pen { p.presence_penalty } else { 0.0 };
+    let mut rows = Vec::with_capacity(m);
+    for r in 0..m {
+        let u_draw = if stoch { rng.next_f32() } else { 0.0 };
+        let (u_accept, draft_child_id, mut row_flags) = if stoch && r + 1 < m {
+            (rng.next_f32(), plan.tokens[r + 1], ROW_FLAG_SPEC_VERIFY)
+        } else {
+            (0.0, NO_INDEX, 0u32)
+        };
+        let ancestors_mask = if has_pen {
+            row_flags |= ROW_FLAG_HAS_PENALTY;
+            let am = ancestor_bitmask(&plan.parents, r);
+            if am != 0 {
+                row_flags |= ROW_FLAG_HAS_ANCESTORS;
+            }
+            am
+        } else {
+            0u32
+        };
+        rows.push(GpuSampleRowDescFfi {
+            temperature: temp,
+            top_p,
+            min_p,
+            top_k,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: pres_pen,
+            u_draw,
+            u_accept,
+            draft_child_id,
+            row_flags,
+            lane_id: if has_pen { 0 } else { NO_INDEX },
+            lane_row_first: 0,
+            ancestors_mask,
+            mask_row_idx: NO_INDEX,
+            exclude_eos: [NO_INDEX; 4],
+        });
+    }
+    rows
 }
 
 fn observe_kick_edges(tree: &UnivAdaptiveTree, cidx: &[u32], na: u32, obs: &mut Vec<UnivEdgeObs>) {
@@ -164,6 +329,7 @@ impl LoopCtx {
         st: &mut UnivDecodeState,
         rem: usize,
         temp: f32,
+        use_ahead: bool,
         pending: &mut NextDraft,
     ) -> Result<(UnivAdaptiveTree, bool), ModelError> {
         let prev = std::mem::replace(pending, NextDraft::None);
@@ -197,6 +363,20 @@ impl LoopCtx {
             }
         };
         let (anchor, max_depth) = (st.next_tok, (rem - 1).min(MAX_TREE_NODES - 1));
+        if self.stoch && use_ahead {
+            return Ok((
+                linear_chain_from_lattice(
+                    anchor,
+                    &lat,
+                    &self.sam,
+                    &self.budget,
+                    &self.costs,
+                    self.caps.1,
+                    max_depth,
+                ),
+                false,
+            ));
+        }
         let rng = self.stoch.then_some(&mut st.rng);
         Ok((
             build_univ_adaptive_tree(
@@ -288,8 +468,36 @@ where
     let has_pen = p.presence_penalty.is_finite() && p.presence_penalty != 0.0;
     let stoch = p.temperature > 1e-5;
     let (fast_greedy, vocab) = (!stoch && !has_pen, cfg.vocab_size);
-    let (use_ahead, need_l) = (fast_greedy && !no_ahead, !fast_greedy);
+    let use_ahead = !no_ahead;
+    let need_l = !use_ahead && !fast_greedy;
+    if no_ahead {
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| {
+            eprintln!(
+                "[oxil-univ] DFlash2 async draft-ahead disabled via OXIL_UNIV_NO_DRAFT_AHEAD=1; using sync verify path"
+            );
+        });
+    }
     let temp = if stoch { p.temperature } else { 0.0 };
+
+    let mut pen_words = if use_ahead && has_pen {
+        let mut w = vec![0u32; vocab];
+        if let Some(seen) = st.seen_tokens.as_ref() {
+            for &tid in seen {
+                if let Some(slot) = w.get_mut(tid as usize) {
+                    *slot = 1;
+                }
+            }
+        }
+        w
+    } else {
+        Vec::new()
+    };
+    let pen_stride = if pen_words.is_empty() {
+        0u32
+    } else {
+        u32_sat(vocab)
+    };
 
     let mut sam = seed_univ_suffix_lookup(&st.slot_tokens);
     sam.extend(st.next_tok);
@@ -312,16 +520,33 @@ where
             return Ok(SoloLoopStop::Finished);
         }
         let rem = p.max_tokens - st.comp_ids.len();
-        let (tree, used_sam) = ctx.next_tree(eng, st, rem, temp, &mut pending)?;
+        let (tree, used_sam) = ctx.next_tree(eng, st, rem, temp, use_ahead, &mut pending)?;
         let tlen = tree.plan.tokens.len();
 
         if use_ahead {
             let (pos_base, kb) = (st.slot_tokens.len(), u32_sat(ctx.caps.0.min(rem).max(2)));
             let (pt, pp, eos) = (&tree.plan.tokens, &tree.plan.parents, &cfg.eos_token_ids);
             let tv = Instant::now();
-            let k = eng
-                .decode_tree_step_and_kick_ahead(pt, pp, u32_sat(rem), eos, kb)
-                .map_err(metal_err)?;
+            let k = if fast_greedy {
+                eng.decode_tree_step_and_kick_ahead(pt, pp, u32_sat(rem), eos, kb)
+                    .map_err(metal_err)?
+            } else {
+                let rows = build_solo_sample_rows(p, &tree.plan, stoch, has_pen, &mut st.rng);
+                eng.decode_tree_step_sampled_and_kick_ahead(
+                    pt,
+                    pp,
+                    &rows,
+                    &pen_words,
+                    pen_stride,
+                    &[],
+                    0,
+                    u32_sat(rem),
+                    eos,
+                    kb,
+                    stoch,
+                )
+                .map_err(metal_err)?
+            };
             ctx.rec_verify(st, tlen, tv);
             pending = if k.kicked_ahead {
                 NextDraft::Ahead(kb)
@@ -342,9 +567,16 @@ where
             observe_kick_edges(&tree, cidx, k.next_anchor_id, &mut obs_buf);
             ctx.budget.observe_step(&obs_buf);
             if used_sam {
-                ctx.sam.observe_outcome(k.accepted as usize);
+                ctx.obs_sam(k.accepted as usize);
             }
-            let (cn, stop, _) = ctx.emit(cfg, tok, p, st, &tree, cidx, k.next_anchor_id, on_ev);
+            let (cn, stop, em) = ctx.emit(cfg, tok, p, st, &tree, cidx, k.next_anchor_id, on_ev);
+            if !pen_words.is_empty() {
+                for &tid in &em[..cn] {
+                    if let Some(slot) = pen_words.get_mut(tid as usize) {
+                        *slot = 1;
+                    }
+                }
+            }
             if cn < keep {
                 cancel_ahead(eng, &mut pending)?;
                 eng.truncate(u32_sat(pos_base + cn)).map_err(metal_err)?;

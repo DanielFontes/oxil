@@ -266,6 +266,21 @@ pub(crate) mod raw_univ {
             eos_ids: &[u32],
             draft_block_size: u32,
         ) -> Result<UnivTreeKickOut>;
+        #[allow(clippy::too_many_arguments)]
+        fn oxil_metal_univ_decode_tree_step_sampled_and_kick_ahead(
+            handle: u64,
+            token_ids: &[u32],
+            parents: &[i8],
+            rows: &[UnivSampleRowDesc],
+            penalty_words: &[u32],
+            penalty_stride: u32,
+            constraint_mask: &[u32],
+            mask_words_per_row: u32,
+            remaining_budget: u32,
+            eos_ids: &[u32],
+            draft_block_size: u32,
+            sampled_chain: bool,
+        ) -> Result<UnivTreeKickOut>;
         fn oxil_metal_univ_decode_step_sampled(
             handle: u64,
             token_ids: &[u32],

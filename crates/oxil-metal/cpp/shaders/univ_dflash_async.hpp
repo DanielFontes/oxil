@@ -117,6 +117,58 @@ kernel void univ_accept_tree_greedy(
   out->hit_eos = hit_eos;
 }
 
+// GPU exact Leviathan linear-chain acceptance for sampled (`temp > 0`) speculative decode.
+// `sampled_tokens[u]` = exact residual draw (or tail bonus draw); `sampled_accepted[u]` = 1 when
+// `tree_tokens[u + 1]` passed Leviathan acceptance `u_acc < p(draft)`.
+kernel void univ_accept_chain_sampled(
+    const device uint* tree_tokens [[buffer(0)]],
+    const device uint* sampled_tokens [[buffer(1)]],
+    const device uint* sampled_accepted [[buffer(2)]],
+    device UnivAcceptResult* out [[buffer(3)]],
+    constant UnivAcceptParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  if (lane != 0u) return;
+  const uint n = min(p.tree_len, 16u);
+  for (uint i = 0u; i < 16u; ++i) out->commit_idx[i] = 0u;
+  if (n == 0u || p.remaining_budget == 0u) {
+    out->keep = 0u;
+    out->accepted = 0u;
+    out->next_anchor_id = 0u;
+    out->hit_eos = 2u;
+    return;
+  }
+
+  uint keep = 1u;
+  uint accepted = 0u;
+  uint next_anchor = sampled_tokens[0];
+  uint hit_eos = 0u;
+  out->commit_idx[0] = 0u;
+  const uint n_eos = min(p.n_eos, 4u);
+
+  for (uint u = 0u; u < n; ++u) {
+    const bool edge_acc = (u + 1u < n) && (sampled_accepted[u] != 0u);
+    const uint emitted = edge_acc ? tree_tokens[u + 1u] : sampled_tokens[u];
+    next_anchor = emitted;
+    bool is_eos = false;
+    for (uint e = 0u; e < n_eos; ++e) {
+      if (emitted == p.eos_ids[e]) is_eos = true;
+    }
+    if (is_eos) { hit_eos |= 1u; break; }
+    if (keep >= p.remaining_budget) { hit_eos |= 2u; break; }
+    if (edge_acc && keep < 16u) {
+      out->commit_idx[keep] = u + 1u;
+      ++keep;
+      ++accepted;
+    } else {
+      break;
+    }
+  }
+  out->keep = keep;
+  out->accepted = accepted;
+  out->next_anchor_id = next_anchor;
+  out->hit_eos = hit_eos;
+}
+
 // Prepares GPU-side DFlash-2 lookahead state from `UnivAcceptResult` + previous ring/KV state.
 // Grid: {1, 1, 1}, TG: {32, 1, 1}. Sets `skip = 1` if `hit_eos != 0 || keep == 0`.
 kernel void univ_df_ahead_prep(
