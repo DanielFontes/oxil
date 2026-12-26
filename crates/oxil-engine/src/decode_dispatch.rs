@@ -1,5 +1,7 @@
 //! Speculative and autoregressive decode dispatch (`DFlash2 L=8` -> `Lightning MTP` -> baseline).
 
+use std::collections::VecDeque;
+
 use oxil_backend::{MlxBackend, Tensor, TokenId};
 use oxil_models::{
     DFlash2DraftModel, DFlashKvRing, HotMtpState, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
@@ -18,6 +20,128 @@ pub(crate) struct DecodeLoopOutcome {
     pub(crate) next_input_token: TokenId,
     pub(crate) yielded: bool,
     pub(crate) prng_state: Option<u64>,
+}
+
+/// Opt-in strict greedy parity mode (`OXIL_GREEDY_PARITY=1`, default OFF).
+///
+/// Routes greedy (`temperature == 0`) requests through plain single-token autoregressive decode so
+/// outputs are bit-identical to `--no-mtp --no-dflash` under `TQ4` KV quantization by construction.
+fn greedy_parity_mode() -> bool {
+    static CELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        matches!(
+            std::env::var("OXIL_GREEDY_PARITY").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        )
+    })
+}
+
+/// Deterministic, model-agnostic sustained verbatim-lock detector (`OXIL_LOOP_BREAKER`, default ON).
+///
+/// Cuts degenerate short-cycle locks (`period = 2..=max_period` repeated `>= min_repeats` times,
+/// or `period = 1` repeated `>= max(min_repeats * 3, 48)` times so normal Markdown rules and ASCII
+/// dividers never false-trigger). Pure function of committed tokens (zero nondeterminism, zero
+/// speed overhead). Set `OXIL_LOOP_BREAKER=0` to disable or `OXIL_LOOP_PROBE=1` to log without
+/// cutting.
+struct LoopBreaker {
+    enabled: bool,
+    probe: bool,
+    window: VecDeque<u32>,
+    max_period: usize,
+    min_repeats: usize,
+    fired: bool,
+    fired_at: i64,
+    seen: i64,
+}
+
+impl LoopBreaker {
+    fn from_env() -> Self {
+        let enabled = !matches!(
+            std::env::var("OXIL_LOOP_BREAKER").as_deref(),
+            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        );
+        let probe = matches!(
+            std::env::var("OXIL_LOOP_PROBE").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        );
+        let max_period = std::env::var("OXIL_LOOP_MAX_PERIOD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16usize);
+        let min_repeats = std::env::var("OXIL_LOOP_MIN_REPEATS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20usize);
+        Self::with_config(enabled, probe, max_period, min_repeats)
+    }
+
+    fn with_config(enabled: bool, probe: bool, max_period: usize, min_repeats: usize) -> Self {
+        let max_period = max_period.max(1);
+        let min_repeats = min_repeats.max(2);
+        let cap = (max_period * min_repeats).max(Self::single_token_threshold(min_repeats));
+        Self {
+            enabled,
+            probe,
+            window: VecDeque::with_capacity(cap),
+            max_period,
+            min_repeats,
+            fired: false,
+            fired_at: -1,
+            seen: 0,
+        }
+    }
+
+    #[inline]
+    fn single_token_threshold(min_repeats: usize) -> usize {
+        min_repeats.saturating_mul(3).max(48)
+    }
+
+    fn observe(&mut self, tok: TokenId) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let cap = (self.max_period * self.min_repeats)
+            .max(Self::single_token_threshold(self.min_repeats));
+        if self.window.len() == cap {
+            self.window.pop_front();
+        }
+        self.window.push_back(tok.0);
+        self.seen += 1;
+        let lock = self.lock_present();
+        if lock && !self.fired {
+            self.fired = true;
+            self.fired_at = self.seen - 1;
+            tracing::warn!(
+                max_period = self.max_period,
+                min_repeats = self.min_repeats,
+                fired_at_token = self.fired_at,
+                probe = self.probe,
+                "loop-breaker detected sustained verbatim token cycle"
+            );
+        }
+        !lock || self.probe
+    }
+
+    fn lock_present(&self) -> bool {
+        let n = self.window.len();
+        let single_need = Self::single_token_threshold(self.min_repeats);
+        if n >= single_need {
+            let last = self.window[n - 1];
+            if ((n - single_need)..(n - 1)).all(|i| self.window[i] == last) {
+                return true;
+            }
+        }
+        let need = self.min_repeats;
+        let pmax = self.max_period.min(n / need);
+        for p in 2..=pmax {
+            let span = need * p;
+            let start = n - span;
+            if (start..(n - p)).all(|i| self.window[i] == self.window[i + p]) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Runs streaming token generation using the highest-throughput lossless drafter available:
@@ -55,6 +179,18 @@ pub(crate) fn run_decode_loop_yieldable(
         seed: sampling.seed,
         presence_penalty: sampling.presence_penalty,
     });
+    let (dflash, mtp) = if greedy_parity_mode() && sampling.is_greedy() {
+        (None, None)
+    } else {
+        (dflash, mtp)
+    };
+    let mut breaker = LoopBreaker::from_env();
+    let mut on_token = move |tok: TokenId| -> bool {
+        if !breaker.observe(tok) {
+            return false;
+        }
+        on_token(tok)
+    };
     match (dflash, dflash_ring, mtp, mtp_state, last_hidden) {
         (Some(df), Some(ring), Some(mtp_m), Some(ms), Some(lh)) => {
             let out = decode_adaptive_dual_streaming_yieldable(
@@ -215,4 +351,55 @@ pub(crate) fn run_constrained_decode_loop_yieldable(
         }
     }
     Ok((steps, cur_tok, yielded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_breaker_cuts_period2_cycle_deterministically() {
+        let mut b = LoopBreaker::with_config(true, false, 16, 20);
+        let mut cut_at = None;
+        for i in 0..100u32 {
+            let tok = TokenId(if i % 2 == 0 { 10 } else { 20 });
+            if !b.observe(tok) {
+                cut_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(cut_at, Some(39));
+        assert!(b.fired);
+        assert_eq!(b.fired_at, 39);
+    }
+
+    #[test]
+    fn loop_breaker_spares_short_single_token_runs_but_cuts_sustained_lock() {
+        let mut b = LoopBreaker::with_config(true, false, 16, 20);
+        // 30 dashes / spaces (Markdown horizontal rule / ASCII box) must NOT cut.
+        for _ in 0..30 {
+            assert!(b.observe(TokenId(45)));
+        }
+        assert!(!b.fired);
+        // Sustained 60-token single-token lock DOES cut cleanly.
+        let mut cut = false;
+        for _ in 0..35 {
+            if !b.observe(TokenId(45)) {
+                cut = true;
+                break;
+            }
+        }
+        assert!(cut);
+        assert!(b.fired);
+    }
+
+    #[test]
+    fn loop_breaker_probe_mode_observes_without_cutting() {
+        let mut b = LoopBreaker::with_config(true, true, 16, 5);
+        for i in 0..20u32 {
+            assert!(b.observe(TokenId(i % 2)));
+        }
+        assert!(b.fired);
+        assert_eq!(b.fired_at, 9);
+    }
 }
