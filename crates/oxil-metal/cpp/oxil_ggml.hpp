@@ -90,6 +90,7 @@ struct M5GgmlTypePsos {
   id<MTLComputePipelineState> lm_head_argmax_t1 = nil;
   id<MTLComputePipelineState> lm_head_argmax_t4 = nil;
   id<MTLComputePipelineState> dequant_to_bf16 = nil;
+  id<MTLComputePipelineState> gemm_mma = nil;
   id<MTLComputePipelineState> moe_w1 = nil;
   id<MTLComputePipelineState> moe_w2_par = nil;
   id<MTLComputePipelineState> moe_w1_dedup = nil;

@@ -225,26 +225,27 @@ fn all_16_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<d
                 &mut gpu_arg,
             )?;
 
-            let mut max_abs = 0.0f32;
+            let mut max_abs_f32 = 0.0f32;
+            let mut max_abs_bf16 = 0.0f32;
             let mut max_ref = 0.0f32;
             for ti in 0..t {
                 let mut best_v = f32::NEG_INFINITY;
                 let mut best_i = 0u32;
                 for ni in 0..n {
-                    let mut acc = 0.0f32;
+                    let mut acc_f32 = 0.0f32;
+                    let mut acc_bf16 = 0.0f32;
                     for ki in 0..k {
-                        let wv = if t >= 16 {
-                            bf16_to_f32(f32_to_bf16(w_cpu[ni * k + ki]))
-                        } else {
-                            w_cpu[ni * k + ki]
-                        };
-                        acc += bf16_to_f32(x_bf16[ti * k + ki]) * wv;
+                        let xv = bf16_to_f32(x_bf16[ti * k + ki]);
+                        let w_exact = w_cpu[ni * k + ki];
+                        acc_f32 += xv * w_exact;
+                        acc_bf16 += xv * bf16_to_f32(f32_to_bf16(w_exact));
                     }
                     let got = gpu_y[ti * n + ni];
-                    max_abs = max_abs.max((acc - got).abs());
-                    max_ref = max_ref.max(acc.abs());
-                    if acc > best_v {
-                        best_v = acc;
+                    max_abs_f32 = max_abs_f32.max((acc_f32 - got).abs());
+                    max_abs_bf16 = max_abs_bf16.max((acc_bf16 - got).abs());
+                    max_ref = max_ref.max(acc_f32.abs());
+                    if acc_f32 > best_v {
+                        best_v = acc_f32;
                         best_i = ni as u32;
                     }
                 }
@@ -257,14 +258,95 @@ fn all_16_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<d
                     );
                 }
             }
-            let rel = max_abs / max_ref.max(1.0);
+            // Fused `oxil_ggml_gemm_mma` (non-NAX) keeps FP16 weight precision (closer to exact
+            // FP32 than BF16), while Metal 4 NAX tiles through BF16; accept matching either
+            // reference within tight tolerance (and always strict vs exact FP32 on T < 16).
+            let rel_f32 = max_abs_f32 / max_ref.max(1.0);
+            let rel_bf16 = max_abs_bf16 / max_ref.max(1.0);
+            let rel = if t >= 16 {
+                rel_f32.min(rel_bf16)
+            } else {
+                rel_f32
+            };
             let tol = if t >= 16 { 5e-3 } else { 1e-4 };
             assert!(
                 rel < tol,
-                "linear mismatch for {} T={t}: max_abs={max_abs}, rel={rel} >= {tol}",
+                "linear mismatch for {} T={t}: max_abs_f32={max_abs_f32} (rel_f32={rel_f32}), max_abs_bf16={max_abs_bf16} (rel_bf16={rel_bf16}) >= {tol}",
                 ty.name()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>> {
+    // Exercise small/non-tile-aligned T (8, 13, 17, 33), non-64-aligned N (96), and clamped-ReLU^2.
+    let cases = [
+        (GgmlType::Iq3S, 8usize, 96usize, 256usize, false),
+        (GgmlType::Iq3S, 13usize, 96usize, 256usize, true),
+        (GgmlType::Iq3S, 17usize, 96usize, 256usize, false),
+        (GgmlType::Iq3S, 33usize, 96usize, 256usize, true),
+        (GgmlType::Q4K, 19usize, 100usize, 512usize, true),
+        (GgmlType::Q8_0, 35usize, 72usize, 256usize, false),
+        (GgmlType::Mxfp4, 16usize, 65usize, 256usize, true),
+    ];
+    let clamp_scale = 16.0f32;
+    for (ty, t, n, k, apply_relu2) in cases {
+        let raw = make_ggml_matrix(ty, n, k, 41 + t)?;
+        let rb = ty.row_bytes(k)?;
+        let mut w_cpu = vec![0.0f32; n * k];
+        for r in 0..n {
+            dequantize_row(
+                ty,
+                &raw[r * rb..(r + 1) * rb],
+                &mut w_cpu[r * k..(r + 1) * k],
+            )?;
+        }
+        let x_bf16 = make_bf16_x(t, k, 53 + n);
+        let mut gpu_y = vec![0.0f32; t * n];
+        let mut gpu_arg = Vec::new();
+        ggml_eval_linear(
+            ty.as_u32(),
+            t as u32,
+            n as u32,
+            k as u32,
+            apply_relu2,
+            clamp_scale,
+            &x_bf16,
+            &raw,
+            &mut gpu_y,
+            &mut gpu_arg,
+        )?;
+        let mut max_abs_f32 = 0.0f32;
+        let mut max_abs_bf16 = 0.0f32;
+        let mut max_ref = 0.0f32;
+        for ti in 0..t {
+            for ni in 0..n {
+                let mut acc_f32 = 0.0f32;
+                let mut acc_bf16 = 0.0f32;
+                for ki in 0..k {
+                    let xv = bf16_to_f32(x_bf16[ti * k + ki]);
+                    let w_exact = w_cpu[ni * k + ki];
+                    acc_f32 += xv * w_exact;
+                    acc_bf16 += xv * bf16_to_f32(f32_to_bf16(w_exact));
+                }
+                if apply_relu2 {
+                    acc_f32 = clamped_relu2(acc_f32, clamp_scale);
+                    acc_bf16 = clamped_relu2(acc_bf16, clamp_scale);
+                }
+                let got = gpu_y[ti * n + ni];
+                max_abs_f32 = max_abs_f32.max((acc_f32 - got).abs());
+                max_abs_bf16 = max_abs_bf16.max((acc_bf16 - got).abs());
+                max_ref = max_ref.max(acc_f32.abs());
+            }
+        }
+        let rel = (max_abs_f32 / max_ref.max(1.0)).min(max_abs_bf16 / max_ref.max(1.0));
+        assert!(
+            rel < 1e-2,
+            "odd-shape fused GEMM mismatch for {} T={t} N={n} K={k} relu2={apply_relu2}: rel={rel}",
+            ty.name()
+        );
     }
     Ok(())
 }
