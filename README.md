@@ -265,7 +265,8 @@ oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and Me
 oxil setup                      # interactive profile picker (Mistral 5, Qwen4, Glimmer 1.5, Qwen3)
 
 # NEW in v0.3.0 — Zero-copy GGUF v3 (ISTA-DASLab GSQ-RCO IQ3_S: 38.3 GB GPU, 99.9% recovery, 48-64 GB Macs)
-oxil models pull ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF --file '*IQ3_S*'
+oxil models pull nemochonk-iq3_s          # or: ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_S
+# Also: nemochonk-iq3_xxs (35.4 GB) | nemochonk-iq2_s (32.4 GB) | nemochonk-iq2_xxs (26.5 GB, 36 GB Macs)
 
 # Or OXIL FITQ / MLX presets:
 oxil models pull mistral5-lite  # Mistral 5 Nano 95B for 32-36 GB Macs (26.0 GiB FITQ + lazy Vision/Audio)
