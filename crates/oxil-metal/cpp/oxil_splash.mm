@@ -47,6 +47,51 @@ struct Matrix {
 struct Pack { unsigned mode, width, stride, start, bits, f16, offset, gelu; };
 } // namespace
 
+// Calibration only. Preserve both the leading GPU projection and the
+// rounded hybrid output before running the normal FFN on the same input.
+struct SplashCheck {
+  static constexpr unsigned groups = M*8;
+  struct Sum { float difference, contribution, full, invalid; };
+  id<MTLBuffer> part = buffer(M*H*2), split = buffer(M*H*2);
+  id<MTLBuffer> sums;
+  id<MTLComputePipelineState> measure =
+      OxilContext::instance().get_pipeline("splash_measure", splash_source, "splash_measure");
+  unsigned measured = 0;
+
+  explicit SplashCheck(unsigned count)
+      : sums(buffer(count*groups*sizeof(Sum), MTLResourceStorageModeShared)) {}
+
+  SplashError worst(unsigned count) const {
+    if (measured != count) throw std::runtime_error("incomplete Splash validation");
+    SplashError error;
+    const auto* data = static_cast<const Sum*>(sums.contents);
+    for (unsigned li = 0; li < count; ++li) {
+      double difference = 0, contribution = 0, full = 0;
+      for (unsigned i = 0; i < groups; ++i) {
+        const auto& v = data[li*groups+i];
+        if (v.invalid != 0) throw std::runtime_error("nonfinite Splash validation output");
+        difference += v.difference;
+        contribution += v.contribution;
+        full += v.full;
+      }
+      error.include(difference, contribution, full);
+    }
+    return error;
+  }
+};
+
+void UnivEngineImpl::measure_splash(unsigned li, const BufRef& full) {
+  auto& check = *splash_check;
+  auto& s = *stream;
+  constexpr auto bytes = SplashCheck::groups*sizeof(SplashCheck::Sum);
+  s.set_pipeline(check.measure);
+  s.set_buffer(full, 0); s.set_buffer(ref(check.part), 1); s.set_buffer(ref(check.split), 2);
+  s.set_buffer(OxilArena::wrap(check.sums, li*bytes, bytes), 3);
+  s.dispatch(MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1));
+  s.barrier();
+  ++check.measured;
+}
+
 struct SplashFfn {
   const unsigned n, gpu;
   Matrix gu, down;
@@ -137,13 +182,14 @@ struct SplashFfn {
 };
 
 bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& px, const BufRef& pu,
-                                const BufRef& gate, const BufRef& up, const BufRef& out) {
+                                const BufRef& gate, const BufRef& up, const BufRef& output) {
   auto& t = *splash;
   auto& s = *stream;
   const auto& l = layers[li];
   const unsigned bank = li % 2;
   auto& gu = t.gu;
   auto& down = t.down;
+  const BufRef out = splash_check ? ref(splash_check->split) : output;
   auto failed = [&]() {
     std::fprintf(stderr, "Splash: invalid ANE result at layer %u; reverting to GPU\n", li);
     if (t.profile_path) [NSFileManager.defaultManager removeItemAtPath:t.profile_path error:nil];
@@ -176,6 +222,13 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
     if (li+1 < num_layers) t.stage(w, layers[li+1], bank^1u);
   });
   if (!second || *static_cast<unsigned*>(t.fault.contents)) return failed();
+  if (splash_check) {
+    const unsigned pitch[] = {H/8, H/8};
+    s.set_pipeline(t.copy);
+    s.set_buffer(out, 0); s.set_buffer(ref(splash_check->part), 1); s.set_bytes(pitch, sizeof(pitch), 2);
+    s.dispatch(MTLSizeMake(M*H/8/256, 1, 1), MTLSizeMake(256, 1, 1));
+    s.barrier();
+  }
   s.set_pipeline(t.join);
   s.set_buffer(ref(down.y), 0); s.set_buffer(ref(down.sx), 1); s.set_buffer(ref(down.sw[bank]), 2);
   s.set_buffer(out, 3); s.set_buffer(ref(t.fault), 4);
@@ -184,7 +237,9 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   s.begin();
   if (*static_cast<unsigned*>(t.fault.contents)) return failed();
   ++t.completed;
-  return true;
+  // During validation the regular FFN provides the reference and feeds
+  // the next layer so there is no accumulated upstream quantization error.
+  return splash_check == nullptr;
 }
 
 void UnivEngineImpl::observe_splash(double seconds) {
@@ -232,7 +287,10 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
       for (unsigned i = 0; i < M; ++i) tokens[i] = 100 + i*31 % 997;
       struct Restore {
         UnivEngineImpl& engine;
-        ~Restore() { engine.reset_slot_locked(engine.active_slot(), false); }
+        ~Restore() {
+          engine.splash_check = nullptr;
+          engine.reset_slot_locked(engine.active_slot(), false);
+        }
       } restore{*this};
       std::vector<float> gold(vocab_size), result(vocab_size);
       auto run = [&](std::vector<float>& logits) {
@@ -243,7 +301,7 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
       };
       run(gold); // warm GPU pipelines
       const double base = run(gold);
-      SplashProfile best{0, base, base, 0, false};
+      SplashProfile best{0, base, base, {}};
       std::shared_ptr<SplashFfn> selected;
       for (unsigned n : {4096u, 6144u}) {
         @autoreleasepool {
@@ -256,7 +314,16 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
           const bool greedy = top(gold) == top(result);
           std::fprintf(stderr, "Splash: %u/%u GPU %.2f hybrid %.2f tok/s KL %.9g greedy=%d\n",
                        n, I, M/base, M/seconds, kl, greedy);
-          const SplashProfile candidate{n, base, seconds, kl, greedy};
+          if (!std::isfinite(kl)) throw std::runtime_error("nonfinite Splash logits");
+          SplashCheck check(num_layers);
+          splash_check = &check;
+          run(result);
+          splash_check = nullptr;
+          if (!splash || result != gold) throw std::runtime_error("Splash GPU reference mismatch");
+          const auto error = check.worst(num_layers);
+          std::fprintf(stderr, "Splash: %u worst RMS ANE %.4f%% FFN %.4f%% across %u layers\n",
+                       n, 100*error.ane, 100*error.ffn, num_layers);
+          const SplashProfile candidate{n, base, seconds, error};
           if (candidate.acceptable() && seconds < best.hybrid) {
             selected = splash;
             best = candidate;

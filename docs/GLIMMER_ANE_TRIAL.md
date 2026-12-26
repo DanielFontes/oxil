@@ -15,13 +15,31 @@ the GPU responsible for the FFN. Check stderr for `Splash: selected ...`;
 zero channels means GPU-only for the rest of the process.
 
 On a cache miss the engine warms up and measures the GPU before serving, then
-measures two candidate channel counts on 512 synthetic tokens, with all
-52 layers and DFlash2 taps. It resets the slot between runs and on exit.
-This adds about 15–20 seconds of startup work on the first run.
-Only a faster candidate with finite KL ≤ 1e-6 and matching argmax can win.
-This compares the final position of one block. It cannot certify arbitrary
-inputs. An earlier trial on a 512-token code prefix changed the greedy
-token with both splits, so there is no force-enable option.
+times two splits on 512 synthetic tokens with DFlash2 taps. A separate
+validation pass per candidate checks all 52 layers. The slot is reset between
+runs and on exit. Only a faster split that passes both error limits can win.
+This optional prefill mode can change the next token and subsequent answers.
+KL and greedy agreement are diagnostics, not acceptance thresholds for W8A8.
+The default GPU path and the strict DFlash verification checks are unchanged.
+
+### Numerical checks
+
+For each layer, `G` is the full GPU FFN output, `P` the GPU-only leading
+channels' down projection before the join, and `S` the joined result. All
+three use the same normalized inputs. Validation passes `G` forward and
+requires the final GPU logits to match the reference. Over all 512 × 6,656
+elements in each layer, the worst errors must satisfy both limits:
+
+- ANE contribution: `RMS(S - G) / RMS(G - P) <= 0.10`
+- Whole FFN: `RMS(S - G) / RMS(G) <= 0.05`
+
+Nonfinite values, zero denominators or incomplete coverage fail validation.
+The reference replay and error reduction run only during calibration.
+Ordinary hybrid prefill still checks for nonfinite outputs and ANE failures
+before committing each layer. It replays the affected FFN on the GPU and
+disables the split on failure. Earlier accepted layers remain in the cache.
+The limits follow the [Splash ANE verification](https://github.com/timlikesai/splash-m1/blob/apple7-m1-1.5/runtime/ops/AneFfn.cpp#L705)
+and [FFN tests](https://github.com/timlikesai/splash-m1/blob/apple7-m1-1.5/dev/tests/engine/ane_ffn_test.mm#L93).
 
 ### Startup profiles
 
@@ -43,24 +61,33 @@ Runtime failures retire the split and remove the saved choice. Three consecutive
 of the measured GPU time also retire it. The comparison excludes long-context
 blocks because their attention costs are different.
 
-On M1 Max SpeedD3, process start to healthy was 21.00 s on a profile miss,
-5.67 and 5.68 s on GPU-only profile hits, and 5.65 s on a warmed start
-without the flag. This measures startup, not token generation.
+The RMS profile format invalidates previous KL-only decisions. On M1 Max
+SpeedD3, process start to healthy took 42.99 s on a miss and 6.37 s on a hit
+with 6,144 channels. These are startup times for one pair of runs.
 
-| M1 Max 64 GB, macOS 15.8.4, SpeedD3 Balanced | tok/s | KL | Greedy match |
-|---|---:|---:|---|
-| GPU | 112.80 | 0 | yes |
-| ANE 4,096 of 19,968 | 136.60 | 0.005033 | yes |
-| ANE 6,144 of 19,968 | 131.99 | 0.003071 | yes |
+| M1 Max 64 GB, macOS 15.8.4, SpeedD3 Balanced | tok/s | worst ANE RMS | worst FFN RMS | KL | Greedy match |
+|---|---:|---:|---:|---:|---|
+| GPU | 113.80 | — | — | 0 | yes |
+| ANE 4,096 of 19,968 | 125.08 | 3.13% | 1.28% | 0.005033 | yes |
+| ANE 6,144 of 19,968 | 129.85 | 2.93% | 1.54% | 0.003071 | yes |
 
-These are individual calibration timings. **Both candidates were rejected.**
-The served workload on this system therefore gets no ANE speedup.
+These are individual calibration timings. Both candidates passed the RMS
+checks; performance depends on the device and load. The KL and greedy
+columns compare the final position of that synthetic block only.
 With the environment variables below, run `cargo test --release -p oxil-models
---lib glimmer_splash_fallback_parity -- --ignored --nocapture` with the server
+--lib glimmer_splash_profile_parity -- --ignored --nocapture` with the server
 stopped. This SpeedD3 regression compares three sequential processes: default,
-fresh calibration and cached rejection. It checks that both candidates ran
-only once, that the guard rejected them and that GPU FP32 logit digests, greedy
-IDs and KV positions match the default across 128/512/1024/137-token chunks.
+fresh calibration and cached selection. It checks that the fresh and cached
+paths agree on FP32 logit digests, greedy IDs and KV positions for chunks of
+128/512/1024/137 tokens. A GPU fallback must also match the default. A separate
+diagnostic compares full logits at 32 teacher-forced positions after each
+1,024-token Rust and documentation prefix against the GPU-only process.
+
+On SpeedD3 with 6,144 channels, mean KL was 0.00886 for Rust and 0.00648
+for documentation. Top-1 matched the GPU at 31/32 and 30/32 positions
+respectively. Both server modes passed a separate five-request check for
+binary search, JSON, weather and ticket tool calls, and streamed arithmetic.
+This limited sample does not establish parity across complete sessions.
 
 ### Answer quality with active ANE (isolated test build)
 

@@ -5,14 +5,31 @@
 #include <optional>
 
 namespace oxil::metal {
-struct SplashProfile {
-  unsigned channels;
-  double gpu, hybrid, kl;
-  bool greedy;
+struct SplashError {
+  double ane = 0, ffn = 0;
 
   bool acceptable() const {
-    return (channels == 4096 || channels == 6144) && greedy &&
-           std::isfinite(kl) && std::abs(kl) <= 1e-6 &&
+    return ane >= 0 && ane <= 0.10 && ffn >= 0 && ffn <= 0.05;
+  }
+
+  void include(double difference, double contribution, double full) {
+    if (!std::isfinite(difference) || !std::isfinite(contribution) || !std::isfinite(full) ||
+        difference < 0 || contribution <= 0 || full <= 0) {
+      ane = ffn = INFINITY;
+      return;
+    }
+    ane = std::max(ane, std::sqrt(difference / contribution));
+    ffn = std::max(ffn, std::sqrt(difference / full));
+  }
+};
+
+struct SplashProfile {
+  unsigned channels;
+  double gpu, hybrid;
+  SplashError error;
+
+  bool acceptable() const {
+    return (channels == 4096 || channels == 6144) && error.acceptable() &&
            std::isfinite(gpu) && hybrid > 0 && hybrid < gpu;
   }
 };

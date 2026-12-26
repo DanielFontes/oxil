@@ -50,7 +50,8 @@ An already running server cannot inherit changes from your shell.
 
 The [experimental Splash M1 prefill](GLIMMER_ANE_TRIAL.md) is off by default.
 `oxil restart --splash-m1` requests calibration of the complete W8A8 FFN
-split. The current SpeedD3 checkpoint falls back to the GPU after calibration.
+split. The fastest candidate meeting both RMS limits is eligible. Approximate
+prefill can change generated tokens. Restart without the flag for GPU-only execution.
 The vectorized GPU kernel is independent of this switch.
 
 | Variable | Scope |

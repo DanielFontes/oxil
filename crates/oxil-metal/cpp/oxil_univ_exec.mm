@@ -507,6 +507,7 @@ void UnivEngineImpl::run_target_forward(
         }
       }
       stream->barrier();
+      if (splash_check && splash) measure_splash(li, proj_out);
       {
         const bool has_next_ly = (li + 1u < num_layers);
         const bool do_next = has_next_ly || fuse_final_norm;

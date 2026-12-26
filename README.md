@@ -129,6 +129,12 @@ Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`, zero `libmlx`, b
 are enabled on compatible shapes. Set `OXIL_UNIV_GLIMMER_OPTS=0` before
 starting the server to disable them. The benchmark results below predate these changes.
 
+**Optional M1 prefill:** `oxil restart --splash-m1` enables [experimental
+GPU + Neural Engine calibration](docs/GLIMMER_ANE_TRIAL.md) for Glimmer 30B
+with DFlash2. The first run tests speed and numerical error, then caches
+the decision. W8A8 prefill can change answers. Use `oxil restart` without
+the flag to return to GPU-only execution.
+
 OXIL `v0.2.0` adds a **Pure Direct Metal 4 universal runtime** (zero `libmlx`, fused `BQ=64` prefill attention, `TG=128` QMV + SwiGLU fusion, `TQ4` KV cache, `DFlash2` auto-discovery, and full **`B=1..32` continuous batching + 4-slot `HotSessionPool` / `<1 ms` cross-slot `HotFork` / `ParkedSide`** across OpenAI & Anthropic SSE) plus a **native Rust + Direct Metal 4 `Cohere Transcribe 2.0 Nano` ASR engine (`912 MB`, `0 MiB` idle RAM)** for end-to-end **video-with-audio & audio** analysis:
 
 | Universal Engine / Media Gate (M1 Max 64 GB, Pure Direct Metal 4) | Measured Result | Memory / KV | Quality Verification |

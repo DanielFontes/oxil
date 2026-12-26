@@ -309,6 +309,7 @@ struct UnivSampleCfg {
 struct AneTrial;
 double logit_kl(const std::vector<float>& p, const std::vector<float>& q);
 struct SplashFfn;
+struct SplashCheck;
 struct UnivInitDesc;
 struct UnivEngineImpl {
   ~UnivEngineImpl();
@@ -316,6 +317,8 @@ struct UnivEngineImpl {
   std::mutex mu;
   bool reference_forward = false;
   std::shared_ptr<SplashFfn> splash;
+  SplashCheck* splash_check = nullptr;
+  void measure_splash(unsigned layer, const BufRef& full);
   void calibrate_splash(const UnivInitDesc&, const std::string& cache);
   void observe_splash(double seconds);
   bool splash_ffn(unsigned layer, const BufRef& norm, const BufRef& px, const BufRef& pu,

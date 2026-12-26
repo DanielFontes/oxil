@@ -30,7 +30,7 @@ NSString* splash_path(const UnivEngineImpl& engine, const UnivInitDesc& desc, co
   const auto& caps = OxilContext::instance().caps();
   auto process = NSProcessInfo.processInfo;
   NSMutableArray* key = [NSMutableArray arrayWithArray:@[
-    @"splash-v1", process.operatingSystemVersionString, @(process.physicalMemory),
+    @"splash-rms-v2", process.operatingSystemVersionString, @(process.physicalMemory),
     @(caps.device_name.c_str()), @(caps.gpu_cores), @(engine.kv_mode), @(engine.use_gelu_tanh),
     @(glimmer_enabled("OXIL_UNIV_PREFILL_VEC")), @(glimmer_enabled("OXIL_UNIV_SWIGLU"))
   ]];
@@ -63,11 +63,12 @@ std::optional<SplashProfile> load_splash(NSString* path) {
   if (lstat(path.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size > 4096) return {};
   NSDictionary* d = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
   if (![d[@"key"] isEqual:path.lastPathComponent]) return {};
-  for (NSString* field in @[@"channels", @"gpu", @"hybrid", @"kl", @"greedy"])
+  for (NSString* field in @[@"channels", @"gpu", @"hybrid", @"aneRms", @"ffnRms"])
     if (![d[field] isKindOfClass:NSNumber.class]) return {};
   SplashProfile p{[d[@"channels"] unsignedIntValue], [d[@"gpu"] doubleValue],
-                  [d[@"hybrid"] doubleValue], [d[@"kl"] doubleValue], bool([d[@"greedy"] boolValue])};
-  if (p.channels ? !p.acceptable() : (p.greedy || p.kl != 0 || p.gpu <= 0 || p.gpu != p.hybrid))
+                  [d[@"hybrid"] doubleValue], {[d[@"aneRms"] doubleValue], [d[@"ffnRms"] doubleValue]}};
+  if (p.channels ? !p.acceptable() : (p.error.ane != 0 || p.error.ffn != 0 ||
+      !std::isfinite(p.gpu) || p.gpu <= 0 || p.gpu != p.hybrid))
     return {};
   return p;
 }
@@ -75,7 +76,8 @@ std::optional<SplashProfile> load_splash(NSString* path) {
 void save_splash(NSString* path, const SplashProfile& p) {
   if (!path) return;
   NSDictionary* d = @{@"key": path.lastPathComponent, @"channels": @(p.channels),
-                      @"gpu": @(p.gpu), @"hybrid": @(p.hybrid), @"kl": @(p.kl), @"greedy": @(p.greedy)};
+                      @"gpu": @(p.gpu), @"hybrid": @(p.hybrid),
+                      @"aneRms": @(p.error.ane), @"ffnRms": @(p.error.ffn)};
   if (![NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
                               withIntermediateDirectories:YES attributes:nil error:nil] ||
       ![d writeToFile:path atomically:YES])

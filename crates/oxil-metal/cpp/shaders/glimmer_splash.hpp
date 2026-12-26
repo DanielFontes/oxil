@@ -85,5 +85,20 @@ kernel void splash_join(device const half* partial, device const float* sx, devi
     atomic_store_explicit(fault, 1u, memory_order_relaxed);
   out[i] = result;
 }
+// One SIMD reduction per 32 columns of a 512-row calibration tile. Keep
+// invalidity explicit: fast-math must not erase a NaN/Inf comparison.
+kernel void splash_measure(device const ushort* full, device const ushort* part,
+                           device const ushort* split, device float4* sums,
+                           uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  float4 v = 0.f;
+  for (uint c = t; c < 6656; c += 256) {
+    uint i = row*6656 + c;
+    float g = bf(full[i]), p = bf(part[i]), s = bf(split[i]);
+    v += float4((s-g)*(s-g), (g-p)*(g-p), g*g, float(bad(g) || bad(p) || bad(s)));
+  }
+  v = simd_sum(v);
+  if (!lane) sums[row*8 + sg] = v;
+}
 )";
 } // namespace oxil::metal

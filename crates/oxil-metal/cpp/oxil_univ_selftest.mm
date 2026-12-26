@@ -22,14 +22,25 @@ bool test_splash_profiles() {
     ~Cleanup() { [NSFileManager.defaultManager removeItemAtPath:file error:nil]; }
   } cleanup{path};
   if (load_splash(path)) return false;
-  for (const SplashProfile valid : {SplashProfile{4096, 4, 3, 1e-7, true},
-                                    SplashProfile{0, 4, 4, 0, false}}) {
+  SplashError error;
+  error.include(1, 100, 400);
+  if (!error.acceptable() || error.ane != 0.10 || error.ffn != 0.05) return false;
+  error.include(1, 99, 500);
+  error.include(0, 1, 1);
+  if (error.acceptable()) return false;
+  for (double bad : {0., -1., double(INFINITY), double(NAN)}) {
+    SplashError invalid;
+    invalid.include(1, bad, 400);
+    if (invalid.acceptable()) return false;
+  }
+  for (const SplashProfile valid : {SplashProfile{4096, 4, 3, {0.10, 0.05}},
+                                    SplashProfile{0, 4, 4, {}}}) {
     save_splash(path, valid);
     auto saved = load_splash(path);
     if (!saved || saved->channels != valid.channels || saved->gpu != valid.gpu) return false;
   }
-  for (const SplashProfile bad : {SplashProfile{8192, 4, 3, 0, true}, SplashProfile{4096, 4, 3, 0, false},
-                                 SplashProfile{6144, 4, 3, 1e-4, true}, SplashProfile{6144, 4, 5, 0, true}}) {
+  for (const SplashProfile bad : {SplashProfile{8192, 4, 3, {}}, SplashProfile{4096, 4, 3, {0.101, 0.01}},
+                                 SplashProfile{6144, 4, 3, {0.01, 0.051}}, SplashProfile{6144, 4, 5, {}}}) {
     save_splash(path, bad);
     if (load_splash(path)) return false;
   }
