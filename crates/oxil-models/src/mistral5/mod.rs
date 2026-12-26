@@ -30,6 +30,7 @@ mod mlx_tests;
 mod sampling;
 mod session_decode;
 mod session_exec;
+mod span_cache;
 mod tekken;
 pub mod vision;
 pub mod vision_preprocess;
@@ -50,7 +51,9 @@ pub use batch::{
     M5YieldableOutcome, Mistral5BatchSlotGuard, default_m5_max_batch_size,
 };
 pub use chat_template::{
-    M5ImageGrid, encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
+    M5ImageGrid, encode_mistral5_chat, encode_mistral5_chat_multimodal,
+    encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
+    parse_mistral5_completion,
 };
 pub use chunking::{M5PromptChunk, compute_m5_model_fingerprint, split_m5_prompt_chunks};
 pub use config::{
@@ -68,6 +71,7 @@ pub use hypic::{
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
 pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
+pub use span_cache::M5ExactSpanCache;
 pub use tekken::TekkenTokenizer;
 pub use vision::{
     M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower,

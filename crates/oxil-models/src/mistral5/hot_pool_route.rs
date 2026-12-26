@@ -1,4 +1,8 @@
-//! Pure slot-routing planner and multimodal collision guard for [`crate::mistral5::Mistral5SessionManager`].
+//! Pure slot-routing planner, prefill progress guard, and multimodal collision guard
+//! for [`crate::mistral5::Mistral5SessionManager`].
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 const EPHEMERAL_SIDE_MAX_TOKENS: usize = 2_048;
 const PROTECTED_HOT_MIN_TOKENS: usize = 2_048;
@@ -122,6 +126,68 @@ pub(crate) fn decide_m5_route(
     }
 
     M5RoutePlan::ColdOrSsd
+}
+
+/// RAII tracker publishing live prefill progress to `/health` and emitting periodic `stderr`
+/// progress lines (`>= 5 s`) during long (`>= 8K`) prefills; resets counters to `0` on drop.
+pub(crate) struct PrefillProgressGuard<'a> {
+    done: &'a AtomicUsize,
+    total_atom: &'a AtomicUsize,
+    start_pos: usize,
+    total: usize,
+    started_at: Instant,
+    last_log: Instant,
+}
+
+impl<'a> PrefillProgressGuard<'a> {
+    pub(crate) fn start(
+        done: &'a AtomicUsize,
+        total_atom: &'a AtomicUsize,
+        start_pos: usize,
+        total: usize,
+    ) -> Self {
+        let now = Instant::now();
+        done.store(start_pos, Ordering::Relaxed);
+        total_atom.store(total, Ordering::Relaxed);
+        Self {
+            done,
+            total_atom,
+            start_pos,
+            total,
+            started_at: now,
+            last_log: now,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn advance(&mut self, pos: usize) {
+        self.done.store(pos, Ordering::Relaxed);
+        let remaining_at_start = self.total.saturating_sub(self.start_pos);
+        if remaining_at_start < 8_192 || pos >= self.total {
+            return;
+        }
+        if self.last_log.elapsed().as_secs_f64() < 5.0 {
+            return;
+        }
+        self.last_log = Instant::now();
+        let elapsed = self.started_at.elapsed().as_secs_f64().max(1e-3);
+        let computed = pos.saturating_sub(self.start_pos);
+        let tok_s = computed as f64 / elapsed;
+        let rem = self.total.saturating_sub(pos);
+        let eta_s = if tok_s > 0.1 { rem as f64 / tok_s } else { 0.0 };
+        let pct = (pos as f64 / self.total.max(1) as f64) * 100.0;
+        eprintln!(
+            "[oxil-m5] prefill progress done={pos} total={} pct={pct:.1}% tok_s={tok_s:.1} eta_s={eta_s:.1}",
+            self.total
+        );
+    }
+}
+
+impl Drop for PrefillProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total_atom.store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

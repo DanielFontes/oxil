@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use oxil_kv::M5NvmeStore;
 use oxil_metal::mistral5::M5StateLayout;
@@ -16,8 +15,9 @@ use crate::ModelError;
 use crate::mistral5::Mistral5Model;
 use crate::mistral5::chunking::{M5PromptChunk, MIN_M5_CHUNK_TOKENS};
 pub(crate) use crate::mistral5::hot_pool_route::{
-    M5RoutePlan, SlotRouteView, decide_m5_route, media_spans_match,
+    M5RoutePlan, PrefillProgressGuard, SlotRouteView, decide_m5_route, media_spans_match,
 };
+use crate::mistral5::span_cache::M5ExactSpanCache;
 
 const DEFAULT_MAX_SLOTS: usize = 4;
 const DEFAULT_MAX_CHECKPOINTS: usize = 3;
@@ -250,72 +250,11 @@ pub struct Mistral5SessionManager {
     pub(crate) cfg: M5HotPoolConfig,
     pub(crate) layout: M5StateLayout,
     pub(crate) ssd: Option<Arc<M5NvmeStore>>,
+    pub(crate) span_cache: Arc<M5ExactSpanCache>,
     pub(crate) inner: Mutex<PoolInner>,
     stats_cache: Mutex<M5PoolStats>,
     pub(crate) prefill_done: AtomicUsize,
     pub(crate) prefill_total: AtomicUsize,
-}
-
-/// RAII tracker publishing live prefill progress to `/health` and emitting periodic `stderr`
-/// progress lines (`>= 5 s`) during long (`>= 8K`) prefills; resets counters to `0` on drop.
-pub(crate) struct PrefillProgressGuard<'a> {
-    done: &'a AtomicUsize,
-    total_atom: &'a AtomicUsize,
-    start_pos: usize,
-    total: usize,
-    started_at: Instant,
-    last_log: Instant,
-}
-
-impl<'a> PrefillProgressGuard<'a> {
-    pub(crate) fn start(
-        done: &'a AtomicUsize,
-        total_atom: &'a AtomicUsize,
-        start_pos: usize,
-        total: usize,
-    ) -> Self {
-        let now = Instant::now();
-        done.store(start_pos, Ordering::Relaxed);
-        total_atom.store(total, Ordering::Relaxed);
-        Self {
-            done,
-            total_atom,
-            start_pos,
-            total,
-            started_at: now,
-            last_log: now,
-        }
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn advance(&mut self, pos: usize) {
-        self.done.store(pos, Ordering::Relaxed);
-        let remaining_at_start = self.total.saturating_sub(self.start_pos);
-        if remaining_at_start < 8_192 || pos >= self.total {
-            return;
-        }
-        if self.last_log.elapsed().as_secs_f64() < 5.0 {
-            return;
-        }
-        self.last_log = Instant::now();
-        let elapsed = self.started_at.elapsed().as_secs_f64().max(1e-3);
-        let computed = pos.saturating_sub(self.start_pos);
-        let tok_s = computed as f64 / elapsed;
-        let rem = self.total.saturating_sub(pos);
-        let eta_s = if tok_s > 0.1 { rem as f64 / tok_s } else { 0.0 };
-        let pct = (pos as f64 / self.total.max(1) as f64) * 100.0;
-        eprintln!(
-            "[oxil-m5] prefill progress done={pos} total={} pct={pct:.1}% tok_s={tok_s:.1} eta_s={eta_s:.1}",
-            self.total
-        );
-    }
-}
-
-impl Drop for PrefillProgressGuard<'_> {
-    fn drop(&mut self) {
-        self.done.store(0, Ordering::Relaxed);
-        self.total_atom.store(0, Ordering::Relaxed);
-    }
 }
 
 impl Drop for Mistral5SessionManager {
@@ -363,6 +302,7 @@ impl Mistral5SessionManager {
             cfg,
             layout,
             ssd,
+            span_cache: Arc::new(M5ExactSpanCache::new()),
             inner: Mutex::new(PoolInner {
                 hot_slots: Vec::new(),
                 parked_slot: None,
@@ -400,11 +340,15 @@ impl Mistral5SessionManager {
     pub const fn model(&self) -> &Arc<Mistral5Model> {
         &self.model
     }
-
     /// Active configuration.
     #[must_use]
     pub const fn config(&self) -> &M5HotPoolConfig {
         &self.cfg
+    }
+    /// Exact sampled-token span cache for `HotLive` multi-turn replay parity.
+    #[must_use]
+    pub const fn span_cache(&self) -> &Arc<M5ExactSpanCache> {
+        &self.span_cache
     }
 
     /// Flushes any queued asynchronous NVMe `M5S1` chunk writes to disk.

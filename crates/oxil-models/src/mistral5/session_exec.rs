@@ -200,11 +200,9 @@ impl Mistral5SessionManager {
             });
         }
 
+        let allow_checkpoints = !target_is_parked && self.cfg.max_checkpoints > 0;
         // Capture pre-decode Esc checkpoint at `kv_pos == prompt_tokens.len()` (< 0.4 ms).
-        if !target_is_parked
-            && self.cfg.max_checkpoints > 0
-            && let Ok(gdp_bytes) = self.capture_gdp_snapshot(slot_id)
-        {
+        if allow_checkpoints && let Ok(gdp_bytes) = self.capture_gdp_snapshot(slot_id) {
             self.push_live_checkpoint(slot, slot.tokens.len(), gdp_bytes);
         }
 
@@ -216,6 +214,7 @@ impl Mistral5SessionManager {
             pf.last_tok,
             &pf.logits,
             pf.prefill_ms + report.ssd_hydrate_ms,
+            allow_checkpoints,
             &mut on_token,
             &should_yield,
         ) {
@@ -236,11 +235,17 @@ impl Mistral5SessionManager {
         self.publish_stats_locked(&guard);
 
         match dec_res {
-            DecodeSlotResult::Finished { tokens, stats } => Ok(M5YieldableOutcome::Completed {
-                tokens,
-                stats,
-                prefill: report,
-            }),
+            DecodeSlotResult::Finished { tokens, stats } => {
+                if !target_is_parked {
+                    self.span_cache
+                        .record_completion(&self.model.tokenizer, &tokens);
+                }
+                Ok(M5YieldableOutcome::Completed {
+                    tokens,
+                    stats,
+                    prefill: report,
+                })
+            }
             DecodeSlotResult::Yielded {
                 next_input_token,
                 rng,
@@ -271,7 +276,12 @@ impl Mistral5SessionManager {
         }
     }
 
-    fn push_live_checkpoint(&self, slot: &mut M5HotSlot, len: usize, gdp_bytes: Vec<u8>) {
+    pub(crate) fn push_live_checkpoint(
+        &self,
+        slot: &mut M5HotSlot,
+        len: usize,
+        gdp_bytes: Vec<u8>,
+    ) {
         let eng = self.model.engine();
         let checkpoint = M5GdpCheckpoint {
             len,
