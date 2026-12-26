@@ -5,6 +5,7 @@ pub mod cohere_asr;
 mod config;
 mod cpu_affine;
 pub mod fitq;
+pub mod gguf;
 mod media;
 mod media_audio;
 mod media_video;
