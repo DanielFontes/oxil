@@ -7,10 +7,12 @@
 pub mod batch;
 mod batch_mtp;
 mod builder;
+mod builder_gguf;
 mod builder_mlx;
 mod chat_template;
 pub mod chunking;
 mod config;
+mod config_gguf;
 mod config_mlx;
 #[cfg(test)]
 mod fitq_tests;
@@ -212,19 +214,31 @@ pub struct Mistral5Model {
 }
 
 impl Mistral5Model {
-    /// Loads a Mistral 5 checkpoint directory (`params.json` + `tekken.json` + `.safetensors`).
+    /// Loads a Mistral 5 checkpoint directory (`params.json` + `tekken.json` + `.safetensors`),
+    /// MLX `mistral_large5` directory, or GGUF v3 `nemochonk` file/directory.
     pub fn load(model_dir: &Path, opts: Mistral5LoadOptions) -> Result<Self, ModelError> {
         let t0 = Instant::now();
-        let config = Mistral5Config::load(model_dir)?;
-        let tokenizer = TekkenTokenizer::load(model_dir)?;
-        let shards = Mistral5ShardSet::open(model_dir)?;
-        let vision = Mistral5VisionTower::try_from_shards(
-            &config,
-            &shards,
-            opts.vision_mode,
-            Some(model_dir),
-        )?;
-        let init_desc = builder::build_engine_init_desc(&config, &shards, opts)?;
+        let (config, tokenizer, vision, init_desc) =
+            if config_gguf::is_gguf_mistral5_path(model_dir) {
+                let catalog = crate::gguf::GgufCatalog::open(model_dir)?;
+                let config = config_gguf::load_gguf_config(&catalog, model_dir)?;
+                let tokenizer = TekkenTokenizer::from_gguf(catalog.primary())?;
+                let init_desc =
+                    builder_gguf::build_gguf_engine_init_desc(&config, &catalog, model_dir, opts)?;
+                (config, tokenizer, None, init_desc)
+            } else {
+                let config = Mistral5Config::load(model_dir)?;
+                let tokenizer = TekkenTokenizer::load(model_dir)?;
+                let shards = Mistral5ShardSet::open(model_dir)?;
+                let vision = Mistral5VisionTower::try_from_shards(
+                    &config,
+                    &shards,
+                    opts.vision_mode,
+                    Some(model_dir),
+                )?;
+                let init_desc = builder::build_engine_init_desc(&config, &shards, opts)?;
+                (config, tokenizer, vision, init_desc)
+            };
         let mtp_enabled = init_desc.mtp.enabled;
         let model_fingerprint = compute_m5_model_fingerprint(
             model_dir,

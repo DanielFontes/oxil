@@ -184,7 +184,9 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
 /// (`params.json` + `tekken.json` OR MLX `mistral_large5` `config.json`).
 #[must_use]
 pub fn is_mistral5_dir(dir: &Path) -> bool {
-    if dir.join("params.json").is_file() && dir.join("tekken.json").is_file() {
+    if crate::gguf_pull::is_gguf_nemochonk(dir)
+        || (dir.join("params.json").is_file() && dir.join("tekken.json").is_file())
+    {
         return true;
     }
     let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
@@ -752,6 +754,9 @@ pub fn macos_version() -> Option<String> {
 
 /// Recursively sums file sizes under `dir` (non-following symlinks).
 pub fn dir_size_bytes(dir: &Path) -> u64 {
+    if dir.is_file() {
+        return fs::metadata(dir).map_or(0, |m| m.len());
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };

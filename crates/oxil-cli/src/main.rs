@@ -15,6 +15,7 @@ mod configs;
 mod configs_extra;
 mod discover;
 mod doctor;
+mod gguf_pull;
 mod mlx;
 mod models;
 mod pi_config;

@@ -357,8 +357,12 @@ pub struct TekkenTokenizer {
 
 impl TekkenTokenizer {
     /// Loads `tekken.json` (or falls back to HuggingFace `tokenizer.json` for MLX `mistral_large5`
-    /// checkpoints) from `model_dir`.
+    /// checkpoints, or embedded `tokenizer.ggml.tokens` for GGUF v3 checkpoints).
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
+        if super::config_gguf::is_gguf_mistral5_path(model_dir) {
+            let cat = crate::gguf::GgufCatalog::open(model_dir)?;
+            return Self::from_gguf(cat.primary());
+        }
         let path = model_dir.join("tekken.json");
         if !path.is_file() {
             let hf_path = model_dir.join("tokenizer.json");
@@ -440,6 +444,61 @@ impl TekkenTokenizer {
             if idx < is_control.len() && is_control[idx] {
                 continue;
             }
+            if let Some(rank) = id.checked_sub(num_special_u32) {
+                bpe_ranks.insert(bytes, rank);
+            }
+        }
+        Ok(Self {
+            bpe_ranks,
+            decoder,
+            is_control,
+            num_special_tokens: num_special_u32,
+            special_map,
+        })
+    }
+
+    /// Loads a Tekken v15 BPE tokenizer directly from GGUF v3 `tokenizer.ggml.tokens` metadata
+    /// (zero external `tekken.json` or `tokenizer.json` required).
+    pub fn from_gguf(gguf: &crate::gguf::GgufFile) -> Result<Self, ModelError> {
+        let tokens = gguf
+            .get_string_array("tokenizer.ggml.tokens")?
+            .ok_or_else(|| ModelError::MissingWeight("tokenizer.ggml.tokens".to_owned()))?;
+        let token_types = gguf.get_i32_array("tokenizer.ggml.token_type")?;
+        let vocab_size = tokens.len();
+        let u2b = crate::tokenizer_hf::build_gpt2_unicode_to_byte();
+
+        let mut decoder = Vec::with_capacity(vocab_size);
+        let mut is_control = vec![false; vocab_size];
+        let mut special_map = HashMap::new();
+        let mut raw_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(vocab_size);
+        let mut byte_zero_id: Option<u32> = None;
+
+        for (idx, sym) in tokens.into_iter().enumerate() {
+            let id = u32::try_from(idx)
+                .map_err(|_| ModelError::InvalidShape("GGUF token index overflows u32".into()))?;
+            let ty = token_types
+                .as_ref()
+                .and_then(|v| v.get(idx).copied())
+                .unwrap_or(1);
+            // GGUF token_type: 1=NORMAL, 2=UNKNOWN, 3=CONTROL, 4=USER_DEFINED, 5=UNUSED, 6=BYTE
+            let is_special = ty == 3 || ty == 4 || ty == 2 || ty == 5;
+            if is_special {
+                is_control[idx] = true;
+                decoder.push(sym.as_bytes().to_vec());
+                special_map.insert(sym, TokenId(id));
+            } else {
+                let bytes = crate::tokenizer_hf::decode_gpt2_byte_level(&sym, &u2b)?;
+                if bytes.len() == 1 && bytes[0] == 0 && byte_zero_id.is_none() {
+                    byte_zero_id = Some(id);
+                }
+                decoder.push(bytes.clone());
+                raw_entries.push((id, bytes));
+            }
+        }
+
+        let num_special_u32 = byte_zero_id.unwrap_or(0);
+        let mut bpe_ranks = HashMap::with_capacity(raw_entries.len());
+        for (id, bytes) in raw_entries {
             if let Some(rank) = id.checked_sub(num_special_u32) {
                 bpe_ranks.insert(bytes, rank);
             }

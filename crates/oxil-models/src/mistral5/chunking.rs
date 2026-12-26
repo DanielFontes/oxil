@@ -57,6 +57,7 @@ pub fn compute_m5_model_fingerprint(
         crate::mistral5::Mistral5ExpertFormat::Mxfp4 => 0u8,
         crate::mistral5::Mistral5ExpertFormat::AffineQ3Gs64 => 1u8,
         crate::mistral5::Mistral5ExpertFormat::FitqOqhV2 => 2u8,
+        crate::mistral5::Mistral5ExpertFormat::Gguf => 3u8,
     }]);
 
     for name in [
@@ -72,13 +73,20 @@ pub fn compute_m5_model_fingerprint(
         }
     }
 
-    if let Ok(entries) = fs::read_dir(model_dir) {
+    if model_dir.is_file() {
+        if let Some(fname) = model_dir.file_name().and_then(|s| s.to_str()) {
+            h.update(fname.as_bytes());
+        }
+        if let Ok(meta) = fs::metadata(model_dir) {
+            h.update(&meta.len().to_le_bytes());
+        }
+    } else if let Ok(entries) = fs::read_dir(model_dir) {
         let mut shards: Vec<(String, u64)> = entries
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
                 let ext = p.extension().and_then(|s| s.to_str())?;
-                if !ext.eq_ignore_ascii_case("safetensors") {
+                if !ext.eq_ignore_ascii_case("safetensors") && !ext.eq_ignore_ascii_case("gguf") {
                     return None;
                 }
                 let fname = p.file_name()?.to_str()?.to_owned();

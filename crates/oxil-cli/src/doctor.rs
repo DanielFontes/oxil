@@ -599,6 +599,7 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             | CheckpointFormat::Mistral5Mxfp4
             | CheckpointFormat::Mistral5Q3Mixed
             | CheckpointFormat::Mistral5Fitq
+            | CheckpointFormat::Mistral5Gguf
             | CheckpointFormat::UniversalAffine => {}
         }
         if probe.has_unquantized_ple {

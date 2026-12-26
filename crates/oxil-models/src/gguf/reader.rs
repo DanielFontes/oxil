@@ -345,6 +345,14 @@ impl GgufFile {
         })
     }
 
+    /// Returns the GGUF `general.architecture` string if present.
+    #[must_use]
+    pub fn architecture(&self) -> Option<&str> {
+        self.metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+    }
+
     /// Returns the zero-copy byte slice backing `name`.
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], ModelError> {
         let info = self
@@ -352,6 +360,61 @@ impl GgufFile {
             .get(name)
             .ok_or_else(|| ModelError::MissingWeight(name.to_owned()))?;
         Ok(&self.mmap.as_bytes()[info.file_offset..info.file_offset + info.byte_len])
+    }
+
+    /// Decodes an `i32`/`u32` array metadata entry (handling both eager `Array` and `LazyArray`).
+    pub fn get_i32_array(&self, key: &str) -> Result<Option<Vec<i32>>, ModelError> {
+        let Some(val) = self.metadata.get(key) else {
+            return Ok(None);
+        };
+        match val {
+            GgufValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let v = match item {
+                        GgufValue::I32(x) => *x,
+                        GgufValue::U32(x) => i32::try_from(*x).map_err(|_| {
+                            ModelError::InvalidShape(format!("GGUF i32 array '{key}' overflow"))
+                        })?,
+                        _ => {
+                            return Err(ModelError::InvalidShape(format!(
+                                "GGUF key '{key}' is not an i32 array"
+                            )));
+                        }
+                    };
+                    out.push(v);
+                }
+                Ok(Some(out))
+            }
+            GgufValue::LazyArray {
+                elem_type,
+                count,
+                byte_start,
+                byte_end,
+            } => {
+                let slice = &self.mmap.as_bytes()[*byte_start..*byte_end];
+                let mut cur = Cursor::new(slice, &self.path);
+                let mut out = Vec::with_capacity(*count);
+                for _ in 0..*count {
+                    let v = match elem_type {
+                        GgufValueType::I32 => cur.read_i32()?,
+                        GgufValueType::U32 => i32::try_from(cur.read_u32()?).map_err(|_| {
+                            ModelError::InvalidShape(format!("GGUF i32 array '{key}' overflow"))
+                        })?,
+                        other => {
+                            return Err(ModelError::InvalidShape(format!(
+                                "GGUF key '{key}' has element type {other:?}, expected i32/u32"
+                            )));
+                        }
+                    };
+                    out.push(v);
+                }
+                Ok(Some(out))
+            }
+            _ => Err(ModelError::InvalidShape(format!(
+                "GGUF key '{key}' is not an i32 array"
+            ))),
+        }
     }
 
     /// Decodes a string array metadata entry (handling both eager `Array` and `LazyArray`).

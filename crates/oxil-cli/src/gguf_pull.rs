@@ -1,0 +1,247 @@
+//! Lightweight GGUF v2/v3 header probing and `repo:QUANT` pull helpers for `oxil-cli`.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Reads the first 64 KiB of a `.gguf` file and extracts `general.architecture` (`< 0.1 ms`).
+#[must_use]
+pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() < 24 || &buf[0..4] != b"GGUF" {
+        return None;
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let n_kv = u64::from_le_bytes(buf[16..24].try_into().ok()?);
+    let mut pos = 24usize;
+    let rd_u32 = |p: &mut usize| -> Option<u32> {
+        let s = buf.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let rd_u64 = |p: &mut usize| -> Option<u64> {
+        let s = buf.get(*p..*p + 8)?;
+        *p += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let rd_str = |p: &mut usize| -> Option<String> {
+        let len = usize::try_from(rd_u64(p)?).ok()?;
+        let s = buf.get(*p..*p + len)?;
+        *p += len;
+        Some(String::from_utf8_lossy(s).into_owned())
+    };
+    let scalar_sz = |vt: u32| -> Option<usize> {
+        match vt {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4..=6 => Some(4),
+            10..=12 => Some(8),
+            _ => None,
+        }
+    };
+
+    for _ in 0..n_kv.min(256) {
+        let key = rd_str(&mut pos)?;
+        let vt = rd_u32(&mut pos)?;
+        if key == "general.architecture" && vt == 8 {
+            return rd_str(&mut pos);
+        }
+        if let Some(sz) = scalar_sz(vt) {
+            pos = pos.checked_add(sz)?;
+            if pos > buf.len() {
+                return None;
+            }
+        } else if vt == 8 {
+            let _ = rd_str(&mut pos)?;
+        } else if vt == 9 {
+            let et = rd_u32(&mut pos)?;
+            let cnt = usize::try_from(rd_u64(&mut pos)?).ok()?;
+            let sz = scalar_sz(et)?;
+            pos = pos.checked_add(sz.checked_mul(cnt)?)?;
+            if pos > buf.len() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_companion_gguf_name(name_lower: &str) -> bool {
+    name_lower.starts_with("mmproj") || name_lower.starts_with("mtp")
+}
+
+/// Finds the primary model `.gguf` file inside `path` (either `path` itself if a file, or the
+/// first non-`mmproj`/non-`mtp` `.gguf` inside `path`).
+#[must_use]
+pub fn find_primary_gguf(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        return is_gguf.then(|| path.to_path_buf());
+    }
+    let entries = fs::read_dir(path).ok()?;
+    let mut cands: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !is_companion_gguf_name(&n.to_ascii_lowercase()))
+        })
+        .collect();
+    cands.sort();
+    cands.into_iter().next()
+}
+
+/// Returns `true` when `path` is a GGUF file or directory containing a `nemochonk` trunk model.
+#[must_use]
+pub fn is_gguf_nemochonk(path: &Path) -> bool {
+    let Some(primary) = find_primary_gguf(path) else {
+        return false;
+    };
+    let lower = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if is_companion_gguf_name(&lower) {
+        return false;
+    }
+    inspect_gguf_arch(&primary).as_deref() == Some("nemochonk")
+}
+
+/// Returns `true` when a companion `mtp*.gguf` file sits alongside `path`.
+#[must_use]
+pub fn has_companion_mtp_gguf(path: &Path) -> bool {
+    has_companion_prefix(path, "mtp")
+}
+
+/// Returns `true` when a companion `mmproj*.gguf` file sits alongside `path`.
+#[must_use]
+pub fn has_companion_mmproj_gguf(path: &Path) -> bool {
+    has_companion_prefix(path, "mmproj")
+}
+
+fn has_companion_prefix(path: &Path, prefix: &str) -> bool {
+    let dir = if path.is_file() {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        path
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+    })
+}
+
+/// Resolves `org/repo:QUANT` GGUF specs or `nemochonk-iq*` GSQ-RCO presets into
+/// `(repo, folder_name, hf_include_args)`.
+#[must_use]
+pub fn resolve_gguf_pull_spec(raw: &str) -> Option<(String, String, Vec<String>)> {
+    let q = raw.trim();
+    let lower = q.to_ascii_lowercase();
+    let preset: Option<(&str, &str)> = match lower.as_str() {
+        "nemochonk-iq3_s" | "m5-gguf-iq3_s" => Some((
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "IQ3_S",
+        )),
+        "nemochonk-iq3_xxs" | "nemochonk-gguf" | "m5-gguf" | "m5-gguf-iq3_xxs" => Some((
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "IQ3_XXS",
+        )),
+        "nemochonk-iq2_s" | "m5-gguf-iq2_s" => Some((
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "IQ2_S",
+        )),
+        "nemochonk-iq2_xs" | "m5-gguf-iq2_xs" => Some((
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "IQ2_XS",
+        )),
+        "nemochonk-iq2_xxs" | "m5-gguf-iq2_xxs" => Some((
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "IQ2_XXS",
+        )),
+        _ => None,
+    };
+    let (repo, quant) = if let Some((r, qtag)) = preset {
+        (r.to_owned(), qtag.to_owned())
+    } else if let Some((repo_part, qtag)) = q.split_once(':')
+        && repo_part.contains('/')
+        && !qtag.trim().is_empty()
+    {
+        (repo_part.trim().to_owned(), qtag.trim().to_owned())
+    } else {
+        return None;
+    };
+    let (_, repo_name) = repo.split_once('/')?;
+    if repo_name.is_empty() || repo_name.contains('/') {
+        return None;
+    }
+    let folder = format!("{repo_name}-{quant}");
+    let args = vec![
+        "--include".to_owned(),
+        format!("*{quant}*.gguf"),
+        "--include".to_owned(),
+        format!("*{quant}*/*.gguf"),
+        "--include".to_owned(),
+        "mtp*.gguf".to_owned(),
+    ];
+    Some((repo, folder, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_repo_quant_and_nemochonk_presets() {
+        let (repo, folder, args) = resolve_gguf_pull_spec(
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS",
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            repo,
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+        );
+        assert_eq!(
+            folder,
+            "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF-IQ3_XXS"
+        );
+        assert!(args.iter().any(|a| a == "*IQ3_XXS*.gguf"));
+        assert!(args.iter().any(|a| a == "mtp*.gguf"));
+
+        let (p_repo, p_folder, _) = resolve_gguf_pull_spec("nemochonk-iq2_s").unwrap_or_default();
+        assert_eq!(
+            p_repo,
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+        );
+        assert!(p_folder.ends_with("-IQ2_S"));
+        assert!(resolve_gguf_pull_spec("mistral5-lite").is_none());
+    }
+}
