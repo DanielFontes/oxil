@@ -411,6 +411,13 @@ void encode_kv_path_commit_indirect(
     OxilCommandStream& stream, const UnivEngineImpl& eng, const UnivSessionSlot& sl,
     const BufRef& ahead_state, std::uint32_t pos_base, bool use_state_pos);
 
+struct UnivLinearDesc;
+bool try_quantize_univ_dflash_linear(
+    std::vector<UnivShardMap>& shards,
+    id<MTLDevice> dev,
+    const UnivLinearDesc& d,
+    UnivGpuLinear& out);
+
 bool univ_use_dflash_selector(const UnivEngineImpl& eng, std::uint32_t S);
 void encode_dflash_layers(
     OxilCommandStream& stream, OxilArena& arena, UnivEngineImpl& eng, UnivSessionSlot& sl,

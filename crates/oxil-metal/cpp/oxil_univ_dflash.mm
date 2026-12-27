@@ -170,9 +170,23 @@ void encode_dflash_layers(
                       x_mma, x_unscale, B, H, G, fuse_prescale, dispatch_b, px_ptr, pu_ptr);
       qkv_in = x_conv;
     }
-    encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
-    encode_univ_linear(stream, arena, qkv_in, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
-    encode_univ_linear(stream, arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
+    const bool df_qkv_q4 = (B >= 5u && B <= 16u && ly.q_proj.bits == 4u && ly.k_proj.bits == 4u &&
+        ly.v_proj.bits == 4u && ly.q_proj.gs == 64u && ly.k_proj.gs == 64u && ly.v_proj.gs == 64u &&
+        ly.q_proj.is_f16 == ly.k_proj.is_f16 && ly.q_proj.is_f16 == ly.v_proj.is_f16);
+    bool qkv_fused = false;
+    if (df_qkv_q4) {
+      QgemmMulti4Target t[4] = {};
+      t[0] = {ly.q_proj.w, ly.q_proj.s, ly.q_proj.b, q_buf, ly.q_proj.rows};
+      t[1] = {ly.k_proj.w, ly.k_proj.s, ly.k_proj.b, k_buf, ly.k_proj.rows};
+      t[2] = {ly.v_proj.w, ly.v_proj.s, ly.v_proj.b, v_buf, ly.v_proj.rows};
+      qkv_fused = encode_qgemm_multi4(
+          stream, arena, qkv_in, t, B, H, 4u, 64u, ly.q_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr);
+    }
+    if (!qkv_fused) {
+      encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
+      encode_univ_linear(stream, arena, qkv_in, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
+      encode_univ_linear(stream, arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
+    }
     stream.barrier();
     {
       DfQkPrepParamsHost qp{
