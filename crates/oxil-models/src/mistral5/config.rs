@@ -316,6 +316,50 @@ struct RawOxilQuant {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawVisionAddonJson {
+    #[serde(default)]
+    text_hidden_dim: Option<usize>,
+    vision_encoder: RawVisionEncoder,
+}
+
+impl Mistral5VisionConfig {
+    /// Parses `vision_config.json` from a standalone `Mistral5-Vision-FP8` add-on directory.
+    ///
+    /// Returns `None` if the file is missing, unreadable, malformed, or targets a different text
+    /// hidden dimension than `expected_text_dim`.
+    #[must_use]
+    pub fn from_addon_dir(
+        addon_dir: &Path,
+        expected_text_dim: usize,
+        default_norm_eps: f32,
+    ) -> Option<Self> {
+        let raw = fs::read_to_string(addon_dir.join("vision_config.json")).ok()?;
+        let parsed: RawVisionAddonJson = serde_json::from_str(&raw).ok()?;
+        if parsed
+            .text_hidden_dim
+            .is_some_and(|d| d != expected_text_dim)
+        {
+            return None;
+        }
+        let v = parsed.vision_encoder;
+        Some(Self {
+            image_token_id: v.image_token_id,
+            image_break_token_id: v.image_break_token_id,
+            image_end_token_id: v.image_end_token_id,
+            hidden_size: v.hidden_size,
+            intermediate_size: v.intermediate_size,
+            num_hidden_layers: v.num_hidden_layers,
+            num_attention_heads: v.num_attention_heads,
+            spatial_merge_size: v.spatial_merge_size.max(1),
+            patch_size: v.patch_size.max(1),
+            max_image_size: v.max_image_size.max(28),
+            rope_theta: v.rope_theta,
+            norm_eps: default_norm_eps,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct RawVisionEncoder {
     #[serde(default = "default_img_tok")]
     image_token_id: u32,
