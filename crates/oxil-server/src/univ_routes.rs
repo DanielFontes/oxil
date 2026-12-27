@@ -19,14 +19,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_engine::{
-    EngineError, FinishReason, GenerationEvent, InferenceMetrics, UsageStats,
-    current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
+    EngineError, FinishReason, GenerationEvent, InferenceMetrics, MemoryGuard, UsageStats,
+    current_phys_footprint, macos_vm_pressure_level,
 };
 use oxil_models::{
     AudioEnrichOptions, ReasoningEffort, UnivHotPoolConfig, UnivSessionManager, UnivStreamEvent,
     UniversalGenOutcome, UniversalGenParams, UniversalModel,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,8 @@ pub struct UniversalAppState {
     pub sessions: Arc<UnivSessionManager>,
     /// Dedicated continuous-batching worker (`B = 1` DFlash2 fast path + `B = 2..32` lockstep).
     pub batch: UnivBatchWorker,
+    /// Process memory guard enforcing `--memory-ceiling-gib` admission and idle slot reclamation.
+    pub memory_guard: MemoryGuard,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted.
@@ -108,6 +110,7 @@ pub async fn serve_universal(
     allow_local_media: bool,
     max_batch_size: usize,
     pool_cfg: UnivHotPoolConfig,
+    memory_guard: MemoryGuard,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
     let model_dir_owned = model_dir.to_path_buf();
@@ -155,6 +158,7 @@ pub async fn serve_universal(
         dflash_loaded,
         sessions,
         batch,
+        memory_guard,
         defaults,
         allow_local_media,
     });
@@ -215,40 +219,14 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
     let pool = state.sessions.pool_stats();
     let batch = state.batch.stats();
     let phys = current_phys_footprint().as_bytes();
-    let vm_pressure = match macos_vm_pressure_level() {
-        4 => "critical",
-        2 => "warn",
-        _ => "ok",
-    };
-    let mut body = json!({
-        "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
-        "version": env!("CARGO_PKG_VERSION"),
-        "loaded_model": state.model_id,
-        "architecture": state.architecture,
-        "model_format": "mlx",
-        "decode_backend": state.decode_backend,
-        "kv_mode": state.kv_mode,
-        "dflash_loaded": state.dflash_loaded,
-        "mtp_loaded": false,
-        "vision_loaded": false,
-        "max_context_tokens": state.max_context_tokens,
-        "phys_footprint_bytes": phys,
-        "gpu_active_bytes": phys,
-        "disk_read_bytes": current_disk_read_bytes(),
-        "kv_cache_bytes": pool.total_kv_bytes,
-        "hot_pool_slots": pool.hot_slots,
-        "hot_pool_max_slots": pool.max_slots,
-        "parked_side_active": pool.parked_side_active,
-        "max_batch_size": batch.max_batch_size,
-        "active_requests": batch.active_requests,
-        "queued_requests": batch.queued_requests,
-        "memory_pressure": vm_pressure,
-        "diag": crate::health_diag::snapshot(&state.decode_backend, &state.metal4_fallback_reason, Some(state.min_nocopy_align)),
-    });
-    if let Some(obj) = body.as_object_mut() {
-        obj.extend(crate::health_diag::gpu_queue_fields());
-    }
-    Json(body)
+    let pressure = crate::health_diag::direct_pressure_label(
+        &state.memory_guard,
+        phys,
+        macos_vm_pressure_level(),
+    );
+    Json(crate::health_diag::univ_health_payload(
+        pressure, &state, phys, pool, batch,
+    ))
 }
 
 fn univ_model_summary(state: &UniversalAppState) -> ModelSummary {
@@ -340,6 +318,16 @@ pub(crate) async fn univ_chat_completions(
     State(state): State<Arc<UniversalAppState>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
+    crate::health_diag::admit_direct_request(
+        &state.memory_guard,
+        state.batch.stats().active_requests,
+        |hard| {
+            state
+                .sessions
+                .evict_idle_for_headroom(if hard { u64::MAX } else { 1 });
+        },
+    )
+    .map_err(ApiError)?;
     if req.messages.is_empty() {
         return Err(ApiError(EngineError::InvalidRequest(
             "`messages` must contain at least one message".into(),
@@ -636,6 +624,16 @@ async fn univ_anthropic_messages(
     State(state): State<Arc<UniversalAppState>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
+    crate::health_diag::admit_direct_request(
+        &state.memory_guard,
+        state.batch.stats().active_requests,
+        |hard| {
+            state
+                .sessions
+                .evict_idle_for_headroom(if hard { u64::MAX } else { 1 });
+        },
+    )
+    .map_err(ApiError)?;
     let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),

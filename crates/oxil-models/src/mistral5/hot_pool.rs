@@ -373,6 +373,50 @@ impl Mistral5SessionManager {
         st
     }
 
+    /// Reclaims idle pooled slots under memory pressure (`hard = false` keeps at most one hot slot
+    /// and trims checkpoints; `hard = true` clears every idle slot and `parked_slot`).
+    ///
+    /// Callers must only invoke this when no batch stream is actively executing on GPU (`active == 0`).
+    pub fn evict_idle_slots(&self, hard: bool) -> usize {
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return 0;
+        };
+        let mut evicted = 0usize;
+        if let Some(parked) = guard.parked_slot.take() {
+            if parked.slot_id == 0 {
+                let _ = self.model.engine().slot_reset(0);
+                guard.slot0_claimed = false;
+            } else {
+                let _ = self.model.engine().slot_destroy(parked.slot_id);
+            }
+            evicted += 1;
+        }
+        let keep = usize::from(!hard);
+        while guard.hot_slots.len() > keep {
+            let idx = guard
+                .hot_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+                .map_or(0, |(i, _)| i);
+            let removed = guard.hot_slots.remove(idx);
+            if removed.slot_id == 0 {
+                let _ = self.model.engine().slot_reset(0);
+                guard.slot0_claimed = false;
+            } else {
+                let _ = self.model.engine().slot_destroy(removed.slot_id);
+            }
+            evicted += 1;
+        }
+        if !hard {
+            for slot in &mut guard.hot_slots {
+                slot.checkpoints.clear();
+            }
+        }
+        self.publish_stats_locked(&guard);
+        evicted
+    }
+
     pub(crate) fn resolve_slot_locked(
         &self,
         guard: &mut PoolInner,

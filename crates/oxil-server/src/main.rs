@@ -323,6 +323,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.max_batch_size
                 .unwrap_or_else(|| oxil_models::default_m5_max_batch_size(phys_ram)),
             pool_cfg,
+            memory_guard,
             build_server_defaults(&cli),
         )
         .await;
@@ -386,6 +387,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             allow_local_media,
             univ_max_batch,
             univ_pool_cfg,
+            memory_guard,
             build_server_defaults(&cli),
         )
         .await;
