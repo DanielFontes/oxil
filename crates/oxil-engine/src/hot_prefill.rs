@@ -455,7 +455,16 @@ pub(crate) fn save_batched_hot_session(
     }
     let kept_ring = if dflash_synced {
         match dflash_ring {
-            Some(ring) if ring.materialize(&rt.backend).is_ok() => Some(ring),
+            Some(mut ring) if ring.seq_pos() <= live_tokens.len() => {
+                if ring.seq_pos() < live_tokens.len() {
+                    ring.advance_skipped_prefix(live_tokens.len() - ring.seq_pos());
+                }
+                if ring.materialize(&rt.backend).is_ok() {
+                    Some(ring)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     } else {
@@ -496,7 +505,11 @@ const fn should_capture_reply_checkpoint(
     !tight_pool || final_len.saturating_sub(prefill_len) >= MIN_REPLY_CHECKPOINT_DELTA
 }
 
-fn planned_ssd_prefix_tokens(store: &HypicStore, model_id: &str, chunks: &[&[TokenId]]) -> usize {
+pub(crate) fn planned_ssd_prefix_tokens(
+    store: &HypicStore,
+    model_id: &str,
+    chunks: &[&[TokenId]],
+) -> usize {
     if chunks.len() <= 1 {
         return 0;
     }
@@ -527,6 +540,13 @@ pub(crate) fn finish_hot_delta(
     cache_mode: &'static str,
     diverged_at: Option<usize>,
 ) -> Result<PrefillRun, EngineError> {
+    if hot.dflash_ring.is_none()
+        && let Some(df) = dflash
+    {
+        let mut ring = df.new_ring();
+        ring.advance_skipped_prefix(matched);
+        hot.dflash_ring = Some(ring);
+    }
     let (logits, last_hidden, recorded) = model.prefill_hot_delta_recording(
         backend,
         model_id,

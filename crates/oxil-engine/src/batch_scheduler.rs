@@ -14,6 +14,7 @@ use oxil_models::{
 };
 use tokio::sync::mpsc;
 
+use crate::batch_hot::{DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget};
 use crate::batch_slot::{
     ActiveSlot, InflightPrefill, PrefillDriverKind, apply_sampled_token, finalize_slot,
     finish_prefill_to_slot, prepare_inflight_prefill, sample_batch_rows, step_inflight_prefill,
@@ -204,7 +205,12 @@ pub(crate) fn run_batch_until_drained(
                 fail_prefill_one(ip, EngineError::Cancelled(id));
                 continue;
             }
-            match step_inflight_prefill(rt, &mut ip, prefill_budget) {
+            let step_budget = decode_first_prefill_budget(
+                prefill_budget,
+                active.len(),
+                ip.current_context_tokens(),
+            );
+            match step_inflight_prefill(rt, &mut ip, step_budget) {
                 Ok(None) => {
                     if let Some(ref mut prod) = producer {
                         let published = exact_cached_prefix(rt, &prod.chunks);
@@ -239,34 +245,59 @@ pub(crate) fn run_batch_until_drained(
         if active.is_empty() {
             continue;
         }
-        let step_res = if rt.dflash.is_some() && active.len() >= 2 {
-            match crate::batch_spec::try_step_batch_speculative(rt, &mut active) {
-                Ok(true) => Ok(()),
-                Ok(false) => step_active_batch(rt, &mut active),
-                Err(err) => Err(err),
-            }
+        let burst = if prefilling.is_some() {
+            DECODE_BURST_WHILE_PREFILLING
         } else {
-            match crate::batch_spec::try_step_batch_sampled_zero_readback(rt, &mut active) {
-                Ok(true) => Ok(()),
-                Ok(false) => step_active_batch(rt, &mut active),
-                Err(err) => Err(err),
-            }
+            1
         };
-        if let Err(err) = step_res {
-            tracing::error!(batch_size = active.len(), error = %err, "batched decode failed");
-            let _ = oxil_backend::oxil_metal::qwen4_sync();
-            Qwen4MoeModel::clear_direct_batch_residency();
-            let msg = err.to_string();
-            for slot in active.drain(..) {
-                let tx = slot.job.events_tx;
-                drop((slot.cache, slot.dflash_ring));
-                drop(slot.active_guard);
-                drop(slot.inflight_guard);
-                let _ = tx.send(GenerationEvent::Error(EngineError::Model(
-                    oxil_models::ModelError::InvalidShape(msg.clone()),
-                )));
+        for burst_step in 0..burst {
+            if active.is_empty() {
+                break;
             }
-            rt.backend.clear_cache();
+            if burst_step > 0 {
+                drain_incoming_cmds(rt, cmd_rx, &mut pending);
+                prune_cancelled(
+                    rt,
+                    &mut pending,
+                    &mut waiting_prefix,
+                    &mut prefilling,
+                    &mut producer,
+                    &mut active,
+                );
+                if active.is_empty() {
+                    break;
+                }
+            }
+            let step_res = if rt.dflash.is_some() && active.len() >= 2 {
+                match crate::batch_spec::try_step_batch_speculative(rt, &mut active) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => step_active_batch(rt, &mut active),
+                    Err(err) => Err(err),
+                }
+            } else {
+                match crate::batch_spec::try_step_batch_sampled_zero_readback(rt, &mut active) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => step_active_batch(rt, &mut active),
+                    Err(err) => Err(err),
+                }
+            };
+            if let Err(err) = step_res {
+                tracing::error!(batch_size = active.len(), error = %err, "batched decode failed");
+                let _ = oxil_backend::oxil_metal::qwen4_sync();
+                Qwen4MoeModel::clear_direct_batch_residency();
+                let msg = err.to_string();
+                for slot in active.drain(..) {
+                    let tx = slot.job.events_tx;
+                    drop((slot.cache, slot.dflash_ring));
+                    drop(slot.active_guard);
+                    drop(slot.inflight_guard);
+                    let _ = tx.send(GenerationEvent::Error(EngineError::Model(
+                        oxil_models::ModelError::InvalidShape(msg.clone()),
+                    )));
+                }
+                rt.backend.clear_cache();
+                break;
+            }
         }
     }
 
