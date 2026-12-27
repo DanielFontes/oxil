@@ -210,6 +210,54 @@ impl HotSessionPool {
         }
     }
 
+    /// Admits a finished batched/promoted session into the pool without letting a short side-call
+    /// (e.g. a 1K title generator overlapping a 45K coding turn) evict a larger hot session.
+    pub(crate) fn admit_batched_session(&mut self, session: HotSession) -> bool {
+        let new_len = session.live_tokens.len();
+        if new_len == 0 {
+            return false;
+        }
+        // Replace any strictly shorter prefix of the same conversation so we never duplicate it.
+        if let Some(dup_idx) = self.slots.iter().position(|s| {
+            s.live_tokens.len() <= new_len && session.live_tokens.starts_with(&s.live_tokens)
+        }) {
+            self.slots.remove(dup_idx);
+        }
+        let would_evict = !self.has_free_slot()
+            || self.total_bytes().saturating_add(session.approx_bytes()) > self.max_pool_bytes;
+        if would_evict {
+            let min_existing = self
+                .slots
+                .iter()
+                .map(|s| s.live_tokens.len())
+                .min()
+                .unwrap_or(0);
+            if new_len < min_existing {
+                return false;
+            }
+            // Drop strictly smaller LRU slots first before touching larger sessions.
+            while !self.slots.is_empty()
+                && (!self.has_free_slot()
+                    || self.total_bytes().saturating_add(session.approx_bytes())
+                        > self.max_pool_bytes)
+            {
+                let Some(victim) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.live_tokens.len() <= new_len)
+                    .min_by_key(|(idx, s)| (s.live_tokens.len(), *idx))
+                    .map(|(idx, _)| idx)
+                else {
+                    return false;
+                };
+                self.slots.remove(victim);
+            }
+        }
+        self.push_mru(session);
+        true
+    }
+
     /// Finds the cheapest idle LRU slot (`idx < mru`) strictly smaller than `mru_cp_tokens`
     /// (`live_tokens.len() < mru_cp_tokens`, ties broken by oldest LRU index).
     pub(crate) fn cheaper_idle_victim(&self, mru_cp_tokens: usize) -> Option<usize> {
@@ -601,5 +649,29 @@ mod recovery_tests {
         // Hard trim (`force_drop_mru_rewind = true`) drops 24_742, keeping live 40_000.
         assert_eq!(pool.trim_checkpoints(true), 1);
         assert_eq!(pool.last_active_checkpoints(), 1);
+    }
+
+    #[test]
+    fn batched_admission_preserves_45k_session_across_side_call() {
+        // Pool with 1 slot: a 989-token title side-call finishing AFTER a 45K session must NOT
+        // evict the 45K session, while a 45K session finishing AFTER the 989-token side-call MUST
+        // replace it and yield an exact HotLive match on Turn 2.
+        let mut pool = HotSessionPool::with_limits(4 * 1024 * 1024 * 1024, 1, 4);
+        assert!(pool.admit_batched_session(make_slot(989, &[989])));
+        assert_eq!(pool.slot_count(), 1);
+
+        // Main 45K turn finishes after the side-call -> replaces the smaller 989-token slot.
+        assert!(pool.admit_batched_session(make_slot(45_000, &[45_000])));
+        assert_eq!(pool.slot_count(), 1);
+
+        // Another 989-token side-call finishing after -> rejected so 45K stays HotLive!
+        assert!(!pool.admit_batched_session(make_slot(989, &[989])));
+        assert_eq!(pool.slot_count(), 1);
+
+        let turn2: Vec<TokenId> = (0..45_120).map(TokenId).collect();
+        assert!(matches!(
+            pool.decide(&turn2, 0),
+            super::PoolDecision::HotLive { slot_idx: 0 }
+        ));
     }
 }
