@@ -437,16 +437,22 @@ fn fetch_misses_pread(
         }
         return Ok(());
     }
+    // Sort misses by `(table_idx, row_idx)` so each concurrent `pread` worker scans ascending
+    // APFS/NVMe file offsets instead of random scattered rows, then scatter back in RAM.
+    let mut order: Vec<usize> = (0..misses.len()).collect();
+    order.sort_unstable_by_key(|&i| misses[i]);
+    let mut sorted_buf = vec![0u8; misses.len() * row_bytes];
     let workers = misses.len().min(MAX_PREAD_WORKERS);
     let chunk_items = misses.len().div_ceil(workers);
     thread::scope(|scope| -> Result<(), ModelError> {
         let mut handles = Vec::with_capacity(workers);
-        for (item_chunk, byte_chunk) in misses
+        for (idx_chunk, byte_chunk) in order
             .chunks(chunk_items)
-            .zip(dst.chunks_mut(chunk_items * row_bytes))
+            .zip(sorted_buf.chunks_mut(chunk_items * row_bytes))
         {
             handles.push(scope.spawn(move || -> Result<(), ModelError> {
-                for (j, &(tid, row)) in item_chunk.iter().enumerate() {
+                for (j, &orig_idx) in idx_chunk.iter().enumerate() {
+                    let (tid, row) = misses[orig_idx];
                     let slot = &mut byte_chunk[j * row_bytes..(j + 1) * row_bytes];
                     tables[tid].read_packed_row_pread(row, slot)?;
                 }
@@ -458,7 +464,12 @@ fn fetch_misses_pread(
                 .map_err(|_| ModelError::InvalidShape("parallel pread worker panicked".into()))??;
         }
         Ok(())
-    })
+    })?;
+    for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+        let src = &sorted_buf[sorted_pos * row_bytes..(sorted_pos + 1) * row_bytes];
+        dst[orig_idx * row_bytes..(orig_idx + 1) * row_bytes].copy_from_slice(src);
+    }
+    Ok(())
 }
 
 fn build_affine_param(
