@@ -351,6 +351,7 @@ async fn collect_json_response(
                 content: c,
                 reasoning: r,
             } => {
+                crate::health_diag::record_live_token(1);
                 content.push_str(&c);
                 reasoning.push_str(&r);
             }
@@ -420,6 +421,7 @@ fn build_sse_response(
         while let Some(ev) = rx.recv().await {
             match ev {
                 GenerationEvent::Delta { content, reasoning } => {
+                    crate::health_diag::record_live_token(1);
                     let role = if sent_role {
                         None
                     } else {

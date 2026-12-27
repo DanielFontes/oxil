@@ -50,7 +50,11 @@ jobs:
           # Reserve Mach-O header slack so post-build `install_name_tool`
           # rpath patches fit without a relink (see #52).
           RUSTFLAGS: -C link-arg=-Wl,-headerpad_max_install_names
-        run: cargo build --release --bin oxil --bin oxil-server
+        run: |
+          cargo build --release --bin oxil --bin oxil-server
+          swiftc -O -framework AppKit -framework QuartzCore \
+            tools/oxil-notch/*.swift \
+            -o target/release/oxil-notch
 
       - name: Relocate libmlx rpath and ad-hoc sign binaries
         run: |
@@ -70,7 +74,9 @@ jobs:
             otool -l "$BIN" | grep -qF "$rp" || { echo "missing expected rpath: $rp" >&2; exit 1; }
           done
           codesign --force --sign - target/release/oxil
+          codesign --force --sign - target/release/oxil-notch
           codesign --force --sign - "$BIN"
+          codesign --verify --strict target/release/oxil-notch
           otool -L "$BIN"
 
       - name: Smoke test packaged binaries
@@ -99,7 +105,7 @@ jobs:
           ARCHIVE="oxil-${TAG}-macos-arm64.tar.gz"
           STAGE="dist/oxil-${TAG}-macos-arm64"
           mkdir -p "$STAGE"
-          cp target/release/oxil target/release/oxil-server LICENSE README.md "$STAGE/"
+          cp target/release/oxil target/release/oxil-server target/release/oxil-notch LICENSE README.md "$STAGE/"
           tar -C dist -czf "dist/${ARCHIVE}" "oxil-${TAG}-macos-arm64"
           (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           ls -lh dist/

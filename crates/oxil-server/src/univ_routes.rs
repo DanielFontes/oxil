@@ -189,11 +189,7 @@ fn log_univ_telemetry(
 ) {
     let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
     let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
-    crate::health_diag::record_request_diag(
-        (out.block_size > 1).then_some(out.mean_accept_len),
-        out.prompt_tokens,
-        out.cached_tokens,
-    );
+    crate::health_diag::record_univ_outcome(out);
     info!(
         endpoint,
         arch,
@@ -448,6 +444,7 @@ pub(crate) async fn univ_chat_completions(
             while let Some(item) = batch_rx.recv().await {
                 match item {
                     UnivBatchEvent::Delta(ev) => {
+                        crate::health_diag::record_live_token(1);
                         let delta = match ev {
                             UnivStreamEvent::Content(s) => ChatDelta {
                                 role: None,

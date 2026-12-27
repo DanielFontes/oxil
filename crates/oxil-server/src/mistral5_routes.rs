@@ -123,13 +123,17 @@ impl Mistral5AppState {
             0.0
         };
         let al = dec.avg_accept_len();
-        crate::health_diag::record_request_diag(
+        let dec_ts = dec.decode_tok_s();
+        let mode = pre.cache_mode.as_str();
+        crate::health_diag::record_request_summary(
             (dec.draft_proposed > 0).then_some(al),
             dec.prompt_tokens,
             pre.cached_tokens,
+            dec.prefill_ms,
+            dec_ts,
+            pre.recomputed_tokens,
+            mode,
         );
-        let dec_ts = dec.decode_tok_s();
-        let mode = pre.cache_mode.as_str();
         let phys_gb = current_phys_footprint().as_bytes() as f64 / 1e9;
         let tools_label = if tools_out.is_empty() {
             "-".to_owned()

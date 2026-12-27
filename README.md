@@ -304,6 +304,7 @@ oxil models use oq4e          # switch checkpoint & restart server cleanly
 oxil config                   # view & edit model, cache, and sampling defaults
 oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --restart`)
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
+oxil notch                    # native macOS notch live HUD (`--active-only`, `oxil notch stop`)
 oxil bench --eval --share     # speed + 4 verified quality gates + opt-in oxil.dev/leaderboard submit
 oxil bench --long             # adaptive 32K-256K TQ4 long-context + NIAH + HotSession card (or --context 128k)
 oxil quantize <in> <out> --dry-run # Metal 4 GPU FITQ+LDLQ (`48gb`) / Q3-Mixed (`q3`) quantizer CLI
