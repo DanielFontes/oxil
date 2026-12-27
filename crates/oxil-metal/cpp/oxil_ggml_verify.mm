@@ -38,7 +38,7 @@ void verify_ggml_moe_nax_compile_once(id<MTLDevice> dev) {
   std::call_once(once, [dev]() {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.2, *)) {
-      constexpr int kTypes[] = {0, 1, 8, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
+      constexpr int kTypes[] = {0, 1, 8, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
       MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
       opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
 #if OXIL_HAS_METAL32_SDK
