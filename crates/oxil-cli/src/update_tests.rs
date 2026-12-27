@@ -515,6 +515,7 @@ fn cli_parses_upgrade_and_enforces_notice_eligibility() {
     assert!(!is_update_notice_eligible(&Commands::Models {
         action: Some(ModelsAction::Pull {
             target: "swift-qwen4".to_owned(),
+            file: None,
             dir: None,
             dry_run: true,
             no_use: false,

@@ -160,8 +160,60 @@ fn has_companion_prefix(path: &Path, prefix: &str) -> bool {
     })
 }
 
-/// Resolves `org/repo:QUANT` GGUF specs or `nemochonk-iq*` GSQ-RCO presets into
-/// `(repo, folder_name, hf_include_args)`.
+/// Normalizes a HuggingFace URL (`https://huggingface.co/...` or `https://hf.co/...`) into
+/// `(org/repo, optional_subpath)` by stripping scheme, host, query/fragment, and optional
+/// `/blob/<rev>/`, `/resolve/<rev>/`, `/raw/<rev>/`, or `/tree/<rev>/` segments.
+#[must_use]
+pub fn parse_hf_url_or_path(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| trimmed.strip_prefix("http://huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("https://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("http://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("hf.co/"));
+    let is_url = rest.is_some();
+    let path_str = rest.unwrap_or(trimmed);
+    let path_str = path_str
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_str)
+        .trim_matches('/');
+    // Avoid misinterpreting `org/repo:QUANT` or `org/repo:sub/file.gguf` as a URL/3-part path.
+    if !is_url && path_str.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    // Reject obvious local filesystem paths (`./foo`, `~/foo`, `/Users/...`).
+    if !is_url
+        && (trimmed.starts_with('/')
+            || trimmed.starts_with('.')
+            || trimmed.starts_with('~')
+            || parts[0].contains(' '))
+    {
+        return None;
+    }
+    let repo = format!("{}/{}", parts[0], parts[1]);
+    if parts.len() == 2 {
+        return is_url.then_some((repo, None));
+    }
+    let sub_parts = if matches!(parts[2], "blob" | "resolve" | "raw" | "tree") && parts.len() >= 4 {
+        &parts[4..]
+    } else {
+        &parts[2..]
+    };
+    if sub_parts.is_empty() {
+        return is_url.then_some((repo, None));
+    }
+    Some((repo, Some(sub_parts.join("/"))))
+}
+
+/// Resolves `org/repo:QUANT`, `org/repo:file.gguf`, `org/repo/file.gguf`, HuggingFace file URLs,
+/// or `nemochonk-iq*` GSQ-RCO presets into `(repo, folder_name, hf_include_args)`.
 #[must_use]
 pub fn resolve_gguf_pull_spec(raw: &str) -> Option<(String, String, Vec<String>)> {
     let q = raw.trim();
@@ -191,11 +243,15 @@ pub fn resolve_gguf_pull_spec(raw: &str) -> Option<(String, String, Vec<String>)
     };
     let (repo, quant) = if let Some((r, qtag)) = preset {
         (r.to_owned(), qtag.to_owned())
+    } else if let Some((url_repo, Some(subpath))) = parse_hf_url_or_path(q) {
+        (url_repo, subpath)
     } else if let Some((repo_part, qtag)) = q.split_once(':')
         && repo_part.contains('/')
         && !qtag.trim().is_empty()
     {
-        (repo_part.trim().to_owned(), qtag.trim().to_owned())
+        let normalized_repo =
+            parse_hf_url_or_path(repo_part).map_or_else(|| repo_part.trim().to_owned(), |(r, _)| r);
+        (normalized_repo, qtag.trim().to_owned())
     } else {
         return None;
     };
@@ -304,5 +360,36 @@ mod tests {
         assert_eq!(sub_folder, "model-IQ3_S");
         assert!(sub_args.iter().any(|a| a == "IQ3_S/model-IQ3_S.gguf"));
         assert!(!sub_args.iter().any(|a| a.starts_with("*/")));
+    }
+
+    #[test]
+    fn resolves_hf_urls_and_slash_child_paths_issue_84() {
+        for input in [
+            "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+            "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf?download=true",
+            "https://hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+            "unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+        ] {
+            let resolved = resolve_gguf_pull_spec(input);
+            assert!(resolved.is_some(), "expected GGUF pull spec for {input}");
+            let (repo, folder, args) = resolved.unwrap_or_default();
+            assert_eq!(repo, "unsloth/Muse-Glimmer-1.5-30B-GGUF", "input={input}");
+            assert_eq!(folder, "Muse-Glimmer-1.5-30B-UD-IQ4_XS", "input={input}");
+            assert!(
+                args.iter()
+                    .any(|a| a == "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf"),
+                "input={input} args={args:?}"
+            );
+        }
+
+        // Repo-only HF URLs should NOT force a GGUF filter (handled by `resolve_pull_spec`).
+        assert!(
+            resolve_gguf_pull_spec("https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-6bit")
+                .is_none()
+        );
+        assert_eq!(
+            parse_hf_url_or_path("https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-6bit"),
+            Some(("ukisai/Swift-Qwen4-35B-A3B-MLX-6bit".to_owned(), None))
+        );
     }
 }

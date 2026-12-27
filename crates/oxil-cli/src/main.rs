@@ -204,9 +204,12 @@ enum Commands {
         /// Target context size for `--long` (e.g. `32k`, `64k`, `128k`, `256k`, `512k`; implies `--long`).
         #[arg(long, value_name = "SIZE")]
         context: Option<String>,
-        /// Run 4 deterministic speed+quality verification gates (`code`, `math`, `tool JSON`, `mini-NIAH`).
-        #[arg(long)]
+        /// Run 4 deterministic speed+quality verification gates (`code`, `math`, `tool JSON`, `mini-NIAH`; enabled automatically with `--share`).
+        #[arg(long, conflicts_with = "no_eval")]
         eval: bool,
+        /// Skip the default `--eval` quality gates when running `oxil bench --share`.
+        #[arg(long, conflicts_with = "eval")]
+        no_eval: bool,
         /// Opt-in transparent submission to the OXIL Shareable Mac Leaderboard (`oxil.dev/leaderboard`).
         #[arg(long)]
         share: bool,
@@ -352,8 +355,10 @@ enum ModelsAction {
         about = "Download a preset (mistral5-lite/q2.5/q3/native, swift-qwen4, glimmer-1.5) or org/repo"
     )]
     Pull {
-        /// Preset (`mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `glimmer-1.5`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
+        /// Preset, `org/repo`, `org/repo:QUANT`, `org/repo:file.gguf`, or HuggingFace URL.
         target: String,
+        /// Optional child filename or quant filter (matching `hf download <repo> <file>` syntax).
+        file: Option<String>,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -513,23 +518,30 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             ModelsAction::Use { model, no_restart } => models::cmd_use(cfg, &model, no_restart),
             ModelsAction::Pull {
                 target,
+                file,
                 dir,
                 dry_run,
                 no_use,
                 no_dflash,
                 no_vision,
                 no_audio,
-            } => models::cmd_pull(
-                &target,
-                models::PullOpts {
-                    dir: dir.as_deref(),
-                    dry_run,
-                    no_use,
-                    no_dflash: no_dflash || cfg.no_dflash,
-                    no_vision,
-                    no_audio,
-                },
-            ),
+            } => {
+                let effective = match file {
+                    Some(f) if !f.trim().is_empty() => format!("{}:{}", target.trim(), f.trim()),
+                    _ => target,
+                };
+                models::cmd_pull(
+                    &effective,
+                    models::PullOpts {
+                        dir: dir.as_deref(),
+                        dry_run,
+                        no_use,
+                        no_dflash: no_dflash || cfg.no_dflash,
+                        no_vision,
+                        no_audio,
+                    },
+                )
+            }
         },
         Commands::Cache { action } => match action.unwrap_or(CacheAction::Status) {
             CacheAction::Status => {
@@ -567,6 +579,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             long,
             context,
             eval,
+            no_eval,
             share,
             dry_run,
             yes,
@@ -588,10 +601,19 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             if (with_diag || no_diag) && !share {
                 return Err("`--with-diag` / `--no-diag` are only valid with `--share`".to_owned());
             }
+            if no_eval && !share {
+                return Err("`--no-eval` is only valid with `--share`".to_owned());
+            }
+            let effective_eval = eval || (share && !no_eval);
+            if share && !eval && !no_eval {
+                eprintln!(
+                    "Note: `--share` enables `--eval` automatically for leaderboard quality verification (pass `--no-eval` to skip)."
+                );
+            }
             let opts = BenchRunOpts {
                 markdown,
                 out_json: out_json.as_deref(),
-                eval,
+                eval: effective_eval,
                 share,
                 dry_run,
                 yes,

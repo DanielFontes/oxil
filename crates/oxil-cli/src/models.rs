@@ -564,15 +564,18 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         }
         _ => q,
     };
-    if let Some((org, repo)) = mapped.split_once('/')
+    let normalized = crate::gguf_pull::parse_hf_url_or_path(mapped)
+        .and_then(|(repo, sub)| sub.is_none().then_some(repo));
+    let candidate = normalized.as_deref().unwrap_or(mapped);
+    if let Some((org, repo)) = candidate.split_once('/')
         && !org.is_empty()
         && !repo.is_empty()
         && !repo.contains('/')
     {
-        return Ok((mapped.to_owned(), repo.to_owned()));
+        return Ok((candidate.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `nemochonk-iq3_s`, `transcribe-nano`, `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, a HuggingFace `org/repo`, `org/repo:file.gguf`, `org/repo file.gguf`, or a HuggingFace URL."
     ))
 }
 
