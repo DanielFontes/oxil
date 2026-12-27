@@ -4,9 +4,11 @@
 
 #![allow(
     clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
-    clippy::similar_names
+    clippy::similar_names,
+    clippy::unreadable_literal
 )]
 
 use std::error::Error;
@@ -561,7 +563,7 @@ fn universal_muse_glimmer_gguf_with_q5k_and_mlx_dflash2_runs_end_to_end()
     assert!(!model.config.layer_schedule[1].is_sliding && !model.config.layer_schedule[1].has_rope);
 
     let enc = model.tokenizer.encode_segment("hello world", true);
-    assert!(!enc.is_empty());
+    assert!(enc.len() >= 2);
     assert_eq!(model.tokenizer.decode(&enc), "hello world");
 
     let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60];

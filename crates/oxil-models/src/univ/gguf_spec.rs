@@ -186,8 +186,7 @@ pub fn config_from_gguf(
     };
 
     let default_theta = meta_f32(gf, arch, "rope.freq_base").unwrap_or(match family {
-        UnivFamily::Gemma3 => 1_000_000.0,
-        UnivFamily::Qwen2 | UnivFamily::Qwen3 => 1_000_000.0,
+        UnivFamily::Gemma3 | UnivFamily::Qwen2 | UnivFamily::Qwen3 => 1_000_000.0,
         _ => 500_000.0,
     });
     let local_theta = meta_f32(gf, arch, "rope.freq_base_local").unwrap_or(match family {

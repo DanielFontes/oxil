@@ -97,8 +97,7 @@ pub fn build_univ_gguf_tokenizer(
             .and_then(|v| v.get(idx).copied())
             .unwrap_or(1);
         // GGUF token_type: 1=NORMAL, 2=UNKNOWN, 3=CONTROL, 4=USER_DEFINED, 5=UNUSED, 6=BYTE
-        let is_special =
-            matches!(ty, 2 | 3 | 4 | 5) || (ty != 6 && looks_like_special_symbol(&sym));
+        let is_special = matches!(ty, 2..=5) || (ty != 6 && looks_like_special_symbol(&sym));
         if is_special {
             decoder.push(sym.as_bytes().to_vec());
             specials.push((sym, id));
