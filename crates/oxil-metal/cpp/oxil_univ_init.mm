@@ -515,9 +515,11 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
 
     if (desc.dflash.enabled) {
       auto& df = eng->dflash; const auto& d = desc.dflash;
-      // If DFlash2 linear weights are dense BF16/F16, mark their shard skip_nocopy so only the
-      // quantized Q4 weights + small norms/codebooks stay pinned and the large BF16 shard unmaps.
-      if (d.fc.present && d.fc.bits == 0u && d.fc.w_shard < slab.meta.size()) {
+      // If DFlash2 linear weights are dense BF16/F16 and auto-quant is enabled, mark their shard
+      // skip_nocopy so only the quantized Q8/Q4 weights + small norms/codebooks stay pinned and
+      // the large BF16 shard unmaps.
+      if (univ_dflash_auto_quant_enabled() && d.fc.present && d.fc.bits == 0u &&
+          d.fc.w_shard < slab.meta.size()) {
         slab.meta[d.fc.w_shard].skip_nocopy = true;
       }
       auto map_df_linear = [&](const UnivLinearDesc& ld) -> UnivGpuLinear {

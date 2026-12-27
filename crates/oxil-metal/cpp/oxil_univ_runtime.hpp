@@ -412,6 +412,7 @@ void encode_kv_path_commit_indirect(
     const BufRef& ahead_state, std::uint32_t pos_base, bool use_state_pos);
 
 struct UnivLinearDesc;
+bool univ_dflash_auto_quant_enabled() noexcept;
 bool try_quantize_univ_dflash_linear(
     std::vector<UnivShardMap>& shards,
     id<MTLDevice> dev,

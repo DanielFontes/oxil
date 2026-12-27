@@ -48,6 +48,10 @@ std::uint32_t dflash_auto_quant_bits() noexcept {
 
 }  // namespace
 
+bool univ_dflash_auto_quant_enabled() noexcept {
+  return dflash_auto_quant_bits() != 0u;
+}
+
 bool try_quantize_univ_dflash_linear(
     std::vector<UnivShardMap>& shards,
     id<MTLDevice> dev,
