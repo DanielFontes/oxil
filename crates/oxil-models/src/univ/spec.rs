@@ -119,6 +119,8 @@ pub struct UniversalConfig {
     pub qk_norm_mode: u32,
     /// Use `gelu_tanh(gate) * up` instead of `silu(gate) * up`.
     pub use_gelu_tanh: bool,
+    /// Use GGUF interleaved `(2i, 2i+1)` RoPE pairs instead of HF NeoX split-half `(i, i+D/2)`.
+    pub interleaved_rope: bool,
     /// Whether `lm_head` shares `embed_tokens` weights.
     pub tie_word_embeddings: bool,
     /// Default affine quantization bits from `config.json` (`0` = dense BF16/F16).
@@ -222,10 +224,13 @@ fn parse_eos_ids(root: &Value, text: &Value, gen_file: Option<&Value>) -> Vec<u3
 }
 
 impl UniversalConfig {
-    /// Returns `true` when `dir/config.json` identifies a supported Universal Metal 4 model
-    /// (excluding `qwen4` and `dflash` drafters).
+    /// Returns `true` when `dir` is a supported Universal Metal 4 safetensors or GGUF checkpoint
+    /// (excluding `qwen4`, `nemochonk`, and `dflash` drafters).
     #[must_use]
     pub fn is_universal_dir(dir: &Path) -> bool {
+        if crate::univ::gguf_spec::is_universal_gguf(dir) {
+            return true;
+        }
         let cfg_path = dir.join("config.json");
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
             return false;
@@ -248,9 +253,12 @@ impl UniversalConfig {
         UnivFamily::from_model_type(mt).is_some()
     }
 
-    /// Loads and validates a Universal Transformer `config.json`.
+    /// Loads and validates a Universal Transformer checkpoint (`config.json` or `.gguf`).
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn from_dir(dir: &Path) -> Result<Self, ModelError> {
+        if crate::univ::gguf_spec::is_universal_gguf(dir) {
+            return crate::univ::gguf_spec::config_from_gguf_path(dir);
+        }
         let cfg_path = dir.join("config.json");
         let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
             path: cfg_path,
@@ -445,6 +453,7 @@ impl UniversalConfig {
             final_norm_zero_centered,
             qk_norm_mode,
             use_gelu_tanh,
+            interleaved_rope: false,
             tie_word_embeddings,
             quant_bits,
             quant_group_size,
@@ -477,7 +486,10 @@ impl UniversalConfig {
 }
 
 /// Official creator fallback `(temperature, top_p, top_k, min_p)` when `generation_config.json` omits fields.
-fn family_creator_defaults(family: UnivFamily, model_id: &str) -> (f32, f32, usize, f32) {
+pub(crate) fn family_creator_defaults(
+    family: UnivFamily,
+    model_id: &str,
+) -> (f32, f32, usize, f32) {
     match family {
         UnivFamily::MuseGlimmer | UnivFamily::Gemma2 | UnivFamily::Gemma3 => (1.0, 0.95, 64, 0.0),
         UnivFamily::Qwen3 => (0.6, 0.95, 20, 0.0),

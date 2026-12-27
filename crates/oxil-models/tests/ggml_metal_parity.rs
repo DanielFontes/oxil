@@ -20,12 +20,13 @@ use std::error::Error;
 use oxil_metal::mistral5::{ggml_eval_dequant, ggml_eval_linear, ggml_eval_moe};
 use oxil_models::gguf::{GgmlType, dequantize_row};
 
-const ALL_16_TYPES: [GgmlType; 16] = [
+const ALL_17_TYPES: [GgmlType; 17] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Bf16,
     GgmlType::Q8_0,
     GgmlType::Q4K,
+    GgmlType::Q5K,
     GgmlType::Q6K,
     GgmlType::Iq4Nl,
     GgmlType::Iq4Xs,
@@ -99,9 +100,11 @@ fn make_ggml_matrix(
                 let bsz = ty.block_bytes();
                 // f16 scale `0x2800` = 2^-5 = 0.03125 (`0x2000` = 2^-7 = 0.0078125 for high-magnitude Q6K/IQ4XS).
                 let (sc_lo, sc_hi) = match ty {
-                    GgmlType::Q6K | GgmlType::Iq4Xs | GgmlType::Iq4Nl | GgmlType::Q8_0 => {
-                        (0x00u8, 0x1Cu8)
-                    } // 2^-8
+                    GgmlType::Q6K
+                    | GgmlType::Q5K
+                    | GgmlType::Iq4Xs
+                    | GgmlType::Iq4Nl
+                    | GgmlType::Q8_0 => (0x00u8, 0x1Cu8), // 2^-8
                     GgmlType::Q4K => (0x00u8, 0x20u8), // 2^-7
                     _ => (0x00u8, 0x28u8),             // 2^-5
                 };
@@ -115,7 +118,7 @@ fn make_ggml_matrix(
                             blk[208] = sc_lo;
                             blk[209] = sc_hi;
                         }
-                        GgmlType::Q4K => {
+                        GgmlType::Q4K | GgmlType::Q5K => {
                             blk[0] = sc_lo;
                             blk[1] = sc_hi;
                             blk[2] = 0x00;
@@ -164,7 +167,7 @@ fn clamped_relu2(x: f32, clamp_scale: f32) -> f32 {
 fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Error>> {
     let rows = 12usize;
     let cols = 512usize;
-    for ty in ALL_16_TYPES {
+    for ty in ALL_17_TYPES {
         let raw = make_ggml_matrix(ty, rows, cols, 3)?;
         let mut gpu_bf16 = vec![0u16; rows * cols];
         ggml_eval_dequant(ty.as_u32(), rows as u32, cols as u32, &raw, &mut gpu_bf16)?;
@@ -196,7 +199,7 @@ fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Err
 fn all_16_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<dyn Error>> {
     let n = 128usize;
     let k = 512usize;
-    for ty in ALL_16_TYPES {
+    for ty in ALL_17_TYPES {
         let raw = make_ggml_matrix(ty, n, k, 7)?;
         let rb = ty.row_bytes(k)?;
         let mut w_cpu = vec![0.0f32; n * k];
@@ -288,6 +291,7 @@ fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>
         (GgmlType::Iq3S, 17usize, 96usize, 256usize, false),
         (GgmlType::Iq3S, 33usize, 96usize, 256usize, true),
         (GgmlType::Q4K, 19usize, 100usize, 512usize, true),
+        (GgmlType::Q5K, 21usize, 96usize, 512usize, false),
         (GgmlType::Q8_0, 35usize, 72usize, 256usize, false),
         (GgmlType::Mxfp4, 16usize, 65usize, 256usize, true),
     ];
@@ -361,6 +365,7 @@ fn ggml_moe_mixed_types_t1_t4_t16_match_cpu() -> Result<(), Box<dyn Error>> {
         (GgmlType::Iq4Xs, GgmlType::Iq1S),
         (GgmlType::Mxfp4, GgmlType::Mxfp4),
         (GgmlType::Q4K, GgmlType::Q6K),
+        (GgmlType::Q5K, GgmlType::Q5K),
         (GgmlType::Q8_0, GgmlType::Iq4Nl),
     ];
     let num_experts = 16usize;

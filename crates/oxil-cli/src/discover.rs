@@ -171,7 +171,10 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
         }
         return Ok(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
     }
-    if raw.join("config.json").is_file() || is_mistral5_dir(raw) {
+    if raw.join("config.json").is_file()
+        || is_mistral5_dir(raw)
+        || crate::gguf_pull::is_gguf_universal(raw)
+    {
         return Ok(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
     }
     Err(format!(
@@ -418,6 +421,7 @@ pub fn list_universal_checkpoints() -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in checkpoint_roots() {
         collect_checkpoints(&root, 3, &mut found, is_universal_checkpoint);
+        crate::gguf_pull::collect_universal_gguf_checkpoints(&root, 3, &mut found);
     }
     found.sort();
     dedup_paths(found)
@@ -536,20 +540,8 @@ fn is_universal_checkpoint(dir: &Path, val: &serde_json::Value) -> bool {
                 .and_then(|t| t.get("model_type"))
                 .and_then(serde_json::Value::as_str)
         })
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        mt.as_str(),
-        "muse_glimmer"
-            | "muse_glimmer_text"
-            | "llama"
-            | "qwen2"
-            | "qwen3"
-            | "gemma2"
-            | "gemma3"
-            | "gemma3_text"
-            | "mistral"
-    )
+        .unwrap_or("");
+    crate::gguf_pull::is_universal_gguf_arch(mt)
 }
 
 fn looks_like_dflash(dir: &Path, val: &serde_json::Value) -> bool {

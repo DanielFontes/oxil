@@ -165,6 +165,77 @@ impl Qwen4Tokenizer {
         })
     }
 
+    /// Builds a [`Qwen4Tokenizer`] directly from pre-parsed vocab & special-token tables
+    /// (used by embedded GGUF Universal tokenizers with zero external `tokenizer.json`).
+    pub(crate) fn from_raw_parts(
+        encoder: HashMap<Vec<u8>, u32>,
+        decoder: Vec<Vec<u8>>,
+        num_base_tokens: usize,
+        specials: Vec<(String, u32)>,
+        pretokenizer: PretokenizerKind,
+        extra_eos_ids: &[u32],
+    ) -> Self {
+        let mut special_by_len_desc = specials;
+        special_by_len_desc.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        special_by_len_desc.dedup_by(|a, b| a.0 == b.0);
+        let mut special_min_byte_mask = [false; 256];
+        let mut special_map: HashMap<String, u32> =
+            HashMap::with_capacity(special_by_len_desc.len());
+        for (tok, id) in &special_by_len_desc {
+            if let Some(&first_b) = tok.as_bytes().first() {
+                special_min_byte_mask[usize::from(first_b)] = true;
+            }
+            special_map.insert(tok.clone(), *id);
+        }
+        let im_end_id = special_map
+            .get("<|im_end|>")
+            .or_else(|| special_map.get("<|eot_id|>"))
+            .or_else(|| special_map.get("<|eot|>"))
+            .or_else(|| special_map.get("<end_of_turn>"))
+            .copied()
+            .map(TokenId);
+        let endoftext_id = special_map
+            .get("<|endoftext|>")
+            .or_else(|| special_map.get("<|end_of_text|>"))
+            .or_else(|| special_map.get("</s>"))
+            .copied()
+            .map(TokenId);
+        let think_open_id = special_map.get("<think>").copied().map(TokenId);
+        let think_close_id = special_map.get("</think>").copied().map(TokenId);
+        let tool_call_open_id = special_map.get("<tool_call>").copied().map(TokenId);
+        let tool_call_close_id = special_map.get("</tool_call>").copied().map(TokenId);
+
+        let mut eos_ids = Vec::new();
+        for &id in extra_eos_ids {
+            let tid = TokenId(id);
+            if !eos_ids.contains(&tid) {
+                eos_ids.push(tid);
+            }
+        }
+        for opt in [im_end_id, endoftext_id] {
+            if let Some(tid) = opt
+                && !eos_ids.contains(&tid)
+            {
+                eos_ids.push(tid);
+            }
+        }
+        Self {
+            encoder,
+            decoder,
+            num_base_tokens,
+            special_by_len_desc,
+            special_min_byte_mask,
+            pretokenizer,
+            eos_ids,
+            im_end_id,
+            endoftext_id,
+            think_open_id,
+            think_close_id,
+            tool_call_open_id,
+            tool_call_close_id,
+        }
+    }
+
     /// Total vocabulary size (`248,320` on `Qwen4-35B-A3B`).
     #[must_use]
     pub fn vocab_size(&self) -> usize {

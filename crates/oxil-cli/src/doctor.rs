@@ -539,7 +539,10 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             );
             return CheckRow::ok("Checkpoints", detail);
         }
-        if probe.format == CheckpointFormat::UniversalAffine {
+        if matches!(
+            probe.format,
+            CheckpointFormat::UniversalAffine | CheckpointFormat::UniversalGguf
+        ) {
             let has_glimmer_df = active_name.to_ascii_lowercase().contains("glimmer")
                 && (cfg.dflash_dir.is_some()
                     || dflash_models
@@ -600,7 +603,8 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             | CheckpointFormat::Mistral5Q3Mixed
             | CheckpointFormat::Mistral5Fitq
             | CheckpointFormat::Mistral5Gguf
-            | CheckpointFormat::UniversalAffine => {}
+            | CheckpointFormat::UniversalAffine
+            | CheckpointFormat::UniversalGguf => {}
         }
         if probe.has_unquantized_ple {
             let hint = "unquantized ~41 GB BF16 PLE table (`-ngram-mtp`) cannot use PLE mmap; switch to `swift-qwen4` / `qwen4-oq3h` / `qwen4-oq2.5h` or pass `ple_offload ram` on 96+ GB Macs";

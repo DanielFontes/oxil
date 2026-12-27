@@ -455,6 +455,13 @@ pub(crate) fn dflash_matches_model(
         return false;
     };
     let Ok(m_raw) = fs::read_to_string(model_dir.join("config.json")) else {
+        if let Some(mh) = crate::gguf_pull::inspect_gguf_hidden_size(model_dir)
+            && let Some(dh) = df_val
+                .get("hidden_size")
+                .and_then(serde_json::Value::as_u64)
+        {
+            return mh == dh;
+        }
         return true;
     };
     let Ok(m_val) = serde_json::from_str::<serde_json::Value>(&m_raw) else {

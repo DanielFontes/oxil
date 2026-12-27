@@ -399,7 +399,7 @@ pub fn univ_health_payload(
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
-        "model_format": "mlx",
+        "model_format": state.sessions.model_format(),
         "decode_backend": state.decode_backend,
         "nax_active": state.decode_backend.contains("nax"),
         "kv_mode": state.kv_mode,

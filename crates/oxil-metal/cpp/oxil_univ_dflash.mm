@@ -13,7 +13,6 @@ namespace oxil::metal {
 
 namespace {
 
-struct DfEmbedParamsHost { std::uint32_t anchor_id, mask_id, block_size, H, bits, gs, is_f16, pad; };
 struct DfRmsParamsHost { std::uint32_t H; float eps; std::uint32_t zero_centered, norms_is_f16, rows, skip_rows, emit_prescale, pad0; };
 struct DfConvParamsHost { std::uint32_t H, G, GS, TAPS, SIDE, HAS_RES, rows, emit_prescale; };
 struct DfCtxScatterParamsHost { std::uint32_t n_kv, n_tok, max_ctx, write_head; std::int32_t start_pos; float neg_log2_step, eps; std::uint32_t norms_is_f16; };
@@ -144,20 +143,8 @@ void encode_dflash_layers(
   const BufRef* px_ptr = fuse_prescale ? &x_mma : nullptr;
   const BufRef* pu_ptr = fuse_prescale ? &x_unscale : nullptr;
 
-  {
-    DfEmbedParamsHost ep{
-        anchor_id, eng.dflash.mask_token_id, B, H,
-        eng.embed_tokens.bits, eng.embed_tokens.gs, eng.embed_tokens.is_f16 ? 1u : 0u, 0u};
-    stream.set_pipeline(ahead_state ? eng.psos.df_embed_indirect : eng.psos.df_embed);
-    stream.set_buffer(eng.embed_tokens.w, 0);
-    stream.set_buffer(eng.embed_tokens.bits > 0u ? eng.embed_tokens.s : eng.embed_tokens.w, 1);
-    stream.set_buffer(eng.embed_tokens.bits > 0u ? eng.embed_tokens.b : eng.embed_tokens.w, 2);
-    stream.set_buffer(hidden_a, 3);
-    if (ahead_state) { stream.set_buffer(*ahead_state, 4); stream.set_bytes(&ep, sizeof(ep), 5); }
-    else { stream.set_bytes(&ep, sizeof(ep), 4); }
-    stream.dispatch(MTLSizeMake(1, B, 1), MTLSizeMake(256, 1, 1));
-    stream.barrier();
-  }
+  encode_univ_df_embed(stream, eng, anchor_id, B, hidden_a, ahead_state);
+  stream.barrier();
 
   BufRef cur_h = hidden_a, next_h = hidden_b;
   for (std::uint32_t li = 0u; li < eng.dflash.num_layers; ++li) {

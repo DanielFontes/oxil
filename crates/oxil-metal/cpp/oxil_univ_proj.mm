@@ -46,6 +46,10 @@ void encode_univ_linear(
     OxilCommandStream& stream, OxilArena& arena, const BufRef& x, const UnivGpuLinear& lin,
     const BufRef& y, std::uint32_t m, const BufRef* prescaled_x, const BufRef* prescaled_unscale,
     std::uint32_t out_n, std::uint32_t prefix_rows, std::uint32_t tail_start) {
+  if (lin.is_ggml) {
+    encode_univ_ggml_linear(stream, arena, x, lin, y, m, prescaled_x, prescaled_unscale);
+    return;
+  }
   const std::uint32_t n = (out_n > 0u) ? out_n : lin.rows;
   const std::uint32_t flags = lin.is_f16 ? 2u : 0u;
   if (lin.bits == 0u) {

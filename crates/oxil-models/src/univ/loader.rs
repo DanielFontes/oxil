@@ -74,6 +74,7 @@ impl TensorDir {
                 shard: loc.shard_idx,
                 off: loc.abs_offset,
                 is_f16: loc.dtype == "F16",
+                is_f32: loc.dtype == "F32",
                 present: true,
             })
     }
@@ -96,6 +97,47 @@ fn resolve_linear(
     let w = dir.loc(&format!("{stem}.weight"))?;
     let rows = w.shape.first().copied().unwrap_or(expected_rows);
     let w_cols = w.shape.get(1).copied().unwrap_or(expected_cols);
+    if w.dtype == "F8_E4M3" {
+        let cols = w_cols;
+        let sc_loc = dir
+            .loc(&format!("{stem}.weight_scale_inv"))
+            .or_else(|| dir.loc(&format!("{stem}.weight_scale")));
+        let (s_shard, s_off, scale_block_r, scale_block_c, scale_dtype) = if let Some(sc) = sc_loc {
+            let sd = match sc.dtype {
+                "BF16" => 1u32,
+                "F16" => 2u32,
+                _ => 0u32, // F32 default
+            };
+            let (br, bc) = match sc.shape {
+                [] | [1] | [1, 1] => (rows.max(1), cols.max(1)),
+                [r] if *r == rows => (1, cols.max(1)),
+                [sr, sc_c] => (rows.div_ceil((*sr).max(1)), cols.div_ceil((*sc_c).max(1))),
+                _ => (rows.max(1), cols.max(1)),
+            };
+            (sc.shard_idx, sc.abs_offset, br as u32, bc as u32, sd)
+        } else {
+            (0u32, 0u64, 0u32, 0u32, 0u32)
+        };
+        return Some(UnivLinearDesc {
+            w_shard: w.shard_idx,
+            w_off: w.abs_offset,
+            s_shard,
+            s_off,
+            b_shard: 0,
+            b_off: 0,
+            rows: rows as u32,
+            cols: cols as u32,
+            bits: 0,
+            gs: 0,
+            weight_format: 1,
+            ggml_type: 0,
+            scale_block_r,
+            scale_block_c,
+            scale_dtype,
+            is_f16: false,
+            present: true,
+        });
+    }
     if let (Some(s), Some(b)) = (
         dir.loc(&format!("{stem}.scales")),
         dir.loc(&format!("{stem}.biases")),
@@ -123,6 +165,11 @@ fn resolve_linear(
             cols: cols as u32,
             bits,
             gs,
+            weight_format: 0,
+            ggml_type: 0,
+            scale_block_r: 0,
+            scale_block_c: 0,
+            scale_dtype: 0,
             is_f16: s.dtype == "F16",
             present: true,
         })
@@ -138,6 +185,11 @@ fn resolve_linear(
             cols: w_cols as u32,
             bits: 0,
             gs: 0,
+            weight_format: 0,
+            ggml_type: 0,
+            scale_block_r: 0,
+            scale_block_c: 0,
+            scale_dtype: 0,
             is_f16: w.dtype == "F16",
             present: true,
         })
@@ -258,6 +310,7 @@ pub fn build_univ_init_desc(
         final_norm_zero_centered: cfg.final_norm_zero_centered,
         qk_norm_mode: cfg.qk_norm_mode,
         use_gelu_tanh: cfg.use_gelu_tanh,
+        interleaved_rope: cfg.interleaved_rope,
         kv_mode,
         embed_tokens,
         final_norm,
@@ -279,7 +332,9 @@ fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
     fn visit_lin(l: &mut UnivLinearDesc, f: &mut impl FnMut(&mut u32)) {
         if l.present {
             f(&mut l.w_shard);
-            if l.bits > 0 {
+            if l.weight_format == 1 && l.scale_block_r > 0 {
+                f(&mut l.s_shard);
+            } else if l.weight_format == 0 && l.bits > 0 {
                 f(&mut l.s_shard);
                 f(&mut l.b_shard);
             }
@@ -348,9 +403,43 @@ fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
     }
 }
 
+/// Detects the wire `/health` `model_format` label (`"gguf"`, `"fp8"`, or `"mlx"`) from `desc`.
+#[must_use]
+pub(crate) fn detect_univ_init_format(desc: &UnivInitDesc) -> &'static str {
+    let mut has_ggml = desc.embed_tokens.weight_format == 2 || desc.lm_head.weight_format == 2;
+    let mut has_fp8 = desc.embed_tokens.weight_format == 1 || desc.lm_head.weight_format == 1;
+    for l in &desc.layers {
+        for w in [
+            &l.q_proj,
+            &l.k_proj,
+            &l.v_proj,
+            &l.o_proj,
+            &l.attn_gate_proj,
+            &l.gate_proj,
+            &l.up_proj,
+            &l.down_proj,
+        ] {
+            if w.present {
+                if w.weight_format == 2 {
+                    has_ggml = true;
+                } else if w.weight_format == 1 {
+                    has_fp8 = true;
+                }
+            }
+        }
+    }
+    if has_ggml {
+        "gguf"
+    } else if has_fp8 {
+        "fp8"
+    } else {
+        "mlx"
+    }
+}
+
 /// Prunes unreferenced safetensors shards (e.g. 3.5 GB vision-only shards on VLM checkpoints)
 /// so Metal never opens, mmaps, or pins unused files, and remaps all shard indices densely.
-fn compact_referenced_shards(desc: &mut UnivInitDesc) {
+pub(crate) fn compact_referenced_shards(desc: &mut UnivInitDesc) {
     let mut used = vec![false; desc.shard_paths.len()];
     for_each_shard_mut(desc, |s| {
         if let Some(slot) = used.get_mut(*s as usize) {
@@ -365,7 +454,7 @@ fn compact_referenced_shards(desc: &mut UnivInitDesc) {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn build_dflash_desc(
+pub(crate) fn build_dflash_desc(
     shard_paths: &mut Vec<String>,
     df_dir: &Path,
     target: &UniversalConfig,

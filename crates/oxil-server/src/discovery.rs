@@ -244,6 +244,11 @@ pub fn resolve_dflash_dir(
         return Some((expand_tilde(dir), false));
     }
     let raw_ckpt = oxil_models::split_fitq_file_path(model_ckpt).0;
+    let raw_ckpt = if raw_ckpt.is_file() {
+        raw_ckpt.parent().unwrap_or(raw_ckpt)
+    } else {
+        raw_ckpt
+    };
     let ckpt_dir = std::fs::canonicalize(raw_ckpt).unwrap_or_else(|_| {
         if raw_ckpt.is_relative() {
             std::env::current_dir()

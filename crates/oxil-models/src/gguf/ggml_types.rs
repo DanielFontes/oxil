@@ -245,6 +245,7 @@ impl GgmlType {
                 | Self::Bf16
                 | Self::Q8_0
                 | Self::Q4K
+                | Self::Q5K
                 | Self::Q6K
                 | Self::Iq4Nl
                 | Self::Iq4Xs

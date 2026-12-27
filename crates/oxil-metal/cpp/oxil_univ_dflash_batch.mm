@@ -19,7 +19,6 @@ inline BufRef slice_ref(const BufRef& base, std::uint64_t byte_off, std::uint64_
   return BufRef{base.mtl_buf, base.offset + byte_off, byte_len};
 }
 
-struct DfBEmbedP { std::uint32_t anchor_id, mask_id, block_size, H, bits, gs, is_f16, pad; };
 struct DfBRmsP { std::uint32_t H; float eps; std::uint32_t zero_centered, norms_is_f16, rows, skip_rows, emit_prescale, pad0; };
 struct DfBConvP { std::uint32_t H, G, GS, TAPS, SIDE, HAS_RES, rows, emit_prescale; };
 struct DfBCtxScatterP { std::uint32_t n_kv, n_tok, max_ctx, write_head; std::int32_t start_pos; float neg_log2_step, eps; std::uint32_t norms_is_f16; };
@@ -250,17 +249,11 @@ UnivBatchDFlashOut UnivEngineImpl::run_batch_dflash_commit_and_draft(
     const std::uint64_t cp_row_b = std::uint64_t(2u * dflash.conv_taps * G) * 2ULL;
     const std::uint32_t df_gqa = std::max(1u, NQ / std::max(1u, NKV));
 
-    stream->set_pipeline(psos.df_embed);
     for (std::uint32_t r = 0u; r < B; ++r) {
       if (eff_kb[r] < 2u) continue;
-      DfBEmbedP ep{lanes[r].anchor_id, dflash.mask_token_id, eff_kb[r], H,
-                   embed_tokens.bits, embed_tokens.gs, embed_tokens.is_f16 ? 1u : 0u, 0u};
-      stream->set_buffer(embed_tokens.w, 0);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.s : embed_tokens.w, 1);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.b : embed_tokens.w, 2);
-      stream->set_buffer(slice_ref(hidden_a, df_row_off[r] * h_row_b, eff_kb[r] * h_row_b), 3);
-      stream->set_bytes(&ep, sizeof(ep), 4);
-      stream->dispatch(MTLSizeMake(1, eff_kb[r], 1), MTLSizeMake(256, 1, 1));
+      encode_univ_df_embed(
+          *stream, *this, lanes[r].anchor_id, eff_kb[r],
+          slice_ref(hidden_a, df_row_off[r] * h_row_b, eff_kb[r] * h_row_b), nullptr);
     }
     stream->barrier();
 

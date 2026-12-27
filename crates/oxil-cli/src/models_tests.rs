@@ -115,7 +115,9 @@ fn format_column_width_fits_every_checkpoint_format_badge() {
         CheckpointFormat::Mistral5Mxfp4,
         CheckpointFormat::Mistral5Q3Mixed,
         CheckpointFormat::Mistral5Fitq,
+        CheckpointFormat::Mistral5Gguf,
         CheckpointFormat::UniversalAffine,
+        CheckpointFormat::UniversalGguf,
     ] {
         assert!(
             fmt.badge().chars().count() <= FORMAT_COL_WIDTH,

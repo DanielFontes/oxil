@@ -60,6 +60,7 @@ constant uint kGgmlTypeF32    = 0u;
 constant uint kGgmlTypeF16    = 1u;
 constant uint kGgmlTypeQ8_0   = 8u;
 constant uint kGgmlTypeQ4_K   = 12u;
+constant uint kGgmlTypeQ5_K   = 13u;
 constant uint kGgmlTypeQ6_K   = 14u;
 constant uint kGgmlTypeIQ2XXS = 16u;
 constant uint kGgmlTypeIQ2XS  = 17u;
@@ -112,6 +113,7 @@ inline ulong ggml_row_bytes(uint ggml_type, uint K) {
     case kGgmlTypeBF16:   return ulong(K) * 2ULL;
     case kGgmlTypeQ8_0:   return ulong(K >> 5u) * 34ULL;
     case kGgmlTypeQ4_K:   return ulong(K >> 8u) * 144ULL;
+    case kGgmlTypeQ5_K:   return ulong(K >> 8u) * 176ULL;
     case kGgmlTypeQ6_K:   return ulong(K >> 8u) * 210ULL;
     case kGgmlTypeIQ2XXS: return ulong(K >> 8u) * 66ULL;
     case kGgmlTypeIQ2XS:  return ulong(K >> 8u) * 74ULL;
@@ -356,6 +358,31 @@ inline void ggml_decode_8(
                     float((q[2] >> sh) & 0xFu), float((q[3] >> sh) & 0xFu)) * dl - ml;
       w_hi = float4(float((q[4] >> sh) & 0xFu), float((q[5] >> sh) & 0xFu),
                     float((q[6] >> sh) & 0xFu), float((q[7] >> sh) & 0xFu)) * dl - ml;
+      return;
+    }
+#endif
+#if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 13
+    case kGgmlTypeQ5_K: {
+      const device uint8_t* blk = row_ptr + ulong(sb) * 176ULL;
+      const float d = ggml_ld_f16(blk);
+      const float dmin = ggml_ld_f16(blk + 2u);
+      uint sc = 0u, m = 0u;
+      ggml_get_scale_min_k4(ib32, blk + 4u, sc, m);
+      const float dl = d * float(sc);
+      const float ml = dmin * float(m);
+      const uint sh = (ib32 & 1u) * 4u;
+      const device uint8_t* qh = blk + 16u + l * 8u;
+      const device uint8_t* q = blk + 48u + (ib32 >> 1u) * 32u + l * 8u;
+      const uint q0 = ((uint(q[0]) >> sh) & 0xFu) | (((uint(qh[0]) >> ib32) & 1u) << 4u);
+      const uint q1 = ((uint(q[1]) >> sh) & 0xFu) | (((uint(qh[1]) >> ib32) & 1u) << 4u);
+      const uint q2 = ((uint(q[2]) >> sh) & 0xFu) | (((uint(qh[2]) >> ib32) & 1u) << 4u);
+      const uint q3 = ((uint(q[3]) >> sh) & 0xFu) | (((uint(qh[3]) >> ib32) & 1u) << 4u);
+      const uint q4 = ((uint(q[4]) >> sh) & 0xFu) | (((uint(qh[4]) >> ib32) & 1u) << 4u);
+      const uint q5 = ((uint(q[5]) >> sh) & 0xFu) | (((uint(qh[5]) >> ib32) & 1u) << 4u);
+      const uint q6 = ((uint(q[6]) >> sh) & 0xFu) | (((uint(qh[6]) >> ib32) & 1u) << 4u);
+      const uint q7 = ((uint(q[7]) >> sh) & 0xFu) | (((uint(qh[7]) >> ib32) & 1u) << 4u);
+      w_lo = float4(float(q0), float(q1), float(q2), float(q3)) * dl - ml;
+      w_hi = float4(float(q4), float(q5), float(q6), float(q7)) * dl - ml;
       return;
     }
 #endif

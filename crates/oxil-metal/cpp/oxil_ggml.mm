@@ -133,6 +133,7 @@ std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols)
     case 30u: return std::size_t(cols) * 2u;        // BF16
     case 8u:  return div_ok(32u, 34u);              // Q8_0
     case 12u: return div_ok(256u, 144u);            // Q4_K
+    case 13u: return div_ok(256u, 176u);            // Q5_K
     case 14u: return div_ok(256u, 210u);            // Q6_K
     case 16u: return div_ok(256u, 66u);             // IQ2_XXS
     case 17u: return div_ok(256u, 74u);             // IQ2_XS

@@ -344,8 +344,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         // over 80% physical RAM; explicit `--dflash-dir` is always honored.
         let df_resolved = match df_resolved {
             Some((ref p, true)) if phys_ram > 0 => {
-                let target_b = dir_safetensors_bytes(&model_root);
-                let draft_b = dir_safetensors_bytes(p);
+                let target_b = checkpoint_weight_bytes(&model_root);
+                let draft_b = checkpoint_weight_bytes(p);
                 let ram_cap = phys_ram.saturating_mul(80) / 100;
                 if target_b.saturating_add(draft_b) > ram_cap {
                     let target_mib = target_b >> 20;
@@ -562,9 +562,12 @@ fn log_metal_runtime_caps(backend: &MlxBackend) {
     }
 }
 
-/// Sums top-level `.safetensors` sizes in `dir` for pre-flight RAM headroom checks.
-fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+/// Sums checkpoint weight sizes (`.safetensors`, `.gguf`, `.fitq`) for RAM headroom checks.
+fn checkpoint_weight_bytes(path: &std::path::Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map_or(0, |m| m.len());
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
         return 0;
     };
     rd.flatten()
@@ -572,7 +575,11 @@ fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
             e.path()
                 .extension()
                 .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+                .is_some_and(|x| {
+                    x.eq_ignore_ascii_case("safetensors")
+                        || x.eq_ignore_ascii_case("gguf")
+                        || x.eq_ignore_ascii_case("fitq")
+                })
         })
         .filter_map(|e| e.metadata().ok().map(|m| m.len()))
         .sum()

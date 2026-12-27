@@ -483,13 +483,38 @@ struct UnivQkPrepParams {
   uint qk_norm_mode;    // 0 = none, 1 = weightless, 2 = weighted w, 3 = weighted (1+w)
   uint qk_norm_is_f16;
   uint kv_mode;         // 0 = BF16, 1 = TQ4 sym, 2 = q4_gs32_zpf16 asym
-  uint pad0;
+  uint interleaved_rope; // 0 = NeoX split-half, 1 = GGUF interleaved (2i, 2i+1)
   uint pad1;
   // Wave 2A trailing fields (16B aligned, total struct size = 80 B):
   uint q_kvh_major;     // 0 = [M, n_q, D] in-place, 1 = [n_kv, M, gqa, D] into buffer(8)
   uint tree_active;     // 0 = linear RoPE pos_base+tok, 1 = tree RoPE pos_base+depth[tok]
   uint depth_packed[2]; // 16 x 4-bit tree depths for tok 0..15
 };
+
+inline void univ_apply_rope(
+    thread float (&vals)[8], uint n_blks, uint half_blks, uint rope_pos,
+    float neg_log2_step, uint interleaved, uint lane) {
+  if (interleaved != 0u) {
+    for (uint b = 0u; b < n_blks; ++b) {
+      const float partner = simd_shuffle_xor(vals[b], 1u);
+      const uint pair_idx = (b * 32u + lane) >> 1u;
+      const float ang = float(rope_pos) * metal::precise::exp2(float(pair_idx) * neg_log2_step);
+      float ca = 1.0f;
+      const float sa = metal::precise::sincos(ang, ca);
+      vals[b] = ((lane & 1u) == 0u) ? (vals[b] * ca - partner * sa) : (vals[b] * ca + partner * sa);
+    }
+    return;
+  }
+  for (uint b = 0u; b < half_blks; ++b) {
+    const uint idx = b * 32u + lane;
+    const float ang = float(rope_pos) * metal::precise::exp2(float(idx) * neg_log2_step);
+    float ca = 1.0f;
+    const float sa = metal::precise::sincos(ang, ca);
+    const float x0 = vals[b], x1 = vals[b + half_blks];
+    vals[b] = x0 * ca - x1 * sa;
+    vals[b + half_blks] = x1 * ca + x0 * sa;
+  }
+}
 
 // Fused Q/K RMSNorm + qk_scale_factor + split-half RoPE + BF16/TQ4/q4_gs32_zpf16 KV cache write.
 // Grid: {1, n_q + 2*n_kv, M}, TG: {32, 1, 1}. Supports head_dim in {64, 128, 256}.
@@ -541,16 +566,7 @@ kernel void univ_qk_prep_and_kv_write(
       for (uint b = 0u; b < n_blks; ++b) vals[b] *= p.qk_scale_factor;
     }
     if (p.has_rope != 0u) {
-      for (uint b = 0u; b < half_blks; ++b) {
-        const uint idx = b * 32u + lane;
-        const float ang = float(rope_pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
-        float ca = 1.0f;
-        const float sa = metal::precise::sincos(ang, ca);
-        const float x0 = vals[b];
-        const float x1 = vals[b + half_blks];
-        vals[b] = x0 * ca - x1 * sa;
-        vals[b + half_blks] = x1 * ca + x0 * sa;
-      }
+      univ_apply_rope(vals, n_blks, half_blks, rope_pos, p.neg_log2_step, p.interleaved_rope, lane);
     }
     device OxilBfT* qdst = qh;
     if (p.q_kvh_major != 0u) {
@@ -583,16 +599,7 @@ kernel void univ_qk_prep_and_kv_write(
       }
     }
     if (p.has_rope != 0u) {
-      for (uint b = 0u; b < half_blks; ++b) {
-        const uint idx = b * 32u + lane;
-        const float ang = float(rope_pos) * metal::precise::exp2(float(idx) * p.neg_log2_step);
-        float ca = 1.0f;
-        const float sa = metal::precise::sincos(ang, ca);
-        const float x0 = vals[b];
-        const float x1 = vals[b + half_blks];
-        vals[b] = x0 * ca - x1 * sa;
-        vals[b + half_blks] = x1 * ca + x0 * sa;
-      }
+      univ_apply_rope(vals, n_blks, half_blks, rope_pos, p.neg_log2_step, p.interleaved_rope, lane);
     }
     device uint8_t* dst = k_cache + (size_t(h) * size_t(p.kv_cap) + size_t(slot)) * kv_head_bytes;
     if (p.kv_mode == 0u) {

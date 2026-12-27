@@ -127,6 +127,134 @@ pub fn is_gguf_nemochonk(path: &Path) -> bool {
     inspect_gguf_arch(&primary).as_deref() == Some("nemochonk")
 }
 
+/// Returns `true` when `arch` is a supported Universal Dense GGUF `general.architecture`.
+#[must_use]
+pub fn is_universal_gguf_arch(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "muse-glimmer"
+            | "muse_glimmer"
+            | "muse_glimmer_text"
+            | "llama"
+            | "qwen2"
+            | "qwen3"
+            | "gemma2"
+            | "gemma3"
+            | "gemma3_text"
+            | "mistral"
+            | "mistral3"
+    )
+}
+
+/// Returns `true` when `path` is a GGUF file or directory for any supported Universal dense model.
+#[must_use]
+pub fn is_gguf_universal(path: &Path) -> bool {
+    let Some(primary) = find_primary_gguf(path) else {
+        return false;
+    };
+    let lower = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if is_companion_gguf_name(&lower) || lower.contains("dflash") {
+        return false;
+    }
+    inspect_gguf_arch(&primary)
+        .as_deref()
+        .is_some_and(is_universal_gguf_arch)
+}
+
+/// Reads `{arch}.embedding_length` from the first 64 KiB of a `.gguf` file (`< 0.1 ms`).
+#[must_use]
+pub fn inspect_gguf_hidden_size(path: &Path) -> Option<u64> {
+    let primary = find_primary_gguf(path)?;
+    let arch = inspect_gguf_arch(&primary)?;
+    let target_key = format!("{arch}.embedding_length");
+    let mut f = File::open(&primary).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() < 24 || &buf[0..4] != b"GGUF" {
+        return None;
+    }
+    let n_kv = u64::from_le_bytes(buf[16..24].try_into().ok()?);
+    let mut pos = 24usize;
+    let rd_u32 = |p: &mut usize| -> Option<u32> {
+        let s = buf.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let rd_u64 = |p: &mut usize| -> Option<u64> {
+        let s = buf.get(*p..*p + 8)?;
+        *p += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let rd_str = |p: &mut usize| -> Option<String> {
+        let len = usize::try_from(rd_u64(p)?).ok()?;
+        let s = buf.get(*p..*p + len)?;
+        *p += len;
+        Some(String::from_utf8_lossy(s).into_owned())
+    };
+    let scalar_sz = |vt: u32| -> Option<usize> {
+        match vt {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4..=6 => Some(4),
+            10..=12 => Some(8),
+            _ => None,
+        }
+    };
+    for _ in 0..n_kv.min(256) {
+        let key = rd_str(&mut pos)?;
+        let vt = rd_u32(&mut pos)?;
+        if key == target_key {
+            return match vt {
+                4 => rd_u32(&mut pos).map(u64::from),
+                10 => rd_u64(&mut pos),
+                _ => None,
+            };
+        }
+        if let Some(sz) = scalar_sz(vt) {
+            pos = pos.checked_add(sz)?;
+            if pos > buf.len() {
+                return None;
+            }
+        } else if vt == 8 {
+            let _ = rd_str(&mut pos)?;
+        } else if vt == 9 {
+            let et = rd_u32(&mut pos)?;
+            let cnt = usize::try_from(rd_u64(&mut pos)?).ok()?;
+            let sz = scalar_sz(et)?;
+            pos = pos.checked_add(sz.checked_mul(cnt)?)?;
+            if pos > buf.len() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Recursively collects Universal Dense GGUF checkpoint directories under `dir`.
+pub fn collect_universal_gguf_checkpoints(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if is_gguf_universal(dir) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                collect_universal_gguf_checkpoints(&entry.path(), depth - 1, out);
+            }
+        }
+    }
+}
+
 /// Returns `true` when a companion `mtp*.gguf` file sits alongside `path`.
 #[must_use]
 pub fn has_companion_mtp_gguf(path: &Path) -> bool {

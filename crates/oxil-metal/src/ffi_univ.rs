@@ -12,7 +12,7 @@
 )]
 #[cxx::bridge(namespace = "oxil::metal")]
 pub(crate) mod raw_univ {
-    /// Affine quantized (`bits in {2,3,4,5,6,8}`) or dense 16-bit (`bits == 0`) linear weight.
+    /// Linear weight: MLX affine/dense (`weight_format=0`), FP8 E4M3 (`1`), or raw GGML (`2`).
     #[derive(Debug, Clone, Copy, Default)]
     struct UnivLinearDesc {
         w_shard: u32,
@@ -25,16 +25,22 @@ pub(crate) mod raw_univ {
         cols: u32,
         bits: u32,
         gs: u32,
+        weight_format: u32,
+        ggml_type: u32,
+        scale_block_r: u32,
+        scale_block_c: u32,
+        scale_dtype: u32,
         is_f16: bool,
         present: bool,
     }
 
-    /// 1D weight vector (RMSNorm scale or conv base kernel) mapped from a safetensors shard.
+    /// 1D weight vector (RMSNorm scale or conv base kernel) mapped from a shard.
     #[derive(Debug, Clone, Copy, Default)]
     struct UnivBufDesc {
         shard: u32,
         off: u64,
         is_f16: bool,
+        is_f32: bool,
         present: bool,
     }
 
@@ -133,6 +139,7 @@ pub(crate) mod raw_univ {
         final_norm_zero_centered: bool,
         qk_norm_mode: u32,
         use_gelu_tanh: bool,
+        interleaved_rope: bool,
         kv_mode: u32,
         embed_tokens: UnivLinearDesc,
         final_norm: UnivBufDesc,

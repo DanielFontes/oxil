@@ -20,7 +20,6 @@ inline BufRef slice_ref(const BufRef& base, std::uint64_t byte_off, std::uint64_
   return BufRef{base.mtl_buf, base.offset + byte_off, byte_len};
 }
 
-struct UnivSpecEmbedP { std::uint32_t M, H, bits, gs, is_f16, weightless_norm; float eps, embed_scale; };
 struct UnivSpecRmsP {
   std::uint32_t M, H; float eps;
   std::uint32_t zero_centered, weightless, is_f16, has_residual, skip_norm, emit_prescale, pad0, pad1, pad2;
@@ -140,17 +139,7 @@ void UnivEngineImpl::run_batch_spec_verify(
     attach_residency_slots(bslots, B, cap_taps);
 
     // 1. Batched embeddings [M_tot, H] + layer 0 input norm.
-    {
-      UnivSpecEmbedP ep{M_tot, hidden_size, embed_tokens.bits, embed_tokens.gs,
-                        embed_tokens.is_f16 ? 1u : 0u, norm_embed_weightless ? 1u : 0u, rms_norm_eps, embed_scale};
-      stream->set_pipeline(psos.embed);
-      stream->set_buffer(tok_ref, 0); stream->set_buffer(embed_tokens.w, 1);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.s : embed_tokens.w, 2);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.b : embed_tokens.w, 3);
-      stream->set_buffer(hidden_a, 4); stream->set_bytes(&ep, sizeof(ep), 5);
-      stream->dispatch(MTLSizeMake(1, M_tot, 1), MTLSizeMake(256, 1, 1));
-      stream->barrier();
-    }
+    encode_univ_embed(*stream, *this, tok_ref, hidden_a, M_tot);
 
     BufRef cur_h = hidden_a, tmp_h = hidden_b;
     const std::uint32_t zc = layer_norms_zero_centered ? 1u : 0u;
@@ -194,7 +183,7 @@ void UnivEngineImpl::run_batch_spec_verify(
           UnivQkPrepParamsHost qp{
               lb, num_heads, num_kv_heads, head_dim, lane_pos_base[r], kv.cap,
               ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u, neg_log2_step, rms_norm_eps, qk_scale_factor,
-              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, 0u,
               0u, lane_tree[r] ? 1u : 0u, {lane_depth[r][0], lane_depth[r][1]}};
           const BufRef qr = slice_ref(q_buf, ro * q_row_b, lb * q_row_b);
           const BufRef kr = slice_ref(k_buf, ro * kv_row_b, lb * kv_row_b);

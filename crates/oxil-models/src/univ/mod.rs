@@ -2,6 +2,9 @@
 //! with optional lossless `DFlash2` (`L <= 16`) speculative decoding, multi-slot `HotSessionPool`,
 //! and `B = 1..32` continuous batching.
 
+mod gguf_loader;
+mod gguf_spec;
+mod gguf_tokenizer;
 mod hot_pool;
 mod loader;
 #[allow(dead_code)]
@@ -121,6 +124,8 @@ pub struct UniversalModel {
     engine: DirectUnivEngine,
     /// Active KV quantization mode label (`"q4_asym"`, `"tq4"`, or `"bf16"`).
     kv_mode_label: &'static str,
+    /// Detected checkpoint weight format (`"gguf"`, `"fp8"`, or `"mlx"`).
+    model_format: &'static str,
     /// Exact load time in seconds.
     load_secs: f64,
     /// Token IDs currently resident in default slot `0` for legacy single-stream `generate_streaming`.
@@ -128,18 +133,30 @@ pub struct UniversalModel {
 }
 
 impl UniversalModel {
-    /// Loads a Universal Transformer checkpoint (and optional companion `DFlash2` drafter) directly
-    /// onto Apple Silicon Metal 3.1/3.2/4.0 with zero `libmlx` dependencies.
+    /// Loads a Universal Transformer checkpoint (Safetensors MLX/FP8/BF16 or zero-copy GGUF v2/v3,
+    /// plus optional companion `DFlash2` drafter) directly onto Apple Silicon Metal 3.1/3.2/4.0.
     pub fn load(
         model_dir: &Path,
         dflash_dir: Option<&Path>,
         kv_tq4: bool,
     ) -> Result<Self, ModelError> {
         let t0 = Instant::now();
-        let config = UniversalConfig::from_dir(model_dir)?;
-        let tokenizer = Qwen4Tokenizer::load(model_dir)?;
         let kv_mode = if kv_tq4 { 2 } else { 0 };
-        let init_desc = loader::build_univ_init_desc(model_dir, &config, dflash_dir, kv_mode)?;
+        let (config, tokenizer, init_desc, model_format) =
+            if gguf_spec::is_universal_gguf(model_dir) {
+                let catalog = crate::gguf::GgufCatalog::open(model_dir)?;
+                let cfg = gguf_spec::config_from_gguf(&catalog, model_dir)?;
+                let tok = gguf_tokenizer::build_univ_gguf_tokenizer(catalog.primary(), &cfg)?;
+                let desc =
+                    gguf_loader::build_univ_gguf_init_desc(&catalog, &cfg, dflash_dir, kv_mode)?;
+                (cfg, tok, desc, "gguf")
+            } else {
+                let cfg = UniversalConfig::from_dir(model_dir)?;
+                let tok = Qwen4Tokenizer::load(model_dir)?;
+                let desc = loader::build_univ_init_desc(model_dir, &cfg, dflash_dir, kv_mode)?;
+                let fmt = loader::detect_univ_init_format(&desc);
+                (cfg, tok, desc, fmt)
+            };
         let engine = DirectUnivEngine::create(&init_desc)
             .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         let kv_mode_label = engine.kv_mode_name();
@@ -148,9 +165,16 @@ impl UniversalModel {
             tokenizer,
             engine,
             kv_mode_label,
+            model_format,
             load_secs: t0.elapsed().as_secs_f64(),
             cached_tokens: Vec::new(),
         })
+    }
+
+    /// Returns the detected weight format label (`"gguf"`, `"fp8"`, or `"mlx"`).
+    #[must_use]
+    pub const fn model_format(&self) -> &'static str {
+        self.model_format
     }
 
     /// Accesses the underlying thread-safe Direct Metal 4 engine (for [`UnivSessionManager`]).
