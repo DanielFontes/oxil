@@ -1,6 +1,5 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
-#include "oxil_univ_fusion.hpp"
 #include "oxil_attn_nax.hpp"
 #include "oxil_qgemm_a9_reg.hpp"
 
@@ -220,12 +219,7 @@ void UnivEngineImpl::run_batch_forward(
 
       // 2a. Batched Q, K, V (+ optional attn_gate): 1-dispatch multi4 when B in 3..16!
       if (!use_a9_t16 && B >= 3u && B <= 16u) {
-        if (ly.attn_gate_proj.present && (ly.q_proj.bits != 4 || ly.q_proj.gs != 64)) {
-          encode_univ_group(*this, x_norm, B, px_ptr, pu_ptr,
-              {{ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}, {ly.attn_gate_proj, attn_gate}});
-        } else {
-          encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, B, px_ptr, pu_ptr);
-        }
+        encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, B, px_ptr, pu_ptr);
       } else {
         encode_univ_linear(*stream, *arena, x_norm, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
         encode_univ_linear(*stream, *arena, x_norm, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
@@ -418,12 +412,10 @@ void UnivEngineImpl::run_batch_forward(
       const bool fused_mlp = ly.gate_proj.bits > 0u &&
           ly.gate_proj.bits == ly.up_proj.bits && ly.gate_proj.gs == ly.up_proj.gs &&
           ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
-          (encode_qgemm_swiglu_auto(
+          encode_qgemm_swiglu_auto(
               *stream, *arena, x_norm, ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
               ly.up_proj.w, ly.up_proj.s, ly.up_proj.b, mlp_gate, B, intermediate_size, hidden_size,
-              ly.gate_proj.bits, ly.gate_proj.gs, f_flags, px_ptr, pu_ptr) ||
-           (!use_gelu_tanh && !use_a9_t16 && encode_univ_swiglu(
-               *this, x_norm, B, px_ptr, pu_ptr, ly.gate_proj, ly.up_proj, mlp_gate)));
+              ly.gate_proj.bits, ly.gate_proj.gs, f_flags, px_ptr, pu_ptr);
       if (fused_mlp) {
         stream->barrier();
         if (emit_pre_mode == 2u) {

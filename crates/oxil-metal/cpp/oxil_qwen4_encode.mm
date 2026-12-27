@@ -12,53 +12,94 @@ namespace oxil::metal {
 namespace {
 
 struct Q4HcNormParams {
-  std::uint32_t L, H, HC, norm_groups;
-  std::uint32_t has_pending, emit_updated;
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
+  std::uint32_t norm_groups;
+  std::uint32_t has_pending;
+  std::uint32_t emit_updated;
   float eps;
   std::uint32_t capture_slot;
 };
 
 struct Q4HcDownParams {
-  std::uint32_t L, down_dim, HC, has_inject;
+  std::uint32_t L;
+  std::uint32_t down_dim;
+  std::uint32_t HC;
+  std::uint32_t has_inject;
 };
 
 struct Q4HcMixParams {
-  std::uint32_t L, H, HC;
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
   std::int32_t tap_slot;
-  std::uint32_t total_taps, tap_mode, pad0, pad1;
+  std::uint32_t total_taps;
+  std::uint32_t tap_mode;
+  std::uint32_t pad0;
+  std::uint32_t pad1;
 };
 
 struct Q4HcFusedParams {
-  std::uint32_t L, H, norm_groups, has_pending;
-  std::uint32_t emit_updated, has_inj, d_f16, u_f16;
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t norm_groups;
+  std::uint32_t has_pending;
+  std::uint32_t emit_updated;
+  std::uint32_t has_inj;
+  std::uint32_t d_f16;
+  std::uint32_t u_f16;
   std::int32_t tap_slot;
-  std::uint32_t total_taps, tap_mode;
+  std::uint32_t total_taps;
+  std::uint32_t tap_mode;
   float eps;
 };
 
 struct Q4PleParams {
-  std::uint32_t L, H, HC, state_len;
-  std::uint32_t kernel_size, dilation;
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
+  std::uint32_t state_len;
+  std::uint32_t kernel_size;
+  std::uint32_t dilation;
   float eps;
   float inv_sqrt_h;
-  std::uint32_t nk_groups, nq_groups, nc_groups, pad;
+  std::uint32_t nk_groups;
+  std::uint32_t nq_groups;
+  std::uint32_t nc_groups;
+  std::uint32_t pad;
   std::uint32_t parent_packed[4];
   std::uint32_t depth_packed[4];
 };
 
 struct Q4CopySliceParams {
-  std::uint32_t L, part_n, total_n, col_off;
+  std::uint32_t L;
+  std::uint32_t part_n;
+  std::uint32_t total_n;
+  std::uint32_t col_off;
 };
 
 struct Q4PleCommitParams {
-  std::uint32_t width, state_len, keep, pad;
+  std::uint32_t width;
+  std::uint32_t state_len;
+  std::uint32_t keep;
+  std::uint32_t pad;
   std::uint32_t commit_idx[16];
 };
 
 struct Q4MoeParams {
-  std::uint32_t L, H, NI, NE;
-  std::uint32_t TOPK, has_packed_sg, rt_f16, sh_f16;
-  std::uint32_t norm_topk_prob, gu_q4_fast, dn_q4_fast, skip_shared;
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t NI;
+  std::uint32_t NE;
+  std::uint32_t TOPK;
+  std::uint32_t has_packed_sg;
+  std::uint32_t rt_f16;
+  std::uint32_t sh_f16;
+  std::uint32_t norm_topk_prob;
+  std::uint32_t gu_q4_fast;
+  std::uint32_t dn_q4_fast;
+  std::uint32_t skip_shared;
 };
 
 }  // namespace

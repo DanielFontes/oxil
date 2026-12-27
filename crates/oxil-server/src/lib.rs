@@ -30,9 +30,7 @@ pub use routes::{
     build_router,
 };
 pub use schema::{AnthropicMessagesRequest, ChatCompletionRequest};
-pub use univ_routes::{
-    UniversalAppState, build_universal_router, serve_universal, serve_universal_with_cache_dir,
-};
+pub use univ_routes::{UniversalAppState, build_universal_router, serve_universal};
 
 /// Resolves on either `SIGINT` (Ctrl-C) or `SIGTERM` (`oxil stop` / `kill`) so all three server
 /// engines flush SSD caches and join background batch worker threads cleanly before process exit.

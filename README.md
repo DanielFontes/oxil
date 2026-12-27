@@ -127,10 +127,6 @@ Measured live on the same **2021 Apple M1 Max (64 GB, `kv=tq4`, zero `libmlx`, b
 
 ### 4. Universal Direct Metal 4 Engine (`Muse Glimmer 1.5 30B`, `Qwen3-4B`) & Native Audio/Video (`v0.2.0`)
 
-**Fork defaults:** [Glimmer DFlash2 and Q4/Q6/Q8 Metal optimizations](docs/GLIMMER_OPTIMIZATIONS.md)
-are enabled on compatible shapes. Set `OXIL_UNIV_GLIMMER_OPTS=0` before
-starting the server to disable them. The benchmark results below predate these changes.
-
 **Optional M1 prefill:** `oxil restart --splash-m1` enables [experimental
 GPU + Neural Engine calibration](docs/GLIMMER_ANE_TRIAL.md) for Glimmer 30B
 with DFlash2. The first run tests speed and numerical error, then caches

@@ -134,6 +134,7 @@ pub fn cmd_bench_long(
         _ => None,
     };
     let health_after = client::get_health(&cfg.host, cfg.port).ok();
+    health.report_splash_usage(health_after.as_ref());
     #[allow(clippy::cast_precision_loss)]
     let disk_read_delta_mb = health_after.as_ref().and_then(|ha| {
         (ha.disk_read_bytes >= health.disk_read_bytes
@@ -214,6 +215,7 @@ fn print_long_header(
             health.mtp_loaded
         );
     }
+    health.report_splash();
     let mode_tag = if context_auto { "auto" } else { "manual" };
     let arch_label = if meta.is_m5 {
         "Mistral 5"

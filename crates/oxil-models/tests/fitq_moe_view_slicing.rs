@@ -22,7 +22,6 @@ use fitq_oracle_common::{MiniFitq, Rng, TempDir, cpu_matmul_nt, default_names, r
 const ONE_MIB_BYTES: usize = 1 << 20;
 
 #[test]
-#[allow(clippy::float_cmp, reason = "Require zero ULP difference")]
 fn fitq_moe_large_slab_exceeds_1mb_view_slicing_zero_ulp_l8()
 -> Result<(), Box<dyn std::error::Error>> {
     let backend = require_metal_backend!();

@@ -19,7 +19,7 @@ pub fn enable_splash_m1(cache: Option<&std::path::Path>) {
 pub use crate::ffi_univ::raw_univ::{
     UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
     UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,
-    UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut, UnivVerification,
+    UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut,
 };
 
 fn convert_sample_rows(rows: &[GpuSampleRowDescFfi]) -> Vec<UnivSampleRowDesc> {
@@ -67,29 +67,6 @@ unsafe impl Send for DirectUnivEngine {}
 unsafe impl Sync for DirectUnivEngine {}
 
 impl DirectUnivEngine {
-    /// Verify a draft. Empty logits request greedy IDs; positive temperature enables sparse readback.
-    pub fn verify_draft(
-        &self,
-        draft: &[u32],
-        logits: &mut [f32],
-        tree: bool,
-        sparse_temp: f32,
-    ) -> Result<UnivVerification, MetalError> {
-        raw_univ::oxil_metal_univ_verify(self.handle, draft, logits, tree, sparse_temp)
-            .map_err(MetalError::from)
-    }
-
-    /// Select a verified node and its ancestors for the following commit.
-    pub fn select_leaf(&self, leaf: u32) -> Result<(), MetalError> {
-        raw_univ::oxil_metal_univ_select_leaf(self.handle, leaf).map_err(MetalError::from)
-    }
-
-    /// Opt-in adaptation, unless a valid fixed block was requested.
-    #[must_use]
-    pub fn adaptive_dflash_block(&self) -> bool {
-        raw_univ::oxil_metal_univ_adaptive_block(self.handle).unwrap_or(false)
-    }
-
     /// Maps zero-copy safetensors shards, compiles Metal pipelines, and allocates KV caches.
     pub fn create(desc: &UnivInitDesc) -> Result<Self, MetalError> {
         let cache = SPLASH_CACHE.get().map(String::as_str);
@@ -150,12 +127,13 @@ impl DirectUnivEngine {
         raw_univ::oxil_metal_univ_reset(self.handle).map_err(MetalError::from)
     }
 
-    /// Runs an isolated Metal 3 / ANE prefill comparison on an empty Glimmer
-    /// engine. Returns whether the last-token logits passed KL and greedy checks
-    /// and, in the default checked trial, matched the GPU bit for bit.
-    /// No experimental KV state is retained.
-    pub fn compare_ane_prefill(&mut self, tokens: &[u32]) -> Result<bool, MetalError> {
-        raw_univ::oxil_metal_univ_compare_ane(self.handle, tokens).map_err(MetalError::from)
+    /// Current ANE channels (-1 off, 0 GPU fallback) and completed hybrid FFN layers.
+    #[must_use]
+    pub fn splash_status(&self) -> Option<(i32, u64)> {
+        Some((
+            raw_univ::oxil_metal_univ_splash_channels(self.handle).ok()?,
+            raw_univ::oxil_metal_univ_splash_layers(self.handle).ok()?,
+        ))
     }
 
     /// Rewinds KV cache to `keep_pos` tokens (for `HotSession` prefix reuse & `Esc` rewind).

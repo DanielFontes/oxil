@@ -201,6 +201,12 @@ impl UniversalModel {
         self.load_secs
     }
 
+    /// Live Splash selection and hybrid layer count, excluding calibration.
+    #[must_use]
+    pub fn splash_status(&self) -> Option<(i32, u64)> {
+        self.engine.splash_status()
+    }
+
     /// Returns the actual active Metal backend tag (`"direct-metal4-nax"`, `"direct-metal4"`, or
     /// `"direct-metal3"`), reflecting both Apple10+ NAX availability and any working-set fallback (#67).
     #[must_use]

@@ -1,6 +1,5 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
-#include "oxil_univ_fusion.hpp"
 #include "oxil_attn_nax.hpp"
 #include "oxil_qgemm_a9_reg.hpp"
 
@@ -112,7 +111,7 @@ void UnivEngineImpl::run_target_forward(
     const std::uint32_t* tokens, std::uint32_t m, bool capture_taps, bool only_last_head,
     bool return_logits, float* out_logits, std::uint32_t* out_argmax,
     bool inline_scatter_taps, const std::int8_t* parents,
-    const UnivTreeKickCfg* kick_cfg, const UnivSampleCfg* sample_cfg, float sparse_temp) {
+    const UnivTreeKickCfg* kick_cfg, const UnivSampleCfg* sample_cfg) {
   @autoreleasepool {
     if (m == 0u) return;
     drain_draft_ahead_locked();
@@ -124,7 +123,6 @@ void UnivEngineImpl::run_target_forward(
     const bool want_kick =
         (kick_cfg != nullptr && kick_cfg->out != nullptr && dflash.enabled && (lm_head.bits > 0u || want_sample));
     const bool cap_taps = (capture_taps || want_kick) && dflash.enabled;
-    if (cap_taps && !parents) dflash.tree.size = 0;
 
     auto& sl = active_slot();
     const std::uint32_t pos_base = sl.kv_pos;
@@ -143,11 +141,8 @@ void UnivEngineImpl::run_target_forward(
 
     const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
     const bool d_ok = (head_dim == 64u || head_dim == 128u);
-    static const bool long_enabled = glimmer_enabled("OXIL_UNIV_LONG_ATTN");
-    const bool wide = long_enabled && !tree_active && !reference_forward && !only_last_head && pos_base >= 8192u &&
-        gqa == 16u && m >= 4u && head_dim == 128u && !layers.empty() && layers.front().attn_gate_proj.present;
     const std::uint32_t attn_mode = !d_ok ? 0u
-        : ((wide || (!tree_active && m >= 16u && m * gqa >= 64u)) ? 3u
+        : ((!tree_active && m >= 16u && m * gqa >= 64u) ? 3u
             : ((m > 1u && m * gqa >= 8u) ? 2u : ((!tree_active && head_dim == 128u && gqa >= 2u) ? 1u : 0u)));
     const bool compact_last_layer =
         (m > 1u) && only_last_head && !cap_taps && !tree_active && !want_kick && !want_sample && (num_layers > 0u);
@@ -271,13 +266,8 @@ void UnivEngineImpl::run_target_forward(
       const auto& ly = layers[li];
       const auto& kv = sl.kv_caches[li];
 
-      if (!reference_forward && !use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
-        if (ly.attn_gate_proj.present && (ly.q_proj.bits != 4 || ly.q_proj.gs != 64)) {
-          encode_univ_group(*this, x_norm, m, px_ptr, pu_ptr,
-              {{ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}, {ly.attn_gate_proj, attn_gate}});
-        } else {
-          encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, m, px_ptr, pu_ptr);
-        }
+      if (!use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
+        encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, m, px_ptr, pu_ptr);
       } else {
         if (use_a8_nax) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, m, hidden_size, false); stream->barrier(); }
         run_lin_a8(x_norm, ly.q_proj, q_buf, m, px_ptr, pu_ptr, use_a8_nax);
@@ -337,8 +327,7 @@ void UnivEngineImpl::run_target_forward(
         ap.sliding_window = ly.is_sliding ? ly.sliding_window : 0u;
         ap.is_sliding = ly.is_sliding ? 1u : 0u; ap.kv_mode = lkv_mode; ap.num_splits = splits;
         ap.attn_scale = attn_scale; ap.has_attn_gate = fuse_attn_gate ? 1u : 0u;
-        // With one query token per MMA tile we can gather its exact linear path.
-        ap.tree_active = tree_active ? (step_attn_mode == 2u && gqa == 16u ? 2u : 1u) : 0u;
+        ap.tree_active = tree_active ? 1u : 0u;
         ap.depth_packed[0] = depth_packed[0]; ap.depth_packed[1] = depth_packed[1];
         for (int i = 0; i < 8; ++i) ap.tree_mask_packed[i] = tree_mask_packed[i];
 
@@ -452,35 +441,27 @@ void UnivEngineImpl::run_target_forward(
           step_m, hidden_size, post_norm_eps, rms_norm_eps, zc, zc, step_emit_pre, m_pad);
       if (!last_only) std::swap(cur_h, tmp_h);
 
-      // Keep short blocks, verification and rejected ANE work on the original path.
-      if (!splash || ane_trial || reference_forward || tree_active ||
-          step_m != 512 || step_emit_pre != 1u ||
+      if (!splash || tree_active || step_m != 512 || step_emit_pre != 1u ||
           !splash_ffn(li, x_norm, *step_px, *step_pu, mlp_gate, mlp_up, proj_out)) {
         const bool mlp_a8 = step_a8 &&
             oxil_a8_nax_prefill_enabled(step_m, ly.gate_proj.rows, ly.gate_proj.cols, ly.gate_proj.bits, ly.gate_proj.gs, ly.gate_proj.w.offset) &&
             oxil_a8_nax_prefill_enabled(step_m, ly.up_proj.rows, ly.up_proj.cols, ly.up_proj.bits, ly.up_proj.gs, ly.up_proj.w.offset);
         const std::uint32_t f_flags = (ly.gate_proj.is_f16 ? 2u : 0u) | (use_gelu_tanh ? 8u : 0u);
-        const bool fused_mlp = !reference_forward && !mlp_a8 && ly.gate_proj.bits > 0u &&
+        const bool fused_mlp = !mlp_a8 && ly.gate_proj.bits > 0u &&
             ly.gate_proj.bits == ly.up_proj.bits && ly.gate_proj.gs == ly.up_proj.gs &&
             ly.gate_proj.is_f16 == ly.up_proj.is_f16 &&
-            (encode_qgemm_swiglu_auto(
+            encode_qgemm_swiglu_auto(
                 *stream, *arena, x_norm, ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
                 ly.up_proj.w, ly.up_proj.s, ly.up_proj.b, mlp_gate, step_m, intermediate_size, hidden_size,
-                ly.gate_proj.bits, ly.gate_proj.gs, f_flags, step_px, step_pu) ||
-             (!use_gelu_tanh && !use_a9_t16 && encode_univ_swiglu(
-                 *this, x_norm, step_m, step_px, step_pu, ly.gate_proj, ly.up_proj, mlp_gate)));
+                ly.gate_proj.bits, ly.gate_proj.gs, f_flags, step_px, step_pu);
         if (fused_mlp) {
           stream->barrier();
           if (step_emit_pre == 2u) { encode_table16_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
           else if (step_emit_pre == 1u) { encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
         } else {
           if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
-          if (ane_trial && step_m == 512 && step_emit_pre == 1u) {
-            split_up(ly, x_norm, *step_px, *step_pu, mlp_gate, mlp_up);
-          } else {
-            run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
-            run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
-          }
+          run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
+          run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
           stream->barrier();
           encode_gated_elem(*stream, psos.gated_elem, mlp_gate, mlp_up, mlp_gate, x_mma, x_unscale,
                             step_m, intermediate_size, use_gelu_tanh ? 2u : 1u, step_emit_pre, step_dispatch_m);
@@ -494,6 +475,7 @@ void UnivEngineImpl::run_target_forward(
         }
       }
       stream->barrier();
+      // Validation reads the full GPU projection written by the preceding dispatch.
       if (splash_check && splash) measure_splash(li, proj_out);
       {
         const bool has_next_ly = (li + 1u < num_layers);
@@ -577,15 +559,6 @@ void UnivEngineImpl::run_target_forward(
         stream->set_pipeline(psos.logits_f32);
         stream->set_buffer(l_bf, 0); stream->set_buffer(l_f32, 1); stream->set_bytes(&lp, sizeof(lp), 2);
         stream->dispatch(MTLSizeMake((lp.count + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
-        if (sparse_temp > 0) {
-          stream->barrier();
-          stream->set_pipeline(get_univ_candidates());
-          stream->set_buffer(l_f32, 0);
-          stream->set_buffer(arena->shared_ref(0, head_m * kCandidateStride * 4ULL), 1);
-          stream->set_bytes(&vocab_size, sizeof(vocab_size), 2);
-          stream->set_bytes(&sparse_temp, sizeof(sparse_temp), 3);
-          stream->dispatch(MTLSizeMake(head_m, 1, 1), MTLSizeMake(256, 1, 1));
-        }
       }
     }
 

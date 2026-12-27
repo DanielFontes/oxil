@@ -1,6 +1,5 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
-#include "oxil_univ_fusion.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 
@@ -71,9 +70,7 @@ void read_dflash_linear_ids(
     UnivEngineImpl& eng, std::uint32_t anchor_id, std::uint32_t B, std::uint32_t* out_ids) {
   const std::uint32_t S = B - 1u;
   out_ids[0] = anchor_id;
-  eng.dflash.tree.size = 0;
   if (univ_use_dflash_selector(eng, S)) {
-    read_univ_tree(eng, anchor_id, B);
     const auto* cand_ids = static_cast<const std::uint32_t*>(eng.arena->shared_ptr(0u));
     const auto* unary = static_cast<const float*>(eng.arena->shared_ptr(1024u));
     const auto* pairs = static_cast<const float*>(eng.arena->shared_ptr(2048u));
@@ -115,8 +112,7 @@ bool univ_use_dflash_selector(const UnivEngineImpl& eng, std::uint32_t S) {
 void encode_dflash_layers(
     OxilCommandStream& stream, OxilArena& arena, UnivEngineImpl& eng, UnivSessionSlot& sl,
     std::uint32_t anchor_id, std::uint32_t B, const BufRef& out_normed_tail,
-    const BufRef* ahead_state, bool fuse_head_prescale, BufRef* out_x_mma, BufRef* out_x_unscale,
-    const UnivJoinedKv* joined) {
+    const BufRef* ahead_state, bool fuse_head_prescale, BufRef* out_x_mma, BufRef* out_x_unscale) {
   const std::uint32_t S = B - 1u, H = eng.dflash.hidden_size, I = eng.dflash.inter_size;
   const std::uint32_t NQ = eng.dflash.n_q, NKV = eng.dflash.n_kv;
   const std::uint32_t G = H / std::max(eng.dflash.conv_group_size, 1u);
@@ -131,12 +127,8 @@ void encode_dflash_layers(
   const BufRef x_conv = arena.alloc_scratch(std::uint64_t(B) * H * 2ULL);
   const BufRef conv_proj = arena.alloc_scratch(std::uint64_t(B) * std::uint64_t(2u * eng.dflash.conv_taps * G) * 2ULL);
   const BufRef q_buf = arena.alloc_scratch(std::uint64_t(B) * NQ * 128ULL * 2ULL);
-  const auto tail = [B](BufRef buf, unsigned cols) {
-    const auto bytes = std::uint64_t(B) * cols * 2;
-    return BufRef{buf.mtl_buf, buf.offset + buf.nbytes - bytes, bytes};
-  };
-  const BufRef k_buf = joined ? tail(joined->k, NKV * 128u) : arena.alloc_scratch(std::uint64_t(B) * NKV * 256u);
-  const BufRef v_buf = joined ? tail(joined->v, NKV * 128u) : arena.alloc_scratch(std::uint64_t(B) * NKV * 256u);
+  const BufRef k_buf = arena.alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
+  const BufRef v_buf = arena.alloc_scratch(std::uint64_t(B) * NKV * 128ULL * 2ULL);
   const BufRef attn_out = arena.alloc_scratch(std::uint64_t(B) * NQ * 128ULL * 2ULL);
   const BufRef proj_out = arena.alloc_scratch(std::uint64_t(B) * H * 2ULL);
   const BufRef mlp_gate = arena.alloc_scratch(std::uint64_t(B) * I * 2ULL);
@@ -157,18 +149,19 @@ void encode_dflash_layers(
   BufRef cur_h = hidden_a, next_h = hidden_b;
   for (std::uint32_t li = 0u; li < eng.dflash.num_layers; ++li) {
     const auto& ly = eng.dflash.layers[li];
-    const BufRef qkv_in = joined ? tail(joined->hidden, H) : (ly.has_attn_conv ? x_conv : x_norm);
-    encode_df_rms(stream, eng.psos.df_rmsnorm, cur_h, ly.input_norm, ly.has_attn_conv ? x_norm : qkv_in, x_mma, x_unscale,
+    encode_df_rms(stream, eng.psos.df_rmsnorm, cur_h, ly.input_norm, x_norm, x_mma, x_unscale,
                   H, eng.dflash.rms_eps, B, fuse_prescale, dispatch_b);
+    BufRef qkv_in = x_norm;
     if (ly.has_attn_conv) {
-      encode_df_conv0(stream, arena, eng, ly.attn_conv_proj, ly.attn_conv_base_s0, x_norm, conv_proj, qkv_in,
+      encode_df_conv0(stream, arena, eng, ly.attn_conv_proj, ly.attn_conv_base_s0, x_norm, conv_proj, x_conv,
                       x_mma, x_unscale, B, H, G, fuse_prescale, dispatch_b, px_ptr, pu_ptr);
+      qkv_in = x_conv;
     }
     const bool df_qkv_q4 = (B >= 5u && B <= 16u && ly.q_proj.bits == 4u && ly.k_proj.bits == 4u &&
         ly.v_proj.bits == 4u && ly.q_proj.gs == 64u && ly.k_proj.gs == 64u && ly.v_proj.gs == 64u &&
         ly.q_proj.is_f16 == ly.k_proj.is_f16 && ly.q_proj.is_f16 == ly.v_proj.is_f16);
     bool qkv_fused = false;
-    if (!joined && df_qkv_q4) {
+    if (df_qkv_q4) {
       QgemmMulti4Target t[4] = {};
       t[0] = {ly.q_proj.w, ly.q_proj.s, ly.q_proj.b, q_buf, ly.q_proj.rows};
       t[1] = {ly.k_proj.w, ly.k_proj.s, ly.k_proj.b, k_buf, ly.k_proj.rows};
@@ -176,12 +169,7 @@ void encode_dflash_layers(
       qkv_fused = encode_qgemm_multi4(
           stream, arena, qkv_in, t, B, H, 4u, 64u, ly.q_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr);
     }
-    if (joined) {
-      encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
-      encode_joined_kv(eng, sl, *joined, li, B, neg_log2_step);
-    } else if (!qkv_fused && &stream == eng.stream.get()) {
-      encode_univ_group(eng, qkv_in, B, px_ptr, pu_ptr, {{ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}});
-    } else if (!qkv_fused) {
+    if (!qkv_fused) {
       encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
       encode_univ_linear(stream, arena, qkv_in, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
       encode_univ_linear(stream, arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);
@@ -231,12 +219,10 @@ void encode_dflash_layers(
     }
     const bool df_fused_mlp = (ly.gate_proj.bits > 0u && ly.gate_proj.bits == ly.up_proj.bits &&
         ly.gate_proj.gs == ly.up_proj.gs && ly.gate_proj.is_f16 == ly.up_proj.is_f16) &&
-        (encode_qgemm_swiglu_auto(
+        encode_qgemm_swiglu_auto(
             stream, arena, mlp_in, ly.gate_proj.w, ly.gate_proj.s, ly.gate_proj.b,
             ly.up_proj.w, ly.up_proj.s, ly.up_proj.b, mlp_gate, B, I, H,
-            ly.gate_proj.bits, ly.gate_proj.gs, ly.gate_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr) ||
-         (&stream == eng.stream.get() && encode_univ_swiglu(
-             eng, mlp_in, B, px_ptr, pu_ptr, ly.gate_proj, ly.up_proj, mlp_gate)));
+            ly.gate_proj.bits, ly.gate_proj.gs, ly.gate_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr);
     if (df_fused_mlp) {
       stream.barrier();
       if (fuse_prescale) { encode_prescale_x(stream, mlp_gate, x_mma, x_unscale, B, I, false); stream.barrier(); }
@@ -360,17 +346,18 @@ UnivDraftLatticeOut read_dflash_lattice_out(UnivEngineImpl& eng, std::uint32_t B
 
 void UnivEngineImpl::encode_scatter_dflash_taps_ex(
     OxilCommandStream& st, OxilArena& ar, UnivSessionSlot& sl, const BufRef& tap_src,
-    std::uint32_t n_tok, std::int32_t start_pos, const BufRef* ahead_state,
-    UnivJoinedKv* joined, unsigned width) {
+    std::uint32_t n_tok, std::int32_t start_pos, const BufRef* ahead_state) {
   if (!dflash.enabled || n_tok == 0u) return;
   const std::uint32_t H = dflash.hidden_size, NKV = dflash.n_kv;
   const float neg_log2_step = static_cast<float>(-2.0 * std::log2(static_cast<double>(dflash.rope_theta)) / 128.0);
-  const bool fuse_prescale = !joined && !OxilContext::instance().caps().has_metal32_bfloat && (n_tok > 2u);
+  const bool fuse_prescale = !OxilContext::instance().caps().has_metal32_bfloat && (n_tok > 2u);
   const std::uint32_t n_pad = (n_tok + 7u) & ~7u;
   const std::uint64_t kv_bytes = std::uint64_t(n_tok) * NKV * 128ULL * 2ULL;
   const std::uint64_t kv_stride = (kv_bytes + 255ULL) & ~255ULL;
   const BufRef ctx_proj = ar.alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
-  const BufRef ctx_h = ar.alloc_scratch(std::uint64_t(n_tok + width) * H * 2ULL);
+  const BufRef ctx_h = ar.alloc_scratch(std::uint64_t(n_tok) * H * 2ULL);
+  const BufRef k_all = ar.alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
+  const BufRef v_all = ar.alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
   BufRef ctx_mma = ctx_h, ctx_unscale = ctx_h;
   if (fuse_prescale) {
     ctx_mma = ar.alloc_scratch(static_cast<std::uint64_t>(n_pad) * H * 2ULL);
@@ -384,32 +371,12 @@ void UnivEngineImpl::encode_scatter_dflash_taps_ex(
   encode_df_rms(st, psos.df_rmsnorm, ctx_proj, dflash.hidden_norm, ctx_h, ctx_mma, ctx_unscale,
                 H, dflash.rms_eps, n_tok, fuse_prescale, fuse_prescale ? n_pad : n_tok);
   if (!ahead_state && sl.df_ctx_len > 0u && sl.df_ctx_pos != start_pos) { sl.df_ctx_len = 0u; sl.df_write_head = 0u; }
-  if (joined) {
-    const auto rows = n_tok + width;
-    const auto bytes = std::uint64_t(rows) * NKV * 256u;
-    *joined = {n_tok, sl.df_write_head, start_pos, ctx_h, ar.alloc_scratch(bytes), ar.alloc_scratch(bytes), {}, {}};
-    if (!OxilContext::instance().caps().has_metal32_bfloat) {
-      const auto pad = (rows + 7u) & ~7u;
-      joined->prescaled = ar.alloc_scratch(std::uint64_t(pad) * H * 2u);
-      joined->scale = ar.alloc_scratch(pad * 4u);
-    }
-    sl.df_write_head = (sl.df_write_head + n_tok) % dflash.max_ctx;
-    sl.df_ctx_len = std::min(dflash.max_ctx, sl.df_ctx_len + n_tok);
-    sl.df_ctx_pos = start_pos + static_cast<std::int32_t>(n_tok);
-    return;
-  }
-  const BufRef k_all = ar.alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
-  const BufRef v_all = ar.alloc_scratch(kv_stride * std::uint64_t(dflash.num_layers));
   for (std::uint32_t li = 0u; li < dflash.num_layers; ++li) {
     const auto& ly = dflash.layers[li];
     const BufRef k_li{k_all.mtl_buf, k_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
     const BufRef v_li{v_all.mtl_buf, v_all.offset + std::uint64_t(li) * kv_stride, kv_bytes};
-    if (&st == stream.get()) {
-      encode_univ_group(*this, ctx_h, n_tok, px_ptr, pu_ptr, {{ly.k_proj, k_li}, {ly.v_proj, v_li}});
-    } else {
-      encode_univ_linear(st, ar, ctx_h, ly.k_proj, k_li, n_tok, px_ptr, pu_ptr);
-      encode_univ_linear(st, ar, ctx_h, ly.v_proj, v_li, n_tok, px_ptr, pu_ptr);
-    }
+    encode_univ_linear(st, ar, ctx_h, ly.k_proj, k_li, n_tok, px_ptr, pu_ptr);
+    encode_univ_linear(st, ar, ctx_h, ly.v_proj, v_li, n_tok, px_ptr, pu_ptr);
   }
   st.barrier();
   st.set_pipeline(ahead_state ? psos.df_ctx_kv_scatter_indirect : psos.df_ctx_scatter);
@@ -437,7 +404,6 @@ void UnivEngineImpl::encode_scatter_dflash_taps_ex(
 void UnivEngineImpl::encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos) {
   if (!dflash.enabled || n_tok == 0u) return;
   if (n_tok > dflash.last_tap_tokens) throw std::runtime_error("oxil-metal univ: scatter_dflash_taps exceeds captured taps");
-  compact_univ_tree(*this, n_tok);
   auto& sl = active_slot();
   ensure_slot_dflash_ring(sl);
   encode_scatter_dflash_taps_ex(*stream, *arena, sl, OxilArena::wrap(dflash.tap_buf, 0u, dflash.tap_buf.length), n_tok, start_pos);
@@ -456,8 +422,7 @@ void UnivEngineImpl::scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start
   }
 }
 
-UnivDraftLatticeOut UnivEngineImpl::run_dflash_draft_lattice(
-    std::uint32_t anchor_id, std::uint32_t block_size, bool build_tree) {
+UnivDraftLatticeOut UnivEngineImpl::run_dflash_draft_lattice(std::uint32_t anchor_id, std::uint32_t block_size) {
   @autoreleasepool {
     if (!dflash.enabled) throw std::runtime_error("oxil-metal univ: DFlash2 is not loaded");
     drain_draft_ahead_locked();
@@ -480,14 +445,13 @@ UnivDraftLatticeOut UnivEngineImpl::run_dflash_draft_lattice(
     encode_dflash_layers(*stream, *arena, *this, sl, anchor_id, B, normed_tail, nullptr, head_pre, &hx_mma, &hx_un);
     encode_dflash_head_and_select(*stream, *arena, *this, normed_tail, anchor_id, B, tier.out_n, tier.prefix_rows,
         tier.tail_start, argmax_shared, head_pre ? &hx_mma : nullptr, head_pre ? &hx_un : nullptr);
-    if (build_tree && univ_use_dflash_selector(*this, S)) encode_univ_tree(*this, anchor_id, B);
     stream->commit_and_wait(); guard.armed = false;
     return read_dflash_lattice_out(*this, B);
   }
 }
 
 void UnivEngineImpl::run_dflash_draft(std::uint32_t anchor_id, std::uint32_t block_size, std::uint32_t* out_ids) {
-  (void)run_dflash_draft_lattice(anchor_id, block_size, true);
+  (void)run_dflash_draft_lattice(anchor_id, block_size);
   read_dflash_linear_ids(*this, anchor_id, block_size, out_ids);
 }
 
@@ -512,17 +476,12 @@ void UnivEngineImpl::run_dflash_commit_and_draft(
     const UnivVocabTier tier = (lm_head.bits > 0u) ? sl.vocab_win.select_tier(vocab_size, anchor_id) : UnivVocabTier{0u, 0u, vocab_size};
     struct StreamGuard { OxilCommandStream* s; bool armed = true; ~StreamGuard() { if (armed && s) s->abort(); } } guard{stream.get()};
     stream->begin(); attach_residency(true);
-    compact_univ_tree(*this, n_accepted);
-    UnivJoinedKv joined{};
-    auto* context = can_join_draft_kv(*this, n_accepted, B) ? &joined : nullptr;
-    encode_scatter_dflash_taps_ex(*stream, *arena, sl, OxilArena::wrap(dflash.tap_buf, 0, dflash.tap_buf.length),
-        n_accepted, dflash.last_tap_start_pos, nullptr, context, context ? B : 0u);
+    encode_scatter_dflash_taps(n_accepted, dflash.last_tap_start_pos);
     dflash.last_tap_tokens = 0u;
     BufRef hx_mma{}, hx_un{};
-    encode_dflash_layers(*stream, *arena, *this, sl, anchor_id, B, normed_tail, nullptr, head_pre, &hx_mma, &hx_un, context);
+    encode_dflash_layers(*stream, *arena, *this, sl, anchor_id, B, normed_tail, nullptr, head_pre, &hx_mma, &hx_un);
     encode_dflash_head_and_select(*stream, *arena, *this, normed_tail, anchor_id, B, tier.out_n, tier.prefix_rows,
         tier.tail_start, argmax_shared, head_pre ? &hx_mma : nullptr, head_pre ? &hx_un : nullptr);
-    if (univ_use_dflash_selector(*this, S)) encode_univ_tree(*this, anchor_id, B);
     stream->commit_and_wait(); guard.armed = false;
     read_dflash_linear_ids(*this, anchor_id, B, out_ids);
   }
@@ -550,14 +509,6 @@ rust::Vec<std::uint32_t> oxil_metal_univ_dflash_commit_and_draft(
   for (std::uint32_t i = 0u; i < b; ++i) out.push_back(0u);
   eng.run_dflash_commit_and_draft(n_accepted, anchor_id, b, out.data());
   return out;
-}
-
-bool oxil_metal_univ_adaptive_block(std::uint64_t handle) {
-  const auto& df = require_univ_engine(handle).dflash;
-  const auto* raw = std::getenv("OXIL_UNIV_DFLASH_BLOCK");
-  const int width = raw ? std::atoi(raw) : 0;
-  return glimmer_enabled("OXIL_UNIV_DFLASH_ADAPTIVE") && df.enabled && df.block_size >= 8u &&
-         !(width >= 2 && unsigned(width) <= std::min(df.block_size, 16u));
 }
 
 std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle) {

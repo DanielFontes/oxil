@@ -16,9 +16,6 @@ use crate::univ::{
 };
 use crate::{ModelError, Qwen4Tokenizer, SplitMix64, Utf8StreamDecoder};
 
-#[path = "solo_glimmer.rs"]
-mod glimmer;
-
 /// Outcome of one yieldable solo decode loop invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoloLoopStop {
@@ -200,7 +197,6 @@ pub struct UnivDecodeState {
     pub verify_ms: f64,
     /// Effective `DFlash2` draft block size (`1` if none).
     pub effective_block: usize,
-    window: glimmer::AcceptanceWindow,
     /// Final finish reason (`"stop"`, `"length"`, or `"tool_calls"`).
     pub finish_reason: &'static str,
     /// True once EOS or a stop sequence has been reached.
@@ -246,7 +242,6 @@ impl UnivDecodeState {
             draft_ms: 0.0,
             verify_ms: 0.0,
             effective_block: 1,
-            window: glimmer::AcceptanceWindow::default(),
             finish_reason: "length",
             stopped: false,
         };
@@ -362,18 +357,6 @@ where
         return Ok(SoloLoopStop::Finished);
     }
     if engine.has_dflash() {
-        if config.family == UnivFamily::MuseGlimmer && glimmer::requested(params) {
-            return glimmer::run(
-                engine,
-                config,
-                tokenizer,
-                params,
-                st,
-                on_event,
-                is_cancelled,
-                should_yield,
-            );
-        }
         let res = super::solo_dflash::run_solo_dflash_loop(
             engine,
             config,

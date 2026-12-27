@@ -383,6 +383,9 @@ pub fn cmd_status(cfg: &ServerConfig) -> Result<(), String> {
                 h.dflash_loaded, h.mtp_loaded
             );
         }
+        if let Some(splash) = &h.splash_m1 {
+            println!("{}", splash.summary());
+        }
         if let Some(msg) =
             update::server_version_mismatch(h.version.as_deref(), update::CURRENT_VERSION)
         {

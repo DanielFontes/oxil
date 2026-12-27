@@ -27,6 +27,12 @@ struct SplashProfile {
   unsigned channels;
   double gpu, hybrid;
   SplashError error;
+  double kl = 0;
+  bool greedy = false;
+
+  bool parity() const {
+    return greedy && std::isfinite(kl) && std::abs(kl) <= 1e-6;
+  }
 
   bool acceptable() const {
     return (channels == 4096 || channels == 6144) && error.acceptable() &&
@@ -35,6 +41,6 @@ struct SplashProfile {
 };
 
 NSString* splash_path(const UnivEngineImpl&, const UnivInitDesc&, const std::string& cache);
-std::optional<SplashProfile> load_splash(NSString* path);
+std::optional<SplashProfile> load_splash(NSString* path, bool metal4 = false);
 void save_splash(NSString* path, const SplashProfile& profile);
 } // namespace oxil::metal

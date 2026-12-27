@@ -17,7 +17,7 @@ use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use oxil_engine::{
     EngineError, FinishReason, GenerationEvent, InferenceMetrics, MemoryGuard, UsageStats,
     current_phys_footprint, macos_vm_pressure_level,
@@ -48,10 +48,6 @@ use crate::schema::{
 };
 use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_timestamp_secs};
 use crate::univ_batch::{UnivBatchEvent, UnivBatchWorker};
-
-mod telemetry;
-pub(crate) use telemetry::TelemetryPath;
-use telemetry::{build_oxil_metrics, log_univ_telemetry};
 
 /// Shared runtime state for a Universal Direct Metal 4 HTTP server with multi-slot
 /// `HotSessionPool` and `B = 1..32` continuous batching.
@@ -117,37 +113,6 @@ pub async fn serve_universal(
     memory_guard: MemoryGuard,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
-    serve_universal_with_cache_dir(
-        model_dir,
-        dflash_dir,
-        host,
-        port,
-        kv_tq4,
-        allow_local_media,
-        max_batch_size,
-        pool_cfg,
-        memory_guard,
-        defaults,
-        None,
-    )
-    .await
-}
-
-/// Serves Universal models with optional request statistics in the CLI cache directory.
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_universal_with_cache_dir(
-    model_dir: &Path,
-    dflash_dir: Option<&Path>,
-    host: &str,
-    port: u16,
-    kv_tq4: bool,
-    allow_local_media: bool,
-    max_batch_size: usize,
-    pool_cfg: UnivHotPoolConfig,
-    memory_guard: MemoryGuard,
-    defaults: ServerDefaults,
-    cache_dir: Option<&Path>,
-) -> Result<(), Box<dyn Error>> {
     let model_dir_owned = model_dir.to_path_buf();
     let dflash_dir_owned = dflash_dir.map(Path::to_path_buf);
     let model = Arc::new(
@@ -200,14 +165,50 @@ pub async fn serve_universal_with_cache_dir(
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "oxil-server (Universal Metal 4) listening on OpenAI + Anthropic endpoints");
-    let mut router = build_universal_router(state);
-    if let Some(dir) = cache_dir {
-        router = router.layer(Extension(TelemetryPath(dir.join("telemetry.jsonl"))));
-    }
-    axum::serve(listener, router)
+    axum::serve(listener, build_universal_router(state))
         .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
     Ok(())
+}
+
+const fn effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn log_univ_telemetry(
+    endpoint: &str,
+    arch: &str,
+    effort: ReasoningEffort,
+    out: &UniversalGenOutcome,
+) {
+    let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
+    let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
+    crate::health_diag::record_univ_outcome(out);
+    info!(
+        endpoint,
+        arch,
+        effort = effort_label(effort),
+        prompt = out.prompt_tokens,
+        cached = out.cached_tokens,
+        comp = out.completion_tokens,
+        ttft_ms = format!("{:.1}", out.ttft_ms),
+        dec_ts = format!("{:.1}", out.decode_tok_s),
+        al = format!("{:.2}", out.mean_accept_len),
+        block = out.block_size,
+        steps = out.verify_steps,
+        draft_ms = format!("{:.1}", out.draft_ms),
+        verify_ms = format!("{:.1}", out.verify_ms),
+        kv_mib = format!("{:.1}", kv_mib),
+        phys_gb = format!("{:.2}", phys_gb),
+        finish = out.finish_reason,
+        "universal request telemetry"
+    );
 }
 
 async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value> {
@@ -294,10 +295,23 @@ fn build_openai_chunk(
         .map(|j| Event::default().data(j))
 }
 
+fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
+    OxilMetricsJson {
+        ttft_ms: (out.ttft_ms * 100.0).round() / 100.0,
+        decode_tok_s: (out.decode_tok_s * 100.0).round() / 100.0,
+        hypic_prefix_reused_tokens: out.cached_tokens,
+        hypic_stitched_tokens: 0,
+        hypic_recomputed_tokens: out.prompt_tokens.saturating_sub(out.cached_tokens),
+        ssd_hydrated_chunks: 0,
+        mtp_enabled: false,
+        mtp_acceptance_rate: 0.0,
+        hot_session_hit: out.cached_tokens > 0,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn univ_chat_completions(
     State(state): State<Arc<UniversalAppState>>,
-    telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     crate::health_diag::admit_direct_request(
@@ -459,14 +473,7 @@ pub(crate) async fn univ_chat_completions(
                         }
                     }
                     UnivBatchEvent::Done(out) => {
-                        log_univ_telemetry(
-                            telemetry.as_ref(),
-                            "openai_sse",
-                            &arch_clone,
-                            resolved_temp,
-                            effort,
-                            &out,
-                        );
+                        log_univ_telemetry("openai_sse", &arch_clone, effort, &out);
                         if !out.parsed.tool_calls.is_empty() {
                             let deltas: Vec<OpenAiToolCallDelta> = out
                                 .parsed
@@ -565,14 +572,7 @@ pub(crate) async fn univ_chat_completions(
             "Universal worker closed before completion".into(),
         ))
     })?;
-    log_univ_telemetry(
-        telemetry.as_ref(),
-        "openai_json",
-        &state.architecture,
-        resolved_temp,
-        effort,
-        &out,
-    );
+    log_univ_telemetry("openai_json", &state.architecture, effort, &out);
 
     let tool_calls: Vec<OpenAiToolCallOut> = out
         .parsed
@@ -619,7 +619,6 @@ pub(crate) async fn univ_chat_completions(
 
 async fn univ_anthropic_messages(
     State(state): State<Arc<UniversalAppState>>,
-    telemetry: Option<Extension<TelemetryPath>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     crate::health_diag::admit_direct_request(
@@ -746,14 +745,7 @@ async fn univ_anthropic_messages(
                     }
                 }
                 UnivBatchEvent::Done(out) => {
-                    log_univ_telemetry(
-                        telemetry.as_ref(),
-                        "anthropic",
-                        &arch_clone,
-                        resolved_temp,
-                        effort,
-                        &out,
-                    );
+                    log_univ_telemetry("anthropic", &arch_clone, effort, &out);
                     for tc in out.parsed.tool_calls {
                         let _ = ev_tx.send(GenerationEvent::ToolCall(tc));
                     }

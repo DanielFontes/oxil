@@ -21,7 +21,7 @@ use crate::responses_sse::adapt_chat_sse_to_responses_sse;
 use crate::routes::{ApiError, AppState};
 use crate::schema::ChatCompletionRequest;
 use crate::sse::{next_request_id, unix_timestamp_secs};
-use crate::univ_routes::{TelemetryPath, UniversalAppState, univ_chat_completions};
+use crate::univ_routes::{UniversalAppState, univ_chat_completions};
 
 const MAX_RESPONSE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
@@ -38,11 +38,10 @@ pub(crate) async fn qwen4_responses_handler(
 /// Handles `POST /v1/responses` on the `Universal Direct Metal 4` router.
 pub(crate) async fn univ_responses_handler(
     State(state): State<Arc<UniversalAppState>>,
-    telemetry: Option<axum::Extension<TelemetryPath>>,
     CompatJson(raw): CompatJson<Value>,
 ) -> Result<Response, ApiError> {
     let (chat_req, want_stream) = translate_responses_request(&raw)?;
-    let chat_resp = univ_chat_completions(State(state), telemetry, CompatJson(chat_req)).await?;
+    let chat_resp = univ_chat_completions(State(state), CompatJson(chat_req)).await?;
     adapt_chat_http_response(chat_resp, want_stream).await
 }
 

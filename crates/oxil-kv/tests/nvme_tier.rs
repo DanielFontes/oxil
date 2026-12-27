@@ -1,6 +1,5 @@
 //! Integration tests for Milestone 4B `NVMe` SSD `HYPIC-Qwen4` persistence, cold reopen,
 //! LRU RAM eviction, and fail-closed Blake3 corruption detection.
-#![allow(clippy::float_cmp, reason = "NVMe round trips must be exact")]
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};

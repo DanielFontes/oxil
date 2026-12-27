@@ -99,6 +99,7 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
             ep.model_id, health.dflash_loaded, health.mtp_loaded
         );
     }
+    health.report_splash();
     let dflash_local = !list_dflash_checkpoints().is_empty() || cfg.dflash_dir.is_some();
     let warnings = collect_bench_warnings(&health, ram_gb, dflash_local);
     if !warnings.is_empty() {
@@ -130,6 +131,7 @@ pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Re
         _ => None,
     };
     let health_after = client::get_health(&cfg.host, cfg.port).ok();
+    health.report_splash_usage(health_after.as_ref());
     #[allow(clippy::cast_precision_loss)]
     let disk_read_delta_mb = health_after.as_ref().and_then(|ha| {
         (ha.disk_read_bytes >= health.disk_read_bytes

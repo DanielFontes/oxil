@@ -30,9 +30,8 @@ NSString* splash_path(const UnivEngineImpl& engine, const UnivInitDesc& desc, co
   const auto& caps = OxilContext::instance().caps();
   auto process = NSProcessInfo.processInfo;
   NSMutableArray* key = [NSMutableArray arrayWithArray:@[
-    @"splash-rms-v2", process.operatingSystemVersionString, @(process.physicalMemory),
-    @(caps.device_name.c_str()), @(caps.gpu_cores), @(engine.kv_mode), @(engine.use_gelu_tanh),
-    @(glimmer_enabled("OXIL_UNIV_PREFILL_VEC")), @(glimmer_enabled("OXIL_UNIV_SWIGLU"))
+    @"splash-rms-v3", @(engine.stream->using_metal4()), process.operatingSystemVersionString, @(process.physicalMemory),
+    @(caps.device_name.c_str()), @(caps.gpu_cores), @(engine.kv_mode), @(engine.use_gelu_tanh)
   ]];
   // The executable contains both the Metal sources and the ANE MIL generator.
   if (!stamp(key, NSBundle.mainBundle.executablePath)) return nil;
@@ -57,16 +56,18 @@ NSString* splash_path(const UnivEngineImpl& engine, const UnivInitDesc& desc, co
   return [dir stringByAppendingPathComponent:[digest(bytes) stringByAppendingString:@".plist"]];
 }
 
-std::optional<SplashProfile> load_splash(NSString* path) {
+std::optional<SplashProfile> load_splash(NSString* path, bool metal4) {
   if (!path) return {};
   struct stat st{};
   if (lstat(path.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size > 4096) return {};
   NSDictionary* d = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
   if (![d[@"key"] isEqual:path.lastPathComponent]) return {};
-  for (NSString* field in @[@"channels", @"gpu", @"hybrid", @"aneRms", @"ffnRms"])
+  for (NSString* field in @[@"channels", @"gpu", @"hybrid", @"aneRms", @"ffnRms", @"kl", @"greedy"])
     if (![d[field] isKindOfClass:NSNumber.class]) return {};
   SplashProfile p{[d[@"channels"] unsignedIntValue], [d[@"gpu"] doubleValue],
-                  [d[@"hybrid"] doubleValue], {[d[@"aneRms"] doubleValue], [d[@"ffnRms"] doubleValue]}};
+                  [d[@"hybrid"] doubleValue], {[d[@"aneRms"] doubleValue], [d[@"ffnRms"] doubleValue]},
+                  [d[@"kl"] doubleValue], [d[@"greedy"] boolValue]};
+  if (metal4 && p.channels && !p.parity()) return {};
   if (p.channels ? !p.acceptable() : (p.error.ane != 0 || p.error.ffn != 0 ||
       !std::isfinite(p.gpu) || p.gpu <= 0 || p.gpu != p.hybrid))
     return {};
@@ -77,7 +78,8 @@ void save_splash(NSString* path, const SplashProfile& p) {
   if (!path) return;
   NSDictionary* d = @{@"key": path.lastPathComponent, @"channels": @(p.channels),
                       @"gpu": @(p.gpu), @"hybrid": @(p.hybrid),
-                      @"aneRms": @(p.error.ane), @"ffnRms": @(p.error.ffn)};
+                      @"aneRms": @(p.error.ane), @"ffnRms": @(p.error.ffn),
+                      @"kl": @(p.kl), @"greedy": @(p.greedy)};
   if (![NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
                               withIntermediateDirectories:YES attributes:nil error:nil] ||
       ![d writeToFile:path atomically:YES])

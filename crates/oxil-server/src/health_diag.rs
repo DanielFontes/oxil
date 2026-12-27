@@ -563,7 +563,17 @@ pub fn univ_health_payload(
     pool: oxil_models::UnivPoolStats,
     batch: crate::univ_batch::UnivBatchStats,
 ) -> serde_json::Value {
+    let splash = state.sessions.model().splash_status();
     let mut body = serde_json::json!({
+        "splash_m1": splash.map(|(channels, layers)| serde_json::json!({
+            "status": match channels {
+                -1 => "off",
+                0 => "fallback",
+                _ => "active",
+            },
+            "ane_channels": channels.max(0),
+            "hybrid_layers": layers,
+        })),
         "status": if matches!(pressure_label, "critical" | "hard") { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,

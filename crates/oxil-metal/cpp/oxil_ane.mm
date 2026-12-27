@@ -30,23 +30,19 @@ IOSurfaceRef surface(unsigned bytes) {
 }
 }
 
-void AneProjection::open(unsigned k, unsigned n, bool int8) {
+void AneProjection::open(unsigned k, unsigned n) {
   static void* library = dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_LOCAL | RTLD_NOW);
   if (!library) throw std::runtime_error("ANE: framework unavailable");
   @try {
-    NSString* type = int8 ? @"int8" : @"fp16";
-    NSString* convert = int8 ? [NSString stringWithFormat:
-        @"    tensor<fp16, [1,1,%u,%u]> xd = dequantize(input = x, scale = fp16(0.0625));\n"
-         "    tensor<fp16, [1,1,%u,%u]> wd = dequantize(input = w, scale = fp16(0.0625));\n",
-         rows, k, n, k] : @"";
     NSString* mil = [NSString stringWithFormat:
         @"program(1.3)\n[buildInfo = dict<string, string>({{\"coremltools-version\", \"8.0\"}})]\n{\n"
-         "  func main<ios18>(tensor<%@, [1,1,%u,%u]> x, tensor<%@, [1,1,%u,%u]> w) {\n%@"
+         "  func main<ios18>(tensor<int8, [1,1,%u,%u]> x, tensor<int8, [1,1,%u,%u]> w) {\n"
+         "    tensor<fp16, [1,1,%u,%u]> xd = dequantize(input = x, scale = fp16(0.0625));\n"
+         "    tensor<fp16, [1,1,%u,%u]> wd = dequantize(input = w, scale = fp16(0.0625));\n"
          "    bool no = const()[name = string(\"no\"), val = bool(false)];\n"
          "    bool yes = const()[name = string(\"yes\"), val = bool(true)];\n"
-         "    tensor<fp16, [1,1,%u,%u]> y = matmul(transpose_x = no, transpose_y = yes, x = %@, y = %@)[name = string(\"y\")];\n"
-         "  } -> (y);\n}\n", type, rows, k, type, n, k, convert, rows, n,
-         int8 ? @"xd" : @"x", int8 ? @"wd" : @"w"];
+         "    tensor<fp16, [1,1,%u,%u]> y = matmul(transpose_x = no, transpose_y = yes, x = xd, y = wd)[name = string(\"y\")];\n"
+         "  } -> (y);\n}\n", rows, k, n, k, rows, k, n, k, rows, n];
     Class<OxilAneApi> desc = NSClassFromString(@"_ANEInMemoryModelDescriptor");
     Class<OxilAneApi> mem = NSClassFromString(@"_ANEInMemoryModel");
     Class<OxilAneApi> io = NSClassFromString(@"_ANEIOSurfaceObject");
@@ -84,7 +80,7 @@ void AneProjection::open(unsigned k, unsigned n, bool int8) {
     NSArray* in = net[@"LiveInputList"];
     if (in.count != 2 || [net[@"LiveOutputList"] count] != 1)
       throw std::runtime_error("ANE: unexpected port count");
-    const unsigned size = int8 ? 1 : 2;
+    constexpr unsigned size = 1;
     for (unsigned i = 0; i < 2; ++i) {
       if (![in[i][@"Name"] isEqual:inputs[i]]) throw std::runtime_error("ANE: invalid port order");
       check(in[i], [inputs[i] isEqual:@"w"] ? n : rows, k, size);
@@ -101,11 +97,9 @@ void AneProjection::open(unsigned k, unsigned n, bool int8) {
                        outputIndices:@[@0] procedureIndex:@0];
     };
     request = bind(w);
-    if (int8) {
-      alternate = surface(n * k);
-      second = bind(alternate);
-    }
-    if (!request || (int8 && !second)) throw std::runtime_error("ANE: cannot create request");
+    alternate = surface(n * k);
+    second = bind(alternate);
+    if (!request || !second) throw std::runtime_error("ANE: cannot create request");
   } @catch (NSException* e) {
     throw std::runtime_error(e.reason.UTF8String);
   }

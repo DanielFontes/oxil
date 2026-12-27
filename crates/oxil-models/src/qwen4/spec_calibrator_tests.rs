@@ -377,7 +377,6 @@ fn stochastic_multi_child_tree_verification_is_exact_zero_bias()
 }
 
 #[test]
-#[allow(clippy::float_cmp, reason = "Greedy probabilities are exactly 0 or 1")]
 fn presence_penalty_in_tree_never_leaks_across_sibling_branches()
 -> Result<(), Box<dyn std::error::Error>> {
     let backend = require_metal_backend!();

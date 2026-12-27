@@ -22,6 +22,13 @@ bool test_splash_profiles() {
     ~Cleanup() { [NSFileManager.defaultManager removeItemAtPath:file error:nil]; }
   } cleanup{path};
   if (load_splash(path)) return false;
+  for (const SplashProfile p : {SplashProfile{4096, 4, 3, {}, 1e-6, true},
+                               SplashProfile{4096, 4, 3, {}, 0, false},
+                               SplashProfile{4096, 4, 3, {}, 0.001, true}}) {
+    save_splash(path, p);
+    if (!load_splash(path) || load_splash(path, true).has_value() != (p.greedy && p.kl <= 1e-6))
+      return false;
+  }
   SplashError error;
   error.include(1, 100, 400);
   if (!error.acceptable() || error.ane != 0.10 || error.ffn != 0.05) return false;

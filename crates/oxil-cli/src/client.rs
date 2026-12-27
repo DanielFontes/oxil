@@ -9,6 +9,8 @@ use serde::Deserialize;
 /// Subset of `GET /health` consumed by `oxil status`, `doctor`, `bench`, and `launch`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HealthInfo {
+    /// Absent on older servers and architectures without Splash.
+    pub splash_m1: Option<SplashStatus>,
     /// Running `oxil-server` package version string (for CLI/server drift checks).
     #[serde(default)]
     pub version: Option<String>,
@@ -149,7 +151,55 @@ pub struct HealthDiag {
     pub active_oxil_envs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplashStatus {
+    status: String,
+    ane_channels: u32,
+    hybrid_layers: u64,
+}
+
+impl SplashStatus {
+    pub fn summary(&self) -> String {
+        match self.status.as_str() {
+            "active" if self.ane_channels > 0 => format!(
+                "Splash M1: active ({} ANE channels, {} hybrid layers since startup)",
+                self.ane_channels, self.hybrid_layers
+            ),
+            "fallback" => format!(
+                "WARNING: Splash M1 fell back to GPU ({} hybrid layers since startup). Check `oxil logs`.",
+                self.hybrid_layers
+            ),
+            "off" => "Splash M1: off".into(),
+            _ => "Splash M1: unknown".into(),
+        }
+    }
+}
+
 impl HealthInfo {
+    pub fn report_splash(&self) {
+        if let Some(splash) = &self.splash_m1 {
+            eprintln!("{}", splash.summary());
+        }
+    }
+
+    pub fn report_splash_usage(&self, after: Option<&Self>) {
+        let Some(start) = &self.splash_m1 else { return };
+        if start.status != "active" {
+            return;
+        }
+        let Some(end) = after.and_then(|h| h.splash_m1.as_ref()) else {
+            eprintln!("Splash M1: final status unavailable");
+            return;
+        };
+        if end.status != start.status {
+            eprintln!("{}", end.summary());
+        }
+        eprintln!(
+            "Splash M1: {} hybrid FFN layers during benchmark",
+            end.hybrid_layers.saturating_sub(start.hybrid_layers)
+        );
+    }
+
     /// Returns `true` when the live server is serving a Mistral 5 (`NemoChonk`) checkpoint.
     #[must_use]
     pub fn is_mistral5(&self) -> bool {

@@ -12,15 +12,6 @@
 )]
 #[cxx::bridge(namespace = "oxil::metal")]
 pub(crate) mod raw_univ {
-    #[derive(Debug, Default)]
-    struct UnivVerification {
-        argmax: Vec<u32>,
-        nodes: [u32; 16],
-        parents: [u32; 16],
-        tree_depth: u32,
-        ids: Vec<u32>,
-        offsets: [u32; 17],
-    }
     /// Linear weight: MLX affine/dense (`weight_format=0`), FP8 E4M3 (`1`), or raw GGML (`2`).
     #[derive(Debug, Clone, Copy, Default)]
     struct UnivLinearDesc {
@@ -240,7 +231,8 @@ pub(crate) mod raw_univ {
         fn oxil_metal_univ_create(desc: &UnivInitDesc, splash: bool, cache: &str) -> Result<u64>;
         fn oxil_metal_univ_destroy(handle: u64);
         fn oxil_metal_univ_reset(handle: u64) -> Result<()>;
-        fn oxil_metal_univ_compare_ane(handle: u64, tokens: &[u32]) -> Result<bool>;
+        fn oxil_metal_univ_splash_channels(handle: u64) -> Result<i32>;
+        fn oxil_metal_univ_splash_layers(handle: u64) -> Result<u64>;
         fn oxil_metal_univ_truncate(handle: u64, keep_pos: u32) -> Result<()>;
         fn oxil_metal_univ_kv_pos(handle: u64) -> Result<u32>;
         fn oxil_metal_univ_kv_bytes(handle: u64) -> Result<u64>;
@@ -308,14 +300,6 @@ pub(crate) mod raw_univ {
             constraint_mask: &[u32],
             mask_words_per_row: u32,
         ) -> Result<UnivSampleOut>;
-        fn oxil_metal_univ_verify(
-            handle: u64,
-            draft: &[u32],
-            logits: &mut [f32],
-            tree: bool,
-            sparse_temp: f32,
-        ) -> Result<UnivVerification>;
-        fn oxil_metal_univ_select_leaf(handle: u64, leaf: u32) -> Result<()>;
         fn oxil_metal_univ_dflash_draft(
             handle: u64,
             anchor_id: u32,
@@ -345,7 +329,6 @@ pub(crate) mod raw_univ {
         ) -> Result<UnivDraftLatticeOut>;
         fn oxil_metal_univ_dflash_cancel_ahead(handle: u64) -> Result<()>;
         fn oxil_metal_univ_optimal_dflash_block(handle: u64) -> Result<u32>;
-        fn oxil_metal_univ_adaptive_block(handle: u64) -> Result<bool>;
         fn oxil_metal_univ_dflash_commit(handle: u64, n_accepted: u32) -> Result<()>;
         fn oxil_metal_univ_slot_create(
             handle: u64,

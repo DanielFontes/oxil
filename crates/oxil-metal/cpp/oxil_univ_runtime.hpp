@@ -9,9 +9,9 @@
 #include "shaders/attn_splits_plan.hpp"
 #include "shaders/univ_kv_q4.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,15 +50,6 @@ UnivBatchDFlashOut oxil_metal_univ_dflash_batch_commit_draft(
 #ifdef __OBJC__
 
 constexpr std::uint32_t kUnivMaxBatchSlots = 32u;
-inline bool glimmer_enabled(const char* key) {
-  const auto on = [](const char* name) {
-    const char* value = std::getenv(name);
-    return !value || std::strcmp(value, "1") == 0;
-  };
-  return on("OXIL_UNIV_GLIMMER_OPTS") && on(key);
-}
-constexpr std::uint32_t kCandidateStride = 1024u;
-id<MTLComputePipelineState> get_univ_candidates();
 
 // Shared host ABI mirrors for Universal Metal shaders (16B aligned).
 struct alignas(16) UnivQkPrepParamsHost {
@@ -219,24 +210,6 @@ struct UnivDfGpuLayer {
   UnivGpuLinear mlp_conv_proj;
 };
 
-struct UnivTree {
-  std::uint32_t tokens[16]{};
-  std::uint32_t parents[16]{};
-  std::uint32_t ancestors[16]{};
-  std::uint64_t paths[16]{}; // physical row at each logical depth, four bits each
-  std::uint32_t depths[2]{};
-  std::uint32_t size = 0;
-  std::uint32_t selected = 0;
-  std::uint32_t slot = 0;
-  std::uint32_t position = 0;
-};
-
-struct UnivJoinedKv {
-  unsigned count = 0, write_head = 0;
-  std::int32_t start = 0;
-  BufRef hidden, k, v, prescaled, scale;
-};
-
 struct UnivDFlashState {
   bool enabled = false;
   std::uint32_t num_layers = 0, n_q = 0, n_kv = 0, head_dim = 128;
@@ -254,7 +227,6 @@ struct UnivDFlashState {
   std::vector<UnivDfGpuLayer> layers;
   id<MTLBuffer> tap_buf = nil;
   std::uint32_t tap_cap = 0, last_tap_tokens = 0;
-  UnivTree tree;
   std::int32_t last_tap_start_pos = 0;
   // 3-stage `draft_ahead` persistent state & GPU buffers:
   id<MTLBuffer> ahead_hidden_buf = nil;
@@ -307,8 +279,6 @@ struct UnivSampleCfg {
   UnivSampleOut* out = nullptr;
 };
 
-struct AneTrial;
-double logit_kl(const std::vector<float>& p, const std::vector<float>& q);
 struct SplashFfn;
 struct SplashCheck;
 struct UnivInitDesc;
@@ -316,17 +286,17 @@ struct UnivEngineImpl {
   ~UnivEngineImpl();
 
   std::mutex mu;
-  bool reference_forward = false;
   std::shared_ptr<SplashFfn> splash;
+  // Health probes must not block behind a long prefill. Negative = off, zero = fallback.
+  std::atomic<int> splash_channels{-1};
+  std::atomic<std::uint64_t> splash_layers{0};
+  void collect_splash_buffers(std::vector<id<MTLBuffer>>& out);
   SplashCheck* splash_check = nullptr;
   void measure_splash(unsigned layer, const BufRef& full);
   void calibrate_splash(const UnivInitDesc&, const std::string& cache);
   void observe_splash(double seconds);
   bool splash_ffn(unsigned layer, const BufRef& norm, const BufRef& px, const BufRef& pu,
                   const BufRef& gate, const BufRef& up, const BufRef& out);
-  AneTrial* ane_trial = nullptr; // Only set under mu during an isolated comparison.
-  void split_up(const UnivGpuLayer&, const BufRef& norm, const BufRef& px, const BufRef& pu,
-                const BufRef& gate, const BufRef& up);
   std::uint32_t hidden_size = 0, intermediate_size = 0, vocab_size = 0, num_layers = 0;
   std::uint32_t num_heads = 0, num_kv_heads = 0, head_dim = 128;
   float rms_norm_eps = 1e-5f, post_norm_eps = 1e-8f, attn_scale = 0.08838835f;
@@ -410,8 +380,7 @@ struct UnivEngineImpl {
       const std::uint32_t* tokens, std::uint32_t m, bool capture_taps, bool only_last_head,
       bool return_logits, float* out_logits, std::uint32_t* out_argmax,
       bool inline_scatter_taps = false, const std::int8_t* parents = nullptr,
-      const UnivTreeKickCfg* kick_cfg = nullptr, const UnivSampleCfg* sample_cfg = nullptr,
-      float sparse_temp = 0.0f);
+      const UnivTreeKickCfg* kick_cfg = nullptr, const UnivSampleCfg* sample_cfg = nullptr);
   void run_batch_forward(
       UnivSessionSlot* const* bslots, const std::uint32_t* tokens, std::uint32_t B,
       bool return_logits, float* out_logits, std::uint32_t* out_argmax,
@@ -426,19 +395,14 @@ struct UnivEngineImpl {
   void encode_scatter_dflash_taps(std::uint32_t n_tok, std::int32_t start_pos);
   void encode_scatter_dflash_taps_ex(
       OxilCommandStream& st, OxilArena& ar, UnivSessionSlot& sl, const BufRef& tap_src,
-      std::uint32_t n_tok, std::int32_t start_pos, const BufRef* ahead_state = nullptr,
-      UnivJoinedKv* joined = nullptr, unsigned width = 0);
+      std::uint32_t n_tok, std::int32_t start_pos, const BufRef* ahead_state = nullptr);
   void run_dflash_draft(std::uint32_t anchor_id, std::uint32_t block_size, std::uint32_t* out_ids);
-  UnivDraftLatticeOut run_dflash_draft_lattice(std::uint32_t anchor_id, std::uint32_t block_size,
-                                              bool build_tree = false);
+  UnivDraftLatticeOut run_dflash_draft_lattice(std::uint32_t anchor_id, std::uint32_t block_size);
   void run_dflash_commit_and_draft(
       std::uint32_t n_accepted, std::uint32_t anchor_id, std::uint32_t block_size, std::uint32_t* out_ids);
 };
 
 UnivEngineImpl& require_univ_engine(std::uint64_t handle);
-void encode_univ_tree(UnivEngineImpl& eng, unsigned anchor, unsigned width);
-void read_univ_tree(UnivEngineImpl& eng, unsigned anchor, unsigned width);
-void compact_univ_tree(UnivEngineImpl& eng, unsigned count);
 void compile_univ_psos(UnivEngineImpl& eng);
 void warmup_univ_engine(UnivEngineImpl& eng);
 std::uint32_t univ_choose_attn_splits(
@@ -496,7 +460,7 @@ void encode_dflash_layers(
     OxilCommandStream& stream, OxilArena& arena, UnivEngineImpl& eng, UnivSessionSlot& sl,
     std::uint32_t anchor_id, std::uint32_t B, const BufRef& out_normed_tail,
     const BufRef* ahead_state = nullptr, bool fuse_head_prescale = false,
-    BufRef* out_x_mma = nullptr, BufRef* out_x_unscale = nullptr, const UnivJoinedKv* joined = nullptr);
+    BufRef* out_x_mma = nullptr, BufRef* out_x_unscale = nullptr);
 void encode_dflash_head_and_select(
     OxilCommandStream& stream, OxilArena& arena, UnivEngineImpl& eng, const BufRef& normed_tail,
     std::uint32_t anchor_id, std::uint32_t B, std::uint32_t out_n, std::uint32_t prefix_rows,

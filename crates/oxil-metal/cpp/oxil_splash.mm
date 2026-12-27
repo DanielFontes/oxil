@@ -10,7 +10,28 @@
 #include <stdexcept>
 
 namespace oxil::metal {
+std::int32_t oxil_metal_univ_splash_channels(std::uint64_t handle) {
+  return require_univ_engine(handle).splash_channels.load();
+}
+
+std::uint64_t oxil_metal_univ_splash_layers(std::uint64_t handle) {
+  return require_univ_engine(handle).splash_layers.load();
+}
+
 namespace {
+double logit_kl(const std::vector<float>& p, const std::vector<float>& q) {
+  const double a = *std::max_element(p.begin(), p.end()), b = *std::max_element(q.begin(), q.end());
+  double sp = 0, sq = 0, delta = 0;
+  for (size_t i = 0; i < p.size(); ++i) {
+    const double x = p[i] - a, y = q[i] - b;
+    const double w = std::exp(x);
+    sp += w;
+    sq += std::exp(y);
+    delta += w * (x - y);
+  }
+  return delta / sp + std::log(sq / sp);
+}
+
 constexpr unsigned M = 512, H = 6656, I = 19968;
 
 BufRef ref(id<MTLBuffer> b) { return OxilArena::wrap(b, 0, b.length); }
@@ -34,7 +55,7 @@ struct Matrix {
   AneProjection program;
   id<MTLBuffer> x, y, sx, w[2], sw[2];
   Matrix(unsigned k, unsigned n) {
-    program.open(k, n, true);
+    program.open(k, n);
     x = view(program.x);
     y = view(program.y);
     sx = buffer(M * 4);
@@ -95,7 +116,7 @@ void UnivEngineImpl::measure_splash(unsigned li, const BufRef& full) {
 struct SplashFfn {
   const unsigned n, gpu;
   Matrix gu, down;
-  OxilCommandStream work{false};
+  OxilCommandStream work;
   id<MTLBuffer> prefix, scales, biases, mma, unscale, fault;
   id<MTLComputePipelineState> pack, copy, join;
   unsigned completed = 0;
@@ -106,19 +127,29 @@ struct SplashFfn {
   // Submit the independent GPU work before waiting for the producer on
   // the CPU. The event also orders untracked buffers across command buffers.
   template<class Encode>
-  bool overlap(OxilCommandStream& producer, Matrix& matrix, unsigned bank, Encode encode) {
-    producer.commit_signal_m3();
-    id<MTLEvent> event = nil;
-    std::uint64_t value = 0;
-    producer.pending_m3_event(&event, &value);
+  bool overlap(UnivEngineImpl& engine, Matrix& matrix, unsigned bank, Encode encode) {
+    auto& producer = *engine.stream;
     try {
-      work.begin(false, event, value);
+      if (producer.using_metal4()) {
+        producer.commit();
+        work.wait_for(producer);
+        work.begin();
+        auto* slot = &engine.active_slot();
+        engine.attach_residency_on(work, &slot, 1, true);
+      } else {
+        producer.commit_signal_m3();
+        id<MTLEvent> event = nil;
+        std::uint64_t value = 0;
+        producer.pending_m3_event(&event, &value);
+        work.begin(false, event, value);
+      }
       encode(work);
       work.commit();
       producer.wait_and_check_committed();
       const bool ok = matrix.program.evaluate(bank);
       work.wait_and_check_committed();
       producer.begin();
+      if (producer.using_metal4()) engine.attach_residency(true);
       return ok;
     } catch (...) {
       work.abort();
@@ -126,8 +157,9 @@ struct SplashFfn {
     }
   }
 
-  explicit SplashFfn(unsigned channels)
-      : n(channels), gpu(I-n), gu(H, 2*n), down(n, H) {
+  SplashFfn(unsigned channels, bool metal4)
+      : n(channels), gpu(I-n), gu(H, 2*n), down(n, H), work(metal4) {
+    if (metal4 != work.using_metal4()) throw std::runtime_error("Splash queue unavailable");
     auto& ctx = OxilContext::instance();
     pack = ctx.get_pipeline("splash_pack", splash_source, "splash_pack");
     copy = ctx.get_pipeline("splash_copy", splash_source, "splash_copy");
@@ -181,6 +213,16 @@ struct SplashFfn {
   }
 };
 
+void UnivEngineImpl::collect_splash_buffers(std::vector<id<MTLBuffer>>& out) {
+  auto& t = *splash;
+  t.work.collect_internal_buffers(out);
+  for (auto* p : {&t.gu, &t.down})
+    out.insert(out.end(), {p->x, p->y, p->sx, p->w[0], p->w[1], p->sw[0], p->sw[1]});
+  out.insert(out.end(), {t.prefix, t.scales, t.biases, t.mma, t.unscale, t.fault});
+  if (splash_check)
+    out.insert(out.end(), {splash_check->part, splash_check->split, splash_check->sums});
+}
+
 bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& px, const BufRef& pu,
                                 const BufRef& gate, const BufRef& up, const BufRef& output) {
   auto& t = *splash;
@@ -194,6 +236,7 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
     std::fprintf(stderr, "Splash: invalid ANE result at layer %u; reverting to GPU\n", li);
     if (t.profile_path) [NSFileManager.defaultManager removeItemAtPath:t.profile_path error:nil];
     splash.reset();
+    splash_channels = 0;
     return false;
   };
   // The original normalized input and prescale are read-only until join.
@@ -201,7 +244,7 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   if (!li) t.stage(s, l, bank);
   t.quantize(s, M, {1,H,H,0,0,0,0,0}, norm, norm, norm, ref(gu.x), ref(gu.sx), bank);
   UnivGpuLinear compact;
-  const bool first = t.overlap(s, gu, bank, [&](OxilCommandStream& w) {
+  const bool first = t.overlap(*this, gu, bank, [&](OxilCommandStream& w) {
     compact = t.compact(w, l.down_proj);
     encode_univ_linear(w, *arena, norm, l.gate_proj, gate, M, &px, &pu, t.gpu);
     encode_univ_linear(w, *arena, norm, l.up_proj, up, M, &px, &pu, t.gpu);
@@ -215,7 +258,7 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   if (!first) return failed();
   t.quantize(s, M, {2,t.n,2*t.n,0,0,0,0,use_gelu_tanh}, ref(gu.y), norm, norm,
              ref(down.x), ref(down.sx), bank);
-  const bool second = t.overlap(s, down, bank, [&](OxilCommandStream& w) {
+  const bool second = t.overlap(*this, down, bank, [&](OxilCommandStream& w) {
     const auto mx = ref(t.mma), scale = ref(t.unscale);
     encode_univ_linear(w, *arena, gate, compact, out, M, &mx, &scale);
     // While the ANE consumes bank i, pack the next layer into the opposite bank.
@@ -235,8 +278,10 @@ bool UnivEngineImpl::splash_ffn(unsigned li, const BufRef& norm, const BufRef& p
   s.dispatch(MTLSizeMake(M*H/256, 1, 1), MTLSizeMake(256, 1, 1));
   s.commit_and_wait();
   s.begin();
+  if (s.using_metal4()) attach_residency(true);
   if (*static_cast<unsigned*>(t.fault.contents)) return failed();
   ++t.completed;
+  if (t.gpu_seconds) ++splash_layers;
   // During validation the regular FFN provides the reference and feeds
   // the next layer so there is no accumulated upstream quantization error.
   return splash_check == nullptr;
@@ -250,17 +295,18 @@ void UnivEngineImpl::observe_splash(double seconds) {
     std::fprintf(stderr, "Splash: three slow blocks; retiring split and invalidating profile\n");
     if (t.profile_path) [NSFileManager.defaultManager removeItemAtPath:t.profile_path error:nil];
     splash.reset();
+    splash_channels = 0;
   }
 }
 
 void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::string& cache) {
-  if (!glimmer_enabled("OXIL_UNIV_GLIMMER_OPTS")) return;
+  splash_channels = 0;
   const auto supported = [](const UnivGpuLinear& w, unsigned rows, unsigned cols) {
-    return w.present && w.rows == rows && w.cols == cols && w.gs == 64 &&
+    return w.present && !w.is_ggml && w.rows == rows && w.cols == cols && w.gs == 64 &&
            (w.bits == 4 || w.bits == 6 || w.bits == 8) &&
            w.w.nbytes >= rows*cols*w.bits/8 && w.s.nbytes >= rows*cols/32 && w.b.nbytes >= rows*cols/32;
   };
-  if (stream->using_metal4() || OxilContext::instance().caps().apple_family != 7 ||
+  if (OxilContext::instance().caps().apple_family != 7 ||
       hidden_size != H || intermediate_size != I || num_layers != 52 || !dflash.enabled || vocab_size < 1100 ||
       arena->private_capacity() < (256ULL<<20) ||
       !std::all_of(layers.begin(), layers.end(), [&](const auto& l) {
@@ -269,29 +315,37 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
     std::fprintf(stderr, "Splash: unsupported hardware or model; using GPU\n");
     return;
   }
-  // Before publishing the engine, use the same stress input as the FP16
-  // regression test. Keep calibration independent of user prompts and caches.
+  // Keep calibration independent of user prompts and caches.
   @autoreleasepool {
     NSString* path = splash_path(*this, desc, cache);
     try {
-      if (auto saved = load_splash(path)) {
+      if (auto saved = load_splash(path, stream->using_metal4())) {
         if (saved->channels) {
-          splash = std::make_shared<SplashFfn>(saved->channels);
+          splash = std::make_shared<SplashFfn>(saved->channels, stream->using_metal4());
           splash->gpu_seconds = saved->gpu;
           splash->profile_path = path;
+          splash_channels = saved->channels;
         }
         std::fprintf(stderr, "Splash: cached %u/%u ANE channels\n", saved->channels, I);
         return;
       }
       std::uint32_t tokens[M];
       for (unsigned i = 0; i < M; ++i) tokens[i] = 100 + i*31 % 997;
+      // Keep calibration KV capacity, sliding window contents and draft ring
+      // private. Resetting positions alone leaves a different first-request layout.
+      auto trial = alloc_slot(active_slot_id, M, true);
+      auto& slot = slots.at(active_slot_id);
+      slot.swap(trial);
       struct Restore {
         UnivEngineImpl& engine;
+        std::unique_ptr<UnivSessionSlot>& original;
         ~Restore() {
           engine.splash_check = nullptr;
           engine.reset_slot_locked(engine.active_slot(), false);
+          engine.res_cache.clear();
+          engine.slots.at(engine.active_slot_id).swap(original);
         }
-      } restore{*this};
+      } restore{*this, trial};
       std::vector<float> gold(vocab_size), result(vocab_size);
       auto run = [&](std::vector<float>& logits) {
         reset_slot_locked(active_slot(), false);
@@ -305,7 +359,7 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
       std::shared_ptr<SplashFfn> selected;
       for (unsigned n : {4096u, 6144u}) {
         @autoreleasepool {
-          splash = std::make_shared<SplashFfn>(n);
+          splash = std::make_shared<SplashFfn>(n, stream->using_metal4());
           const double seconds = run(result);
           if (!splash || splash->completed != num_layers)
             throw std::runtime_error("incomplete ANE calibration");
@@ -323,8 +377,10 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
           const auto error = check.worst(num_layers);
           std::fprintf(stderr, "Splash: %u worst RMS ANE %.4f%% FFN %.4f%% across %u layers\n",
                        n, 100*error.ane, 100*error.ffn, num_layers);
-          const SplashProfile candidate{n, base, seconds, error};
-          if (candidate.acceptable() && seconds < best.hybrid) {
+          const SplashProfile candidate{n, base, seconds, error, kl, greedy};
+          if (stream->using_metal4() && !candidate.parity()) {
+            std::fprintf(stderr, "Splash: %u rejected by Metal 4 KL/greedy parity check\n", n);
+          } else if (candidate.acceptable() && seconds < best.hybrid) {
             selected = splash;
             best = candidate;
           }
@@ -335,11 +391,13 @@ void UnivEngineImpl::calibrate_splash(const UnivInitDesc& desc, const std::strin
       if (splash) {
         splash->gpu_seconds = base;
         splash->profile_path = path;
+        splash_channels = splash->n;
       }
       save_splash(path, best);
       std::fprintf(stderr, "Splash: selected %u/%u ANE channels\n", splash ? splash->n : 0, I);
     } catch (const std::exception& e) {
       splash.reset();
+      splash_channels = 0;
       if (path) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
       std::fprintf(stderr, "Splash: %s; using GPU\n", e.what());
     }

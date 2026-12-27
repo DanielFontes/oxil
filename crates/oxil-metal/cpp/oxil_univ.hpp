@@ -12,10 +12,6 @@ struct UnivLayerDesc;
 struct UnivDFlashLayerDesc;
 struct UnivDFlashDesc;
 struct UnivInitDesc;
-struct UnivVerification;
-UnivVerification oxil_metal_univ_verify(std::uint64_t handle, rust::Slice<const std::uint32_t> draft,
-    rust::Slice<float> logits, bool tree, float sparse_temp);
-void oxil_metal_univ_select_leaf(std::uint64_t handle, std::uint32_t leaf);
 struct UnivDraftLatticeOut;
 struct UnivTreeKickOut;
 struct UnivSampleRowDesc;
@@ -24,7 +20,8 @@ struct UnivSampleOut;
 std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust::Str cache);
 void oxil_metal_univ_destroy(std::uint64_t handle);
 void oxil_metal_univ_reset(std::uint64_t handle);
-bool oxil_metal_univ_compare_ane(std::uint64_t handle, rust::Slice<const std::uint32_t> tokens);
+std::int32_t oxil_metal_univ_splash_channels(std::uint64_t handle);
+std::uint64_t oxil_metal_univ_splash_layers(std::uint64_t handle);
 void oxil_metal_univ_truncate(std::uint64_t handle, std::uint32_t keep_pos);
 std::uint32_t oxil_metal_univ_kv_pos(std::uint64_t handle);
 std::uint64_t oxil_metal_univ_kv_bytes(std::uint64_t handle);
@@ -116,7 +113,6 @@ UnivDraftLatticeOut oxil_metal_univ_dflash_commit_tree_and_draft_lattice(
     std::uint32_t block_size);
 void oxil_metal_univ_dflash_cancel_ahead(std::uint64_t handle);
 std::uint32_t oxil_metal_univ_optimal_dflash_block(std::uint64_t handle);
-bool oxil_metal_univ_adaptive_block(std::uint64_t handle);
 void oxil_metal_univ_dflash_commit(std::uint64_t handle, std::uint32_t n_accepted);
 
 // Multi-slot HotSessionPool & continuous batching (`B = 1..32`) entrypoints.

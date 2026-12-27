@@ -55,12 +55,9 @@ void encode_univ_linear(
   if (lin.bits == 0u) {
     encode_dense_bf16_auto(stream, arena, x, lin.w, y, m, n, lin.cols, prescaled_x, prescaled_unscale, flags);
   } else {
-    static const bool vector_prefill = glimmer_enabled("OXIL_UNIV_PREFILL_VEC");
-    encode_qgemm_impl(
+    encode_qgemm_auto(
         stream, arena, x, lin.w, lin.s, lin.b, y, m, n, lin.cols, lin.bits, lin.gs,
-        prefix_rows, tail_start, 0u, prescaled_x, prescaled_unscale, flags, 0u, 0u, nullptr, 0u,
-        vector_prefill && m >= 128u && !prefix_rows && prescaled_x && prescaled_unscale &&
-        (lin.cols == 6656u || n == 6656u));
+        prefix_rows, tail_start, prescaled_x, prescaled_unscale, flags);
   }
 }
 
