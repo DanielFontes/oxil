@@ -482,6 +482,10 @@ void oxil_metal_m5_commit_spec(
     const std::uint32_t start_i = (eng->mtp.enabled && slot.mtp_step0_synced) ? 1u : 0u;
     const std::uint32_t rem = (eng->mtp.enabled && k > start_i) ? (k - start_i) : 0u;
 
+    if (eng->mtp.enabled) {
+      eng->ensure_slot_kv_capacity(slot, slot.mtp_kv_pos + k + 4u, true);
+    }
+
     M5ScratchLayout L{};
     if (rem > 0u) {
       m5_ensure_exact_scratch(*eng, rem, slot.mtp_kv_pos + k, L);

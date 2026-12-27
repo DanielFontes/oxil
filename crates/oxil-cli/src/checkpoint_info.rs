@@ -32,6 +32,8 @@ pub enum CheckpointFormat {
     Mistral5Gguf,
     /// Universal Direct Metal 4 Transformer checkpoint (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
     UniversalAffine,
+    /// Native zero-copy GGUF v2/v3 Universal Dense Transformer checkpoint.
+    UniversalGguf,
 }
 
 impl CheckpointFormat {
@@ -50,6 +52,7 @@ impl CheckpointFormat {
             Self::Mistral5Fitq => "M5 FITQ",
             Self::Mistral5Gguf => "M5 GGUF",
             Self::UniversalAffine => "universal",
+            Self::UniversalGguf => "universal GGUF",
         }
     }
 
@@ -110,20 +113,25 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
-    if crate::gguf_pull::is_gguf_nemochonk(dir) {
+    let is_univ_gguf = crate::gguf_pull::is_gguf_universal(dir);
+    if is_univ_gguf || crate::gguf_pull::is_gguf_nemochonk(dir) {
         let lower = folder_name.to_ascii_lowercase();
         let quant = [
-            "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq4_xs", "iq4_nl", "q4_k", "q6_k",
-            "q8_0",
+            "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq4_xs", "iq4_nl", "q5_k", "q4_k",
+            "q6_k", "q8_0",
         ]
         .into_iter()
         .find(|q| lower.contains(q))
         .map(str::to_ascii_uppercase);
         return CheckpointProbe {
-            format: CheckpointFormat::Mistral5Gguf,
+            format: if is_univ_gguf {
+                CheckpointFormat::UniversalGguf
+            } else {
+                CheckpointFormat::Mistral5Gguf
+            },
             bits_label: quant.or_else(|| Some("GGUF".to_owned())),
-            has_vision: crate::gguf_pull::has_companion_mmproj_gguf(dir),
-            has_mtp: crate::gguf_pull::has_companion_mtp_gguf(dir),
+            has_vision: !is_univ_gguf && crate::gguf_pull::has_companion_mmproj_gguf(dir),
+            has_mtp: !is_univ_gguf && crate::gguf_pull::has_companion_mtp_gguf(dir),
             has_unquantized_ple: false,
         };
     }

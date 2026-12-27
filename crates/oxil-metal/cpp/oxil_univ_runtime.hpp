@@ -65,7 +65,7 @@ struct alignas(16) UnivQkPrepParamsHost {
   std::uint32_t M = 0u, n_q = 0u, n_kv = 0u, head_dim = 128u;
   std::uint32_t pos_base = 0u, kv_cap = 0u, is_sliding = 0u, has_rope = 1u;
   float neg_log2_step = 0.0f, rms_eps = 1e-5f, qk_scale_factor = 1.0f;
-  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, pad0 = 0u, pad1 = 0u;
+  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, interleaved_rope = 0u, pad1 = 0u;
   std::uint32_t q_kvh_major = 0u, tree_active = 0u, depth_packed[2] = {};
 };
 static_assert(sizeof(UnivQkPrepParamsHost) == 80u, "UnivQkPrepParamsHost must be 80B");
@@ -167,8 +167,8 @@ struct UnivShardMap {
 
 struct UnivGpuLinear {
   BufRef w, s, b;
-  std::uint32_t rows = 0, cols = 0, bits = 0, gs = 64;
-  bool is_f16 = false, present = false;
+  std::uint32_t rows = 0, cols = 0, bits = 0, gs = 64, ggml_type = 0;
+  bool is_f16 = false, is_ggml = false, present = false;
 };
 
 struct UnivGpuNorm {
@@ -272,19 +272,19 @@ struct UnivDFlashState {
 };
 
 struct UnivPsos {
-  id<MTLComputePipelineState> embed = nil, rmsnorm = nil, post_res_prenorm = nil;
+  id<MTLComputePipelineState> embed = nil, embed_ggml = nil, rmsnorm = nil, post_res_prenorm = nil;
   id<MTLComputePipelineState> qk_prep = nil, gated_elem = nil, tap_copy = nil, logits_f32 = nil;
   id<MTLComputePipelineState> kv_path_commit = nil, kv_path_commit_indirect = nil;
   id<MTLComputePipelineState> attn_split = nil, attn_gqa_m1 = nil, attn_mma = nil;
   id<MTLComputePipelineState> attn_prefill = nil, attn_prefill_bq32 = nil, attn_reduce = nil;
   id<MTLComputePipelineState> attn_plan_splits = nil, attn_gqa_m1_indirect = nil, attn_reduce_indirect = nil;
-  id<MTLComputePipelineState> df_embed = nil, df_rmsnorm = nil, df_add = nil, df_conv = nil;
+  id<MTLComputePipelineState> df_embed = nil, df_embed_ggml = nil, df_rmsnorm = nil, df_add = nil, df_conv = nil;
   id<MTLComputePipelineState> df_ctx_scatter = nil, df_qk_prep = nil;
   id<MTLComputePipelineState> df_ring_attn = nil, df_ring_attn_mma = nil;
   id<MTLComputePipelineState> df_topk16_s1 = nil, df_topk16_s2 = nil, df_pair_scores = nil;
   id<MTLComputePipelineState> accept_tree_greedy = nil, accept_chain_sampled = nil, df_ahead_prep = nil;
   id<MTLComputePipelineState> df_gather_taps = nil, df_gather_taps_indirect = nil;
-  id<MTLComputePipelineState> df_ctx_kv_scatter_indirect = nil, df_embed_indirect = nil;
+  id<MTLComputePipelineState> df_ctx_kv_scatter_indirect = nil, df_embed_indirect = nil, df_embed_ggml_indirect = nil;
   id<MTLComputePipelineState> df_qk_prep_indirect = nil, df_ring_attn_mma_indirect = nil;
 };
 
@@ -333,7 +333,7 @@ struct UnivEngineImpl {
   float qk_scale_factor = 1.0f, embed_scale = 1.0f, output_multiplier = 1.0f, final_logit_softcap = 0.0f;
   bool norm_embed_weightless = false, layer_norms_zero_centered = false, final_norm_zero_centered = false;
   std::uint32_t qk_norm_mode = 0;
-  bool use_gelu_tanh = false;
+  bool use_gelu_tanh = false, interleaved_rope = false;
   std::uint32_t kv_mode = 2; // 0=BF16, 1=TQ4 sym, 2=q4_gs32_zpf16 asym
   bool has_sliding_layers = false;
   std::uint32_t sliding_slack = 1024;
@@ -371,6 +371,7 @@ struct UnivEngineImpl {
   id<MTLBuffer> tok_ids_buf = nil, logits_bf16_buf = nil, logits_f32_buf = nil;
   std::uint32_t tok_ids_cap = 0, logits_cap_rows = 0;
   id<MTLBuffer> sample_pen_buf = nil, sample_mask_buf = nil;
+  id<MTLBuffer> ggml_tile_w_buf = nil, ggml_tile_y_buf = nil;
 
   UnivSessionSlot& active_slot();
   UnivSessionSlot& require_slot(std::uint32_t slot_id);
@@ -461,6 +462,34 @@ void encode_kv_path_commit(
 void encode_kv_path_commit_indirect(
     OxilCommandStream& stream, const UnivEngineImpl& eng, const UnivSessionSlot& sl,
     const BufRef& ahead_state, std::uint32_t pos_base, bool use_state_pos);
+
+struct UnivLinearDesc;
+struct UnivBufDesc;
+bool univ_dflash_auto_quant_enabled() noexcept;
+bool try_quantize_univ_dflash_linear(
+    std::vector<UnivShardMap>& shards,
+    id<MTLDevice> dev,
+    const UnivLinearDesc& d,
+    UnivGpuLinear& out);
+bool try_map_univ_fp8_linear(
+    std::vector<UnivShardMap>& shards,
+    id<MTLDevice> dev,
+    const UnivLinearDesc& d,
+    UnivGpuLinear& out);
+UnivGpuLinear finish_univ_ggml_linear(
+    UnivEngineImpl& eng, id<MTLDevice> dev, const UnivLinearDesc& d, const BufRef& w_ref);
+UnivGpuNorm map_univ_f32_norm_to_bf16(
+    std::vector<UnivShardMap>& shards, id<MTLDevice> dev, const UnivBufDesc& d, std::uint32_t elems);
+void univ_compile_ggml_embed_psos(UnivEngineImpl& eng);
+void encode_univ_ggml_linear(
+    OxilCommandStream& stream, OxilArena& arena, const BufRef& x, const UnivGpuLinear& lin,
+    const BufRef& y, std::uint32_t m, const BufRef* prescaled_x, const BufRef* prescaled_unscale);
+void encode_univ_embed(
+    OxilCommandStream& stream, const UnivEngineImpl& eng, const BufRef& tok_ref,
+    const BufRef& out_h, std::uint32_t m);
+void encode_univ_df_embed(
+    OxilCommandStream& stream, const UnivEngineImpl& eng, std::uint32_t anchor_id,
+    std::uint32_t block_size, const BufRef& dst, const BufRef* ahead_state = nullptr);
 
 bool univ_use_dflash_selector(const UnivEngineImpl& eng, std::uint32_t S);
 void encode_dflash_layers(

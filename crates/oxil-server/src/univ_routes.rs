@@ -430,6 +430,7 @@ pub(crate) async fn univ_chat_completions(
             while let Some(item) = batch_rx.recv().await {
                 match item {
                     UnivBatchEvent::Delta(ev) => {
+                        crate::health_diag::record_live_token(1);
                         let delta = match ev {
                             UnivStreamEvent::Content(s) => ChatDelta {
                                 role: None,

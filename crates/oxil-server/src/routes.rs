@@ -152,6 +152,8 @@ pub struct HealthResponse {
     /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_backend: Option<String>,
+    /// Whether Apple10+ Metal 4 Neural Accelerators (NAX) are active on this engine.
+    pub nax_active: bool,
     /// Maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_batch_size: Option<usize>,
@@ -368,6 +370,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         None,
     ));
 
+    let nax_active = decode_backend.as_deref().is_some_and(|b| b.contains("nax"));
     Json(HealthResponse {
         status: if pressure == MemoryPressureLevel::Hard {
             "degraded"
@@ -386,6 +389,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         kv_mode,
         ple_offload,
         decode_backend,
+        nax_active,
         max_batch_size,
         active_requests,
         queued_requests,
@@ -535,6 +539,7 @@ mod tests {
                 kv_mode: expected.map(|_| "tq4"),
                 ple_offload: expected,
                 decode_backend: expected.map(|_| "direct-metal3".to_owned()),
+                nax_active: false,
                 max_batch_size: expected.map(|_| 16),
                 active_requests: 0,
                 queued_requests: 0,

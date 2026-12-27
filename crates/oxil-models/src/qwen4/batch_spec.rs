@@ -55,12 +55,21 @@ pub fn plan_qwen4_batch_spec_lens(
         9..=16 => 2.min(max_blk),
         _ => 1,
     };
+    let min_ema = match b {
+        1..=2 => BATCH_SPEC_MIN_ACCEPT_EMA,
+        3..=4 => 1.85,
+        _ => 2.20,
+    };
     let mut lens = vec![1usize; b];
     if b <= 16 {
         for (i, ln) in lanes.iter().enumerate() {
-            if ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
-            {
-                lens[i] = base_cap.min(ln.remaining_tokens).max(1);
+            if ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= min_ema {
+                let eff_cap = if (3..=4).contains(&b) && ln.accept_ema < 2.6 {
+                    base_cap.min(4)
+                } else {
+                    base_cap
+                };
+                lens[i] = eff_cap.min(ln.remaining_tokens).max(1);
             }
         }
     } else {
@@ -68,9 +77,7 @@ pub fn plan_qwen4_batch_spec_lens(
         let mut ranked: Vec<(usize, f32)> = lanes
             .iter()
             .enumerate()
-            .filter(|(_, ln)| {
-                ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
-            })
+            .filter(|(_, ln)| ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= min_ema)
             .map(|(i, ln)| (i, ln.accept_ema))
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

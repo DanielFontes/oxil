@@ -105,6 +105,12 @@ impl UnivSessionManager {
         &self.model.config
     }
 
+    /// Detected checkpoint weight format (`"gguf"`, `"fp8"`, or `"mlx"`).
+    #[must_use]
+    pub fn model_format(&self) -> &'static str {
+        self.model.model_format()
+    }
+
     /// Lock-free tokenizer reference.
     #[must_use]
     pub fn tokenizer(&self) -> &Qwen4Tokenizer {

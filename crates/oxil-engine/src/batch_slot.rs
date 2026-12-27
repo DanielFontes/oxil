@@ -10,6 +10,7 @@ use oxil_models::{
     Qwen4Cache, Qwen4Tokenizer, apply_preserve_thinking, collect_message_media,
 };
 
+use crate::batch_hot::{BatchHotMeta, build_batched_slot_cache_state, start_batched_text_driver};
 use crate::emitter::StreamEmitter;
 use crate::grammar::{ConstrainedDecoder, ThinkStep};
 use crate::media_cache::{PreparedMultimodal, prepare_multimodal_inputs, run_multimodal_prefill};
@@ -102,6 +103,7 @@ pub(crate) struct InflightPrefill {
     pub(crate) max_tokens: usize,
     pub(crate) constrained: Option<ConstrainedDecoder>,
     pub(crate) driver: PrefillDriverKind,
+    pub(crate) hot_meta: BatchHotMeta,
 }
 
 impl InflightPrefill {
@@ -111,6 +113,14 @@ impl InflightPrefill {
         match &self.driver {
             PrefillDriverKind::Text(driver) => driver.packable_remaining_len(),
             PrefillDriverKind::Multimodal(_) => None,
+        }
+    }
+
+    /// Returns the live/planned context depth of this prefill for Decode-First micro-chunking.
+    pub(crate) fn current_context_tokens(&self) -> usize {
+        match &self.driver {
+            PrefillDriverKind::Text(driver) => driver.current_context_tokens(),
+            PrefillDriverKind::Multimodal(_) => self.flat_tokens.len(),
         }
     }
 }
@@ -217,20 +227,15 @@ pub(crate) fn prepare_inflight_prefill(
     }
 
     let t_plan = Instant::now();
-    let driver = if let Some(prep) = mm_prep {
-        PrefillDriverKind::Multimodal(Box::new(prep))
+    let (driver, hot_meta) = if let Some(prep) = mm_prep {
+        (
+            PrefillDriverKind::Multimodal(Box::new(prep)),
+            BatchHotMeta::default(),
+        )
     } else {
-        match ChunkedPrefillDriver::start(
-            &rt.model,
-            &rt.backend,
-            &rt.cache_namespace,
-            chunks,
-            &mut rt.store,
-            rt.kv_mode,
-            max_tokens,
-        ) {
-            Ok(d) => PrefillDriverKind::Text(Box::new(d)),
-            Err(e) => return Err((e.into(), job, inflight_guard, active_guard, turn_had_media)),
+        match start_batched_text_driver(rt, chunks, &flat_tokens, max_tokens) {
+            Ok((d, meta)) => (PrefillDriverKind::Text(Box::new(d)), meta),
+            Err(e) => return Err((e, job, inflight_guard, active_guard, turn_had_media)),
         }
     };
     let prefill_secs = t_plan.elapsed().as_secs_f64();
@@ -250,6 +255,7 @@ pub(crate) fn prepare_inflight_prefill(
         max_tokens,
         constrained,
         driver,
+        hot_meta,
     })
 }
 
@@ -348,22 +354,13 @@ pub(crate) fn finish_prefill_to_slot(
 ) -> Option<ActiveSlot> {
     let prompt_tokens = prefill.flat_tokens.len();
     let prefill_ms = prefill.prefill_secs * 1_000.0;
-    let cache_summary = CacheSummary {
-        prompt_tokens,
-        prefix_reused: done.report.prefix_reused_tokens,
-        stitched: done.report.stitched_tokens,
-        recomputed: done.report.recomputed_tokens,
-        ssd_hydrated: done.ssd_hydrated_chunks,
-        ssd_recorded: done.ssd_recorded_chunks,
-        ssd_total_bytes: rt.store.ssd_bytes_approx(),
-        hot_hit: false,
-        parked_hot: false,
-        hot_rewind_tokens: 0,
-        hot_checkpoints: 0,
-        cache_mode: done.cache_mode,
-        hot_miss_reason: "batch",
-        diverged_at: None,
+    let temp = if prefill.job.req.sampling.is_greedy() {
+        0.0
+    } else {
+        prefill.job.req.sampling.temperature
     };
+    let (cache_summary, dflash_ring, accept_ema) =
+        build_batched_slot_cache_state(rt, prefill.hot_meta, &done, prompt_tokens, temp);
 
     let t_first = Instant::now();
     let mut sampler = TokenSampler::new(prefill.job.req.sampling.clone());
@@ -411,12 +408,6 @@ pub(crate) fn finish_prefill_to_slot(
     let keep_going = emitter.push_token(&rt.tokenizer, first_tok);
     let stream_id = rt.next_stream_id;
     rt.next_stream_id = rt.next_stream_id.wrapping_add(1).max(1);
-
-    let dflash_ring = rt.dflash.as_ref().map(|df| {
-        let mut r = df.new_ring();
-        r.advance_skipped_prefix(prompt_tokens);
-        r
-    });
     let slot = ActiveSlot {
         stream_id,
         job: prefill.job,
@@ -447,7 +438,7 @@ pub(crate) fn finish_prefill_to_slot(
         did_empty_eos_recovery: false,
         exclude_eos_next_step: false,
         dflash_ring,
-        accept_ema: 3.0,
+        accept_ema,
         pending_draft: Vec::new(),
     };
 
@@ -699,16 +690,17 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     let live_kv_bytes = slot.cache.kv_nbytes();
     let live_indexer_bytes = slot.cache.indexer_nbytes();
     oxil_models::Qwen4MoeModel::clear_direct_batch_residency();
-    let df_ok =
-        slot.batch_steps == 0 && slot.constrained_steps == 0 && !slot.did_empty_eos_recovery;
-    if crate::hot_prefill::save_batched_hot_session(
-        rt,
-        slot.cache,
-        slot.dflash_ring,
-        slot.committed_tokens,
-        cancelled,
-        df_ok,
-    ) {
+    let df_ok = slot.constrained_steps == 0 && !slot.did_empty_eos_recovery;
+    if !slot.cache_summary.parked_hot
+        && crate::hot_prefill::save_batched_hot_session(
+            rt,
+            slot.cache,
+            slot.dflash_ring,
+            slot.committed_tokens,
+            cancelled,
+            df_ok,
+        )
+    {
         slot.cache_summary.hot_checkpoints = rt.hot_pool.last_active_checkpoints();
     }
 

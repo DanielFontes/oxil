@@ -48,8 +48,10 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 **OXIL** addresses all three natively on Apple Silicon: **`114-189 tok/s`** lossless Qwen4 coding & batched decode, **`Mistral 5 Nano 95B`** on **48 GB Macs (`34.94 GiB` FITQ, `0 MB` swap)**, a zero-`libmlx` **Universal Direct Metal 4 engine** (`Muse Glimmer 1.5`, `Qwen3-4B`), native **photo + video-with-audio (`Cohere ASR`)**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (`24.1 s` cold SSD resume) on a 2021 Apple M1 Max (64 GB).
 
-> **Current scope (`v0.3.0` — the `0.3.x` multi-format wave)**: OXIL stabilizes **MLX safetensors** and **OXIL FITQ/LDLQ** while progressively rolling out **native zero-copy GGUF v3** (and future open formats) on Direct Metal 4 so Apple Silicon users get maximum freedom across models and quantization labs (**Mistral**, **ISTA-DASLab**, **Unsloth**, and the open community) with **0% quality loss**.
-> - **New in `v0.3.0` — Native Zero-Copy GGUF v3 (`Mistral 5 Nano 95B-A7B`)**: direct `mmap` load (`~691 ms`, `72.3 MiB` owned RAM, zero conversion), all **13 GGML quant types** GPU-parity verified (`cos = 0.999976`, `32/32` bit-exact vs `llama.cpp`), **M5 NAX GGML MoE prefill**, lossless **adaptive MTP**, and full `TQ4` KV + `HYPIC` + NVMe SSD. Flagship pick: [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) **`IQ3_S`** (`3.25 bpw`, `38.34 GB` GPU, **`99.9%` recovery** vs `56.46 GB` base across AIME25 `92.71`, GPQA-D `89.39`, LiveCodeBench v6 `89.14`, Terminal-Bench 2.1 `87.64`, DeepSWE 1.1 `69.91` — fits 48–64 GB Macs; `IQ2_S` `32.4 GB` & `IQ2_XXS` `26.5 GB` fit 36 GB Macs). Universal GGUF support for additional architectures (Qwen3/4, Unsloth Dynamic GGUFs, etc.) rolls out progressively across `0.3.x`.
+> **Current scope (`v0.3.5` / `0.3.x` multi-format wave)**: OXIL runs **MLX safetensors**, **OXIL FITQ/LDLQ**, **FP8 E4M3 safetensors**, and **native zero-copy GGUF v3** on Direct Metal 4 so Apple Silicon users get maximum freedom across models and quantization labs (**Mistral**, **ISTA-DASLab**, **Unsloth**, and the open community) with **0% quality loss**.
+> - **New in `v0.3.5` (`oxil notch`)**: Native macOS notch live telemetry HUD (`~330 KB` zero-dependency Swift binary, bundled via Homebrew, zero macOS permissions). Hover the MacBook notch (or simulated top notch on external monitors, Mac Studio, and Mac mini) for live decode `tok/s`, prefill progress, `HotLive` TTFT, `TQ4` KV cache, sparkline, RAM bar, and OXIL swap delta.
+> - **Universal Dense GGUF + FP8 + Metal 4 NAX (`v0.3.4` - `v0.3.5`)**: Zero-copy GGUF v3 (`Q5_K` + all 13 GGML quants, embedded tokenizer, MLX `DFlash2` pairing) across **7 dense families** (`Muse Glimmer 1.5`, `Qwen3`, `Llama`, `Gemma3`, `Mistral`, etc.), FP8 E4M3 safetensors, `model.language_model.*` VL checkpoints (`#89`), **M5/M6+ Metal 4 NAX** affine QGEMM kernels (`direct-metal4-nax`), and **`HotSessionPool` + Decode-First** multi-agent batching.
+> - **Mistral 5 Nano 95B Zero-Copy GGUF v3 & FITQ**: Direct `mmap` load (`~691 ms`, `72.3 MiB` owned RAM, zero conversion, `cos = 0.999976`, `32/32` bit-exact vs `llama.cpp`), **M5 NAX GGML MoE prefill**, lossless **adaptive MTP + SAM**, and full `TQ4` KV + `HYPIC` + NVMe SSD. Flagship pick: [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) **`IQ3_S`** (`3.25 bpw`, `38.34 GB` GPU, **`99.9%` recovery** vs `56.46 GB` base across AIME25 `92.71`, GPQA-D `89.39`, LiveCodeBench v6 `89.14`, Terminal-Bench 2.1 `87.64`, DeepSWE 1.1 `69.91` for 48-64 GB Macs; `IQ2_S` `32.4 GB` & `IQ2_XXS` `26.5 GB` for 36 GB Macs).
 > - **Stabilized MLX + FITQ + Universal Metal 4**: **`Mistral 5 Nano 95B`** (`26.0 GiB` `OXIL Lite`, `34.94 GiB` `Q2.5-FITQ`, `44.2 GiB` `Q3`, `59.0 GiB` Native MXFP4+FP8+ViT), **`Qwen4-35B-A3B`** (`1M` `TQ4` KV, `PLE mmap`, Vision, `MTP`, `DFlash2`, `B=1..32`), **Universal Direct Metal 4** (**`Meta Muse Glimmer 1.5 30B`**, **`Qwen3-4B`**), native **`Cohere Transcribe 2.0 Nano` ASR**, OpenAI **`/v1/responses`** + `/v1/chat/completions` + Anthropic **`/v1/messages`** (`Claude Code`, `Codex`, `Mistral Vibe`, `Pi`, `OpenCode`), and the multi-format **`oxil bench --eval --share`** leaderboard ([`oxil.dev/leaderboard`](https://oxil.dev/leaderboard)).
 
 ---
@@ -288,12 +290,12 @@ oxil models pull glimmer-1.5    # Meta Muse Glimmer 1.5 30B + DFlash2 (Universal
 oxil models pull transcribe-nano # Optional: Cohere Transcribe 2.0 Nano (912 MB) for video/audio input
 ```
 
-> **What's New in `v0.3.0` (`0.3.x` Multi-Format Wave)**:
-> - **Native Zero-Copy GGUF v3 on Direct Metal 4 (`Mistral 5 Nano 95B`)**: Direct `mmap` loading (`691 ms` cold load, `72.3 MiB` owned RAM, zero weight conversion) with **`cos = 0.999976`** and **`32/32` bit-exact parity vs `llama.cpp`** across all **13 GGML quant types** (`IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16/F16/F32`). Includes **M5 NAX GGML MoE prefill**, lossless **adaptive MTP** (`44–48 tok/s` coding on M1 Max `IQ2_XXS`), full `TQ4` KV + `HYPIC` + NVMe SSD, and full native reasoning/tool-calling across Claude Code, Codex (`/v1/responses`), Mistral Vibe, Pi, and OpenCode.
-> - **Recommended GGUF Quant (`ISTA-DASLab` GSQ-RCO `IQ3_S`)**: `3.25 bpw` (`38.34 GB` GPU / `39.97 GB` file) achieves **`99.9%` recovery** (`85.76` vs `85.88` base across AIME25 `92.71`, GPQA-D `89.39`, LiveCodeBench v6 `89.14`, Terminal-Bench 2.1 `87.64`, DeepSWE 1.1 `69.91`) — fitting 48–64 GB Macs cleanly (`IQ2_S` `32.4 GB` `98.7%`, `IQ2_XXS` `26.5 GB` `95.8%`). Universal GGUF rollout for additional architectures (Qwen, Unsloth Dynamic GGUFs, etc.) continues progressively across `0.3.x`.
-> - **Multi-Format Live Leaderboard (`GGUF`, `FITQ`, `MLX`, `Native`)**: `oxil bench --eval --share` tags every submission with `model_format` and lets you compare formats side-by-side on [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard).
-> - **Community Fixes Shipped in `v0.3.0`**: strict `/v1/responses` `response.failed` error propagation (`#76`), Mistral 5 affine `tail_start` dispatch fix, Apple9/10 `DFlash2` scratch arena cap, and restored 24 GB Mac `16K` HYPIC RAM prompt cache reuse.
-> - **Native `Pi` Launcher (`oxil pi`) & OpenAI `/v1/responses` SSE**: Full streaming tool calls, reasoning items, and one-command local launches alongside Claude Code (`oxil launch claude`), Mistral Vibe (`oxil vibe`), and OpenCode (`oxil code`).
+> **What's New in `v0.3.5` (`0.3.x` Multi-Format Wave)**:
+> - **Native MacBook Notch Live HUD (`oxil notch`)**: Pure Swift AppKit + CoreAnimation HUD (`~330 KB`, bundled in Homebrew, zero macOS permissions) showing live decode `tok/s`, batch count, prefill progress, `HotLive` TTFT, `TQ4` KV cache, sparkline, RAM, and OXIL swap delta. Simulates a clean top-glued notch matching menu bar height on external monitors, Mac Studio, and Mac mini too.
+> - **Universal Dense GGUF v3 + FP8 + `model.language_model.*` (`v0.3.4` - `v0.3.5`)**: Zero-copy GGUF (`Q5_K` + all 13 GGML quants, embedded tokenizer, MLX `DFlash2` pairing) across 7 dense families (`Muse Glimmer 1.5`, `Qwen3`, `Llama`, `Gemma3`, `Mistral`), FP8 E4M3 safetensors, VL MLX prefix support (`#89` by Daniel Fontes), and zero-copy mmap preservation for `OXIL_UNIV_DFLASH_NO_QUANT=1` (`#87`).
+> - **M5/M6+ Metal 4 NAX & Multi-Agent Batching (`v0.3.4`)**: Specialized Metal 4 NAX affine QGEMM kernels (`direct-metal4-nax` visible in `/health`), auto-quantized dense `DFlash2` Q8/Q4 with fused QKV, plus `HotSessionPool` checkout, Decode-First prefill, and `B>=3` `DFlash2` guard in `BatchScheduler`.
+> - **Native Zero-Copy GGUF v3 (`Mistral 5 Nano 95B`)**: Direct `mmap` loading (`691 ms` cold load, `72.3 MiB` owned RAM, `cos = 0.999976`, `32/32` bit-exact vs `llama.cpp`), **M5 NAX GGML MoE prefill**, lossless **adaptive MTP + SAM**, and **`ISTA-DASLab` GSQ-RCO `IQ3_S`** (`3.25 bpw`, `38.34 GB` GPU, **`99.9%` recovery** for 48-64 GB Macs; `IQ2_S` `32.4 GB`, `IQ2_XXS` `26.5 GB` for 36 GB Macs).
+> - **Multi-Format Live Leaderboard & Agent Launchers**: `oxil bench --eval --share` tags `model_format` (`GGUF`, `FITQ`, `MLX`, `Native`) on [`oxil.dev/leaderboard`](https://oxil.dev/leaderboard), alongside one-command launches for Claude Code (`oxil launch claude`), Mistral Vibe (`oxil vibe`), OpenCode (`oxil code`), Codex (`/v1/responses`), and Pi (`oxil pi`).
 
 *(You can also download manually with `hf download` or switch between any local `GGUF`, `FITQ`, or `MLX` checkpoint (`Mistral 5`, `Qwen4`, `Muse Glimmer 1.5`, `Qwen3`) via `oxil models use <name>`. Share your verified Apple Silicon numbers via `oxil bench --eval --share` to [oxil.dev/leaderboard](https://oxil.dev/leaderboard) or in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)!)*
 
@@ -314,12 +316,25 @@ oxil models use oq4e          # switch checkpoint & restart server cleanly
 oxil config                   # view & edit model, cache, and sampling defaults
 oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --restart`)
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
+oxil notch                    # native macOS notch live HUD (`--active-only`, `oxil notch stop`)
 oxil bench --eval --share     # speed + 4 verified quality gates + opt-in oxil.dev/leaderboard submit
 oxil bench --long             # adaptive 32K-256K TQ4 long-context + NIAH + HotSession card (or --context 128k)
 oxil quantize <in> <out> --dry-run # Metal 4 GPU FITQ+LDLQ (`48gb`) / Q3-Mixed (`q3`) quantizer CLI
 oxil stats                    # TTFT, decode tok/s, hot-session hit rate
 oxil upgrade                  # check GitHub Releases & upgrade Homebrew install (restarts server)
 oxil stop                     # graceful shutdown + NVMe SSD cache flush
+```
+
+#### Native macOS Notch Live HUD (`oxil notch`)
+
+Monitor your local model directly from the top of your screen without keeping a terminal open. `oxil-notch` is a `~330 KB` zero-dependency Swift AppKit binary bundled in Homebrew that requires zero macOS permissions. On Mac Studio, Mac mini, non-notch MacBooks, and external displays, it automatically simulates a clean top-glued notch matching macOS menu bar height.
+
+```bash
+oxil notch                    # start the notch HUD attached to local oxil-server
+oxil notch --active-only      # hidden when idle, appears automatically during generation
+oxil notch --screen built-in  # lock to built-in MacBook notch when using an external display
+oxil notch status             # check running PID and tracked /health endpoint
+oxil notch stop               # close the notch HUD cleanly (or click "Quit" inside the HUD)
 ```
 
 ### 3. Inspect & customize defaults (`oxil config`)

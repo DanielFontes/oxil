@@ -38,7 +38,7 @@ void verify_ggml_moe_nax_compile_once(id<MTLDevice> dev) {
   std::call_once(once, [dev]() {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.2, *)) {
-      constexpr int kTypes[] = {0, 1, 8, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
+      constexpr int kTypes[] = {0, 1, 8, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
       MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
       opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
 #if OXIL_HAS_METAL32_SDK
@@ -321,6 +321,25 @@ void oxil_metal_ggml_eval_moe(
         mp_nax.pad1 = 64u;
         OxilCommandStream sn(/*prefer_metal4=*/true, /*attach_weights=*/false);
         sn.begin();
+#if OXIL_HAS_METAL4_SDK
+        __attribute__((objc_precise_lifetime)) id<MTLResidencySet> nax_rset = nil;
+        if (sn.using_metal4()) {
+          if (@available(macOS 26.0, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 16;
+            NSError* rerr = nil;
+            nax_rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (nax_rset) {
+              for (id<MTLBuffer> b : {bx, bids, bwts, bw1, bw2, beptrs, bmid, bslot, bout_nax, btd, bss, bind}) {
+                if (b) [nax_rset addAllocation:b];
+              }
+              sn.add_internal_residency(nax_rset);
+              [nax_rset commit];
+              sn.use_residency_set(nax_rset);
+            }
+          }
+        }
+#endif
         sn.use_resources({bw1, bw2}, MTLResourceUsageRead);
         sn.set_pipeline(psos.moe_bucket_slots);
         sn.set_buffer(mk_vbuf(bids), 0u); sn.set_buffer(mk_vbuf(btd), 1u);

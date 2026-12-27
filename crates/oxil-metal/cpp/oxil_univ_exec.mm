@@ -17,10 +17,6 @@ namespace oxil::metal {
 
 namespace {
 
-struct UnivEmbedParamsHost {
-  std::uint32_t M, H, bits, gs, is_f16, weightless_norm;
-  float eps, embed_scale;
-};
 struct UnivRmsParamsHost {
   std::uint32_t M, H;
   float eps;
@@ -250,18 +246,7 @@ void UnivEngineImpl::run_target_forward(
     stream->begin(/*retained=*/want_kick);
     attach_residency(cap_taps);
 
-    {
-      UnivEmbedParamsHost ep{
-          m, hidden_size, embed_tokens.bits, embed_tokens.gs,
-          embed_tokens.is_f16 ? 1u : 0u, norm_embed_weightless ? 1u : 0u, rms_norm_eps, embed_scale};
-      stream->set_pipeline(psos.embed);
-      stream->set_buffer(tok_ref, 0); stream->set_buffer(embed_tokens.w, 1);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.s : embed_tokens.w, 2);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.b : embed_tokens.w, 3);
-      stream->set_buffer(hidden_a, 4); stream->set_bytes(&ep, sizeof(ep), 5);
-      stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
-      stream->barrier();
-    }
+    encode_univ_embed(*stream, *this, tok_ref, hidden_a, m);
 
     BufRef cur_h = hidden_a, tmp_h = hidden_b;
     const std::uint32_t zc = layer_norms_zero_centered ? 1u : 0u;
@@ -313,7 +298,7 @@ void UnivEngineImpl::run_target_forward(
         UnivQkPrepParamsHost qp{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u, neg_log2_step, rms_norm_eps, qk_scale_factor,
-            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, 0u,
             step_q_kvh ? 1u : 0u, tree_active ? 1u : 0u, {depth_packed[0], depth_packed[1]}};
         stream->set_pipeline(psos.qk_prep);
         stream->set_buffer(q_buf, 0); stream->set_buffer(k_buf, 1); stream->set_buffer(v_buf, 2);

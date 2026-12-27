@@ -46,7 +46,22 @@ impl From<InferenceMetrics> for OxilMetricsJson {
         let prompt =
             m.hypic_prefix_reused_tokens + m.hypic_stitched_tokens + m.hypic_recomputed_tokens;
         let cached = m.hypic_prefix_reused_tokens + m.hypic_stitched_tokens;
-        crate::health_diag::record_request_diag(None, prompt, cached);
+        let mode = if m.hot_session_hit {
+            "hot_live"
+        } else if m.hypic_stitched_tokens > 0 || m.ssd_hydrated_chunks > 0 {
+            "stitch"
+        } else {
+            "cold"
+        };
+        crate::health_diag::record_request_summary(
+            None,
+            prompt,
+            cached,
+            m.ttft_ms,
+            m.decode_tok_s,
+            m.hypic_recomputed_tokens,
+            mode,
+        );
         Self {
             ttft_ms: (m.ttft_ms * 100.0).round() / 100.0,
             decode_tok_s: (m.decode_tok_s * 100.0).round() / 100.0,

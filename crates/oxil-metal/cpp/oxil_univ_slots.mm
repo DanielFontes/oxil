@@ -1,4 +1,5 @@
 #include "oxil_univ.hpp"
+#include "oxil_ggml.hpp"
 #include "oxil_univ_runtime.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
@@ -252,6 +253,8 @@ void UnivEngineImpl::attach_residency_on(
   if (batch_lanes_buf) eng_bufs.push_back(batch_lanes_buf);
   if (sample_pen_buf) eng_bufs.push_back(sample_pen_buf);
   if (sample_mask_buf) eng_bufs.push_back(sample_mask_buf);
+  if (ggml_tile_w_buf) eng_bufs.push_back(ggml_tile_w_buf);
+  if (ggml_tile_y_buf) eng_bufs.push_back(ggml_tile_y_buf);
   if (dflash.enabled) {
     if (dflash.tap_buf) eng_bufs.push_back(dflash.tap_buf);
     if (dflash.ahead_hidden_buf) eng_bufs.push_back(dflash.ahead_hidden_buf);
@@ -495,6 +498,10 @@ void warmup_univ_engine(UnivEngineImpl& eng) {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> warmed;
     auto maybe_warm = [&](const UnivGpuLinear& lin) {
       if (!lin.present) return;
+      if (lin.is_ggml) {
+        (void)m5_ggml_type_psos(lin.ggml_type);
+        return;
+      }
       const auto key = std::make_pair(lin.bits, lin.gs);
       if (std::find(warmed.begin(), warmed.end(), key) == warmed.end()) {
         warmed.push_back(key);

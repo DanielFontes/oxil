@@ -94,6 +94,7 @@ fn apply_batch_step_preserves_row_alignment_after_early_eos() -> Result<(), oxil
         final_norm_zero_centered: false,
         qk_norm_mode: 0,
         use_gelu_tanh: false,
+        interleaved_rope: false,
         tie_word_embeddings: false,
         quant_bits: 4,
         quant_group_size: 64,

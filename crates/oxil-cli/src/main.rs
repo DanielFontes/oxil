@@ -18,6 +18,7 @@ mod doctor;
 mod gguf_pull;
 mod mlx;
 mod models;
+mod notch;
 mod pi_config;
 mod plan;
 mod profiles;
@@ -118,6 +119,22 @@ enum Commands {
     /// Tail `oxil-server` logs (`~/.cache/oxil-hypic/server.log`).
     #[command(about = "Tail oxil-server logs (~/.cache/oxil-hypic/server.log)")]
     Logs,
+    /// Launch or control the native Apple Silicon notch HUD (`oxil-notch`).
+    #[command(about = "Launch or control the native MacBook notch live metrics HUD")]
+    Notch {
+        /// Optional action (`start`, `stop`, `status`). Defaults to `start`.
+        #[arg(value_name = "ACTION")]
+        action: Option<String>,
+        /// Hide the notch HUD while idle and reveal automatically when requests run.
+        #[arg(long)]
+        active_only: bool,
+        /// Cycle simulated Prefill / Multi-Agent Decode / Idle telemetry states for visual preview.
+        #[arg(long)]
+        demo: bool,
+        /// Target display (`auto` follows primary display with simulated notch on external screens; `built-in` locks to physical MacBook notch).
+        #[arg(long, value_name = "SCREEN")]
+        screen: Option<String>,
+    },
     /// Summarize recent request latency and decode throughput from `telemetry.jsonl`.
     #[command(about = "Summarize recent latency and decode throughput from telemetry.jsonl")]
     Stats {
@@ -468,6 +485,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         | Commands::Pi { .. }
         | Commands::Stop
         | Commands::Logs
+        | Commands::Notch { .. }
         | Commands::Stats { .. }
         | Commands::Serve { .. }
         | Commands::Cache { .. }
@@ -502,6 +520,25 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         } => watch::cmd_watch(cfg, interval, true),
         Commands::Status { .. } => server::cmd_status(cfg),
         Commands::Logs => server::cmd_logs(cfg),
+        Commands::Notch {
+            action,
+            active_only,
+            demo,
+            screen,
+        } => match action.as_deref().unwrap_or("start") {
+            "start" => notch::cmd_start(cfg, active_only, demo, screen.as_deref()),
+            "stop" => {
+                notch::cmd_stop();
+                Ok(())
+            }
+            "status" => {
+                notch::cmd_status(cfg);
+                Ok(())
+            }
+            other => Err(format!(
+                "unknown `oxil notch` action '{other}' (expected start, stop, or status)"
+            )),
+        },
         Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
         Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
         Commands::Doctor => doctor::cmd_doctor(cfg),

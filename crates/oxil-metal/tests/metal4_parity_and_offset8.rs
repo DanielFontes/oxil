@@ -10,6 +10,10 @@ fn metal4_vs_metal3_parity_with_offset_mod16_eq_8() -> Result<(), MetalError> {
     if caps.apple_family == 0 {
         return Ok(());
     }
+    // On M5/M6 (Apple10+), Metal 4 routes affine QGEMM through NAX `bfloat x bfloat -> float`
+    // kernels (BF16 weight dequant RMS noise ~2.7e-3 vs Metal 3 FP32 dequant, exact argmax match);
+    // M1-M4 execute identical SIMD/MMA kernels (`< 1e-3`).
+    let max_rel_l2 = if caps.has_metal4_nax { 5e-3 } else { 1e-3 };
     for &(m, n, k, bits, gs) in &[
         (1u32, 256u32, 256u32, 4u32, 64u32),
         (2, 512, 256, 4, 64),
@@ -21,8 +25,8 @@ fn metal4_vs_metal3_parity_with_offset_mod16_eq_8() -> Result<(), MetalError> {
     ] {
         let rel_l2 = verify_offset8_parity(m, n, k, bits, gs)?;
         assert!(
-            rel_l2 < 1e-3,
-            "Metal 4 vs Metal 3 offset%16==8 mismatch (m={m}, n={n}, k={k}, bits={bits}, gs={gs}): rel_l2={rel_l2:.3e}"
+            rel_l2 < max_rel_l2,
+            "Metal 4 vs Metal 3 offset%16==8 mismatch (m={m}, n={n}, k={k}, bits={bits}, gs={gs}): rel_l2={rel_l2:.3e} >= {max_rel_l2:.1e}"
         );
     }
 

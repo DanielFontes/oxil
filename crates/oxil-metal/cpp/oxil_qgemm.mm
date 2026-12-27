@@ -74,15 +74,20 @@ void encode_qgemm_impl(
                        && qgemm_direct_preferred(m, n, k, bits, row_sums != nullptr))) {
     if (try_encode_qgemm_direct(stream, x, w, s, b, y, params, row_sums, direct_tn)) return;
   }
-  // Measured on Apple10: the SIMD skinny kernel beats the NAX matmul at `M = 3..4` (4- and
-  // 8-bit), at `M = 5..8` for 8-bit, and at `M = 5..8` for small-`N` 4-bit.
-  const bool skinny_wins = (m >= 3u && m <= 4u && (bits == 4u || bits == 8u))
-      || (m >= 5u && m <= 8u && (bits == 8u || (bits == 4u && n <= 2048u)));
+  // Measured on Apple10: the SIMD skinny kernel beats the NAX matmul at `M = 3..4` (4-, 5-, and
+  // 8-bit), at `M = 5..8` for 8-bit, and at `M = 5..8` for small-`N` 4-/5-bit.
+  const bool skinny_wins = (m >= 3u && m <= 4u && (bits == 4u || bits == 5u || bits == 8u))
+      || (m >= 5u && m <= 8u && (bits == 8u || ((bits == 4u || bits == 5u) && n <= 2048u)));
   if (!legacy && variant == 0u && stream.using_metal4() && ctx.caps().has_metal4_nax && skinny_wins
-      && k >= kQgemmRoutedMinK && prefix_rows == 0u && (w.offset % 8u) == 0u
+      && k >= kQgemmRoutedMinK && prefix_rows == 0u && (w.offset % ((bits == 5u) ? 4u : 8u)) == 0u
       && (x.offset % 8u) == 0u && qgemm_skinny_eligible(m, k, bits, gs)) {
     encode_qgemm_skinny(stream, x, w, s, b, y, params);
     return;
+  }
+
+  if (!legacy && variant == 0u && stream.using_metal4() && ctx.caps().has_metal4_nax &&
+      m >= 3u && nax_ok) {
+    if (try_encode_qgemm_nax_fast(stream, x, w, s, b, y, params)) return;
   }
 
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u &&

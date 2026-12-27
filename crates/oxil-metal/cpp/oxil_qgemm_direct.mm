@@ -467,8 +467,9 @@ bool qgemm_direct_preferred(
   if ((bits != 4u && bits != 8u) || k < kQgemmRoutedMinK || m < 5u) return false;
   // The skinny kernel also wins `M = 5..8` for 8-bit weights and for small-`N` 4-bit.
   if (m <= 8u && (bits == 8u || n <= 2048u)) return false;
-  // Without a handle every column tile recomputes the sums: only long, wide projections win.
-  if (!has_sums) return m <= 16u && n >= 4096u && k >= kDirectSlotsMinK;
+  // Without a handle every column tile recomputes the sums in-kernel, which regresses on
+  // Apple10 against high-occupancy 4 KB NAX (`occ16`); require a precomputed handle.
+  if (!has_sums) return false;
   // Above 16 rows the shipping kernel ties or wins below `K = 4096`.
   return m <= 16u || k >= kDirectSlotsMinK;
 }

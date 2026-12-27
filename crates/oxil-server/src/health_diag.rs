@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxil_backend::ByteBudget;
 use oxil_engine::{
@@ -18,6 +19,143 @@ const UNSET_U64: u64 = u64::MAX;
 
 static LAST_SPEC_ACCEPT_X1000: AtomicU64 = AtomicU64::new(UNSET_U64);
 static LAST_PROMPT_REUSE_X1000: AtomicU64 = AtomicU64::new(UNSET_U64);
+static LAST_TTFT_MS_X10: AtomicU64 = AtomicU64::new(UNSET_U64);
+static LAST_DECODE_TS_X10: AtomicU64 = AtomicU64::new(UNSET_U64);
+static LAST_PREFILL_TS_X10: AtomicU64 = AtomicU64::new(UNSET_U64);
+static LAST_CACHE_MODE_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(UNSET_U64);
+static LIVE_TOK_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LIVE_TOK_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static LIVE_SAMPLE_PREV_TOK: AtomicU64 = AtomicU64::new(0);
+static LIVE_SAMPLE_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static LIVE_SAMPLE_RATE_X10: AtomicU64 = AtomicU64::new(UNSET_U64);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Records `n` freshly decoded tokens on the streaming hot path (2 relaxed atomics, zero locks).
+pub fn record_live_token(n: u64) {
+    if n == 0 {
+        return;
+    }
+    LIVE_TOK_TOTAL.fetch_add(n, Ordering::Relaxed);
+    LIVE_TOK_LAST_MS.store(now_epoch_ms(), Ordering::Relaxed);
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn sample_live_decode_tok_s() -> Option<f64> {
+    let now = now_epoch_ms();
+    let last_tok_ms = LIVE_TOK_LAST_MS.load(Ordering::Relaxed);
+    if last_tok_ms == 0 || now.saturating_sub(last_tok_ms) > 1500 {
+        LIVE_SAMPLE_RATE_X10.store(UNSET_U64, Ordering::Relaxed);
+        LIVE_SAMPLE_PREV_TOK.store(LIVE_TOK_TOTAL.load(Ordering::Relaxed), Ordering::Relaxed);
+        LIVE_SAMPLE_PREV_MS.store(now, Ordering::Relaxed);
+        return None;
+    }
+    let cur_tok = LIVE_TOK_TOTAL.load(Ordering::Relaxed);
+    let prev_ms = LIVE_SAMPLE_PREV_MS.load(Ordering::Relaxed);
+    let prev_tok = LIVE_SAMPLE_PREV_TOK.load(Ordering::Relaxed);
+    let dt_ms = now.saturating_sub(prev_ms);
+    if prev_ms == 0 {
+        LIVE_SAMPLE_PREV_TOK.store(cur_tok, Ordering::Relaxed);
+        LIVE_SAMPLE_PREV_MS.store(now, Ordering::Relaxed);
+    } else if dt_ms >= 200 {
+        let dtok = cur_tok.saturating_sub(prev_tok);
+        if dtok > 0 {
+            let rate = (dtok as f64) * 1000.0 / (dt_ms as f64);
+            LIVE_SAMPLE_RATE_X10.store((rate * 10.0).round() as u64, Ordering::Relaxed);
+        }
+        LIVE_SAMPLE_PREV_TOK.store(cur_tok, Ordering::Relaxed);
+        LIVE_SAMPLE_PREV_MS.store(now, Ordering::Relaxed);
+    }
+    let raw = LIVE_SAMPLE_RATE_X10.load(Ordering::Relaxed);
+    (raw != UNSET_U64).then(|| round2(raw as f64 / 10.0))
+}
+
+fn encode_cache_mode(mode: &str) -> u64 {
+    match mode {
+        "hot_live" => 1,
+        "hot_rewind" => 2,
+        "cold" => 3,
+        "stitch" | "ssd_stitch" | "ssd_prefix" => 4,
+        "parked_side" => 5,
+        _ => 0,
+    }
+}
+
+const fn decode_cache_mode(id: u64) -> Option<&'static str> {
+    match id {
+        1 => Some("hot_live"),
+        2 => Some("hot_rewind"),
+        3 => Some("cold"),
+        4 => Some("stitch"),
+        5 => Some("parked_side"),
+        _ => None,
+    }
+}
+
+/// Records full end-of-request telemetry (TTFT, decode/prefill throughput, cache mode, AL)
+/// for `/health.diag` and lightweight HUD clients (`oxil notch`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn record_request_summary(
+    spec_mean_accept_len: Option<f64>,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    ttft_ms: f64,
+    decode_tok_s: f64,
+    recomputed_tokens: usize,
+    cache_mode: &str,
+) {
+    record_request_diag(spec_mean_accept_len, prompt_tokens, cached_tokens);
+    if prompt_tokens > 0 {
+        LAST_PROMPT_TOKENS.store(prompt_tokens as u64, Ordering::Relaxed);
+    }
+    if ttft_ms.is_finite() && ttft_ms > 0.0 {
+        LAST_TTFT_MS_X10.store((ttft_ms * 10.0).round() as u64, Ordering::Relaxed);
+        if recomputed_tokens >= 32 {
+            let pre_ts = (recomputed_tokens as f64) * 1000.0 / ttft_ms;
+            if pre_ts.is_finite() && pre_ts > 0.0 {
+                LAST_PREFILL_TS_X10.store((pre_ts * 10.0).round() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    if decode_tok_s.is_finite() && decode_tok_s > 0.0 {
+        LAST_DECODE_TS_X10.store((decode_tok_s * 10.0).round() as u64, Ordering::Relaxed);
+    }
+    let cm = encode_cache_mode(cache_mode);
+    if cm != 0 {
+        LAST_CACHE_MODE_ID.store(cm, Ordering::Relaxed);
+    }
+}
+
+/// Convenience helper recording end-of-request telemetry from a [`oxil_models::UniversalGenOutcome`].
+pub fn record_univ_outcome(out: &oxil_models::UniversalGenOutcome) {
+    let mode = if out.cached_tokens > 0 {
+        "hot_live"
+    } else {
+        "cold"
+    };
+    record_request_summary(
+        (out.block_size > 1).then_some(out.mean_accept_len),
+        out.prompt_tokens,
+        out.cached_tokens,
+        out.ttft_ms,
+        out.decode_tok_s,
+        out.prompt_tokens.saturating_sub(out.cached_tokens),
+        mode,
+    );
+}
 
 /// Records speculative acceptance length and prompt KV cache reuse ratio for the last request.
 #[allow(
@@ -111,6 +249,24 @@ pub struct PerfDiagJson {
     /// Prompt KV prefix cache reuse ratio (`0.0..=1.0`) on the last completed request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_prompt_cache_reuse: Option<f64>,
+    /// Live rolling decode throughput (`tok/s`) while at least one request is actively streaming.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_decode_tok_s: Option<f64>,
+    /// Decode throughput (`tok/s`) of the most recent completed request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_decode_tok_s: Option<f64>,
+    /// Time to first token (`ms`) of the most recent completed request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_ttft_ms: Option<f64>,
+    /// Prefill throughput (`tok/s`) of the most recent request with `>= 32` recomputed tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_prefill_tok_s: Option<f64>,
+    /// Cache reuse mode (`"hot_live"`, `"hot_rewind"`, `"cold"`, `"stitch"`, `"parked_side"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cache_mode: Option<&'static str>,
+    /// Total prompt tokens of the most recent completed request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_prompt_tokens: Option<usize>,
     /// Active `OXIL_*` environment variable names (sorted, values omitted).
     pub active_oxil_envs: Vec<String>,
 }
@@ -134,6 +290,12 @@ pub fn snapshot(
     let m = oxil_backend::oxil_metal::perf_diag_snapshot();
     let spec_raw = LAST_SPEC_ACCEPT_X1000.load(Ordering::Relaxed);
     let reuse_raw = LAST_PROMPT_REUSE_X1000.load(Ordering::Relaxed);
+    let ttft_raw = LAST_TTFT_MS_X10.load(Ordering::Relaxed);
+    let dec_raw = LAST_DECODE_TS_X10.load(Ordering::Relaxed);
+    let pre_raw = LAST_PREFILL_TS_X10.load(Ordering::Relaxed);
+    let prompt_raw = LAST_PROMPT_TOKENS.load(Ordering::Relaxed);
+    let cache_mode = decode_cache_mode(LAST_CACHE_MODE_ID.load(Ordering::Relaxed));
+    let live_decode_tok_s = sample_live_decode_tok_s();
     PerfDiagJson {
         apple_family: m.apple_family,
         gpu_cores: m.gpu_cores,
@@ -158,6 +320,13 @@ pub fn snapshot(
         spec_mean_accept_len: (spec_raw != UNSET_U64).then(|| round2(spec_raw as f64 / 1000.0)),
         last_prompt_cache_reuse: (reuse_raw != UNSET_U64)
             .then(|| round2(reuse_raw as f64 / 1000.0)),
+        live_decode_tok_s,
+        last_decode_tok_s: (dec_raw != UNSET_U64).then(|| round2(dec_raw as f64 / 10.0)),
+        last_ttft_ms: (ttft_raw != UNSET_U64).then(|| round2(ttft_raw as f64 / 10.0)),
+        last_prefill_tok_s: (pre_raw != UNSET_U64).then(|| round2(pre_raw as f64 / 10.0)),
+        last_cache_mode: cache_mode,
+        last_prompt_tokens: (prompt_raw != UNSET_U64)
+            .then(|| usize::try_from(prompt_raw).unwrap_or(usize::MAX)),
         active_oxil_envs: active_oxil_env_names(),
     }
 }
@@ -197,7 +366,11 @@ pub fn m5_health_payload(
     batch: &crate::mistral5_batch::M5BatchStats,
 ) -> serde_json::Value {
     let backend = if model.used_metal4() {
-        "direct-metal4"
+        if oxil_metal::probe_caps().has_metal4_nax {
+            "direct-metal4-nax"
+        } else {
+            "direct-metal4"
+        }
     } else {
         "direct-metal3"
     };
@@ -246,6 +419,7 @@ pub fn m5_health_payload(
         "architecture": "mistral5_nemochonk",
         "model_format": model_format,
         "decode_backend": backend,
+        "nax_active": backend == "direct-metal4-nax",
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),
         "vision_mode": vmode,
@@ -394,8 +568,9 @@ pub fn univ_health_payload(
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
-        "model_format": "mlx",
+        "model_format": state.sessions.model_format(),
         "decode_backend": state.decode_backend,
+        "nax_active": state.decode_backend.contains("nax"),
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
         "mtp_loaded": false,

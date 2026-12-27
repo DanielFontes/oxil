@@ -14,7 +14,6 @@ namespace oxil::metal {
 
 namespace {
 
-struct DfEmbedParamsHost { std::uint32_t anchor_id, mask_id, block_size, H, bits, gs, is_f16, pad; };
 struct DfRmsParamsHost { std::uint32_t H; float eps; std::uint32_t zero_centered, norms_is_f16, rows, skip_rows, emit_prescale, pad0; };
 struct DfConvParamsHost { std::uint32_t H, G, GS, TAPS, SIDE, HAS_RES, rows, emit_prescale; };
 struct DfCtxScatterParamsHost { std::uint32_t n_kv, n_tok, max_ctx, write_head; std::int32_t start_pos; float neg_log2_step, eps; std::uint32_t norms_is_f16; };
@@ -152,20 +151,8 @@ void encode_dflash_layers(
   const BufRef* px_ptr = fuse_prescale ? &x_mma : nullptr;
   const BufRef* pu_ptr = fuse_prescale ? &x_unscale : nullptr;
 
-  {
-    DfEmbedParamsHost ep{
-        anchor_id, eng.dflash.mask_token_id, B, H,
-        eng.embed_tokens.bits, eng.embed_tokens.gs, eng.embed_tokens.is_f16 ? 1u : 0u, 0u};
-    stream.set_pipeline(ahead_state ? eng.psos.df_embed_indirect : eng.psos.df_embed);
-    stream.set_buffer(eng.embed_tokens.w, 0);
-    stream.set_buffer(eng.embed_tokens.bits > 0u ? eng.embed_tokens.s : eng.embed_tokens.w, 1);
-    stream.set_buffer(eng.embed_tokens.bits > 0u ? eng.embed_tokens.b : eng.embed_tokens.w, 2);
-    stream.set_buffer(hidden_a, 3);
-    if (ahead_state) { stream.set_buffer(*ahead_state, 4); stream.set_bytes(&ep, sizeof(ep), 5); }
-    else { stream.set_bytes(&ep, sizeof(ep), 4); }
-    stream.dispatch(MTLSizeMake(1, B, 1), MTLSizeMake(256, 1, 1));
-    stream.barrier();
-  }
+  encode_univ_df_embed(stream, eng, anchor_id, B, hidden_a, ahead_state);
+  stream.barrier();
 
   BufRef cur_h = hidden_a, next_h = hidden_b;
   for (std::uint32_t li = 0u; li < eng.dflash.num_layers; ++li) {
@@ -177,12 +164,24 @@ void encode_dflash_layers(
       encode_df_conv0(stream, arena, eng, ly.attn_conv_proj, ly.attn_conv_base_s0, x_norm, conv_proj, qkv_in,
                       x_mma, x_unscale, B, H, G, fuse_prescale, dispatch_b, px_ptr, pu_ptr);
     }
+    const bool df_qkv_q4 = (B >= 5u && B <= 16u && ly.q_proj.bits == 4u && ly.k_proj.bits == 4u &&
+        ly.v_proj.bits == 4u && ly.q_proj.gs == 64u && ly.k_proj.gs == 64u && ly.v_proj.gs == 64u &&
+        ly.q_proj.is_f16 == ly.k_proj.is_f16 && ly.q_proj.is_f16 == ly.v_proj.is_f16);
+    bool qkv_fused = false;
+    if (!joined && df_qkv_q4) {
+      QgemmMulti4Target t[4] = {};
+      t[0] = {ly.q_proj.w, ly.q_proj.s, ly.q_proj.b, q_buf, ly.q_proj.rows};
+      t[1] = {ly.k_proj.w, ly.k_proj.s, ly.k_proj.b, k_buf, ly.k_proj.rows};
+      t[2] = {ly.v_proj.w, ly.v_proj.s, ly.v_proj.b, v_buf, ly.v_proj.rows};
+      qkv_fused = encode_qgemm_multi4(
+          stream, arena, qkv_in, t, B, H, 4u, 64u, ly.q_proj.is_f16 ? 2u : 0u, px_ptr, pu_ptr);
+    }
     if (joined) {
       encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
       encode_joined_kv(eng, sl, *joined, li, B, neg_log2_step);
-    } else if (&stream == eng.stream.get()) {
+    } else if (!qkv_fused && &stream == eng.stream.get()) {
       encode_univ_group(eng, qkv_in, B, px_ptr, pu_ptr, {{ly.q_proj, q_buf}, {ly.k_proj, k_buf}, {ly.v_proj, v_buf}});
-    } else {
+    } else if (!qkv_fused) {
       encode_univ_linear(stream, arena, qkv_in, ly.q_proj, q_buf, B, px_ptr, pu_ptr);
       encode_univ_linear(stream, arena, qkv_in, ly.k_proj, k_buf, B, px_ptr, pu_ptr);
       encode_univ_linear(stream, arena, qkv_in, ly.v_proj, v_buf, B, px_ptr, pu_ptr);

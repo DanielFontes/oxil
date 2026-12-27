@@ -1,4 +1,5 @@
 #include "oxil_univ.hpp"
+#include "oxil_ggml.hpp"
 #include "oxil_memory_policy.hpp"
 #include "oxil_univ_runtime.hpp"
 
@@ -88,10 +89,21 @@ std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
     const std::uint64_t key = (std::uint64_t(sh) << 48u) | (off & 0xFFFFFFFFFFFFULL);
     if (seen.insert(key).second) ref[sh] += nb;
   };
-  auto add_b = [&](const UnivBufDesc& d, std::uint64_t nb) { if (d.present) add_sl(d.shard, d.off, nb); };
+  auto add_b = [&](const UnivBufDesc& d, std::uint64_t nb) {
+    if (d.present) add_sl(d.shard, d.off, d.is_f32 ? (nb * 2ULL) : nb);
+  };
   auto add_l = [&](const UnivLinearDesc& d) {
     if (!d.present) return;
-    if (d.bits == 0u) {
+    if (d.weight_format == 2u) {
+      add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(oxil_ggml_row_bytes_cpu(d.ggml_type, d.cols)));
+    } else if (d.weight_format == 1u) {
+      add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(d.cols));
+      if (d.scale_block_r > 0u && d.scale_block_c > 0u) {
+        const std::uint64_t sr = (std::uint64_t(d.rows) + d.scale_block_r - 1ULL) / d.scale_block_r;
+        const std::uint64_t sc = (std::uint64_t(d.cols) + d.scale_block_c - 1ULL) / d.scale_block_c;
+        add_sl(d.s_shard, d.s_off, sr * sc * ((d.scale_dtype == 0u) ? 4ULL : 2ULL));
+      }
+    } else if (d.bits == 0u) {
       add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(d.cols) * 2ULL);
     } else {
       const std::uint32_t gs = (d.gs > 0u) ? d.gs : 64u;
@@ -190,11 +202,20 @@ BufRef slice_shard(
 }
 
 UnivGpuLinear map_linear(
-    std::vector<UnivShardMap>& shards, UnivAlignedSlabAlloc& slab,
+    UnivEngineImpl& eng, std::vector<UnivShardMap>& shards, UnivAlignedSlabAlloc& slab,
     id<MTLDevice> dev, const UnivLinearDesc& d) {
   UnivGpuLinear out;
   out.present = d.present;
   if (!d.present) return out;
+  if (d.weight_format == 1u) {
+    (void)try_map_univ_fp8_linear(shards, dev, d, out);
+    return out;
+  }
+  if (d.weight_format == 2u) {
+    const std::size_t row_b = oxil_ggml_row_bytes_cpu(d.ggml_type, d.cols);
+    const BufRef w_ref = slice_shard(shards, slab, dev, d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(row_b));
+    return finish_univ_ggml_linear(eng, dev, d, w_ref);
+  }
   out.rows = d.rows; out.cols = d.cols; out.bits = d.bits; out.gs = d.gs; out.is_f16 = d.is_f16;
   if (d.bits == 0u) {
     out.w = slice_shard(shards, slab, dev, d.w_shard, d.w_off, std::uint64_t(d.rows) * d.cols * 2ULL);
@@ -211,6 +232,7 @@ UnivGpuLinear map_linear(
 UnivGpuNorm map_norm(
     std::vector<UnivShardMap>& shards, UnivAlignedSlabAlloc& slab,
     id<MTLDevice> dev, const UnivBufDesc& d, std::uint32_t elems) {
+  if (d.present && d.is_f32) return map_univ_f32_norm_to_bf16(shards, dev, d, elems);
   UnivGpuNorm out;
   out.present = d.present; out.is_f16 = d.is_f16;
   if (!d.present) return out;
@@ -255,7 +277,7 @@ UnivEngineImpl::~UnivEngineImpl() {
     dflash.tap_buf = nil; dflash.ahead_hidden_buf = nil; dflash.ahead_state_buf = nil;
     dflash.accept_res_buf = nil; attn_partial_out = nil; attn_partial_m = nil; attn_partial_l = nil;
     batch_lanes_buf = nil; tok_ids_buf = nil; logits_bf16_buf = nil; logits_f32_buf = nil;
-    sample_pen_buf = nil; sample_mask_buf = nil; owned_bufs.clear();
+    sample_pen_buf = nil; sample_mask_buf = nil; ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear(); sh.straddle_bufs.clear();
       if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) { ::munmap(sh.mmap_ptr, sh.mmap_len); sh.mmap_ptr = nullptr; }
@@ -286,7 +308,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
   eng.psos.embed = gp("univ_embed", ops_src, "univ_embed_tokens");
   eng.psos.rmsnorm = gp("univ_rmsnorm", ops_src, "univ_rmsnorm_or_res");
   eng.psos.post_res_prenorm = gp("univ_post_res_prenorm_v3", ops_src, "univ_post_res_and_prenorm");
-  eng.psos.qk_prep = gp("univ_qk_prep_v3", ops_src, "univ_qk_prep_and_kv_write");
+  eng.psos.qk_prep = gp("univ_qk_prep_v4", ops_src, "univ_qk_prep_and_kv_write");
   eng.psos.gated_elem = gp("univ_gated_elem_v2", ops_src, "univ_gated_elem");
   eng.psos.tap_copy = gp("univ_tap_copy", ops_src, "univ_tap_copy");
   eng.psos.logits_f32 = gp("univ_logits_f32", ops_src, "univ_logits_to_f32");
@@ -329,6 +351,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
       eng.psos.df_pair_scores = gp("univ_df_pair_scores_v2", df_src, "univ_df_pair_scores");
     }
   }
+  univ_compile_ggml_embed_psos(eng);
   ctx.flush_binary_archive();
 }
 
@@ -428,6 +451,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust
     eng->layer_norms_zero_centered = desc.layer_norms_zero_centered;
     eng->final_norm_zero_centered = desc.final_norm_zero_centered;
     eng->qk_norm_mode = desc.qk_norm_mode; eng->use_gelu_tanh = desc.use_gelu_tanh;
+    eng->interleaved_rope = desc.interleaved_rope;
 
     const std::vector<std::uint64_t> ref_bytes = compute_shard_ref_bytes(desc);
     const std::size_t n_shards = desc.shard_paths.size();
@@ -488,9 +512,20 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust
     slab.min_nocopy_align =
         compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap, eff_ws);
     eng->min_nocopy_align = slab.min_nocopy_align;
-    eng->embed_tokens = map_linear(eng->shards, slab, dev, desc.embed_tokens);
+    auto mark_fp8_shard = [&](const UnivLinearDesc& ld) {
+      if (ld.present && ld.weight_format == 1u && ld.w_shard < slab.meta.size()) {
+        slab.meta[ld.w_shard].skip_nocopy = true;
+      }
+    };
+    mark_fp8_shard(desc.embed_tokens); mark_fp8_shard(desc.lm_head);
+    for (const auto& ld : desc.layers) {
+      mark_fp8_shard(ld.q_proj); mark_fp8_shard(ld.k_proj); mark_fp8_shard(ld.v_proj);
+      mark_fp8_shard(ld.o_proj); mark_fp8_shard(ld.attn_gate_proj);
+      mark_fp8_shard(ld.gate_proj); mark_fp8_shard(ld.up_proj); mark_fp8_shard(ld.down_proj);
+    }
+    eng->embed_tokens = map_linear(*eng, eng->shards, slab, dev, desc.embed_tokens);
     eng->final_norm = map_norm(eng->shards, slab, dev, desc.final_norm, desc.hidden_size);
-    eng->lm_head = map_linear(eng->shards, slab, dev, desc.lm_head);
+    eng->lm_head = map_linear(*eng, eng->shards, slab, dev, desc.lm_head);
 
     eng->layers.reserve(desc.layers.size());
     for (const auto& ld : desc.layers) {
@@ -499,14 +534,14 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust
       gl.post_attn_norm = map_norm(eng->shards, slab, dev, ld.post_attn_norm, desc.hidden_size);
       gl.pre_ffn_norm = map_norm(eng->shards, slab, dev, ld.pre_ffn_norm, desc.hidden_size);
       gl.post_ffn_norm = map_norm(eng->shards, slab, dev, ld.post_ffn_norm, desc.hidden_size);
-      gl.q_proj = map_linear(eng->shards, slab, dev, ld.q_proj); gl.k_proj = map_linear(eng->shards, slab, dev, ld.k_proj);
-      gl.v_proj = map_linear(eng->shards, slab, dev, ld.v_proj); gl.o_proj = map_linear(eng->shards, slab, dev, ld.o_proj);
-      gl.attn_gate_proj = map_linear(eng->shards, slab, dev, ld.attn_gate_proj);
+      gl.q_proj = map_linear(*eng, eng->shards, slab, dev, ld.q_proj); gl.k_proj = map_linear(*eng, eng->shards, slab, dev, ld.k_proj);
+      gl.v_proj = map_linear(*eng, eng->shards, slab, dev, ld.v_proj); gl.o_proj = map_linear(*eng, eng->shards, slab, dev, ld.o_proj);
+      gl.attn_gate_proj = map_linear(*eng, eng->shards, slab, dev, ld.attn_gate_proj);
       gl.q_norm = map_norm(eng->shards, slab, dev, ld.q_norm, desc.head_dim);
       gl.k_norm = map_norm(eng->shards, slab, dev, ld.k_norm, desc.head_dim);
-      gl.gate_proj = map_linear(eng->shards, slab, dev, ld.gate_proj);
-      gl.up_proj = map_linear(eng->shards, slab, dev, ld.up_proj);
-      gl.down_proj = map_linear(eng->shards, slab, dev, ld.down_proj);
+      gl.gate_proj = map_linear(*eng, eng->shards, slab, dev, ld.gate_proj);
+      gl.up_proj = map_linear(*eng, eng->shards, slab, dev, ld.up_proj);
+      gl.down_proj = map_linear(*eng, eng->shards, slab, dev, ld.down_proj);
       gl.rope_theta = ld.rope_theta; gl.sliding_window = ld.sliding_window;
       gl.is_sliding = ld.is_sliding; gl.has_rope = ld.has_rope;
       if (gl.is_sliding) eng->has_sliding_layers = true;
@@ -515,19 +550,31 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust
 
     if (desc.dflash.enabled) {
       auto& df = eng->dflash; const auto& d = desc.dflash;
+      // If DFlash2 linear weights are dense BF16/F16 and auto-quant is enabled, mark their shard
+      // skip_nocopy so only the quantized Q8/Q4 weights + small norms/codebooks stay pinned and
+      // the large BF16 shard unmaps.
+      if (univ_dflash_auto_quant_enabled() && d.fc.present && d.fc.bits == 0u &&
+          d.fc.w_shard < slab.meta.size()) {
+        slab.meta[d.fc.w_shard].skip_nocopy = true;
+      }
+      auto map_df_linear = [&](const UnivLinearDesc& ld) -> UnivGpuLinear {
+        UnivGpuLinear q{};
+        if (try_quantize_univ_dflash_linear(eng->shards, dev, ld, q)) return q;
+        return map_linear(*eng, eng->shards, slab, dev, ld);
+      };
       df.enabled = true; df.num_layers = d.num_layers; df.n_q = d.n_q; df.n_kv = d.n_kv;
       df.head_dim = d.head_dim; df.hidden_size = d.hidden_size; df.inter_size = d.inter_size;
       df.block_size = d.block_size; df.mask_token_id = d.mask_token_id; df.max_ctx = d.max_ctx;
       df.conv_taps = d.conv_taps; df.conv_group_size = d.conv_group_size;
       df.rope_theta = d.rope_theta; df.rms_eps = d.rms_eps;
       df.target_layer_ids.assign(d.target_layer_ids.begin(), d.target_layer_ids.end());
-      df.fc = map_linear(eng->shards, slab, dev, d.fc);
+      df.fc = map_df_linear(d.fc);
       df.hidden_norm = map_norm(eng->shards, slab, dev, d.hidden_norm, d.hidden_size);
       df.final_norm = map_norm(eng->shards, slab, dev, d.final_norm, d.hidden_size);
       if (d.selector_hidden_proj.present && d.selector_pred_cb.present &&
           d.selector_succ_cb.present && d.selector_rank > 0u && d.selector_top_k == 16u) {
         df.has_selector = true; df.selector_rank = d.selector_rank; df.selector_top_k = d.selector_top_k;
-        df.selector_hidden_proj = map_linear(eng->shards, slab, dev, d.selector_hidden_proj);
+        df.selector_hidden_proj = map_df_linear(d.selector_hidden_proj);
         const std::uint64_t cb_b = std::uint64_t(eng->vocab_size) * std::uint64_t(d.selector_rank) * 2ULL;
         df.selector_pred_cb = slice_shard(eng->shards, slab, dev, d.selector_pred_cb.shard, d.selector_pred_cb.off, cb_b);
         df.selector_succ_cb = slice_shard(eng->shards, slab, dev, d.selector_succ_cb.shard, d.selector_succ_cb.off, cb_b);
@@ -538,22 +585,22 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc, bool splash, rust
         UnivDfGpuLayer gl;
         gl.input_norm = map_norm(eng->shards, slab, dev, l.input_norm, d.hidden_size);
         gl.post_attn_norm = map_norm(eng->shards, slab, dev, l.post_attn_norm, d.hidden_size);
-        gl.q_proj = map_linear(eng->shards, slab, dev, l.q_proj); gl.k_proj = map_linear(eng->shards, slab, dev, l.k_proj);
-        gl.v_proj = map_linear(eng->shards, slab, dev, l.v_proj); gl.o_proj = map_linear(eng->shards, slab, dev, l.o_proj);
+        gl.q_proj = map_df_linear(l.q_proj); gl.k_proj = map_df_linear(l.k_proj);
+        gl.v_proj = map_df_linear(l.v_proj); gl.o_proj = map_df_linear(l.o_proj);
         gl.q_norm = map_norm(eng->shards, slab, dev, l.q_norm, d.head_dim);
         gl.k_norm = map_norm(eng->shards, slab, dev, l.k_norm, d.head_dim);
-        gl.gate_proj = map_linear(eng->shards, slab, dev, l.gate_proj);
-        gl.up_proj = map_linear(eng->shards, slab, dev, l.up_proj);
-        gl.down_proj = map_linear(eng->shards, slab, dev, l.down_proj);
+        gl.gate_proj = map_df_linear(l.gate_proj);
+        gl.up_proj = map_df_linear(l.up_proj);
+        gl.down_proj = map_df_linear(l.down_proj);
         if (l.attn_conv_base.present && l.attn_conv_proj.present) {
           gl.has_attn_conv = true;
           unpack_conv_base_to_f32(eng->shards, slab, dev, l.attn_conv_base, d.conv_taps, d.hidden_size, gl.attn_conv_base_s0, gl.attn_conv_base_s1);
-          gl.attn_conv_proj = map_linear(eng->shards, slab, dev, l.attn_conv_proj);
+          gl.attn_conv_proj = map_df_linear(l.attn_conv_proj);
         }
         if (l.mlp_conv_base.present && l.mlp_conv_proj.present) {
           gl.has_mlp_conv = true;
           unpack_conv_base_to_f32(eng->shards, slab, dev, l.mlp_conv_base, d.conv_taps, d.hidden_size, gl.mlp_conv_base_s0, gl.mlp_conv_base_s1);
-          gl.mlp_conv_proj = map_linear(eng->shards, slab, dev, l.mlp_conv_proj);
+          gl.mlp_conv_proj = map_df_linear(l.mlp_conv_proj);
         }
         df.layers.push_back(gl);
       }

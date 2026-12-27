@@ -11,14 +11,24 @@
 //! the exact sampled token IDs already resident in Metal KV cache.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use oxil_backend::TokenId;
 
 use crate::mistral5::tekken::TekkenTokenizer;
 
-const MAX_CACHED_SPANS: usize = 64;
+const MAX_CACHED_SPANS: usize = 256;
 const MAX_SPAN_TOKENS: usize = 65_536;
+
+fn m5_span_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXIL_M5_SPAN_CACHE").map_or(true, |v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+    })
+}
 
 struct CachedSpan {
     hash: [u8; 32],
@@ -72,7 +82,7 @@ impl M5ExactSpanCache {
     /// Looks up the exact sampled [`TokenId`]s for `text`, returning `None` on a miss.
     #[must_use]
     pub fn lookup(&self, text: &str) -> Option<Vec<TokenId>> {
-        if text.is_empty() {
+        if text.is_empty() || !m5_span_cache_enabled() {
             return None;
         }
         let hash = *blake3::hash(text.as_bytes()).as_bytes();
@@ -90,6 +100,9 @@ impl M5ExactSpanCache {
     /// Extracts and records `[THINK]` body, visible content, and raw `[ARGS]` JSON token spans
     /// from one completed Mistral 5 decode sequence (`generated`, with or without trailing `</s>`).
     pub fn record_completion(&self, tok: &TekkenTokenizer, generated: &[u32]) {
+        if !m5_span_cache_enabled() {
+            return;
+        }
         let eos = tok.eos_id().0;
         let trimmed = if generated.last().copied() == Some(eos) {
             &generated[..generated.len() - 1]
