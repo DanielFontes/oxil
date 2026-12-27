@@ -647,6 +647,7 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
         long,
         context,
         eval,
+        no_eval,
         share,
         dry_run,
         yes,
@@ -660,7 +661,16 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
         return Err("expected Bench command".to_owned());
     };
     assert!(
-        !quick && long && markdown && !eval && !share && !dry_run && !yes && !with_diag && !no_diag
+        !quick
+            && long
+            && markdown
+            && !eval
+            && !no_eval
+            && !share
+            && !dry_run
+            && !yes
+            && !with_diag
+            && !no_diag
     );
     assert!(leaderboard_url.is_none());
     assert_eq!(context.as_deref(), Some("128k"));

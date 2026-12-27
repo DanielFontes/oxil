@@ -22,6 +22,22 @@ use crate::update::CURRENT_VERSION;
 /// Default public endpoint for the OXIL Mac Leaderboard.
 pub const DEFAULT_LEADERBOARD_URL: &str = "https://oxil.dev/api/leaderboard";
 
+/// Fails closed before `--share` if the running `oxil-server` does not match `oxil` CLI's version
+/// (prevents stale server binaries from uploading mismatched metadata to `oxil.dev/leaderboard`).
+pub fn verify_share_server_version(health: &HealthInfo) -> Result<(), String> {
+    match health.version.as_deref().map(str::trim) {
+        Some(v) if v == CURRENT_VERSION => Ok(()),
+        Some(v) if !v.is_empty() => Err(format!(
+            "version mismatch: running oxil-server is v{v} while oxil CLI is v{CURRENT_VERSION}; \
+             run `oxil restart` before sharing to the leaderboard (or omit `--share`)."
+        )),
+        _ => Err(format!(
+            "running oxil-server did not report its version on /health (expected v{CURRENT_VERSION}); \
+             run `oxil restart` before sharing to the leaderboard."
+        )),
+    }
+}
+
 /// Options controlling `oxil bench --share`.
 #[derive(Debug, Clone)]
 pub struct ShareOpts<'a> {
@@ -719,5 +735,18 @@ mod tests {
         assert_eq!(d.metal4_fallback_reason, "unknown");
         assert_eq!(d.spec_mean_accept_len, Some(4.25));
         Ok(())
+    }
+
+    #[test]
+    fn share_rejects_stale_or_missing_server_version() {
+        let mut h = HealthInfo::default();
+        assert!(verify_share_server_version(&h).is_err());
+
+        h.version = Some("0.2.12".to_owned());
+        let err = verify_share_server_version(&h).err().unwrap_or_default();
+        assert!(err.contains("0.2.12") && err.contains("oxil restart"));
+
+        h.version = Some(CURRENT_VERSION.to_owned());
+        assert!(verify_share_server_version(&h).is_ok());
     }
 }

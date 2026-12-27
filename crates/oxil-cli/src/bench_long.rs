@@ -89,6 +89,9 @@ pub fn cmd_bench_long(
     let parsed_override = context_override.map(parse_context_size).transpose()?;
     let ep = server::ensure_running(cfg)?;
     let health = client::get_health(&cfg.host, cfg.port)?;
+    if opts.share {
+        bench_share::verify_share_server_version(&health)?;
+    }
     let meta = HostMeta::probe(&health);
 
     let (auto_tokens, auto_note) =
