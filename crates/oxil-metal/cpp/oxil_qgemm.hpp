@@ -234,6 +234,26 @@ void encode_qgemm_nax(
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
     const QgemmParams& params);
 
+bool try_encode_qgemm_nax_fast(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
+    const QgemmParams& params);
+bool try_encode_qgemm_swiglu_nax_fast(
+    OxilCommandStream& stream,
+    const BufRef& x,
+    const BufRef& wg, const BufRef& sg, const BufRef& bg,
+    const BufRef& wu, const BufRef& su, const BufRef& bu,
+    const BufRef& y, const QgemmParams& params);
+bool try_encode_qgemm_multi4_nax_fast(
+    OxilCommandStream& stream, const BufRef& x, const QgemmMulti4Target targets[4],
+    std::uint32_t m, std::uint32_t k, std::uint32_t bits, std::uint32_t gs,
+    std::uint32_t dtype_flags);
+std::uint32_t try_encode_lm_head_argmax_nax_fast(
+    OxilCommandStream& stream,
+    const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b,
+    const BufRef& tile_vals, const BufRef& tile_ids, const QgemmParams& params);
+void warmup_qgemm_nax_fast_psos(std::uint32_t bits);
+
 bool encode_qgemm_swiglu_auto(
     OxilCommandStream& stream,
     OxilArena& arena,
