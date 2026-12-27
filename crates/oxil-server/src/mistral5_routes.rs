@@ -4,8 +4,6 @@
 //! `[TOOL_CALLS]` + live prefix-continuation) with zero coupling to the Qwen4 `libmlx` path.
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +23,6 @@ use oxil_models::{
     encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
     has_audio_or_video, parse_mistral5_completion,
 };
-use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -164,50 +161,26 @@ impl Mistral5AppState {
             "mistral5 request telemetry"
         );
         if let Some(ref path) = self.telemetry_path {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let live_kv_mb = self.sessions.pool_stats().hot_pool_bytes as f64 / 1e6;
-            let row = json!({
-                "ts_unix_ms": ts_ms,
-                "id": req_id,
-                "endpoint": endpoint,
-                "architecture": "mistral5_nemochonk",
-                "cache_mode": mode,
-                "hot_hit": pre.hot_session_hit,
-                "parked_hot": pre.parked_side,
-                "prompt_tokens": dec.prompt_tokens,
-                "cached_tokens": pre.cached_tokens,
-                "prefix_reused_tokens": pre.prefix_reused_tokens,
-                "stitched_tokens": pre.stitched_tokens,
-                "recomputed_tokens": pre.recomputed_tokens,
-                "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
-                "ssd_recorded_chunks": pre.ssd_recorded_chunks,
-                "ssd_hydrate_ms": pre.ssd_hydrate_ms,
-                "ttft_ms": dec.prefill_ms,
-                "prefill_ms": dec.prefill_ms,
-                "decode_ms": dec.decode_ms,
-                "completion_tokens": completion_tokens,
-                "decode_tok_s": dec_ts,
-                "mtp_enabled": dec.mtp_used,
-                "mtp_acceptance_rate": mtp_acc,
-                "spec_al": al,
-                "tools_in": tools_in,
-                "tool_calls_out": tools_out,
-                "reasoning_effort": effort_lbl,
-                "temp": temp,
-                "gpu_active_gb_after": phys_gb,
-                "live_kv_mb": live_kv_mb,
-                "finish_reason": finish_reason,
-            });
-            if let Ok(line) = serde_json::to_string(&row)
-                && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+            crate::health_diag::append_m5_telemetry_jsonl(
+                path,
+                req_id,
+                endpoint,
+                mode,
+                dec,
+                pre,
+                completion_tokens,
+                dec_ts,
+                mtp_acc,
+                al,
+                tools_in,
+                tools_out,
+                effort_lbl,
+                temp,
+                phys_gb,
+                live_kv_mb,
+                finish_reason,
+            );
         }
     }
 }

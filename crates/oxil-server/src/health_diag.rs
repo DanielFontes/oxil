@@ -3,6 +3,9 @@
 //! Zero cost on the decode hot path: atomic per-request counters are updated once at request end,
 //! and macOS thermal / Low Power Mode / active `OXIL_*` env names are queried only on `GET /health`.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oxil_backend::ByteBudget;
@@ -273,6 +276,55 @@ pub fn m5_health_payload(
         obj.extend(gpu_queue_fields());
     }
     body
+}
+
+/// Appends one `TelemetryRow`-compatible JSONL record for a completed Mistral 5 request.
+#[allow(clippy::too_many_arguments)]
+pub fn append_m5_telemetry_jsonl(
+    path: &Path,
+    req_id: u64,
+    endpoint: &str,
+    mode: &str,
+    dec: &oxil_models::Mistral5DecodeStats,
+    pre: &oxil_models::M5PrefillReport,
+    completion_tokens: usize,
+    dec_ts: f64,
+    mtp_acc: f64,
+    al: f64,
+    tools_in: usize,
+    tools_out: &[String],
+    effort_lbl: &str,
+    temp: f32,
+    phys_gb: f64,
+    live_kv_mb: f64,
+    finish_reason: &str,
+) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let row = serde_json::json!({
+        "ts_unix_ms": ts_ms, "id": req_id, "endpoint": endpoint,
+        "architecture": "mistral5_nemochonk", "cache_mode": mode,
+        "hot_hit": pre.hot_session_hit, "parked_hot": pre.parked_side,
+        "prompt_tokens": dec.prompt_tokens, "cached_tokens": pre.cached_tokens,
+        "prefix_reused_tokens": pre.prefix_reused_tokens, "stitched_tokens": pre.stitched_tokens,
+        "recomputed_tokens": pre.recomputed_tokens, "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
+        "ssd_recorded_chunks": pre.ssd_recorded_chunks, "ssd_hydrate_ms": pre.ssd_hydrate_ms,
+        "ttft_ms": dec.prefill_ms, "prefill_ms": dec.prefill_ms, "decode_ms": dec.decode_ms,
+        "completion_tokens": completion_tokens, "decode_tok_s": dec_ts,
+        "mtp_enabled": dec.mtp_used, "mtp_acceptance_rate": mtp_acc, "spec_al": al,
+        "tools_in": tools_in, "tool_calls_out": tools_out, "reasoning_effort": effort_lbl,
+        "temp": temp, "gpu_active_gb_after": phys_gb, "live_kv_mb": live_kv_mb,
+        "finish_reason": finish_reason,
+    });
+    if let Ok(line) = serde_json::to_string(&row)
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// Resolves combined `/health` `memory_pressure` label from [`MemoryGuard`] and macOS VM pressure.
