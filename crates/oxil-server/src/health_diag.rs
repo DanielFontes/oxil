@@ -197,7 +197,11 @@ pub fn m5_health_payload(
     batch: &crate::mistral5_batch::M5BatchStats,
 ) -> serde_json::Value {
     let backend = if model.used_metal4() {
-        "direct-metal4"
+        if oxil_metal::probe_caps().has_metal4_nax {
+            "direct-metal4-nax"
+        } else {
+            "direct-metal4"
+        }
     } else {
         "direct-metal3"
     };
@@ -246,6 +250,7 @@ pub fn m5_health_payload(
         "architecture": "mistral5_nemochonk",
         "model_format": model_format,
         "decode_backend": backend,
+        "nax_active": backend == "direct-metal4-nax",
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),
         "vision_mode": vmode,
@@ -396,6 +401,7 @@ pub fn univ_health_payload(
         "architecture": state.architecture,
         "model_format": "mlx",
         "decode_backend": state.decode_backend,
+        "nax_active": state.decode_backend.contains("nax"),
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
         "mtp_loaded": false,
