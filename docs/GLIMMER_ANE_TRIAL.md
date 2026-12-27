@@ -14,6 +14,12 @@ macOS. An incompatible model, layout, compiler or ANE evaluation leaves
 the GPU responsible for the FFN. Check stderr for `Splash: selected ...`;
 zero channels means GPU-only for the rest of the process.
 
+On macOS 26 and later, an M1 can default to a Metal 4 queue. Splash then
+falls back to the GPU. Use `OXIL_NO_METAL4=1 oxil-server --splash-m1`
+with your usual model arguments to request Metal 3 for this process.
+Prefix both ANE test commands below with `OXIL_NO_METAL4=1` as well.
+The deployment target alone does not select the runtime queue.
+
 On a cache miss the engine warms up and measures the GPU before serving, then
 times two splits on 512 synthetic tokens with DFlash2 taps. A separate
 validation pass per candidate checks all 52 layers. The slot is reset between

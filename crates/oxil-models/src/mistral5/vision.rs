@@ -54,13 +54,19 @@ pub fn discover_mistral5_vision_dir_for(model_dir: Option<&Path>) -> Option<Path
             }
         }
     }
-    if let Some(parent) = model_dir.and_then(Path::parent) {
-        let siblings = [
-            parent.join("Mistral5-Vision-FP8"),
-            parent.join("mistral5-vision-fp8"),
-        ];
-        if let Some(found) = siblings.into_iter().find(|p| is_mistral5_vision_dir(p)) {
-            return Some(found);
+    if let Some(base) = model_dir {
+        let dir = if base.is_file() {
+            base.parent()
+        } else {
+            Some(base)
+        };
+        for anchor in [dir, dir.and_then(Path::parent)].into_iter().flatten() {
+            for name in ["Mistral5-Vision-FP8", "mistral5-vision-fp8"] {
+                let cand = anchor.join(name);
+                if is_mistral5_vision_dir(&cand) {
+                    return Some(cand);
+                }
+            }
         }
     }
     let home = env::var("HOME").ok().map(PathBuf::from)?;
@@ -192,7 +198,7 @@ impl Mistral5VisionTower {
     /// installed, or when `VisionMode::Off` is requested.
     pub fn try_from_shards(
         cfg: &Mistral5Config,
-        shards: &Mistral5ShardSet,
+        shards: Option<&Mistral5ShardSet>,
         mode: VisionMode,
         model_dir: Option<&Path>,
     ) -> Result<Option<Self>, ModelError> {
@@ -202,8 +208,10 @@ impl Mistral5VisionTower {
         let Some(vcfg) = cfg.vision.as_ref() else {
             return Ok(None);
         };
-        let init = if shards.get("vision_encoder.patch_conv.weight").is_some() {
-            build_vision_init_desc(cfg.dim, vcfg, shards)?
+        let init = if let Some(s) = shards
+            && s.get("vision_encoder.patch_conv.weight").is_some()
+        {
+            build_vision_init_desc(cfg.dim, vcfg, s)?
         } else if let Some(addon_dir) = discover_mistral5_vision_dir_for(model_dir) {
             let addon_shards = Mistral5ShardSet::open(&addon_dir)?;
             if addon_shards

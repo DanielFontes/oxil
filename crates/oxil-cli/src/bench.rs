@@ -64,6 +64,9 @@ struct BenchReport {
 pub fn cmd_bench(cfg: &ServerConfig, quick: bool, opts: &BenchRunOpts<'_>) -> Result<(), String> {
     let ep = server::ensure_running(cfg)?;
     let health = client::get_health(&cfg.host, cfg.port)?;
+    if opts.share {
+        bench_share::verify_share_server_version(&health)?;
+    }
     let chip =
         sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_owned());
     let model_hw = sysctl_string("hw.model").unwrap_or_else(|| "Mac".to_owned());

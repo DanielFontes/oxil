@@ -229,16 +229,22 @@ impl Mistral5Model {
                 let catalog = crate::gguf::GgufCatalog::open(model_dir)?;
                 let config = config_gguf::load_gguf_config(&catalog, model_dir)?;
                 let tokenizer = TekkenTokenizer::from_gguf(catalog.primary())?;
+                let vision = Mistral5VisionTower::try_from_shards(
+                    &config,
+                    None,
+                    opts.vision_mode,
+                    Some(model_dir),
+                )?;
                 let init_desc =
                     builder_gguf::build_gguf_engine_init_desc(&config, &catalog, model_dir, opts)?;
-                (config, tokenizer, None, init_desc)
+                (config, tokenizer, vision, init_desc)
             } else {
                 let config = Mistral5Config::load(model_dir)?;
                 let tokenizer = TekkenTokenizer::load(model_dir)?;
                 let shards = Mistral5ShardSet::open(model_dir)?;
                 let vision = Mistral5VisionTower::try_from_shards(
                     &config,
-                    &shards,
+                    Some(&shards),
                     opts.vision_mode,
                     Some(model_dir),
                 )?;

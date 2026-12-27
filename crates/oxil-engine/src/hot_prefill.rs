@@ -424,6 +424,66 @@ pub(crate) fn save_hot_session(
     Ok(())
 }
 
+/// Persists a completed batched or mid-decode-promoted [`Qwen4Cache`] back into [`HotSessionPool`]
+/// so the next turn hits `hot_live` instead of falling back to cold/`prefix_restore` recompute.
+///
+/// Drops `cache` safely if cancelled, desynced (`cache.offset() != live_tokens.len()`), or under
+/// memory pressure. Drops `dflash_ring` whenever lockstep batching or constrained recovery ran so
+/// a stale speculative ring is never carried across turns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_batched_hot_session(
+    rt: &mut crate::runtime::WorkerRuntime,
+    cache: Qwen4Cache,
+    dflash_ring: Option<DFlashKvRing>,
+    live_tokens: Vec<TokenId>,
+    cancelled: bool,
+    dflash_synced: bool,
+) -> bool {
+    if cancelled || live_tokens.is_empty() || cache.offset() != live_tokens.len() {
+        drop((cache, dflash_ring));
+        return false;
+    }
+    let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
+    if rt.memory_guard.evaluate(gpu_now, phys_now) != MemoryPressureLevel::Ok {
+        drop((cache, dflash_ring));
+        return false;
+    }
+    oxil_backend::oxil_metal::clear_transient_residency();
+    if cache.materialize(&rt.backend).is_err() {
+        drop((cache, dflash_ring));
+        return false;
+    }
+    let kept_ring = if dflash_synced {
+        match dflash_ring {
+            Some(ring) if ring.materialize(&rt.backend).is_ok() => Some(ring),
+            _ => None,
+        }
+    } else {
+        drop(dflash_ring);
+        None
+    };
+    let mut checkpoints = Vec::with_capacity(1);
+    let end_snap = cache.snapshot_hot();
+    let end_dflash = kept_ring.as_ref().map(DFlashKvRing::snapshot);
+    push_checkpoint(
+        &mut checkpoints,
+        live_tokens.len(),
+        end_snap,
+        None,
+        end_dflash,
+        rt.hot_pool.max_checkpoints(),
+    );
+    let admitted = rt.hot_pool.admit_batched_session(HotSession {
+        cache,
+        mtp_state: None,
+        dflash_ring: kept_ring,
+        live_tokens,
+        checkpoints,
+    });
+    rt.backend.clear_cache();
+    admitted
+}
+
 const fn should_capture_reply_checkpoint(
     rewind_to_prefill: bool,
     final_len: usize,

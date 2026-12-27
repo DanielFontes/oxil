@@ -139,6 +139,13 @@ pub(crate) fn mark_ws(mask: &mut [bool; 256]) {
     mask[usize::from(b'\n')] = true;
 }
 
+pub(crate) fn unmark_ws(mask: &mut [bool; 256]) {
+    mask[usize::from(b' ')] = false;
+    mask[usize::from(b'\t')] = false;
+    mask[usize::from(b'\r')] = false;
+    mask[usize::from(b'\n')] = false;
+}
+
 pub(crate) const fn start_num_byte(b: u8) -> Option<NumPhase> {
     match b {
         b'-' => Some(NumPhase::AfterMinus),

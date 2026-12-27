@@ -7,7 +7,9 @@ use crate::gguf::{GgufCatalog, GgufFile, GgufValue, discover_companion_mtp, reso
 
 use super::config::{
     Mistral5BlockSpec, Mistral5Config, Mistral5ExpertFormat, Mistral5FfnKind, Mistral5MixerKind,
+    Mistral5VisionConfig,
 };
+use super::vision::discover_mistral5_vision_dir_for;
 
 /// Fast header-only probe returning `true` when `path` is a `.gguf` file or directory containing
 /// a `general.architecture == "nemochonk"` GGUF v3 checkpoint (excluding standalone `mtp-*.gguf` /
@@ -218,6 +220,9 @@ pub fn load_gguf_config(
             .and_then(GgufValue::as_u64)
             .is_some_and(|n| n > 0);
 
+    let vision = discover_mistral5_vision_dir_for(Some(source_path))
+        .and_then(|dir| Mistral5VisionConfig::from_addon_dir(&dir, dim, norm_eps));
+
     Ok(Mistral5Config {
         dim,
         n_sublayers: pattern.len(),
@@ -257,7 +262,7 @@ pub fn load_gguf_config(
         mtp_shortcut_moe: has_mtp,
         expert_format: Mistral5ExpertFormat::Gguf,
         oqh: None,
-        vision: None,
+        vision,
         blocks,
         hybrid_layer_pattern: pattern,
     })

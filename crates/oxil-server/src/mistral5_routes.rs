@@ -4,8 +4,6 @@
 //! `[TOOL_CALLS]` + live prefix-continuation) with zero coupling to the Qwen4 `libmlx` path.
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +13,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_backend::TokenId;
-use oxil_engine::{current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level};
+use oxil_engine::{
+    MemoryGuard, current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
+};
 use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
@@ -23,7 +23,6 @@ use oxil_models::{
     encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
     has_audio_or_video, parse_mistral5_completion,
 };
-use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -52,6 +51,8 @@ pub struct Mistral5AppState {
     pub sessions: Arc<Mistral5SessionManager>,
     /// Dedicated continuous-batching worker (`B = 1` MTP fast path + `B = 2..32` lockstep decode).
     pub batch: Mistral5BatchWorker,
+    /// Process memory guard enforcing `--memory-ceiling-gib` admission and idle slot reclamation.
+    pub memory_guard: MemoryGuard,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted for image inputs.
@@ -76,6 +77,7 @@ impl Mistral5AppState {
         model_id: String,
         model: Mistral5Model,
         pool_cfg: M5HotPoolConfig,
+        memory_guard: MemoryGuard,
         defaults: ServerDefaults,
         allow_local_media: bool,
         max_batch_size: usize,
@@ -92,6 +94,7 @@ impl Mistral5AppState {
             model,
             sessions,
             batch,
+            memory_guard,
             defaults,
             allow_local_media,
             telemetry_path,
@@ -158,50 +161,26 @@ impl Mistral5AppState {
             "mistral5 request telemetry"
         );
         if let Some(ref path) = self.telemetry_path {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let live_kv_mb = self.sessions.pool_stats().hot_pool_bytes as f64 / 1e6;
-            let row = json!({
-                "ts_unix_ms": ts_ms,
-                "id": req_id,
-                "endpoint": endpoint,
-                "architecture": "mistral5_nemochonk",
-                "cache_mode": mode,
-                "hot_hit": pre.hot_session_hit,
-                "parked_hot": pre.parked_side,
-                "prompt_tokens": dec.prompt_tokens,
-                "cached_tokens": pre.cached_tokens,
-                "prefix_reused_tokens": pre.prefix_reused_tokens,
-                "stitched_tokens": pre.stitched_tokens,
-                "recomputed_tokens": pre.recomputed_tokens,
-                "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
-                "ssd_recorded_chunks": pre.ssd_recorded_chunks,
-                "ssd_hydrate_ms": pre.ssd_hydrate_ms,
-                "ttft_ms": dec.prefill_ms,
-                "prefill_ms": dec.prefill_ms,
-                "decode_ms": dec.decode_ms,
-                "completion_tokens": completion_tokens,
-                "decode_tok_s": dec_ts,
-                "mtp_enabled": dec.mtp_used,
-                "mtp_acceptance_rate": mtp_acc,
-                "spec_al": al,
-                "tools_in": tools_in,
-                "tool_calls_out": tools_out,
-                "reasoning_effort": effort_lbl,
-                "temp": temp,
-                "gpu_active_gb_after": phys_gb,
-                "live_kv_mb": live_kv_mb,
-                "finish_reason": finish_reason,
-            });
-            if let Ok(line) = serde_json::to_string(&row)
-                && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+            crate::health_diag::append_m5_telemetry_jsonl(
+                path,
+                req_id,
+                endpoint,
+                mode,
+                dec,
+                pre,
+                completion_tokens,
+                dec_ts,
+                mtp_acc,
+                al,
+                tools_in,
+                tools_out,
+                effort_lbl,
+                temp,
+                phys_gb,
+                live_kv_mb,
+                finish_reason,
+            );
         }
     }
 }
@@ -236,6 +215,17 @@ pub(crate) async fn prepare_m5_prompt(
     tools: &[serde_json::Value],
     effort: ReasoningEffort,
 ) -> Result<M5PreparedPrompt, ApiError> {
+    crate::health_diag::admit_direct_request(
+        &state.memory_guard,
+        state.batch.stats().active_requests,
+        |hard| {
+            let _ = state.sessions.evict_idle_slots(hard);
+            if let Some(vt) = state.model.vision_tower() {
+                let _ = vt.evict();
+            }
+        },
+    )
+    .map_err(ApiError)?;
     let enriched;
     let effective_msgs: &[ChatMessage] = if has_audio_or_video(messages) {
         let opts = AudioEnrichOptions::mistral5(
@@ -354,6 +344,7 @@ pub async fn serve_mistral5(
     allow_local_media: bool,
     max_batch_size: usize,
     pool_cfg: M5HotPoolConfig,
+    memory_guard: MemoryGuard,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
     let model_id = model_root
@@ -409,6 +400,7 @@ pub async fn serve_mistral5(
         model_id.clone(),
         model,
         pool_cfg,
+        memory_guard,
         defaults,
         allow_local_media,
         max_batch_size,
@@ -453,18 +445,21 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
 }
 
 async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
-    let pool = state.sessions.pool_stats();
-    let batch = state.batch.stats();
-    let vm_pressure = match macos_vm_pressure_level() {
-        4 => "critical",
-        2 => "warn",
-        _ => "ok",
-    };
+    let (pool, batch, phys) = (
+        state.sessions.pool_stats(),
+        state.batch.stats(),
+        current_phys_footprint().as_bytes(),
+    );
+    let p = crate::health_diag::direct_pressure_label(
+        &state.memory_guard,
+        phys,
+        macos_vm_pressure_level(),
+    );
     Json(crate::health_diag::m5_health_payload(
-        vm_pressure,
+        p,
         &state.model_id,
         &state.model,
-        current_phys_footprint().as_bytes(),
+        phys,
         current_disk_read_bytes(),
         &pool,
         &batch,

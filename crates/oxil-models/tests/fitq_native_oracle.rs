@@ -548,6 +548,7 @@ fn fitq_exact_dtypes_u64_precision_and_guards() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+#[allow(clippy::float_cmp, reason = "mmap and RAM must agree exactly")]
 fn fitq_model_visual_int8row_vit_and_root_layout_and_bare_ple()
 -> Result<(), Box<dyn std::error::Error>> {
     let backend = require_metal_backend!();

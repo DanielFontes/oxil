@@ -3,8 +3,15 @@
 //! Zero cost on the decode hot path: atomic per-request counters are updated once at request end,
 //! and macOS thermal / Low Power Mode / active `OXIL_*` env names are queried only on `GET /health`.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use oxil_backend::ByteBudget;
+use oxil_engine::{
+    EngineError, MemoryGuard, MemoryPressureLevel, current_disk_read_bytes, current_phys_footprint,
+};
 use serde::Serialize;
 
 const UNSET_U64: u64 = u64::MAX;
@@ -233,7 +240,7 @@ pub fn m5_health_payload(
             .saturating_add(model.owned_weight_bytes());
     }
     let mut body = serde_json::json!({
-        "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
+        "status": if matches!(vm_pressure, "critical" | "hard") { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": model_id,
         "architecture": "mistral5_nemochonk",
@@ -269,4 +276,200 @@ pub fn m5_health_payload(
         obj.extend(gpu_queue_fields());
     }
     body
+}
+
+/// Appends one `TelemetryRow`-compatible JSONL record for a completed Mistral 5 request.
+#[allow(clippy::too_many_arguments)]
+pub fn append_m5_telemetry_jsonl(
+    path: &Path,
+    req_id: u64,
+    endpoint: &str,
+    mode: &str,
+    dec: &oxil_models::Mistral5DecodeStats,
+    pre: &oxil_models::M5PrefillReport,
+    completion_tokens: usize,
+    dec_ts: f64,
+    mtp_acc: f64,
+    al: f64,
+    tools_in: usize,
+    tools_out: &[String],
+    effort_lbl: &str,
+    temp: f32,
+    phys_gb: f64,
+    live_kv_mb: f64,
+    finish_reason: &str,
+) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let row = serde_json::json!({
+        "ts_unix_ms": ts_ms, "id": req_id, "endpoint": endpoint,
+        "architecture": "mistral5_nemochonk", "cache_mode": mode,
+        "hot_hit": pre.hot_session_hit, "parked_hot": pre.parked_side,
+        "prompt_tokens": dec.prompt_tokens, "cached_tokens": pre.cached_tokens,
+        "prefix_reused_tokens": pre.prefix_reused_tokens, "stitched_tokens": pre.stitched_tokens,
+        "recomputed_tokens": pre.recomputed_tokens, "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
+        "ssd_recorded_chunks": pre.ssd_recorded_chunks, "ssd_hydrate_ms": pre.ssd_hydrate_ms,
+        "ttft_ms": dec.prefill_ms, "prefill_ms": dec.prefill_ms, "decode_ms": dec.decode_ms,
+        "completion_tokens": completion_tokens, "decode_tok_s": dec_ts,
+        "mtp_enabled": dec.mtp_used, "mtp_acceptance_rate": mtp_acc, "spec_al": al,
+        "tools_in": tools_in, "tool_calls_out": tools_out, "reasoning_effort": effort_lbl,
+        "temp": temp, "gpu_active_gb_after": phys_gb, "live_kv_mb": live_kv_mb,
+        "finish_reason": finish_reason,
+    });
+    if let Ok(line) = serde_json::to_string(&row)
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Resolves combined `/health` `memory_pressure` label from [`MemoryGuard`] and macOS VM pressure.
+#[must_use]
+pub fn direct_pressure_label(guard: &MemoryGuard, phys_bytes: u64, vm_level: u32) -> &'static str {
+    let phys = ByteBudget(phys_bytes);
+    match (guard.evaluate(phys, phys), vm_level) {
+        (_, 4) => "critical",
+        (MemoryPressureLevel::Hard, _) => "hard",
+        (MemoryPressureLevel::Soft, _) => "soft",
+        (MemoryPressureLevel::Ok, 2) => "warn",
+        (MemoryPressureLevel::Ok, _) => "ok",
+    }
+}
+
+/// Enforces `--memory-ceiling-gib` admission on Direct Metal 4 routers (`Mistral 5` & `Universal`).
+///
+/// Reclaims idle hot slots (and lazy vision) before rejecting when idle (`active_requests == 0`),
+/// and returns [`EngineError::MemoryPressure`] (HTTP `503` + `Retry-After`) if footprint stays at
+/// or above the hard ceiling.
+pub fn admit_direct_request<R: FnOnce(bool)>(
+    guard: &MemoryGuard,
+    active_requests: usize,
+    reclaim_idle: R,
+) -> Result<(), EngineError> {
+    admit_direct_request_with(guard, active_requests, current_phys_footprint, reclaim_idle)
+}
+
+fn admit_direct_request_with<M: Fn() -> ByteBudget, R: FnOnce(bool)>(
+    guard: &MemoryGuard,
+    active_requests: usize,
+    measure: M,
+    reclaim_idle: R,
+) -> Result<(), EngineError> {
+    let phys = measure();
+    match guard.evaluate(phys, phys) {
+        MemoryPressureLevel::Ok => Ok(()),
+        MemoryPressureLevel::Soft => {
+            if active_requests == 0 {
+                reclaim_idle(false);
+            }
+            Ok(())
+        }
+        MemoryPressureLevel::Hard => {
+            if active_requests > 0 {
+                return guard.check_admission(phys, phys);
+            }
+            reclaim_idle(true);
+            let phys_after = measure();
+            guard.check_admission(phys_after, phys_after)
+        }
+    }
+}
+
+/// Builds the Universal Direct Metal 4 `/health` JSON payload including additive `diag` telemetry.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn univ_health_payload(
+    pressure_label: &str,
+    state: &crate::univ_routes::UniversalAppState,
+    phys: u64,
+    pool: oxil_models::UnivPoolStats,
+    batch: crate::univ_batch::UnivBatchStats,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "status": if matches!(pressure_label, "critical" | "hard") { "degraded" } else { "ok" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "loaded_model": state.model_id,
+        "architecture": state.architecture,
+        "model_format": "mlx",
+        "decode_backend": state.decode_backend,
+        "kv_mode": state.kv_mode,
+        "dflash_loaded": state.dflash_loaded,
+        "mtp_loaded": false,
+        "vision_loaded": false,
+        "max_context_tokens": state.max_context_tokens,
+        "phys_footprint_bytes": phys,
+        "gpu_active_bytes": phys,
+        "disk_read_bytes": current_disk_read_bytes(),
+        "kv_cache_bytes": pool.total_kv_bytes,
+        "hot_pool_slots": pool.hot_slots,
+        "hot_pool_max_slots": pool.max_slots,
+        "parked_side_active": pool.parked_side_active,
+        "max_batch_size": batch.max_batch_size,
+        "active_requests": batch.active_requests,
+        "queued_requests": batch.queued_requests,
+        "memory_pressure": pressure_label,
+        "diag": snapshot(&state.decode_backend, &state.metal4_fallback_reason, Some(state.min_nocopy_align)),
+    });
+    if let Some(obj) = body.as_object_mut() {
+        obj.extend(gpu_queue_fields());
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use oxil_engine::MemoryGuardConfig;
+
+    use super::*;
+
+    #[test]
+    fn direct_admission_enforces_memory_ceiling_and_reclaims_when_idle() {
+        let guard = MemoryGuard::with_physical_ram(
+            MemoryGuardConfig::with_ceiling(ByteBudget::from_gib(1)),
+            64 * 1024 * 1024 * 1024,
+        );
+        // Hard pressure when idle and reclaim does not drop below ceiling -> 503 MemoryPressure.
+        let reclaimed = Cell::new(false);
+        let res = admit_direct_request_with(
+            &guard,
+            0,
+            || ByteBudget(1_223_282_528),
+            |hard| {
+                assert!(hard);
+                reclaimed.set(true);
+            },
+        );
+        assert!(reclaimed.get());
+        assert!(matches!(res, Err(EngineError::MemoryPressure { .. })));
+
+        // Hard pressure when idle and reclaim frees enough RAM -> admitted.
+        let footprint = Cell::new(ByteBudget(1_223_282_528));
+        let res_ok = admit_direct_request_with(
+            &guard,
+            0,
+            || footprint.get(),
+            |hard| {
+                assert!(hard);
+                footprint.set(ByteBudget(512 * 1024 * 1024));
+            },
+        );
+        assert!(res_ok.is_ok());
+
+        // Hard pressure with active GPU work -> immediate 503 without invoking reclaim.
+        let busy_reclaimed = Cell::new(false);
+        let res_busy = admit_direct_request_with(
+            &guard,
+            1,
+            || ByteBudget(1_223_282_528),
+            |_| busy_reclaimed.set(true),
+        );
+        assert!(!busy_reclaimed.get());
+        assert!(matches!(res_busy, Err(EngineError::MemoryPressure { .. })));
+    }
 }

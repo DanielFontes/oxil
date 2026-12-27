@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::grammar_lex::{
     NumPhase, StrEsc, Utf8State, decode_json_key, is_ws, num_can_end, step_json_string_byte,
-    step_num_byte,
+    step_num_byte, unmark_ws,
 };
 use crate::grammar_types::{AdditionalProps, MAX_JSON_DEPTH, SchemaArena, SchemaId, SchemaNode};
 
@@ -19,6 +19,19 @@ const MAX_NFA_BRANCHES: usize = 32;
 pub(super) const MAX_ANYOF_DEPTH: usize = 16;
 /// Maximum trailing whitespace bytes accepted after a top-level JSON value completes.
 pub(super) const MAX_DONE_TRAILING_WS: u8 = 4;
+
+/// Maximum consecutive whitespace bytes accepted between structural tokens.
+///
+/// Whitespace is legal at every structural position, so with no bound a model whose preferred
+/// token the mask forbids can emit filler until `max_tokens` while staying schema-valid, which
+/// spends the budget and reports `finish_reason: length` instead of an answer.
+/// `MAX_DONE_TRAILING_WS` already bounds the same hazard after a complete document. The bound
+/// cannot reject anyone's JSON, because the automaton only ever consumes bytes generated under
+/// a mask it produced itself and is never fed a document to validate. Reaching the bound
+/// therefore withdraws whitespace from the mask rather than failing: a model indenting deeply
+/// is carried on to the next structural byte, which keeps the document valid and merely less
+/// indented. Two spaces per level stay available to depth 15.
+pub(super) const MAX_INTERIOR_WS: u16 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContainerFrame {
@@ -73,6 +86,23 @@ pub(super) enum ActiveAtom {
     Done(u8),
 }
 
+/// Returns `true` where whitespace separates tokens instead of carrying meaning.
+///
+/// `ObjKey` and `Str` take whitespace as string content, and the numeric, literal and enum atoms
+/// read it as a terminator that makes structural progress, so none of them are filler positions.
+/// `Done` carries its own tighter bound.
+pub(super) const fn is_filler_position(atom: &ActiveAtom) -> bool {
+    matches!(
+        atom,
+        ActiveAtom::ValueStart(_)
+            | ActiveAtom::ObjOpenOrKey(_)
+            | ActiveAtom::ObjColon
+            | ActiveAtom::ObjAfterValue
+            | ActiveAtom::ArrOpenOrElem(_)
+            | ActiveAtom::ArrAfterValue
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BranchState {
     pub(super) atom: ActiveAtom,
@@ -84,6 +114,8 @@ pub(super) struct BranchState {
 pub struct JsonSchemaAutomaton {
     pub(super) arena: SchemaArena,
     branches: Vec<BranchState>,
+    /// Consecutive filler bytes consumed at the current position, bounded by `MAX_INTERIOR_WS`.
+    ws_run: u16,
 }
 
 impl JsonSchemaAutomaton {
@@ -98,6 +130,7 @@ impl JsonSchemaAutomaton {
                 atom: ActiveAtom::ValueStart(root),
                 stack: Vec::new(),
             }],
+            ws_run: 0,
         }
     }
 
@@ -111,6 +144,7 @@ impl JsonSchemaAutomaton {
                 atom: ActiveAtom::ValueStart(root),
                 stack: Vec::new(),
             }],
+            ws_run: 0,
         })
     }
 
@@ -132,6 +166,11 @@ impl JsonSchemaAutomaton {
         for br in &self.branches {
             self.fill_branch_mask(br, &mut mask);
         }
+        if self.ws_run >= MAX_INTERIOR_WS
+            && self.branches.iter().all(|br| is_filler_position(&br.atom))
+        {
+            unmark_ws(&mut mask);
+        }
         mask
     }
 
@@ -146,18 +185,27 @@ impl JsonSchemaAutomaton {
 
     /// Advances the automaton by `bytes`, returning `false` without mutating if rejected.
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
-        if let Some(next) = self.try_advance_bytes(bytes) {
+        if let Some((next, ws_run)) = self.try_advance_bytes(bytes) {
             self.branches = next;
+            self.ws_run = ws_run;
             true
         } else {
             false
         }
     }
 
-    fn try_advance_bytes(&self, bytes: &[u8]) -> Option<Vec<BranchState>> {
+    fn try_advance_bytes(&self, bytes: &[u8]) -> Option<(Vec<BranchState>, u16)> {
         let mut cur = self.branches.clone();
         let mut next = Vec::with_capacity(cur.len());
+        let mut ws_run = self.ws_run;
         for &b in bytes {
+            // Count only filler the model could emit without end: whitespace that every live
+            // branch reads as separation. One branch inside a string makes the byte content,
+            // and leaving the run uncounted is the safe direction.
+            let filler = is_ws(b) && cur.iter().all(|br| is_filler_position(&br.atom));
+            if filler && ws_run >= MAX_INTERIOR_WS {
+                return None;
+            }
             next.clear();
             for br in &cur {
                 self.step_branch(br, b, &mut next);
@@ -165,9 +213,10 @@ impl JsonSchemaAutomaton {
             if next.is_empty() {
                 return None;
             }
+            ws_run = if filler { ws_run + 1 } else { 0 };
             std::mem::swap(&mut cur, &mut next);
         }
-        Some(cur)
+        Some((cur, ws_run))
     }
 
     /// Pushes a branch with inline deduplication before checking `MAX_NFA_BRANCHES`.

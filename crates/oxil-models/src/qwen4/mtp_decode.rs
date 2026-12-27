@@ -594,6 +594,7 @@ mod sampled_tests {
     }
 
     #[test]
+    #[allow(clippy::float_cmp, reason = "Greedy probabilities are exactly 0 or 1")]
     fn greedy_presence_penalty_produces_exact_point_mass_penalized_argmax() {
         let cfg = MtpSampleConfig {
             temperature: 0.0,

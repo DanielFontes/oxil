@@ -85,6 +85,9 @@ fn is_mistral5_base_repo(repo: &str, folder: &str) -> bool {
 fn is_mistral5_native_vision_repo(repo: &str, folder: &str) -> bool {
     let rl = repo.to_ascii_lowercase();
     let fl = folder.to_ascii_lowercase();
+    if rl.contains("gguf") || fl.contains("gguf") {
+        return false;
+    }
     rl.starts_with("mistralai/")
         || (rl.contains("nemochonk") && rl.contains("preview"))
         || (fl.contains("nemochonk") && fl.contains("preview"))

@@ -698,10 +698,19 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     }
     let live_kv_bytes = slot.cache.kv_nbytes();
     let live_indexer_bytes = slot.cache.indexer_nbytes();
-    // Release per-stream Metal 4 residency before dropping `slot.cache` so MLX never recycles a
-    // freed KV/GDN MTLBuffer while it is still committed in `OxilBatchResidency`.
     oxil_models::Qwen4MoeModel::clear_direct_batch_residency();
-    drop((slot.cache, slot.dflash_ring));
+    let df_ok =
+        slot.batch_steps == 0 && slot.constrained_steps == 0 && !slot.did_empty_eos_recovery;
+    if crate::hot_prefill::save_batched_hot_session(
+        rt,
+        slot.cache,
+        slot.dflash_ring,
+        slot.committed_tokens,
+        cancelled,
+        df_ok,
+    ) {
+        slot.cache_summary.hot_checkpoints = rt.hot_pool.last_active_checkpoints();
+    }
 
     let finish_reason = slot
         .emitter
