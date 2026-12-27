@@ -196,6 +196,21 @@ fn resolve_linear(
     }
 }
 
+fn text_prefix(contains: impl Fn(&str) -> bool) -> Result<&'static str, ModelError> {
+    if contains("language_model.model.embed_tokens.weight") {
+        Ok("language_model.model")
+    } else if contains("model.embed_tokens.weight") {
+        Ok("model")
+    } else if contains("model.language_model.embed_tokens.weight") {
+        Ok("model.language_model")
+    } else {
+        Err(ModelError::MissingWeight(
+            "embed_tokens.weight (tried language_model.model.*, model.* and model.language_model.*)"
+                .into(),
+        ))
+    }
+}
+
 /// Builds the complete zero-copy `UnivInitDesc` for `DirectUnivEngine::create`.
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub fn build_univ_init_desc(
@@ -212,15 +227,7 @@ pub fn build_univ_init_desc(
         cfg.quant_group_size,
     )?;
 
-    let prefix = if base.contains("language_model.model.embed_tokens.weight") {
-        "language_model.model"
-    } else if base.contains("model.embed_tokens.weight") {
-        "model"
-    } else {
-        return Err(ModelError::MissingWeight(
-            "embed_tokens.weight (tried language_model.model.* and model.*)".into(),
-        ));
-    };
+    let prefix = text_prefix(|name| base.contains(name))?;
 
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
@@ -551,6 +558,24 @@ pub(crate) fn build_dflash_desc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_nested_text_prefix_and_preserves_existing_precedence() -> Result<(), ModelError> {
+        let keys = [
+            "language_model.model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+        ];
+        let resolve = |names: &[&str]| text_prefix(|key| names.contains(&key));
+        assert_eq!(resolve(&keys)?, "language_model.model");
+        assert_eq!(resolve(&keys[1..])?, "model");
+        assert_eq!(resolve(&keys[2..])?, "model.language_model");
+        assert!(matches!(
+            resolve(&["model.vision_tower.embed_tokens.weight"]),
+            Err(ModelError::MissingWeight(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn builds_univ_init_desc_for_local_glimmer_dflash_and_qwen3_if_present()
