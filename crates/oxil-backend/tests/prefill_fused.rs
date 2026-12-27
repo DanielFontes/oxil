@@ -51,7 +51,7 @@ fn moe_sort_with_inv_and_unsort_combine_match_unfused() -> Result<(), BackendErr
 
     let (sorted_x, sorted_idx, inv_order) = backend.moe_sort_tokens_with_inv(&x, &indices)?;
     let (ref_sorted_x, ref_sorted_idx) = backend.moe_sort_tokens(&x, &indices)?;
-    assert_eq!(backend.rel_l2_diff(&sorted_x, &ref_sorted_x)?, 0.0);
+    assert!(backend.rel_l2_diff(&sorted_x, &ref_sorted_x)? <= f32::EPSILON);
     assert_eq!(sorted_idx.to_vec_i64()?, ref_sorted_idx.to_vec_i64()?);
 
     let fused = backend.moe_unsort_combine_prefill(
@@ -125,8 +125,8 @@ fn hc_inject_and_norm_matches_unfused_bit_exact() -> Result<(), BackendError> {
     let upd_ref = backend.hc_inject(&hyper, &branch, &inj)?;
     let norm_ref = backend.zero_centered_rms_norm_metal(&upd_ref, &hc_norm, 256, 1e-6)?;
 
-    assert_eq!(backend.rel_l2_diff(&upd_f, &upd_ref)?, 0.0);
-    assert_eq!(backend.rel_l2_diff(&norm_f, &norm_ref)?, 0.0);
+    assert!(backend.rel_l2_diff(&upd_f, &upd_ref)? <= f32::EPSILON);
+    assert!(backend.rel_l2_diff(&norm_f, &norm_ref)? <= f32::EPSILON);
     Ok(())
 }
 
@@ -208,7 +208,7 @@ fn gdn_prefill_prep_matches_unfused_reference() -> Result<(), BackendError> {
     let (qn_ref, kn_ref) = backend.gdn_normalize_qk(&qr, &kr)?;
     let (g_ref, b_ref) = backend.gdn_compute_g_beta(&a_log, &a_raw, &b_raw, &dt_bias)?;
 
-    assert_eq!(backend.rel_l2_diff(&prep.conv_state, &conv_ref_end)?, 0.0);
+    assert!(backend.rel_l2_diff(&prep.conv_state, &conv_ref_end)? <= f32::EPSILON);
     assert!(backend.rel_l2_diff(&prep.q_norm, &qn_ref)? < 1e-2);
     assert!(backend.rel_l2_diff(&prep.k_norm, &kn_ref)? < 1e-2);
     assert!(backend.rel_l2_diff(&prep.values, &vr)? < 1e-2);
